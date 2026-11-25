@@ -19,7 +19,7 @@
 ## 운영 경계
 
 - 이 문서는 **무엇을 생성할지**와 **무엇이 아직 부족한지**를 관리한다.
-- `핵심 기준 문서` 열은 프로젝트 계획용 메모이며, 실제 기준 문서 해석 우선순위와 생성 방식은 `07_delivery/export_spec.md`를 따른다.
+- `핵심 기준 문서` 열은 프로젝트 계획용 메모이며, 실제 기준 문서 해석 우선순위와 생성 방식은 `07_delivery/export_spec.md`를 기준으로 한다.
 - 기본 추천 14종과 승인된 확장 산출물(15+)의 활성 여부, 승인 시점, 재검토 트리거는 여기서 확정한다.
 - 공식 산출물(`docs/`, `README` 등)은 2026-11-24 온보딩 결정에 따라 **영어(English)**로 생성한다.
 
@@ -44,18 +44,18 @@
 
 | # | 산출물 | 필요 여부 | 확정 시점 | 마지막 승인 | 재검토 트리거 | 핵심 기준 문서 | 수집 상태 | 비고 |
 |---|---|---|---|---|---|---|---|---|
-| 1 | 요구사항 명세서 | 필수 | Define | 2026-11-24 / Human | `INT-001` 범위 변경 시 | `requirement_spec.md` | 완료 | `OQ-001`~`OQ-005` 전부 확정 완료 |
-| 2 | 도메인 정의서 | 필수 | Define | 2026-11-24 / Human | 핵심 개념/규칙 변경 시 | `domain_glossary.md` | 완료 | 용어 13종·약어 8종·`BR-001`~`BR-006` 작성 완료 |
-| 3 | 기능 명세서 | 필수 | Define | 2026-11-24 / Human | 주요 기능 흐름 변경 시 | `functional_spec.md` | 완료 | `FUNC-001`~`FUNC-006` 작성 및 모든 Define 결정 반영 완료 |
+| 1 | 요구사항 명세서 | 필수 | Define | 2026-11-24 / Human | `INT-001` 범위 변경 시 | `requirement_spec.md` | 완료 | `v0.2 Review` — `OQ-001`~`OQ-005` 및 교차 감사 보완 반영 완료 |
+| 2 | 도메인 정의서 | 필수 | Define | 2026-11-24 / Human | 핵심 개념/규칙 변경 시 | `domain_glossary.md` | 완료 | `v0.2 Review` — 용어 15종·약어 8종·`BR-001`~`BR-007` 동기화 완료 |
+| 3 | 기능 명세서 | 필수 | Define | 2026-11-24 / Human | 주요 기능 흐름 변경 시 | `functional_spec.md` | 완료 | `v0.2 Review` — `FUNC-001`~`FUNC-006` 교차 감사 보완 완료 (어댑터 CLI 실측 상세는 `B1` 스파이크 후 Design 계약 확정) |
 | 4 | 화면설계서 | 권장 | Design | 2026-11-24 / Human | UI 범위/클라이언트 추가 시 | `ui_spec.md` | 미수집 | 초경량 3단 Web UI + PWA (참고 시안 존재) |
 | 5 | WBS | 권장 | Design | 2026-11-24 / Human | 마일스톤 구조 변경 시 | `milestone_registry.md` + `task_registry.md` + `tasks/TASK-*.md` | 미수집 | 1인 프로젝트이므로 경량 Milestone/Task 중심 |
 | 6 | 시스템 아키텍처 설계서 | 필수 | Design | 2026-11-24 / Human | 핵심 컴포넌트/통신 변경 시 | `domain_model.md` + `tech_stack.md` + `adr_registry.md` + 관련 ADR | 미수집 | 오픈소스 기여자·폐쇄망 아키텍처 이해 핵심 |
 | 7 | API 명세서 | 필수 | Design | 2026-11-24 / Human | HTTP/WS/MCP 계약 변경 시 | `interface_contract.md` | 미수집 | HTTP/WS, MCP 툴, CLI 어댑터 계약 포함 |
 | 8 | DB 설계서 | 필수 | Design | 2026-11-24 / Human | SQLite 스키마 변경 시 | `data_model.md` | 미수집 | 내장 SQLite 스키마·마이그레이션 기준 |
-| 9 | 테스트 시나리오 | 필수 | Verify | 2026-11-24 / Human | 핵심 품질 요구 변경 시 | `test_strategy.md` | 미수집 | 크로스 OS·폐쇄망·FIFO 락·루프 방지 시나리오 |
+| 9 | 테스트 시나리오 | 필수 | Verify | 2026-11-24 / Human | 핵심 품질 요구 변경 시 | `test_strategy.md` | 미수집 | 크로스 OS·폐쇄망·FIFO 락·루프 방지·권한 경계 시나리오 |
 | 10 | 테스트 케이스 | 권장 | Verify | 2026-11-24 / Human | 검증 범위 변경 시 | `test_case.md` | 미수집 | 자동화 테스트 + 수동 스모크 체크 병행 |
 | 11 | 릴리즈 노트 | 필수 | Deliver | 2026-11-24 / Human | 릴리즈 시마다 | `release_note.md` | 미수집 | 오픈소스 공개 릴리즈 필수 |
-| 12 | 운영서 | 필수 | Deliver | 2026-11-24 / Human | 배포/보안/네트워크 정책 변경 시 | `operation_guide.md` | 미수집 | 폐쇄망 설치, 토큰/방화벽, `.nexus/` 백업·복구 |
+| 12 | 운영서 | 필수 | Deliver | 2026-11-24 / Human | 배포/보안/네트워크 정책 변경 시 | `operation_guide.md` | 미수집 | 폐쇄망 설치, 토큰/권한/방화벽, `.nexus/` 백업·복구 |
 | 13 | 사용자 메뉴얼 | 필수 | Deliver | 2026-11-24 / Human | CLI/Web UI/어댑터 사용법 변경 시 | `user_manual.md` | 미수집 | 10초 시작 가이드, MCP·에이전트·어댑터 설정 |
 | 14 | README | 필수 | Deliver | 2026-11-24 / Human | 공개 포지셔닝/기능 변경 시 | 전체 컨텍스트 합성 (`export_spec.md` 참조) | 미수집 | 영문 오픈소스 최상위 진입 문서 |
 
@@ -77,13 +77,13 @@
 
 | 산출물 | 필요 데이터 | 수집 방법 | 담당 | 우선순위 | 상태 |
 |---|---|---|---|---|---|
-| 요구사항 명세서 | `OQ-001`~`OQ-005` 전체 확정 완료 (`MIT OR Apache-2.0`, 경량 SPA 정적 내장 포함) | 질문 + 분석 | Human | High | 완료 |
-| 기능 명세서 / API 명세서 | Claude/Codex/Gemini CLI 비대화형 실행·세션 `resume`·컨텍스트 사용량 실측 결과 | 분석 (CLI 스파이크 `B1`) | AI | High | 미수집 |
-| 시스템 아키텍처 설계서 / API 명세서 | Hub-Agent-MCP 프로토콜 계약(추후 LAN 모바일/태블릿 확장 고려), CLI 어댑터 트레이트, 동적 지휘자·FIFO 락 상태 머신 | 분석 + 설계 | Joint | High | 미수집 |
+| 요구사항 명세서 / 도메인 정의서 / 기능 명세서 | `OQ-001`~`OQ-005` 확정 및 내·외부 독립 교차 감사 보완 완료 | 질문 + 교차 감사 | Joint | High | 완료 |
+| API 명세서 / 시스템 아키텍처 설계서 | Claude/Codex/Gemini CLI 비대화형 실행·세션 `resume`·컨텍스트 사용량 실측 결과 (필요 시 기능 명세서 어댑터 상세 보완) | 분석 (CLI 스파이크 `B1`) | AI | High | 미수집 |
+| 시스템 아키텍처 설계서 / API 명세서 | Hub-Agent-MCP 프로토콜 계약(추후 LAN 모바일/태블릿 확장 고려), Human/Worker 자격 증명 분리, CLI 어댑터 트레이트, 동적 지휘자·FIFO 락 상태 머신 | 분석 + 설계 | Joint | High | 미수집 |
 | DB 설계서 | SQLite 테이블 스키마(방, 메시지, 첨부, 워커, 락+FIFO 큐, 핸드오프 스냅샷) 및 WAL/마이그레이션 전략 | 분석 + 설계 | AI | Medium | 미수집 |
-| 화면설계서 | 내장 초경량 Web UI 3단 레이아웃 최소 와이어프레임·컴포넌트 상태(참고 시안 기준 정식화) | 분석 + 질문 | Joint | Medium | 미수집 |
-| 테스트 시나리오 | 폐쇄망(외부 요청 0건), 크로스 OS(Win/Linux), 토큰 인증, FIFO 락 승격, 턴 예산/Kill Switch 검증 기준 | 분석 | AI | Medium | 미수집 |
-| 운영서 / 사용자 메뉴얼 / README | 설치 바이너리 배포 포맷, OS 서비스(systemd/Windows) 등록법, `MIT OR Apache-2.0` 라이선스 표기 | 질문 + 분석 | Joint | Low | 미수집 |
+| 화면설계서 | 내장 초경량 Web UI 3단 레이아웃 최소 와이어프레임·컴포넌트 상태·토큰 로그인 진입(참고 시안 기준 정식화) | 분석 + 질문 | Joint | Medium | 미수집 |
+| 테스트 시나리오 | 폐쇄망(외부 요청 0건, 범용 어댑터 종단), 크로스 OS(Win/Linux), 토큰/Human 권한 분리, FIFO 락 승격·재기동 정리, 턴 예산/Kill Switch, 핸드오프 재시도 검증 기준 | 분석 | AI | Medium | 미수집 |
+| 운영서 / 사용자 메뉴얼 / README | 설치 바이너리 배포 포맷, OS 서비스(systemd/Windows) 등록법 *(라이선스 `MIT OR Apache-2.0` 파일 생성 완료)* | 질문 + 분석 | Joint | Low | 미수집 |
 
 ### 수집 상태 판단 기준
 

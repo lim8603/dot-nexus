@@ -29,11 +29,11 @@
 | 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-11-25_001.md` |
 
 ### 한 줄 상태
-- **Gate 1 충족 및 `OQ-001`~`OQ-005` 전부 해소 완료** (`INT-001` 승인, `deliverable_plan.md` 14종 확정, Define 3대 필수 산출물 `완료`); `US-001`~`US-006` 승인 및 독립 리뷰 교차 감사 후 Gate 2 통과 예정.
+- **Gate 1 충족, `OQ-001`~`OQ-005` 해소 및 내·외부 독립 리뷰 교차 감사 보완 완료** (`v0.2 Review` 정렬); `US-001`~`US-006` 및 Define 3대 기준 문서 Human 최종 승인(`HQ-004`) 시 Gate 2 즉시 통과 가능.
 
 ### 현재 작업 스트림
-- **Define 최종 마감 (진행 중):** `US-001`~`US-006` 승인 → 독립 리뷰 AI 세션 교차 감사(권장) → Gate 2 통과.
-- **운영 방식:** 1인(`lim8603`, `solo`) + `dot-probe` 방식 준용 메인 작업 AI 세션 및 독립 리뷰 AI 세션 병행.
+- **독립 리뷰 왕복 체계 구축 완료 및 `REQ-001` 정식 감사 대기:** `members/sage/` + `.cowork/tools/review.py` + `../dot-nexus-review` (`REVIEWER.md`, `AGENTS.override.md`, `CLAUDE.local.md`, `.gemini/settings.json`, push 차단) 구축 완료 → `REQ-001` 독립 리뷰 보고서 반입·처리 후 `US-001`~`US-006`·3대 Define 기준 문서 승인(`Approved`) 및 Gate 2 판정.
+- **운영 방식:** 1인(`lim8603`, `solo`) + `dot-probe`(`PROP-006`) 준용 메인 작업 AI 세션 및 독립 리뷰 AI 세션(`../dot-nexus-review`) 왕복 운영.
 
 ---
 
@@ -113,6 +113,7 @@
 | DEC-005 | `OQ-001`~`OQ-004` 확정: 3종+범용 어댑터 트레이트(A), 공유 토큰 기본 활성화(A), 서버 FIFO 락 대기 큐 MVP 포함(B), `.nexus/` 독립+`.cowork/` 선택 연계(A) | `02_project_definition/requirement_spec.md` | 2026-11-24 |
 | DEC-006 | `OQ-005` 확정: `MIT OR Apache-2.0` 듀얼 라이선스(`dot-logger` 확인) + 내장 Web UI 경량 SPA(Preact/Svelte + TS + Vite → `rust-embed`, 세부 프레임워크 Design 확정) | `02_project_definition/requirement_spec.md` | 2026-11-24 |
 | DEC-007 | GitHub 원격 저장소 `lim8603/dot-nexus` Private 생성, GitHub Flow(`main` + 기능별 단기 브랜치), `LICENSE-MIT`·`LICENSE-APACHE` 초기 커밋 반영 | `session_2026-11-25_001.md` | 2026-11-25 |
+| DEC-008 | 내·외부 교차 감사 권장안 6건 확정: 폐쇄망 범용 어댑터 종단 검증 분리, Human/Worker 권한 경계(`BR-007`), 턴 예산 vs Kill Switch 분리, 핸드오프 초기화 성공 후 완료·재시도, 기본 바인드 주소(`up`:`127.0.0.1`, `hub`:`0.0.0.0`), `arm64` 교차 빌드+x64 통합 검증 | `02_project_definition/requirement_spec.md` | 2026-11-25 |
 
 ---
 
@@ -120,10 +121,10 @@
 
 | 파일 | 변경 요약 | 관련 작업 |
 |---|---|---|
+| `.cowork/members/sage/*`, `.cowork/tools/review.py` | 독립 리뷰어(`Sage`) 왕복 체계(`sync`/`finish`/`pull`, `requests/`, `reviews/`) 구축 | 독립 리뷰 체계 구축 |
+| `.cowork/02_project_definition/` (`domain_glossary`, `requirement_spec`, `functional_spec`, `US-001`~`006`, `user_story_registry`, `risk_register`, `deliverable_plan`) | 내·외부 독립 교차 감사 지적사항 및 권장안 6건 일괄 반영, `v0.2 Review` 정렬 | Define Gate 2 보완 |
 | `LICENSE-MIT`, `LICENSE-APACHE` | `MIT OR Apache-2.0` 듀얼 라이선스(Copyright 2026 LIM SEUNG HYUN) 추가 및 GitHub 초기 업로드 | GitHub 초기화 |
 | `.cowork/02_project_definition/intents/INT-001_*.md`, `intent_registry.md` | `INT-001` 승인 및 LAN 모바일/태블릿 Post-MVP 확장성 반영 | Gate 1 승인 |
-| `.cowork/02_project_definition/deliverable_plan.md` | 기본 14종 범위 Human 승인 반영 (`2026-11-24 / Human`) | Gate 1 승인 |
-| `.cowork/02_project_definition/requirement_spec.md`, `functional_spec.md`, `user_stories/US-003_*.md`, `user_story_registry.md` | `OQ-001`~`OQ-004` 확정(공유 토큰, FIFO 대기 큐, 3종+범용 어댑터, `.cowork/` 선택 연계) 반영 | Define 정립 |
 
 ---
 
