@@ -26,10 +26,10 @@
 | 공식 산출물 문서 언어 | 영어 (소스코드·주석 영어) |
 | 마지막 갱신일 | 2026-11-25 |
 | 마지막 갱신자 | AI |
-| 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-11-25_001.md` |
+| 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-11-25_002.md` |
 
 ### 한 줄 상태
-- **`REQ-004` 독립 리뷰(`Sage (GPT-6)`) Critical 0 · Major 6 · Minor 1 전수 보완 완료 (`2026-11-25`)** — `REQ-005` 최종 마감 확인 발행 완료, 통과 후 **Design Gate 3 승인 → Build(`MS-1`)** 진입 예정.
+- **Design 5대 기준 문서(`v1.3`) · `ADR-001`~`006` · `F1`~`F6` 범위 확장 · `MS-1`~`6`/`TASK-001`~`21` 작성 및 독립 리뷰 3라운드(`REQ-002`~`004`, 총 27건, Critical 0) 전수 보완 완료 (`2026-11-25`)** — 다음 세션 첫 결정(`REQ-005` 1회 확인 vs 즉시 Gate 3 승인) 후 **Build(`MS-1`)** 진입.
 
 ### 현재 작업 스트림
 - **Design 최종 마감 확인 & Gate 3 (`REQ-005`):** `REQ-004` 지적 7건(스레드 삭제 첨부 선분리, `Paused` 직전 단계 `paused_from_status` 복귀·승인 불변식, `ADR-002` 공용 REST `dnx_c_` 통일, `mission_tasks` 불변 완료 모델/시각 스냅샷·재평가 스냅샷 보존, `regular_turn_cap` 공유·`Summarizing` 기한 우선 취소, 방 삭제 `pending_file_deletions` 커밋 후 멱등 파일 정리, 로컬 `export-ca` 최초 부트스트랩 경로) 전수 반영 → `Sage` `REQ-005` 확인 → Human Gate 3 승인 → Build(`MS-1`) 진입.
@@ -47,8 +47,10 @@
 
 ## 다음 시작점
 
-1. **최종 마감 확인 (`REQ-005`):** 리뷰 세션(`../dot-nexus-review`)에서 `"신규 리뷰 처리하자"`로 `REQ-005` 확인.
-2. **Gate 3 통과 및 Build 착수:** `review.py pull` 확인 → Human Gate 3 최종 승인 → `MS-1` (`TASK-001` Cargo 워크스페이스 초기화) 착수. *(UI 번들 빌드용 Node/pnpm은 `TASK-005` 전까지 설치 확인.)*
+1. **Design Gate 3 진입 방식 선택 (Human):**
+   - **옵션 A:** 리뷰 세션(`../dot-nexus-review`)에서 `REQ-005` 1회 최종 사인오프 확인 후 Gate 3 승인.
+   - **옵션 B:** 3라운드(27건 전수 보완, Critical 0)로 설계가 충분히 견고하므로 `REQ-005` 정리 후 **즉시 Design Gate 3 승인**.
+2. **Build 착수 (`MS-1`):** Gate 3 승인 직후 `TASK-001`(Cargo 워크스페이스 5개 크레이트 스캐폴드) → `TASK-002`(SQLite WAL 18개 테이블) → `TASK-003`(인증/TLS) 순차 구현. *(UI 번들 빌드용 Node/pnpm은 `TASK-005` 전까지 설치 확인.)*
 
 ### 이번 작업에서 다음에 읽을 문서
 
