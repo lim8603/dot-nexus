@@ -9,8 +9,8 @@
 | 항목 | 내용 |
 | --- | --- |
 | 관련 Intent | `INT-001` |
-| 버전 | v0.4 |
-| 상태 | Approved *(2026-11-25 Gate 2 통과 + F1~F6 `FUNC-007`~`010` 증보 및 `REQ-002` R1~R11 정합 반영)* |
+| 버전 | v0.5 |
+| 상태 | Approved *(2026-11-25 Gate 2 통과 + F1~F6 및 `REQ-002`/`REQ-003` 정합 반영)* |
 
 ---
 
@@ -526,22 +526,23 @@
 1. **[라운드테이블 토론 (`debate`)]** Human이 주제, 참여 워커, 의장(`moderator_id`, Human 또는 워커), 종료 조건(`max_rounds` 기본 3, `time_limit_sec` 기본 300초, 선택적 `completion_criteria`)을 지정해 토론 스레드를 시작한다.
 2. 허브 오케스트레이터는 라운드 단위로 참여 워커들의 발언을 수집·공유하고, 마지막 정규 라운드 완료 또는 의장의 종료 선언 시 **예약된 결론 슬롯(1회, 타임아웃 60초)**으로 의장에게 최종 **요약 · 합의/이견 · 결론** 작성을 지시해 `conclusion_message_id`로 고정하고 스레드를 `Completed`로 전환한다.
 3. **[자율 미션 (`mission`)]** Human이 목표(`goal`), 완료 기준(`done_criteria`), 리드(`moderator_id`), 참여 워커, 전용 상한(`max_turns` 기본 20, `time_limit_sec` 기본 1800초), 체크포인트 정책(기본 `require_plan_approval: true`, `완전 자율` 토글 가능)을 지정해 미션 스레드를 시작한다.
-4. `Planning` 단계에서 워커는 **읽기 전용 계획 모드(`ReadOnlyPlan`)**로 호출되며(허브의 미션 락 획득도 차단), 참여 워커들이 계획을 토론하고 리드가 구조화된 하위 작업 목록(`mission_tasks`)을 등록할 때마다 `plan_version`이 증가한다.
+4. `Planning` 단계에서 허브는 **강제 가능한 읽기 전용 실행 경계(`supports_readonly_plan=true`)를 지원하는 어댑터만 디스패치**한다(미지원 범용 어댑터는 계획 디스패치 전 `400 ERR_READONLY_PLAN_UNSUPPORTED`로 거부). 워커는 `ReadOnlyPlan` 모드로 실행되며 미션 락 획득이 차단되고, 리드가 `mission_tasks`를 등록·수정할 때마다 `plan_version`이 증가한다. `Planning` 중 LLM 호출도 전용 `used_turns`와 타이머를 차감한다.
 5. `require_plan_approval: true`이면 상태가 `AwaitingApproval`로 전이되며 **계획 변경이 동결되고 전용 타이머(`remaining_time_sec`)가 일시 정지**된다. Human이 Web UI/CLI에서 검토한 버전(`expected_plan_version`)을 지정해 `[계획 승인]`(Human 전용 권한 `BR-007`)을 수행해야 `Executing`으로 진입한다. (`완전 자율` 선택 시 바로 `Executing` 진입.)
-6. `Executing` 단계에서 워커들이 승인된 하위 작업을 분담 수행(진행 상태 갱신만 자율 허용, 승인 범위 변경 시 재승인 게이트)하고 리드가 검증·재토론을 조율한다. 완료 기준 충족 시 예약된 결론 슬롯으로 리드가 최종 보고를 게시하고 `Completed`로 종료된다.
+6. `Executing` 단계에서 워커들이 승인된 하위 작업을 분담 수행(진행 상태 갱신만 자율 허용, 승인 범위 변경 시 재승인 게이트)하고 리드가 검증·재토론을 조율한다. 완료 기준 충족 시 사전 예약된 결론 슬롯(`max_turns >= 2`일 때 마지막 1턴 예약, 타임아웃 60초)으로 리드가 최종 보고를 게시하고 `Completed`로 종료된다.
 
 #### 예외 흐름 (Exception Flow)
 
-- 스레드 전용 `max_turns` 또는 `time_limit_sec`에 도달하면 오케스트레이터는 진행 중인 현재 턴 1건만 완료한 뒤 **추가 LLM 호출 없이 허브가 결정론적 중간 보고서**를 생성하고 즉시 `BudgetExhausted` 또는 `TimedOut`으로 마감한다(`BR-008`).
-- 정상 종료(`Summarizing`) 중 의장이 오프라인이거나 요약 호출이 실패·타임아웃·형식 파싱 오류를 겪으면, 허브가 결정론적 폴백 보고(또는 원문 마크다운 저장)로 `conclusion_fallback = 1`과 함께 `Completed`로 마감하여 무한 대기를 방지한다.
+- **`Planning` 중 계획 파싱 실패(`nexus-plan` 오류):** 절대 `Completed`로 마감하지 않고 원문 마크다운을 스레드 메시지로 보존한 채 **`Paused` (`ERR_PLAN_PARSE_FAILED`, 타이머 일시 정지)**로 전이해 Human이 재시도(`Planning`) 또는 수동 보정을 결정하게 한다.
+- **전용 예산·시간 상한 도달 (`Planning` / `Executing` 공통):** `now >= deadline_at`(최우선) 또는 `used_turns >= max_turns`(정규 실행 상한 도달 포함)가 발생하면, 진행 중인 현재 턴 1건만 완료한 뒤 **추가 LLM 호출 없이 허브가 결정론적 중간 보고서**를 생성하고 즉시 `TimedOut` 또는 `BudgetExhausted`로 마감한다(`BR-008`). 마지막 정규 라운드 종료 시점에 이미 기한이 만료됐으면 예약 요약 호출보다 `TimedOut`을 우선한다.
+- **정상 종료(`Summarizing`) 중 실패·파싱 오류:** 의장이 오프라인이거나 요약 호출이 실패·타임아웃·`nexus-conclude` 파싱 오류를 겪으면, 허브가 결정론적 폴백 보고(또는 원문 마크다운 저장)로 `conclusion_fallback = 1`과 함께 `Completed`로 마감하여 무한 대기를 방지한다.
 - 의장 워커가 실행 중 `Offline`이 되면 스레드를 `Paused`로 전환(전용 타이머 일시 정지)하고 Human에게 알림을 게시해 의장 교체 후 재개 또는 종료할 수 있게 한다.
 - Human Kill Switch(`BR-007`)가 방 또는 전체 허브에 발동되면 `Summarizing`을 포함한 모든 활성 `debate`/`mission` 스레드가 즉시 `Cancelled`로 전이하고 대기 큐가 비워진다. 워커 채널의 체크포인트 승인이나 버전 불일치 승인은 `403`/`409`로 거부된다.
 
 #### 검증 기준 (Acceptance Criteria)
 
-- [ ] `debate` 스레드에서 의장·라운드/시간 제한 지정 시 질문 하위 스레드에 토론 로그가 쌓이고, 정상 종료 시 예약된 결론 슬롯으로 요약·결론이 고정되며 의장 실패/형식 오류 시 폴백 마감됨
-- [ ] `mission` 스레드에서 `Planning` 중 읽기 전용 모드·락 차단이 적용되고, `AwaitingApproval` 동안 계획 동결·타이머 일시 정지가 유지되며, Human의 `expected_plan_version` 일치 승인 후에만 `Executing` 진입(워커 `403`, 버전 불일치 `409`)됨
-- [ ] 전용 턴/시간 상한 도달 시 추가 LLM 호출 없이 허브 중간 보고 후 `BudgetExhausted`/`TimedOut`으로 마감되며, Human Kill Switch 발동 시 `Summarizing` 포함 전 활성 스레드가 즉시 취소됨(`BR-008`)
+- [ ] `debate` 스레드에서 의장·라운드/시간 제한 지정 시 질문 하위 스레드에 토론 로그가 쌓이고, 정상 종료 시 사전 예약된 결론 슬롯으로 요약·결론이 고정되며 의장 실패/형식 오류 시 폴백 마감됨(단, 마지막 라운드 종료와 기한 만료가 겹치면 추가 호출 없이 `TimedOut` 우선)
+- [ ] `mission` 스레드에서 강제 읽기 전용 미지원 `GenericCommandAdapter`는 `Planning` 디스패치 전 `400` 거부되고(샌드박스 적용 시 비협조 명령의 파일 쓰기 차단), `nexus-plan` 파싱 실패 시 `Paused`로 격리되며, `AwaitingApproval` 동안 계획 동결·타이머 정지 및 `expected_plan_version` 일치 승인 후에만 `Executing` 진입(워커 `403`, 버전 불일치 `409`)됨
+- [ ] `Planning`/`Executing` 어느 단계에서든 전용 턴/시간 상한 도달 시 추가 LLM 호출 없이 허브 중간 보고 후 `BudgetExhausted`/`TimedOut`으로 마감되며, Human Kill Switch 발동 시 `Summarizing` 포함 전 활성 스레드가 즉시 취소됨(`BR-008`)
 
 ---
 
@@ -593,16 +594,24 @@
 
 #### 기본 흐름 (Main Flow)
 
-1. Human이 Web UI(메시지/스레드 완료 카드 또는 워커 업무 이력 행) 또는 CLI(`dot-nexus admin eval add`)에서 특정 `run_id` 또는 `thread_id`의 참여 워커에 대해 점수(`1`~`5`), 선택적 세부 기준(`accuracy`/`speed`/`autonomy`), 한 줄 평을 제출한다(`POST /api/v1/admin/evaluations`).
-2. 허브는 `worker_id`·`room_id`·`thread_id`·`run_id`의 소속 일치를 트랜잭션에서 검증하고 `worker_evaluations`에 저장(동일 대상 재평가 시 `UPSERT` 갱신)한다.
-3. 사용자가 `GET /api/v1/leaderboard`(또는 Web UI `SCR-004` 리더보드 탭)를 조회하면 허브가 워커별 신뢰 가중 평균(Bayesian average, 사전 평균 `m=3.0`, 최소 가중치 `C=3`), 단순 평균, 누적 총점, 평가 건수, `worker_runs` 성공률·평균 소요시간·미션 작업 완료 수를 집계해 순위를 반환한다.
+1. Human이 Web UI(메시지/스레드 완료 카드 또는 워커 업무 이력 행) 또는 CLI(`dot-nexus admin eval add`)에서 정규 대상 키 **`target_kind='run'` + `run_id`** 또는 **`target_kind='thread'` + `thread_id` + `worker_id`**를 지정해 점수(`1`~`5`), 선택적 세부 기준(`accuracy`/`speed`/`autonomy`), 한 줄 평을 제출한다(`POST /api/v1/admin/evaluations`).
+2. 허브는 단일 트랜잭션에서 다음을 검증·파생한 뒤 `worker_evaluations`에 `UPSERT`한다:
+   - `target_kind='run'`: `worker_runs(run_id)`에서 `worker_id`·`room_id`·실행 당시 불변 스냅샷 `(adapter_kind, model_id)`를 서버가 직접 파생하고, `status IN ('succeeded','failed','cancelled')`인지 검증한다(`thread_id`는 `NULL`로 저장해 대상 교차 모순 차단).
+   - `target_kind='thread'`: `threads(thread_id)`에서 `room_id`를 파생하고 `thread_participants(thread_id, worker_id)` 참여 자격과 `threads.status IN ('completed','budget_exhausted','timed_out','cancelled')` 종결 상태를 검증한다(`run_id`는 `NULL`; `(adapter_kind, model_id)`는 해당 스레드 내 해당 워커의 최신 `worker_run` 스냅샷에서 파생, 실행 0건이면 평가 시점 `workers` 스냅샷 사용).
+3. 평가 삭제는 고유 키 **`DELETE /api/v1/admin/evaluations/:eval_id`**로 수행한다.
+4. 사용자가 `GET /api/v1/leaderboard?group_by=worker|model&room_id?&adapter_kind?&model_id?&days?&sort=bayesian|avg|total|success_rate`를 조회하면 허브는 **평가(`worker_evaluations`), 실행(`worker_runs`), 미션 작업(`mission_tasks`)을 각각 원본 단위에서 선집계(CTE)한 뒤 그룹 키로 결합**한다(1:N 중복 합산 원천 차단):
+   - 평가 집계(`updated_at >= cutoff`): `eval_count`, `score_sum`, `avg_score`, **`bayesian_score = (3.0 * 3 + score_sum) / (3 + eval_count)`** (`eval_count == 0`이면 `null`, 무평가 항목은 점수 정렬 시 하위 배치).
+   - 실행 집계(`created_at >= cutoff`, `trigger_kind != 'handoff'`, `status IN ('succeeded','failed','cancelled')`만 분모): `terminal_runs`, `succeeded_runs`, **`success_rate = succeeded_runs / terminal_runs`**(`terminal_runs == 0`이면 `null`), `avg_duration_ms`(성공 실행 평균).
+   - 미션 작업 집계(`updated_at >= cutoff`): `completed_mission_tasks = count(status='done')`.
+   - **결정론적 동률 처리(`sort=bayesian` 기본):** `bayesian_score DESC NULLS LAST` → `eval_count DESC` → `success_rate DESC NULLS LAST` → `completed_mission_tasks DESC` → `group_key ASC`.
 
 #### 예외 흐름 (Exception Flow)
 
-- 워커 채널(`WS /ws/worker`, MCP, `dnx_w_`/`dnx_c_` 토큰)이 평가 등록·수정·삭제를 호출하면 기본/`--no-auth` 모드 모두에서 `403 Forbidden`으로 차단한다(`BR-007`).
-- 점수 범위(`1`~`5`) 초과나 타 방/타 워커 `run_id`·`thread_id` 조합 요청은 `400`(`ERR_VALIDATION` / `ERR_CROSS_ROOM_REFERENCE`)으로 거부한다.
+- 워커 채널(`WS /ws/worker`, MCP, `dnx_c_`/`dnx_w_` 토큰)이 평가 등록·수정·삭제를 호출하면 기본/`--no-auth` 모드 모두에서 `403 Forbidden`으로 차단한다(`BR-007`). Tier 2 격리 구성에서는 워커 프로세스의 DB 파일 직접 접근도 OS 권한(`EACCES`)으로 차단된다.
+- 진행 중 실행·미종결 스레드 평가(`409 ERR_EVAL_TARGET_NOT_TERMINAL`), 스레드 미참여 워커(`400 ERR_WORKER_NOT_PARTICIPANT`), `run_id`·`thread_id` 동시 지정 또는 둘 다 누락(`400 ERR_VALIDATION`), 점수 범위(`1`~`5`) 초과는 거부된다.
 
 #### 검증 기준 (Acceptance Criteria)
 
-- [ ] Human이 워커 실행 또는 스레드에 1~5점 평가를 등록·수정하면 리더보드에 신뢰 가중 평균·누적 총점·평가 수·실행 완료율이 즉시 집계되며, 방·어댑터/모델별 필터 및 정렬 전환이 동작함
-- [ ] 동일 `(run_id, worker_id)` 또는 `(thread_id, worker_id)` 재평가 시 중복 행 없이 갱신되고, 타 방·타 워커 참조(`400`) 및 워커 채널의 평가 조작(`403`)이 100% 차단됨
+- [ ] **정규 대상 & 동시 재평가 수렴:** `target_kind='run'`과 `target_kind='thread'` 각각의 평가 등록·`UPSERT`·`DELETE /evaluations/:eval_id`가 동작하며, 진행 중 대상(`409`)·미참여 워커(`400`)·양쪽 ID 누락/동시 지정(`400`)·워커 채널 조작(`403`)이 100% 차단됨
+- [ ] **모델 변경 이력 분리 & 집계 예시 검증:** 동일 워커가 `model-A`로 성공 2·실패 1(성공률 `66.7%`) 및 5점 평가 2건(`bayesian = (9+10)/5 = 3.80`), 이후 `model-B`로 모델 변경해 성공 1·취소 1(성공률 `50.0%`) 및 4점 평가 1건(`bayesian = (9+4)/4 = 3.25`)을 남겼을 때 `group_by=model` 필터·정렬 시 두 모델이 분리 집계되어 `model-A(3.80) > model-B(3.25) > 무평가(null)` 순으로 정확히 산출됨
+- [ ] **Tier 2 저장소 격리:** 분리된 OS 주체/호스트 환경에서 워커 프로세스의 평가 저장소(`nexus.db`) 직접 파일 접근이 OS 권한으로 거부됨(`NFR-005`)

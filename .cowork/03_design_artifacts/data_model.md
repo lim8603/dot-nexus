@@ -11,7 +11,7 @@
 | 관련 Intent | `INT-001` |
 | 저장소 유형 | RDBMS (Embedded SQLite WAL) + 로컬 파일시스템 (`.nexus/`) |
 | 기술 스택 | `rusqlite` (`bundled`), SQLite 3.x |
-| 버전 | v1.1 (Review — `REQ-002` R1~R11 보완 + F6 `worker_evaluations` 반영) |
+| 버전 | v1.2 (Review — `REQ-002`/`REQ-003` 복합 FK `RESTRICT`·삭제 정책·모델 스냅샷·정규 평가 키 반영) |
 | 관련 ADR | `ADR-001`, `ADR-002`, `ADR-004`, `ADR-005`, `ADR-006` |
 
 ---
@@ -151,7 +151,7 @@
 | 필드 | 타입 | 제약 | 설명 |
 |---|---|---|---|
 | `attachment_id` | `TEXT` | `PK` | 첨부 UUID v7 |
-| `message_id` | `TEXT` | `NULL, COMPOSITE FK (room_id, message_id) -> messages(room_id, message_id) ON DELETE SET NULL` | 연결 메시지 (`R9` 타방 메시지 첨부 연결 원천 차단; 업로드 직후 연결 전 `NULL`) |
+| `message_id` | `TEXT` | `NULL, COMPOSITE FK (room_id, message_id) -> messages(room_id, message_id) ON DELETE RESTRICT` | 연결 메시지 (`R9` 타방 참조 차단; SQLite 복합 `SET NULL` 충돌 방지를 위해 `RESTRICT` 적용, §1.16 분리 삭제 트랜잭션 사용) |
 | `room_id` | `TEXT` | `NOT NULL FK -> rooms(room_id) ON DELETE CASCADE` | 소속 방 |
 | `original_filename` | `TEXT` | `NOT NULL` | 표시용 원본 파일명 (디스크 경로로 사용 금지) |
 | `stored_rel_path` | `TEXT` | `NOT NULL UNIQUE` | `.nexus/files/<room_id>/<attachment_id>` 상대 경로 |
@@ -170,6 +170,8 @@
 | `display_name` | `TEXT` | `NOT NULL` | UI 표시명 |
 | `mode` | `TEXT` | `NOT NULL CHECK (mode IN ('daemon','mcp_only'))` | 연동 계층 구분 |
 | `adapter_kind` | `TEXT` | `NOT NULL` | `claude_code`/`codex`/`gemini`/`openai_compatible`/`generic_command`/`mcp` |
+| `model_id` | `TEXT` | `NOT NULL DEFAULT 'default'` | 현재 구성된 모델 식별자 (예: `claude-sonnet-4-6`, `qwen3-32b`, `REQ-003 R4`) |
+| `supports_readonly_plan` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (supports_readonly_plan IN (0,1))` | 강제 읽기 전용 계획 실행 경계 지원 여부 (`REQ-003 R1`) |
 | `host_name` | `TEXT` | `NOT NULL` | 호스트명 |
 | `os_arch` | `TEXT` | `NOT NULL` | 예: `windows/x86_64`, `linux/aarch64` |
 | `worktree_path` | `TEXT` | `NOT NULL DEFAULT ''` | 연결된 git worktree 경로 |
@@ -193,9 +195,11 @@
 | `run_id` | `TEXT` | `PK` | 실행 이력 UUID v7 (`FR-016`) |
 | `worker_id` | `TEXT` | `NOT NULL FK -> workers(worker_id) ON DELETE CASCADE` | 실행 워커 |
 | `generation` | `INTEGER` | `NOT NULL CHECK (generation >= 1)` | 디스패치 생성 시점의 서버 권위 `workers.active_generation` 고정값 (`R4`) |
-| `connection_id` | `TEXT` | `NULL` | 실행이 배정된 워커 연결 UUID (`R2`, `R4`) |
-| `room_id` | `TEXT` | `NOT NULL FK -> rooms(room_id) ON DELETE CASCADE` | 소속 방 |
-| `thread_id` | `TEXT` | `NULL, COMPOSITE FK (room_id, thread_id) -> threads(room_id, thread_id) ON DELETE SET NULL` | 소속 스레드 (`R9`) |
+| `connection_id` | `TEXT` | `NULL` | 실행이 배정된 워커 연결 UUID (동일 인스턴스 재연결 시 `rebound_runs`로 원자 갱신, `REQ-003 R6`) |
+| `adapter_kind` | `TEXT` | `NOT NULL` | 실행 당시 불변 어댑터 스냅샷 (`REQ-003 R4`) |
+| `model_id` | `TEXT` | `NOT NULL` | 실행 당시 불변 모델 스냅샷 (`REQ-003 R4`) |
+| `room_id` | `TEXT` | `NOT NULL FK -> rooms(room_id) ON DELETE RESTRICT` | 소속 방 (§1.16 방 삭제 트랜잭션에서 자식 우선 정리) |
+| `thread_id` | `TEXT` | `NULL, COMPOSITE FK (room_id, thread_id) -> threads(room_id, thread_id) ON DELETE RESTRICT` | 소속 스레드 (`R9`, `REQ-003 R2` §1.16 분리 삭제 트랜잭션 사용) |
 | `trigger_message_id` | `TEXT` | `NULL` | 지시 원문 메시지 ID |
 | `result_message_id` | `TEXT` | `NULL` | 결과 응답 메시지 ID |
 | `trigger_kind` | `TEXT` | `NOT NULL CHECK (trigger_kind IN ('mention','parallel_ask','debate','mission','handoff'))` | 호출 종류 |
@@ -303,14 +307,17 @@
 | `expires_at` | `TEXT` | `NOT NULL` | 만료 시각 (기본 7일 슬라이딩) |
 | `last_seen_at` | `TEXT` | `NOT NULL` | 마지막 활동 시각 |
 
-### 1.15 `worker_evaluations` (`FR-018`)
+### 1.15 `worker_evaluations` (`FR-018`, `REQ-003 R2, R3, R4`)
 | 필드 | 타입 | 제약 | 설명 |
 |---|---|---|---|
-| `eval_id` | `TEXT` | `PK` | 평가 UUID v7 |
-| `worker_id` | `TEXT` | `NOT NULL FK -> workers(worker_id) ON DELETE CASCADE` | 평가 대상 워커 |
-| `room_id` | `TEXT` | `NOT NULL FK -> rooms(room_id) ON DELETE CASCADE` | 소속 방 |
-| `thread_id` | `TEXT` | `NULL, COMPOSITE FK (room_id, thread_id) -> threads(room_id, thread_id) ON DELETE SET NULL` | 소속 스레드 (`R9`) |
-| `run_id` | `TEXT` | `NULL, COMPOSITE FK (room_id, worker_id, run_id) -> worker_runs(room_id, worker_id, run_id) ON DELETE SET NULL` | 평가 대상 개별 실행 (`R9` 방·워커·실행 소속 일치 DB 레벨 강제) |
+| `eval_id` | `TEXT` | `PK` | 평가 UUID v7 (`DELETE /api/v1/admin/evaluations/:eval_id` 고유 키) |
+| `target_kind` | `TEXT` | `NOT NULL CHECK (target_kind IN ('run','thread'))` | 정규 평가 대상 구분자 (`run`과 `thread` 상호 배타) |
+| `worker_id` | `TEXT` | `NOT NULL FK -> workers(worker_id) ON DELETE RESTRICT` | 평가 대상 워커 |
+| `room_id` | `TEXT` | `NOT NULL FK -> rooms(room_id) ON DELETE RESTRICT` | 소속 방 (서버 파생) |
+| `thread_id` | `TEXT` | `NULL, COMPOSITE FK (room_id, thread_id) -> threads(room_id, thread_id) ON DELETE RESTRICT` | `target_kind='thread'` 전용 대상 스레드 (`run` 평가 시 `NULL`) |
+| `run_id` | `TEXT` | `NULL, COMPOSITE FK (room_id, worker_id, run_id) -> worker_runs(room_id, worker_id, run_id) ON DELETE RESTRICT` | `target_kind='run'` 전용 대상 실행 (`thread` 평가 시 `NULL`) |
+| `adapter_kind` | `TEXT` | `NOT NULL` | 실행/평가 시점 불변 어댑터 스냅샷 (`REQ-003 R4`) |
+| `model_id` | `TEXT` | `NOT NULL` | 실행/평가 시점 불변 모델 스냅샷 (`REQ-003 R4`) |
 | `score` | `INTEGER` | `NOT NULL CHECK (score BETWEEN 1 AND 5)` | Human 부여 점수 (`1`~`5`) |
 | `dimensions_json` | `TEXT` | `NULL` | 선택적 세부 기준 JSON (`accuracy`, `speed`, `autonomy`) |
 | `comment` | `TEXT` | `NOT NULL DEFAULT ''` | 한 줄 평 |
@@ -318,12 +325,27 @@
 | `created_at` | `TEXT` | `NOT NULL` | 최초 기록 시각 |
 | `updated_at` | `TEXT` | `NOT NULL` | 마지막 수정 시각 |
 
-**인덱스 (중복 평가 방지 및 리더보드 집계):**
+**테이블 수준 제약 및 인덱스:**
+- `CHECK ((target_kind = 'run' AND run_id IS NOT NULL AND thread_id IS NULL) OR (target_kind = 'thread' AND thread_id IS NOT NULL AND run_id IS NULL))` — 두 ID 동시 지정·둘 다 누락 원천 금지 (`REQ-003 R3`).
+
 | 이름 | 컬럼 | 유형 |
 |---|---|---|
-| `uq_eval_run_worker` | `(run_id, worker_id) WHERE run_id IS NOT NULL` | Partial Unique B-Tree |
-| `uq_eval_thread_worker` | `(thread_id, worker_id) WHERE thread_id IS NOT NULL AND run_id IS NULL` | Partial Unique B-Tree |
+| `uq_eval_run_worker` | `(run_id, worker_id) WHERE target_kind = 'run'` | Partial Unique B-Tree (실행 재평가 단일 행 수렴) |
+| `uq_eval_thread_worker` | `(thread_id, worker_id) WHERE target_kind = 'thread'` | Partial Unique B-Tree (스레드 재평가 단일 행 수렴) |
 | `idx_eval_worker_room` | `(worker_id, room_id, updated_at DESC)` | B-Tree |
+| `idx_eval_model_room` | `(adapter_kind, model_id, room_id, updated_at DESC)` | B-Tree (모델별 리더보드 집계) |
+
+### 1.16 삭제 및 이력 보존 정책 (`REQ-003 R2` — SQLite 복합 FK 안전 규약)
+
+SQLite의 복합 FK `ON DELETE SET NULL`은 복합 키 전체 컬럼(`NOT NULL`인 `room_id`·`worker_id` 포함)을 `NULL`로 덮어쓰려다 제약 오류를 일으킨다. 따라서 모든 보존형 복합 FK는 **`ON DELETE RESTRICT`**로 선언하고, 허브의 단일 `BEGIN IMMEDIATE` 트랜잭션에서 아래 순서로 nullable 컬럼만 선택 분리한 뒤 부모를 삭제한다.
+
+| 삭제 작업 | 단일 트랜잭션 실행 순서 | 보존 / 삭제 결과 |
+|---|---|---|
+| **메시지 단독 삭제** | ① `UPDATE attachments SET message_id = NULL WHERE message_id = ?` → ② `UPDATE threads SET root_message_id = NULL / conclusion_message_id = NULL` → ③ `DELETE FROM messages WHERE message_id = ?` | `attachments`는 `room_id`를 유지한 채 미연결 고아 GC 대상으로 보존 |
+| **스레드 단독 삭제** | ① `UPDATE worker_runs SET thread_id = NULL WHERE thread_id = ?` → ② `DELETE FROM worker_evaluations WHERE target_kind = 'thread' AND thread_id = ?` → ③ `DELETE FROM threads WHERE thread_id = ?` (하위 `messages`·`thread_participants`·`mission_tasks` 연쇄 삭제) | `worker_runs`와 `run` 평가는 `room_id`·`worker_id`를 유지하며 보존; 해당 스레드 자체 평가는 정리 |
+| **`worker_runs` 단독 삭제** | **기본 금지 (`ON DELETE RESTRICT`, Append-only 감사 이력)** — 방 삭제 또는 워커 삭제 경로에서만 정리 | 실행 이력·평가 무결성 보존 |
+| **방(`rooms`) 전체 삭제** | ① `DELETE FROM worker_evaluations WHERE room_id = ?` → ② `DELETE FROM attachments WHERE room_id = ?` (+ 디스크 `.nexus/files/<room_id>/` 제거) → ③ `DELETE FROM worker_runs WHERE room_id = ?` → ④ `UPDATE threads SET root_message_id = NULL, conclusion_message_id = NULL WHERE room_id = ?` → ⑤ `DELETE FROM messages WHERE room_id = ?` → ⑥ `DELETE FROM threads WHERE room_id = ?` → ⑦ `DELETE FROM rooms WHERE room_id = ?` | 방 소속 전 데이터·파일 무오류 일괄 삭제 |
+| **워커(`workers`) 삭제** | ① `DELETE FROM worker_evaluations WHERE worker_id = ?` → ② `DELETE FROM worker_runs WHERE worker_id = ?` → ③ `DELETE FROM workers WHERE worker_id = ?` (핸드오프·스킬·참여 연쇄 삭제) | 워커 이력 일괄 정리 |
 
 ---
 

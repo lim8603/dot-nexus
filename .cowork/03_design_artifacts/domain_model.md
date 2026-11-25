@@ -10,7 +10,7 @@
 |---|---|
 | 관련 Intent | `INT-001` |
 | Bounded Context | Collaboration & Messaging · Thread Orchestration · Worker & Session Lifecycle · Shared Resource Coordination · Access Control & Safety |
-| 버전 | v1.1 (Review — `REQ-002` R1~R11 보완 + F6 반영) |
+| 버전 | v1.2 (Review — `REQ-002`/`REQ-003` 전수 보완) |
 | 관련 ADR | `ADR-001`~`ADR-006` |
 
 ---
@@ -130,6 +130,7 @@ stateDiagram-v2
 
     Planning --> Executing: debate 즉시 진입 / mission 완전 자율
     Planning --> AwaitingApproval: mission 계획 수립 완료 (기본, 타이머 일시정지)
+    Planning --> Paused: nexus-plan 파싱 실패 / 의장 Offline (타이머 일시정지)
     Planning --> BudgetExhausted: 예산 상한 도달 (추가 호출 없이 허브 보고)
     Planning --> TimedOut: 시간 상한 도달 (추가 호출 없이 허브 보고)
     Planning --> Cancelled: Human Kill Switch
@@ -138,13 +139,14 @@ stateDiagram-v2
     AwaitingApproval --> Planning: Human 수정 요청
     AwaitingApproval --> Cancelled: Human 거절 / Kill Switch
 
-    Executing --> Summarizing: 정상 완료 조건 / 최종 라운드 도달 (예약 슬롯 1회)
+    Executing --> Summarizing: 정상 완료 / 최종 라운드 (기한 내 + 예약 슬롯 1회)
     Executing --> AwaitingApproval: 승인 후 범위 변경 요청 (require_plan_approval=1)
     Executing --> Paused: 의장 Offline / Human 일시정지 (타이머 일시정지)
     Executing --> BudgetExhausted: 예산 상한 도달 (추가 호출 없이 허브 보고)
-    Executing --> TimedOut: 시간 상한 도달 (추가 호출 없이 허브 보고)
+    Executing --> TimedOut: 시간 상한 도달 (동시 만료 시 요약보다 최우선)
     Executing --> Cancelled: Human Kill Switch
 
+    Paused --> Planning: 계획 파싱 실패 후 Human 재시도
     Paused --> Executing: 의장 교체·복귀 후 Human 재개 (타이머 재개)
     Paused --> Cancelled: Human 종료 / Kill Switch
 
@@ -152,21 +154,26 @@ stateDiagram-v2
     Summarizing --> Cancelled: Human Kill Switch
 ```
 
-**완전 상태 전이 및 타이머·폴백 규칙 (`R5`, `R6`, `R7`):**
+**완전 상태 전이 · 예산 예약 · 동시 만료 우선순위 (`R5`, `R6`, `R7`, `REQ-003 R8`):**
+
+> **우선순위:** Kill Switch > 시간 상한(`now >= deadline_at`) > 예산 상한 > 정상 요약. `max_turns >= 2`이면 정규 실행 상한은 `max_turns - 1`, 마지막 1턴은 `Summarizing` 정상 결론 호출용으로 사전 예약한다(`max_turns == 1`이면 예약 슬롯 없이 정규 1턴 후 허브 결정론적 보고 마감).
 
 | 현재 상태 | 트리거 | 다음 상태 | 타이머 / 추가 LLM 호출 규칙 |
 |---|---|---|---|
-| `Planning` | 계획 수립 완료 (`require_plan_approval=1`) | `AwaitingApproval` | 전용 타이머 일시 정지(`remaining_time_sec` 저장), 계획 동결(`409`) |
+| `Planning` | `nexus-plan` 파싱 실패 | `Paused` | 절대 `Completed` 마감 금지; 원문 보존 + `ERR_PLAN_PARSE_FAILED` 경고, 타이머 일시정지(`remaining_time_sec`) |
+| `Planning` | `now >= deadline_at` 또는 `used_turns >= max_turns` | `TimedOut` / `BudgetExhausted` | `Planning` 호출도 `used_turns`/타이머 차감; 진행 중 턴 1건만 완료, **추가 LLM 호출 0회**, 허브 중간 보고 마감 |
+| `Planning` | 계획 수립 완료 (`require_plan_approval=1`) | `AwaitingApproval` | 전용 타이머 일시 정지(`remaining_time_sec` 저장), 계획 동결(`409 ERR_PLAN_LOCKED`) |
 | `AwaitingApproval` | Human `approve(expected_plan_version)` 일치 | `Executing` | `deadline_at = now + remaining_time_sec` 재개 |
-| `Executing` | `used_turns >= max_turns` 또는 `now >= deadline_at` | `BudgetExhausted` / `TimedOut` | 진행 중 턴 1건만 완료, **추가 LLM 호출 0회**, 허브 결정론적 중간 보고 즉시 생성 |
-| `Executing` | 정상 완료 조건 / 마지막 정규 라운드 종료 | `Summarizing` | 예약된 결론 슬롯 1회(최대 `60s`)로 의장 요약 호출 |
+| `Executing` | `now >= deadline_at` (최종 라운드 종료와 동시 발생 포함) | `TimedOut` | **시간 상한 최우선** — 예약 요약 호출 없이 진행 중 턴 1건만 완료 후 허브 중간 보고 마감 |
+| `Executing` | 정규 턴 예산 소진 | `BudgetExhausted` | 진행 중 턴 1건만 완료, **추가 LLM 호출 0회**, 허브 결정론적 중간 보고 즉시 생성 |
+| `Executing` | 기한 내 정상 완료 조건 / 마지막 정규 라운드 종료 | `Summarizing` | 사전 예약 결론 슬롯 1회(최대 `60s`)로 의장 요약 호출 (`max_turns == 1`이면 호출 없이 허브 보고로 `Completed`) |
 | `Summarizing` | 의장 결론 정상 수신 | `Completed` | `conclusion_message_id` 고정 (`conclusion_fallback=0`) |
-| `Summarizing` | 의장 오프라인 · 호출 실패 · `60s` 타임아웃 · JSON 파싱 오류 | `Completed` | 허브 결정론적 폴백 보고(또는 원문 마크다운 저장) + `conclusion_fallback=1` + 경고 게시 |
+| `Summarizing` | 의장 오프라인 · 호출 실패 · `60s` 타임아웃 · `nexus-conclude` 파싱 오류 | `Completed` | 허브 결정론적 폴백 보고(또는 원문 마크다운 저장) + `conclusion_fallback=1` + 경고 게시 |
 | `Open`/`Planning`/`AwaitingApproval`/`Executing`/`Paused`/`Summarizing` | Human Kill Switch | `Cancelled` | 실행 중 호출 취소(단절 시 데몬 최대 `disconnect_grace_sec=30s` 내 자발 종료), 늦은 완료 거부(`ERR_RUN_CANCELLED`) |
 
 **불변식 (Invariants):**
 - `FR-014` (`R8`): `parallel_ask` + `blind_mode = 1` + `status = 'open'`인 동안 `BlindGuard`가 프롬프트·REST·MCP·워커 WS 전 경로에서 타 워커의 동일 스레드 답변을 차단한다(Human UI에는 실시간 진행률·도착 답변 표시). 전원 종결 또는 Human 조기 종료 시 블라인드 해제.
-- `BR-008` (`R5`, `R6`): `Planning` 중 어댑터는 `ReadOnlyPlan` 모드로 실행되고 미션 락 획득이 차단된다. `AwaitingApproval` 동안 계획 변경은 동결되며 `approve`는 `expected_plan_version` CAS를 검증한다. 상한 도달 시 추가 LLM 호출 없이 허브가 중간 보고로 마감한다.
+- `BR-008` (`R5`, `R6`, `REQ-003 R1`): 게이트 `Planning`은 `supports_readonly_plan == true` 어댑터만 허용하며(비샌드박스 범용 어댑터 등 미지원 워커는 디스패치 전 `400 ERR_READONLY_PLAN_UNSUPPORTED` 거부), 미션 락 획득을 차단한다. `AwaitingApproval` 동안 계획 변경은 동결되며 `approve`는 `expected_plan_version` CAS를 검증한다.
 - `BR-007` (`R7`, `R9`): `AwaitingApproval → Executing` 전환은 `Human` 스코프만 가능하며, 모든 스레드·메시지·결론 참조는 동일 `room_id` 소속을 강제한다.
 
 **도메인 이벤트:**
@@ -186,14 +193,14 @@ stateDiagram-v2
 **구성 요소:**
 | 타입 | 이름 | 설명 |
 |---|---|---|
-| Entity | `Worker` | 고정 정체성, 모드(`daemon`/`mcp_only`), 어댑터, 호스트/OS, 워크트리, 연결 상태(`idle`/`busy`/`offline`), `instance_id`, `connection_id`, `conn_epoch`, 선택적 전용 토큰 해시, 권위 활성 세대(`active_generation`, `active_session_handle`), `context_pct`, `context_metric_kind` |
-| Entity | `WorkerRun` | 개별 실행 이력(`run_id`, 귀속 `generation`, `connection_id`, 트리거 종류, 발신 주체, 방/스레드/지시/결과 메시지 링크, 상태, 소요시간, 토큰, 오류) |
+| Entity | `Worker` | 고정 정체성, 모드(`daemon`/`mcp_only`), 어댑터, 현재 `model_id`, `supports_readonly_plan`, 호스트/OS, 워크트리, 연결 상태(`idle`/`busy`/`offline`), `instance_id`, `connection_id`, `conn_epoch`, 선택적 전용 토큰 해시, 권위 활성 세대(`active_generation`, `active_session_handle`), `context_pct`, `context_metric_kind` |
+| Entity | `WorkerRun` | 개별 실행 이력(`run_id`, 귀속 `generation`, `connection_id`, 실행 당시 불변 스냅샷 `adapter_kind`·`model_id`, 트리거 종류, 발신 주체, 방/스레드/지시/결과 메시지 링크, 상태, 소요시간, 토큰, 오류) |
 | Entity | `Handoff` | 2단계 핸드오프 상태(`handoff_id`, `from_generation`, `to_generation`, `status: pending|completed|failed`, 요약 파일 경로, `cowork_linked`, `announced_at`) |
 | Entity | `Skill` & `WorkerSkill` | `.nexus/skills/<slug>/SKILL.md` SQLite SHA-256 고정 메타데이터와 워커별 할당 매핑(우선순위 포함) |
-| Entity | `WorkerEvaluation` | Human이 특정 실행(`run_id`) 또는 스레드(`thread_id`)의 참여 워커에 기록한 평가(`score 1..5`, `dimensions_json`, `comment`) (`FR-018`) |
+| Entity | `WorkerEvaluation` | Human이 종결 실행(`target_kind='run'`) 또는 종결 스레드 참여 워커(`target_kind='thread'`)에 기록한 평가(`score 1..5`, 불변 `adapter_kind`·`model_id` 스냅샷, `dimensions_json`, `comment`) (`FR-018`) |
 
 **불변식 (Invariants):**
-- `D7` / `R2`: 이미 활성 연결(`status != offline`) 중인 `@worker-id`에 다른 `instance_id`가 등록을 시도하면 기본 `409 Conflict`로 거부한다. 동일 `instance_id` 재접속은 허용하고, 타 프로세스 인수는 Human의 사전 `kick` 또는 Human 발급 1회성 인수 티켓(`dnx_t_`)이 있을 때만 허용하며 교체 시 `conn_epoch += 1`로 구 연결의 지연 프레임을 즉시 거부한다(`ERR_STALE_CONNECTION`).
+- `D7` / `R2` / `REQ-003 R5, R6`: 이미 활성 연결(`status != offline`) 중인 `@worker-id`에 다른 `instance_id`가 등록을 시도하면 기본 `409 Conflict`로 거부한다. 동일 `instance_id` 유예 시간(`30s`) 내 재접속 시 허브는 단일 트랜잭션에서 `active_run_ids`를 `rebound_runs`(새 `connection_id` 원자 재귀속) / `cancelled_run_ids` / `unknown_run_ids`로 분류·동기화하며, 데몬은 조정 완료 전까지 결과 보고·후속 실행을 보류한다. 타 프로세스 인수는 Human의 사전 `kick` 또는 1회성 인수 티켓(`dnx_t_`)이 있을 때만 허용하며 교체 시 `conn_epoch += 1`·기존 `dnx_c_` 폐기로 구 연결 지연 프레임을 즉시 거부한다(`ERR_STALE_CONNECTION`).
 - `BR-002` / `ADR-005` / `R4`: 워커의 활성 세션 권위 기준은 SQLite의 `(active_generation, active_session_handle)`이다. `run.completed`와 `worker.heartbeat`는 `generation == active_generation AND connection_id` 일치 시에만 활성 세대 상태를 갱신한다. 핸드오프 커밋은 `turn_count_in_gen = 0`, `handoff_requested = 0`, 완료 공지를 단일 트랜잭션으로 원자 처리한다.
 - `FR-017` / `R1` / `RSK-008`: 스킬 단건 최대 `32 KiB`, 워커당 합산 최대 `64 KiB`이며 SQLite `sha256`과 불일치하는 변조 파일은 로드를 거부한다. 스킬·평가 변경은 `Human` 스코프만 가능하다(`BR-007`).
 

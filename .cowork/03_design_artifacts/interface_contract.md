@@ -11,7 +11,7 @@
 | 인터페이스 이름 | `dot-nexus` Hub / Agent / MCP / Adapter / CLI 통합 프로토콜 v1 |
 | 관련 Intent | `INT-001` |
 | 프로토콜 | HTTP/1.1 & HTTPS(TLS 1.3 `rustls`) REST (JSON + Multipart + Range) · WS/WSS (JSON) · MCP (JSON-RPC 2.0 over stdio) · Rust Trait (`AgentAdapter`) |
-| 버전 | v1.1 (Review — `REQ-002` R1~R11 보완 + F6 평가/리더보드 반영) |
+| 버전 | v1.2 (Review — `REQ-002`/`REQ-003` 전수 보완) |
 | 관련 ADR | `ADR-001`~`ADR-006` |
 
 ---
@@ -39,11 +39,14 @@
 
 | HTTP 상태 | 에러 코드 | 설명 | 처리 방법 |
 |---|---|---|---|
-| `400` | `ERR_VALIDATION` | 입력 스키마/범위 오류 (TTL, 턴 예산, 평가 점수 1~5 등) | 필드 검증 오류 안내 |
+| `400` | `ERR_VALIDATION` | 입력 스키마/범위 오류 (TTL, 턴 예산, 평가 점수 1~5, `target_kind` 모순 등) | 필드 검증 오류 안내 |
 | `400` | `ERR_PATH_TRAVERSAL` | 파일/스킬 경로 이탈 문자 포함 | 요청 차단 및 보안 로그 |
 | `400` | `ERR_CROSS_ROOM_REFERENCE` | 타 방 스레드·첨부·메시지·실행 ID 교차 참조 (`R9`) | 요청 차단 |
+| `400` | `ERR_READONLY_PLAN_UNSUPPORTED` | 강제 읽기 전용 경계 미지원 어댑터의 게이트 미션 `Planning` 참여 시도 (`REQ-003 R1`) | 지원 어댑터 선택 또는 샌드박스 구성 안내 |
+| `400` | `ERR_WORKER_NOT_PARTICIPANT` | 스레드 평가 대상 워커가 `thread_participants`에 미존재 (`REQ-003 R3`) | 참여 워커 확인 |
 | `400` | `ERR_SKILL_SIZE_LIMIT` | 스킬 단건(`32 KiB`) 또는 워커 합산(`64 KiB`) 초과 | 크기 축소 안내 |
 | `401` | `ERR_UNAUTHORIZED` | 미인증 또는 잘못된 토큰/만료 세션 | 로그인 화면 이동 또는 토큰 재확인 |
+| `401` | `ERR_CONNECTION_TOKEN_REQUIRED` | 장기 `dnx_w_` 토큰으로 연결 의존 REST 경로 호출 (`REQ-003 R5`) | `WS /ws/worker` 등록 후 발급된 `dnx_c_` 사용 |
 | `403` | `ERR_HUMAN_PRIVILEGE_REQUIRED` | 워커 자격 증명/채널로 Human 전용 엔드포인트 호출 (`BR-007`) | 즉시 거부, 재시도 금지 |
 | `403` | `ERR_NOT_LEADER` | 비지휘자 에이전트의 `transfer_leader` 또는 비의장의 결론/작업 변경 시도 (`BR-003`) | 거부 안내 |
 | `403` | `ERR_NOT_LOCK_OWNER` | 비소유자의 `release_lock`/`renew_lock` 시도 (`BR-004`) | 거부 안내 |
@@ -53,6 +56,7 @@
 | `409` | `ERR_STALE_LEASE` | 만료·종료된 구 락 점유(`lease_id` 불일치)의 지연 `renew`/`release` (`R3`) | 구 점유 폐기, 재획득 필요 |
 | `409` | `ERR_PLAN_LOCKED` | `AwaitingApproval` 동결 상태의 계획 변경 시도 (`R5`) | Human 수정 요청/승인 대기 |
 | `409` | `ERR_PLAN_VERSION_MISMATCH` | `approve`의 `expected_plan_version`과 현재 DB `plan_version` 불일치 (`R5`) | UI 최신 계획 재조회 후 재승인 |
+| `409` | `ERR_EVAL_TARGET_NOT_TERMINAL` | 진행 중(`queued`/`running`) 실행 또는 미종결 스레드 평가 시도 (`REQ-003 R3`) | 종결 후 재시도 |
 | `409` | `ERR_RUN_CANCELLED` | Kill Switch/취소 확정된 `run_id`의 지연 완료 보고 (`R7`) | 결과 게시·후속 디스패치 차단 |
 | `409` | `ERR_SKILL_INTEGRITY_MISMATCH` | `.nexus/skills/` 디스크 파일 SHA-256과 SQLite 고정 해시 불일치 (`R1`) | 로드 거부 및 Human 경고 |
 | `409` | `ERR_HANDOFF_CONFLICT` | 이미 진행 중인 핸드오프 또는 MCP 단독 워커 핸드오프 요청 | 예약 안내 또는 수동 요약 힌트 |
@@ -65,10 +69,16 @@
 
 ## 2. HTTP REST API 계약 (`/api/v1`)
 
-### 2.1 인증, 전송 보호(TLS) 및 권한 경계 (`ADR-002`, `BR-007`, `R1`, `R2`, `R11`)
+### 2.1 인증, 전송 보호(TLS), 자격 증명 스코프 및 권한 경계 (`ADR-002`, `BR-007`, `REQ-003 R5, R7, R9`)
 
-- **전송 보호 (`R11`):** 루프백(`127.0.0.1`/`::1`)은 평문 HTTP/WS 허용. 비루프백 LAN 바인딩(`hub` 기본 `0.0.0.0`, `up --host 0.0.0.0`)은 `.nexus/tls/` 자동 생성 로컬 CA+SAN 인증서(`rcgen`+`rustls`) 또는 `--tls-cert`/`--tls-key` 기반 **HTTPS/WSS 기본 강제** 및 세션 쿠키 **`Secure; HttpOnly; SameSite=Strict`** 적용. 원격 클라이언트는 `--tls-ca` 또는 `--tls-pin <sha256>`로 검증하며, `--allow-insecure-http`가 양측에 명시되지 않은 비루프백 평문 HTTP/WS로는 자격 증명을 송신하지 않는다.
-- **워커 주체 바인딩 (`R2`):** 모든 워커 REST 요청은 `WS /ws/worker` 등록 시 발급된 연결 세션 토큰(`Authorization: Bearer dnx_c_...`) 또는 전용 워커 토큰(`dnx_w_<id>_...`)으로 인증하며, 서버가 인증 컨텍스트에서 도출한 `(authenticated_worker_id, authenticated_connection_id, conn_epoch)`만 신뢰한다(요청 바디의 `worker_id`는 무시/거부).
+- **전송 보호 및 최초 브라우저 신뢰 (`R11`, `REQ-003 R9`):** 루프백(`127.0.0.1`/`::1`)은 평문 HTTP/WS 허용. 비루프백 LAN 바인딩(`hub` 기본 `0.0.0.0`, `up --host 0.0.0.0`)은 `.nexus/tls/` 자동 생성 로컬 CA+SAN 인증서(`rcgen`+`rustls`) 또는 사내 PKI `--tls-cert`/`--tls-key` 기반 **HTTPS/WSS 기본 강제** 및 세션 쿠키 **`Secure; HttpOnly; SameSite=Strict`** 적용. 원격 브라우저는 사내 PKI 인증서 사용 또는 `dot-nexus admin tls export-ca`로 배포된 `ca.pem`을 OS/브라우저 신뢰 루트에 1회 등록해 경고 우회 없이 접속한다. `up --host 0.0.0.0`은 LAN 전송은 암호화되나 OS 격리 등급은 여전히 **Tier 1(동일 OS 사용자)**임을 기동 로그·UI 배지에 명시한다(`REQ-003 R7`).
+- **토큰별 허용 경로 및 무효화 매트릭스 (`REQ-003 R5`):**
+
+| 자격 증명 | 허용 경로 | 차단 경로 | 무효화 시점 (`--no-auth` 포함) |
+|---|---|---|---|
+| `dnx_h_` / `dnx_session` 쿠키 (`Human`) | 공용 API, `/api/v1/admin/*`, `WS /ws/ui` | 없음 | 로그아웃 / 세션 만료 / `up` 프로세스 종료(메모리 토큰) |
+| 장기 `dnx_w_` / 워커 전용 `dnx_w_<id>_` | **`WS /ws/worker` 핸드셰이크(`worker.register`)** 및 `/api/v1/health`만 허용 | **모든 REST 변이·락·메시지·스레드 호출 `401 ERR_CONNECTION_TOKEN_REQUIRED`**, `/api/v1/admin/*` `403` | `admin worker token` 회전 시 구 토큰 즉시 폐기 + 활성 연결 강제 `kick` |
+| 연결 세션 토큰 `dnx_c_` (WS 등록 시 메모리 발급) | 모든 워커 공용 REST(`/rooms`, `/messages`, `/files`, `/locks`, `/threads`, `/workers`, `/skills` 읽기) | `/api/v1/admin/*` `403`, `WS /ws/ui` `403` | WS 단절 · `kick` · 승인된 인수 · 토큰 회전 시 즉시 폐기(`409 ERR_STALE_CONNECTION`). **`--no-auth` 모드에서도 초기 등록 `dnx_w_` 검증만 생략할 뿐 `dnx_c_` 발급·연결 귀속·구 연결 무효화를 동일하게 강제** |
 
 | 경로 | 메서드 | 접근 스코프 | 설명 |
 |---|---|---|---|
@@ -103,7 +113,9 @@
 | `/api/v1/threads/:thread_id/tasks` | `POST` / `PATCH` | `Human \| Moderator Worker` | `Planning` 중 하위 작업 생성·수정(`plan_version += 1`), `AwaitingApproval` 중 워커 변경 동결(`409 ERR_PLAN_LOCKED`), `Executing` 중 워커는 `status`/`result_message_id` 갱신만 자율 허용(범위 변경 시 `AwaitingApproval` 재승인 회귀, `R5`) |
 | `/api/v1/threads/:thread_id/conclude` | `POST` | `Human \| Moderator Worker` | 토론/미션 의장의 최종 요약·결론 제출 → 동일 `thread_id` 내 `kind='conclusion'` 저장 후 `conclusion_message_id` 고정 및 `Completed` 전이 (`R9`) |
 
-> **데몬 의장 구조화 출력 규약:** `ThreadOrchestrator`가 `daemon` 워커 의장에게 계획 수립 또는 최종 결론을 요청할 때는 펜스드 JSON 블록(`` ```nexus-plan `` / `` ```nexus-conclude ``) 형식을 지시한다. 허브가 정상 파싱하면 `mission_tasks` 또는 `conclusion_message_id`로 구조화 반영하며, 파싱 실패·의장 이탈·`60s` 타임아웃 시 허브가 원문 마크다운 또는 결정론적 폴백 보고를 저장하고 `conclusion_fallback = 1`과 함께 `Completed`로 마감한다(`R6`).
+> **데몬 의장 구조화 출력 규약 (`REQ-003 R8`):** `ThreadOrchestrator`가 `daemon` 워커 의장에게 계획 수립 또는 최종 결론을 요청할 때는 펜스드 JSON 블록(`` ```nexus-plan `` / `` ```nexus-conclude ``) 형식을 지시한다.
+> - **`nexus-plan` 파싱 실패 (`Planning` 단계):** 절대 `Completed`로 마감하지 않으며, 원문 마크다운을 스레드 메시지로 보존하고 **`Paused` (`ERR_PLAN_PARSE_FAILED`, 타이머 일시정지)**로 전이해 Human이 재시도 또는 수동 계획 입력을 결정하게 한다.
+> - **`nexus-conclude` 파싱 실패 · 의장 이탈 · `60s` 타임아웃 (`Summarizing` 단계):** 원문 마크다운(또는 허브 결정론적 폴백 보고)을 `conclusion_message_id`로 저장하고 `conclusion_fallback = 1` + 경고 게시 후 **`Completed`**로 마감한다.
 
 ### 2.4 공유 자원 락 및 FIFO 대기 큐 (`Human | Authenticated Worker`)
 
@@ -126,7 +138,7 @@
 | `/api/v1/workers/:worker_id/handoff` | `POST` | `{ "trigger_kind": "manual"\|"boundary", "note": "..." }` → `202 { "handoff_id": "...", "status": "scheduled"\|"pending" }` (`Human` 또는 방 현재 지휘자만 허용; `mcp_only` 워커는 `409` + 수동 요약 힌트 반환) |
 | `/api/v1/skills` | `GET` | `.nexus/skills/` 공용 스킬 목록(`slug`, `name`, `description`, `byte_size`, `sha256`) |
 | `/api/v1/skills/:slug` | `GET` | 스킬 본문(`SKILL.md`) 조회 (SQLite `sha256` 검증 실패 시 `409 ERR_SKILL_INTEGRITY_MISMATCH`, `R1`) |
-| `/api/v1/leaderboard` | `GET` | Query: `room_id?`, `adapter_kind?`, `sort?=bayesian\|avg\|total\|success_rate`, `days?` → 워커별 신뢰 가중 평균(Bayesian `m=3.0, C=3`), 단순 평균, 누적 총점, 평가 수, 실행 성공률·평균 소요시간·미션 완료 수 순위 반환 (`FR-018`) |
+| `/api/v1/leaderboard` | `GET` | Query: `group_by?=worker\|model`, `room_id?`, `adapter_kind?`, `model_id?`, `days?`, `sort?=bayesian\|avg\|total\|success_rate` → 평가(`worker_evaluations`)·실행(`worker_runs`, `trigger_kind!='handoff'`, 분모=`succeeded+failed+cancelled`)·미션(`mission_tasks` `status='done'`) 원본 단위 선집계(CTE) 결합 순위 반환 (`bayesian=(9+sum)/(3+n)`, 무평가 `null` 하위, 동률 결정론적 정렬 `REQ-003 R4`) |
 
 ### 2.6 Human 전용 관리 API (`/api/v1/admin/*` — `Human` ONLY, 워커 `403`)
 
@@ -146,7 +158,9 @@
 | `/api/v1/admin/skills` | `POST` / `PUT` / `DELETE` | `.nexus/skills/<slug>/SKILL.md` 등록·수정·삭제 및 SQLite `sha256` 고정 (단건 `<= 32 KiB`, `slug` 경로 이탈 차단, `R1`) |
 | `/api/v1/admin/skills/reload` | `POST` | Human 명시 승인 하에 `.nexus/skills/` 재스캔 및 SQLite `sha256` 갱신 (`R1`) |
 | `/api/v1/admin/workers/:worker_id/skills` | `PUT` | 워커별 할당 스킬 목록·우선순위 교체 (합산 `<= 64 KiB`) → 대상 데몬에 즉시 동기화 |
-| `/api/v1/admin/evaluations` | `POST` / `PUT` / `DELETE` | `{ "worker_id", "room_id", "thread_id"?, "run_id"?, "score": 1..5, "dimensions"?, "comment"? }` — 소속 일치 검증 후 `worker_evaluations` 기록·갱신 (`FR-018`) |
+| `/api/v1/admin/evaluations` | `POST` / `PUT` | `{ "target_kind": "run", "run_id": "...", "score": 1..5, "dimensions"?, "comment"? }` 또는 `{ "target_kind": "thread", "thread_id": "...", "worker_id": "...", "score": 1..5, ... }` — 종결 상태·참여 자격 검증 및 불변 `(adapter_kind, model_id)` 스냅샷 파생 후 단일 행 `UPSERT` (`FR-018`, `REQ-003 R3`) |
+| `/api/v1/admin/evaluations/:eval_id` | `DELETE` | 고유 `eval_id` 기준 평가 삭제 (`200` / `404`, `REQ-003 R3`) |
+| `/api/v1/admin/tls/ca.pem` | `GET` | 내장 로컬 CA 인증서(`ca.pem`) 및 SHA-256 지문 내보내기 (폐쇄망 브라우저 신뢰 등록용, `REQ-003 R9`) |
 
 ---
 
@@ -172,8 +186,9 @@
 - **인증:** `Authorization: Bearer dnx_w_...` (또는 워커 전용 `dnx_w_<id>_...`). 비루프백 LAN에서는 기본 WSS(`--tls-ca`/`--tls-pin`) 강제(`R11`). `--no-auth` 시 인증 생략하되 Admin 프레임은 동일하게 거부(`403`).
 - **단절 데드맨 타이머 (`R7`):** `dot-nexus agent`가 `Busy` 실행 중 WS가 단절되면 `disconnect_grace_sec`(기본 `30s`) 내에 재연결되지 않을 경우 로컬에서 스스로 `CancellationToken`을 발동해 자식 프로세스 그룹을 종료한다.
 - **Client → Server 프레임:**
-  - `worker.register`: `{ "worker_id", "display_name", "mode": "daemon"|"mcp_only", "adapter_kind", "host_name", "os_arch", "worktree_path", "instance_id", "takeover_ticket": string | null, "active_run_ids": [...] }`
-    - 응답: `worker.registered` (`{ "connection_id", "conn_epoch", "conn_token": "dnx_c_...", "active_generation", "active_session_handle", "assigned_skills": [...], "pending_handoff": { "handoff_id", "from_generation", "summary_rel_path" } | null, "cancelled_run_ids": [...], "kill_switch": { "global": bool, "rooms": [...] } }`) 또는 충돌 시 `error` (`ERR_WORKER_ID_CONFLICT`, `409`, `R2`).
+  - `worker.register`: `{ "worker_id", "display_name", "mode": "daemon"|"mcp_only", "adapter_kind", "model_id", "supports_readonly_plan": bool, "host_name", "os_arch", "worktree_path", "instance_id", "takeover_ticket": string | null, "active_run_ids": [...] }`
+    - **재연결 조정 프로토콜 (`REQ-003 R6`):** 동일 `instance_id`가 `disconnect_grace_sec` 내 재연결 시 데몬은 `worker.registered`를 받기 전까지 결과 보고·신규 실행을 보류한다. 허브는 단일 `BEGIN IMMEDIATE` 트랜잭션에서 `active_run_ids`를 분류해 `rebound_runs`의 `worker_runs.connection_id`를 새 `connection_id`로 원자 갱신하고 아래 응답을 반환한다.
+    - 응답: `worker.registered` (`{ "connection_id", "conn_epoch", "conn_token": "dnx_c_...", "active_generation", "active_session_handle", "assigned_skills": [...], "pending_handoff": { "handoff_id", "from_generation", "summary_rel_path" } | null, "rebound_runs": [{ "run_id", "generation" }], "cancelled_run_ids": [...], "unknown_run_ids": [...], "kill_switch": { "global": bool, "rooms": [...] } }`) 또는 충돌 시 `error` (`ERR_WORKER_ID_CONFLICT`, `409`, `R2`). 데몬은 `cancelled_run_ids`와 `unknown_run_ids`의 로컬 자식 프로세스를 즉시 종료·폐기하고, `rebound_runs`만 새 `conn_epoch`로 정상 완료 보고를 이어간다.
   - `worker.heartbeat`: `{ "conn_epoch", "generation", "status": "idle"|"busy", "context_pct", "context_metric_kind", "turn_count_in_gen" }` (구 `conn_epoch` 거부, 구 `generation`은 생존만 갱신 `R4`)
   - `run.started` / `run.stream_delta` / `run.completed` / `run.failed`: `{ "run_id", "conn_epoch", "generation", ... }` — 이미 `cancelled`인 `run_id`는 `ERR_RUN_CANCELLED` 거부(`R7`), 구 세대 완료는 이력만 기록하고 활성 세대 핸들·지표 미덮어쓰기(`R4`).
   - `handoff.phase1_saved`: `{ "handoff_id", "conn_epoch", "from_generation", "summary_rel_path", "cowork_linked" }`
@@ -226,6 +241,9 @@ pub enum ExecutionMode {
 #[async_trait]
 pub trait AgentAdapter: Send + Sync {
     fn kind(&self) -> AdapterKind;
+    fn model_id(&self) -> &str;
+    /// True only if the adapter enforces read-only plan isolation (CLI/API policy or OS sandbox).
+    fn supports_enforced_readonly_plan(&self) -> bool;
 
     async fn invoke(
         &self,
@@ -258,7 +276,7 @@ pub struct AdapterInvokeResult {
 **어댑터 공통 강제 규칙 (`B1` 실측 · `R1` · `R5` 반영, `ADR-003`):**
 1. **stdin EOF 즉시 닫기:** 자식 CLI 프로세스에 프롬프트를 파이프 기록한 직후 stdin 핸들을 `drop`해 EOF를 닫는다(Claude `2.1.330` 3초 지연 함정 방지).
 2. **최소 환경변수(Clean Env) & 작업 디렉터리 분리 (`R1`):** 자식 프로세스에 `human_token`이나 허브 내부 비밀 환경변수를 절대 상속하지 않으며, 지정 `--worktree`(허브 `.nexus/` 디렉터리 외부)를 `current_dir`로 실행한다.
-3. **읽기 전용 계획 모드 (`R5`):** `execution_mode == ReadOnlyPlan` 시 어댑터별 읽기 전용 옵션을 강제한다(Claude `--permission-mode plan`, Codex `--sandbox read-only`, Gemini read-only, OpenAI-Compat 도구 미주입, Generic `NEXUS_EXEC_MODE=read_only_plan`).
+3. **강제 읽기 전용 계획 모드 (`R5`, `REQ-003 R1`):** `supports_enforced_readonly_plan()`은 `ClaudeCode`(`--permission-mode plan`), `Codex`(`--sandbox read-only`), `Gemini`(read-only 정책), `OpenAiCompatible`(도구·셸 미실행)만 기본 `true`를 반환한다. `GenericCommandAdapter`는 기본 `false`이며, OS 강제 읽기 전용 샌드박스 래퍼(`readonly_sandbox_cmd`, 예: `bwrap --ro-bind` 등)가 설정·검증된 경우에만 `true`를 반환한다. `supports_readonly_plan == false` 워커는 게이트 미션 `Planning` 디스패치 전에 `400 ERR_READONLY_PLAN_UNSUPPORTED`로 거부한다.
 4. **프로세스 그룹 취소 (`R7`):** `cancel` 발동, 타임아웃, 또는 WS 단절 `disconnect_grace_sec` 초과 시 자식 프로세스 트리 전체를 종료한다(Windows Job Object / Unix `killpg`).
 5. **컨텍스트 % 계산:** Claude Code는 누적 `modelUsage`가 아닌 마지막 호출(`usage.iterations[-1]`)의 `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`를 `contextWindow`로 나눈 값을 사용한다.
 
@@ -272,7 +290,7 @@ pub struct AdapterInvokeResult {
 | `dot-nexus hub` | 중앙 허브 전용, 기본 **`https://0.0.0.0:7700`** (`.nexus/tls/` 자동 생성 `R11`) | `--host`, `--port`, `--data-dir .nexus`, `--tls-cert`, `--tls-key`, `--allow-insecure-http`, `--no-auth`, `--no-mdns` |
 | `dot-nexus agent` | 상시 대기 워커 데몬 (유휴 RSS <= 20 MB, 단절 유예 `30s` `R7`) | `--hub <URL>`, `--token <dnx_w_...>`, `--tls-ca`, `--tls-pin <sha256>`, `--allow-insecure-http`, `--worker-id`, `--adapter`, `--worktree`, `--takeover-ticket <dnx_t_...>`, `--disconnect-grace-sec`, `--model`, `--base-url` |
 | `dot-nexus mcp` | MCP stdio 서버 (IDE/CLI AI 호스트 연결) | `--hub <URL>`, `--token <dnx_w_...>`, `--tls-ca`, `--tls-pin <sha256>`, `--allow-insecure-http`, `--worker-id` |
-| `dot-nexus admin <cmd>` | Human 전용 CLI 제어 (`--token <dnx_h_...>` 또는 로컬 저장 토큰) | `kill --scope room\|global`, `resume`, `leader set`, `lock force-release`, `mission approve --plan-version N`, `worker token\|kick\|takeover-ticket`, `skill add\|assign\|reload`, `eval add` |
+| `dot-nexus admin <cmd>` | Human 전용 CLI 제어 (`--token <dnx_h_...>` 또는 로컬 저장 토큰) | `kill --scope room\|global`, `resume`, `leader set`, `lock force-release`, `mission approve --plan-version N`, `worker token\|kick\|takeover-ticket`, `skill add\|assign\|reload`, `eval add\|delete`, `tls export-ca` |
 | `dot-nexus status` | 허브 연결·TLS·방·워커·락·Kill Switch 요약 출력 | `--hub`, `--token`, `--tls-ca`, `--tls-pin` |
 
 ---
