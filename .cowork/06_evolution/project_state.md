@@ -1,0 +1,164 @@
+# 프로젝트 상태 (Project State)
+
+> 공유 상태 인덱스 — 다음 세션의 AI가 가장 먼저 읽는 프로젝트 현재 상태 요약
+
+---
+
+## 현재 상태 요약
+
+### 핵심 필드
+
+| 항목 | 내용 |
+|---|---|
+| 프로젝트 | dot-nexus |
+| 프로젝트 유형 | Greenfield(신규) |
+| 팀 구성 | 1인 |
+| 팀 규모 | 1인 |
+| 협업 모드 | Inactive(준비 중) |
+| 협업 실행 모드 | solo |
+| 현재 Phase | Define |
+| 활성 Intent | `INT-001` |
+| 활성 Milestone | 없음 |
+| 활성 Task | 없음 |
+| 상태 | Green |
+| 대화 언어 | 한국어 |
+| 작업 문서 언어 | 한국어 |
+| 공식 산출물 문서 언어 | 영어 (소스코드·주석 영어) |
+| 마지막 갱신일 | 2026-11-25 |
+| 마지막 갱신자 | AI |
+| 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-11-25_001.md` |
+
+### 한 줄 상태
+- **Gate 1 충족 및 `OQ-001`~`OQ-005` 전부 해소 완료** (`INT-001` 승인, `deliverable_plan.md` 14종 확정, Define 3대 필수 산출물 `완료`); `US-001`~`US-006` 승인 및 독립 리뷰 교차 감사 후 Gate 2 통과 예정.
+
+### 현재 작업 스트림
+- **Define 최종 마감 (진행 중):** `US-001`~`US-006` 승인 → 독립 리뷰 AI 세션 교차 감사(권장) → Gate 2 통과.
+- **운영 방식:** 1인(`lim8603`, `solo`) + `dot-probe` 방식 준용 메인 작업 AI 세션 및 독립 리뷰 AI 세션 병행.
+
+---
+
+## 활성 Task 요약
+
+| Task ID | 제목 | 담당 | 상태 | 마지막 갱신일 | 다음 액션 |
+|---|---|---|---|---|---|
+| 없음 | - | - | - | - | `US-001`~`US-006` 승인 및 Define Gate 2 통과 후 CLI 스파이크(`B1`) · Design 착수 |
+
+---
+
+## 다음 시작점
+
+1. **독립 리뷰 & Define Gate 2 통과:** 독립 리뷰 AI 세션으로 Define 기준 문서 전체 교차 감사 → 피드백 반영 → `US-001`~`US-006` 및 요구사항·기능 명세 승인(`Approved`) → Gate 2 판정.
+2. **다음 단계 진입:** CLI 연동 스파이크(`B1`: Claude/Codex/Gemini 비대화형 실행·세션 `resume`·컨텍스트 추적 실측) 수행 후 Design 단계 진입.
+
+### 이번 작업에서 다음에 읽을 문서
+
+요청한 작업이 명확하면 관련 목록 문서·기준 본문·활성 상세 문서만 연다. 작업이 지정되지 않았으면 위 상태와 아래 이월 항목으로 짧게 브리핑한다.
+
+---
+
+## 이월 백로그 (Carryover Backlog)
+
+**채번:** 다음 `T` = `T1` · 다음 `B` = `B3`
+
+**트리거 대기 (T) — 무엇이 풀려야 착수할 수 있는 일**
+
+| ID | 항목 | 트리거 | 관련 | 출처 |
+|---|---|---|---|---|
+| 없음 | - | - | - | - |
+
+**백로그 (B) — 지금 당장 처리하지 못했거나 새로 떠올라 쌓아둔 일**
+
+| ID | 항목 | 내용 | 구분 | 관련 | 출처 |
+|---|---|---|---|---|---|
+| B1 | CLI 연동 스파이크 | Claude Code / Codex / Gemini CLI의 비대화형 실행, 세션 `resume`, 컨텍스트 사용량 추적 방식 실측 검증 (`RSK-001`, `DEP-001`) | 착수 가능 | `INT-001` | `session_2026-11-24_001.md` |
+| B2 | Phase 2+ 확장 클라이언트 | VS Code 확장 패널(Webview), SSH 관제용 `dot-nexus tui`, 사내 메신저 브리지 어댑터, **동일 LAN 기반 모바일/태블릿 네이티브 앱 및 로컬 알림** (`FR-013`) | 기록 | `INT-001` | `session_2026-11-24_001.md` |
+
+---
+
+## AI 핸드오프 메모
+
+- Gate 1 충족 및 `OQ-001`~`OQ-005` 전부 해소 완료: `INT-001` Approved, `deliverable_plan.md` 14종 확정(Define 3대 필수 산출물 `완료`), 3종+범용 어댑터 트레이트, 공유 토큰 기본 활성화, 서버 FIFO 락 대기 큐, `.nexus/` 독립+`.cowork/` 선택 연계, `MIT OR Apache-2.0` 듀얼 라이선스(`dot-logger` 확인), 내장 Web UI 경량 SPA(Preact/Svelte + TS + Vite → `rust-embed`).
+- 외부망·클라우드 푸시 게이트웨이(APNs/FCM)만 영구 비목표이며, 동일 LAN 기반 모바일/태블릿 네이티브 앱·로컬 알림은 Post-MVP 확장성(`B2`, `FR-013`)으로 열어둠.
+- 잔여 Gate 2 조건은 `US-001`~`US-006` 승인(및 권장 독립 리뷰 AI 세션 교차 감사).
+- 공식 산출물(`docs/`, `README`)·소스코드·주석은 영어, 대화·`.cowork/` 작업 문서는 한국어.
+
+---
+
+## Human 확인 필요 사항
+
+| ID | 항목 | 우선순위 | 관련 문서 | 상태 |
+|---|---|---|---|---|
+| HQ-004 | `US-001`~`US-006` 승인 및 Define Gate 2 통과 판정 (독립 리뷰 AI 세션 교차 감사 실행 여부 포함) | High | `02_project_definition/user_story_registry.md` | Open |
+
+---
+
+## 주요 리스크 / 주의사항
+
+| ID | 내용 | 대응 상태 | 비고 |
+|---|---|---|---|
+| RSK-001 | Claude/Codex/Gemini CLI별 비대화형·`resume`·컨텍스트 추적 인터페이스 차이/변동 (Critical) | Open | Design 전 `B1` 스파이크로 검증 필요 |
+| RSK-002 | 에이전트 간 상호 멘션 핑퐁(무한 루프)으로 인한 토큰 폭주 (High) | Open | 턴 예산 + Kill Switch MVP 필수(`FR-010`) |
+| RSK-003 | 워커 비정상 종료 시 좀비 공유 자원 락 및 고아 대기 큐 잔존 (Medium) | Open | TTL 만료 + 단절 대기자 자동 제거 + Human 강제 해제(`FR-005`) |
+
+---
+
+## 최근 승인된 결정
+
+| ID | 결정 | 근거 문서 | 날짜 |
+|---|---|---|---|
+| DEC-001 | 프로젝트명 `dot-nexus` (`.nexus/`), Greenfield, 1인(`lim8603`, `solo`), 메인+독립 리뷰 AI 세션 운영 | `session_2026-11-24_001.md` | 2026-11-24 |
+| DEC-002 | 언어 정책: 대화·작업 문서 한국어, 공식 산출물·소스코드·주석 영어 | `session_2026-11-24_001.md` | 2026-11-24 |
+| DEC-003 | `INT-001` 승인 — 외부망 푸시 게이트웨이만 영구 비목표, 동일 LAN 모바일/태블릿 앱·로컬 알림은 Post-MVP 확장성 개방 | `02_project_definition/intents/INT-001_local-first-multi-agent-nexus.md` | 2026-11-24 |
+| DEC-004 | `deliverable_plan.md` 기본 14종 확정 (`필수` 11종 / `권장` 3종 / `해당없음` 0종, 영문 산출물) | `02_project_definition/deliverable_plan.md` | 2026-11-24 |
+| DEC-005 | `OQ-001`~`OQ-004` 확정: 3종+범용 어댑터 트레이트(A), 공유 토큰 기본 활성화(A), 서버 FIFO 락 대기 큐 MVP 포함(B), `.nexus/` 독립+`.cowork/` 선택 연계(A) | `02_project_definition/requirement_spec.md` | 2026-11-24 |
+| DEC-006 | `OQ-005` 확정: `MIT OR Apache-2.0` 듀얼 라이선스(`dot-logger` 확인) + 내장 Web UI 경량 SPA(Preact/Svelte + TS + Vite → `rust-embed`, 세부 프레임워크 Design 확정) | `02_project_definition/requirement_spec.md` | 2026-11-24 |
+| DEC-007 | GitHub 원격 저장소 `lim8603/dot-nexus` Private 생성, GitHub Flow(`main` + 기능별 단기 브랜치), `LICENSE-MIT`·`LICENSE-APACHE` 초기 커밋 반영 | `session_2026-11-25_001.md` | 2026-11-25 |
+
+---
+
+## 최근 변경 파일 / 산출물
+
+| 파일 | 변경 요약 | 관련 작업 |
+|---|---|---|
+| `LICENSE-MIT`, `LICENSE-APACHE` | `MIT OR Apache-2.0` 듀얼 라이선스(Copyright 2026 LIM SEUNG HYUN) 추가 및 GitHub 초기 업로드 | GitHub 초기화 |
+| `.cowork/02_project_definition/intents/INT-001_*.md`, `intent_registry.md` | `INT-001` 승인 및 LAN 모바일/태블릿 Post-MVP 확장성 반영 | Gate 1 승인 |
+| `.cowork/02_project_definition/deliverable_plan.md` | 기본 14종 범위 Human 승인 반영 (`2026-11-24 / Human`) | Gate 1 승인 |
+| `.cowork/02_project_definition/requirement_spec.md`, `functional_spec.md`, `user_stories/US-003_*.md`, `user_story_registry.md` | `OQ-001`~`OQ-004` 확정(공유 토큰, FIFO 대기 큐, 3종+범용 어댑터, `.cowork/` 선택 연계) 반영 | Define 정립 |
+
+---
+
+## 활성 산출물
+
+| 유형 | ID | 제목 | 상태 | 비고 |
+|---|---|---|---|---|
+| Intent | `INT-001` | 폐쇄망·로컬 퍼스트 병렬 멀티-에이전트 협업 허브(`dot-nexus`) 구축 | Approved | Gate 1 충족 |
+| User Story | `US-001`~`US-006` | MVP 핵심 사용자 스토리 6종 (`user_story_registry.md` 참조) | Draft | `US-003` FIFO 큐 반영, 승인 대기 |
+
+---
+
+## 컨텍스트 로딩 가이드 (Context Loading Guide)
+
+### 핵심 규칙
+
+- 작업 시작 시 이 문서(`project_state.md`)에서 현재 제약과 다음 시작점을 확인한다. 산출물 범위가 관련되면 `02_project_definition/deliverable_plan.md`를 읽는다.
+- 개인 담당이나 이전 맥락이 필요하면 `members/lim8603/workspace/my_state.md`와 최신 세션 로그를 읽는다.
+- 현재 작업과 관련된 목록 문서를 먼저 읽고 필요한 기준 본문과 상세 문서를 추가한다. 같은 Phase의 문서를 일괄 로드하지 않는다.
+- `templates/`, `imported_context/`, `06_evolution/state_archive.md`, 오래된 세션 로그는 기본적으로 로드하지 않는다.
+
+### 단계별 로딩 맵 (Phase Map)
+
+| Phase | 작업과 관련될 때 우선 참조 | 필요 시 참조 |
+|---|---|---|
+| **Define** | `02_project_definition/intent_registry.md`, `02_project_definition/user_story_registry.md`, `02_project_definition/requirement_spec.md`, `02_project_definition/functional_spec.md`, `02_project_definition/risk_register.md`, `02_project_definition/deliverable_plan.md` | `02_project_definition/intents/INT-*.md`, `02_project_definition/user_stories/US-*.md`, `02_project_definition/domain_glossary.md` |
+| **Design** | `03_design_artifacts/adr_registry.md`, `03_design_artifacts/domain_model.md`, `03_design_artifacts/interface_contract.md`, `03_design_artifacts/data_model.md`, `03_design_artifacts/tech_stack.md` | `03_design_artifacts/adrs/ADR-*.md`, `02_project_definition/requirement_spec.md`, `02_project_definition/functional_spec.md`, `03_design_artifacts/ui_spec.md` |
+| **Build** | `04_implementation/milestone_registry.md`, `04_implementation/task_registry.md`, `04_implementation/coding_convention.md`, `04_implementation/review_checklist.md` | `04_implementation/milestones/MS-*.md`, `04_implementation/tasks/TASK-*.md`, `03_design_artifacts/interface_contract.md`, `03_design_artifacts/data_model.md` |
+| **Verify** | `05_verification/test_strategy.md`, `05_verification/test_case.md`, `05_verification/verification_evidence.md`, `04_implementation/task_registry.md`, `05_verification/quality_gate.md` | `04_implementation/tasks/TASK-*.md`, `02_project_definition/requirement_spec.md`, `03_design_artifacts/*` |
+| **Evolve** | `06_evolution/*` | 필요에 따라 전체 프로젝트 문서 |
+| **Deliver** | `07_delivery/*`, `05_verification/quality_gate.md`, `05_verification/verification_evidence.md` | `02_project_definition/deliverable_plan.md`, 전체 프로젝트 문서 |
+
+---
+
+## 작성 / 유지 규칙
+
+- 이 문서는 세션 로그를 대체하지 않는 공유 재개 인덱스다.
+- R1/R2 요약·분리 원칙과 크기 경고선(`project_state.md` 24 KiB, `my_state.md` 12 KiB)을 따른다.

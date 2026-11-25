@@ -1,0 +1,6 @@
+# Member personal session logs
+.cowork/members/*/workspace/session_logs/*.md
+!.cowork/members/*/workspace/session_logs/.gitkeep
+
+# Upgrade staging area
+.cowork/.upgrade/
