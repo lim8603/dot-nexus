@@ -30,8 +30,8 @@ Then  지정된 예산·시간·체크포인트 경계 안에서 토론·실행�
 ```
 
 - [ ] AC-1: `debate` 스레드에서 의장·최대 라운드·시간 제한·완료 기준 지정 시 질문 하위 스레드에 토론이 누적되고, 정상 종료 시 사전 예약된 결론 슬롯으로 의장의 구조화 요약·합의/이견·결론 카드가 고정된다(의장 실패·파싱 오류 시 허브 폴백 마감; 단, 마지막 라운드 종료와 기한 만료가 겹치면 추가 호출 없이 `TimedOut` 우선).
-- [ ] AC-2: `mission` 스레드에서 강제 읽기 전용 경계(`supports_readonly_plan=true`) 미지원 어댑터(비샌드박스 범용 어댑터 등)는 `Planning` 디스패치 전 `400` 거부되고, `nexus-plan` 파싱 실패 시 `Paused`로 격리되며, `AwaitingApproval` 동안 계획 변경 동결·타이머 일시정지가 유지되고 Human의 `expected_plan_version` 일치 승인 후에만 `Executing`으로 진입한다(워커 `403`, 버전 불일치 `409`, `완전 자율` 토글 시 승인 생략).
-- [ ] AC-3: `Planning`/`Executing` 어느 단계에서든 전용 턴/시간 상한 도달 시 진행 중 턴 1건만 완료 후 추가 LLM 호출 없이 허브가 중간 보고로 `BudgetExhausted`/`TimedOut` 마감하며, Human Kill Switch 발동 시 `Summarizing` 포함 전 활성 토론·미션이 즉시 취소된다(`BR-007`, `BR-008`).
+- [ ] AC-2: `mission` 스레드에서 강제 읽기 전용 경계(`supports_readonly_plan=true`) 미지원 어댑터(비샌드박스 범용 어댑터 등)는 `Planning` 디스패치 전 `400` 거부되고, `Planning` 중 파싱 실패나 의장 이탈 시 `Paused(paused_from='planning')`로 격리되어 의장 교체·재개 후에도 `approved_plan_version == plan_version` 승인 없이 `Executing`에 진입할 수 없다(워커 `403`, 버전 불일치 `409`, `완전 자율` 토글 시 승인 생략).
+- [ ] AC-3: `Planning`과 `Executing`은 `regular_turn_cap`을 공유해 `Planning`이 결론 예약 턴을 소모할 수 없고, `Summarizing` 진행 중 `deadline_at` 도달 시 요약 호출을 취소·늦은 응답 폐기 후 허브 중간 보고로 `TimedOut` 마감하며, Human Kill Switch 발동 시 `Summarizing` 포함 전 활성 토론·미션이 즉시 취소된다(`BR-007`, `BR-008`).
 
 ---
 

@@ -11,7 +11,7 @@
 | 관련 Intent | `INT-001` |
 | 저장소 유형 | RDBMS (Embedded SQLite WAL) + 로컬 파일시스템 (`.nexus/`) |
 | 기술 스택 | `rusqlite` (`bundled`), SQLite 3.x |
-| 버전 | v1.2 (Review — `REQ-002`/`REQ-003` 복합 FK `RESTRICT`·삭제 정책·모델 스냅샷·정규 평가 키 반영) |
+| 버전 | v1.3 (Review — `REQ-004` R1~R7 스레드 첨부 분리·`paused_from_status`·미션 완료 스냅샷·파일 삭제 아웃박스 반영) |
 | 관련 ADR | `ADR-001`, `ADR-002`, `ADR-004`, `ADR-005`, `ADR-006` |
 
 ---
@@ -72,6 +72,8 @@
 | `kind` | `TEXT` | `NOT NULL CHECK (kind IN ('chat','parallel_ask','debate','mission'))` | 4대 협업 모드 (`ADR-006`) |
 | `title` | `TEXT` | `NOT NULL DEFAULT ''` | 스레드 제목/목표 요약 |
 | `status` | `TEXT` | `NOT NULL CHECK (status IN ('open','planning','awaiting_approval','executing','summarizing','paused','completed','budget_exhausted','timed_out','cancelled'))` | 스레드 상태 머신 |
+| `paused_from_status` | `TEXT` | `NULL CHECK (paused_from_status IS NULL OR paused_from_status IN ('planning','executing'))` | `Paused` 진입 직전 단계 보존 — 재개 시 복귀 대상 강제 (`REQ-004 R2`) |
+| `pause_reason` | `TEXT` | `NULL` | 일시정지 사유 (`ERR_PLAN_PARSE_FAILED`, `MODERATOR_OFFLINE`, `HUMAN_PAUSE`) |
 | `moderator_type` | `TEXT` | `NOT NULL DEFAULT 'none' CHECK (moderator_type IN ('none','human','worker'))` | 의장/리드 유형 |
 | `moderator_id` | `TEXT` | `NULL` | 의장/리드 ID |
 | `blind_mode` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (blind_mode IN (0,1))` | `parallel_ask` 블라인드 응답 여부 (`FR-014`) |
@@ -121,10 +123,15 @@
 | `assignee_worker_id` | `TEXT` | `NULL FK -> workers(worker_id) ON DELETE SET NULL` | 담당 워커 |
 | `status` | `TEXT` | `NOT NULL DEFAULT 'todo' CHECK (status IN ('todo','in_progress','done','blocked','cancelled'))` | 진행 상태 |
 | `result_message_id` | `TEXT` | `NULL` | 완료 근거 메시지 ID |
+| `completed_run_id` | `TEXT` | `NULL FK -> worker_runs(run_id) ON DELETE RESTRICT` | 완료를 발생시킨 워커 실행 ID (Human 수동 완료 시 `NULL`, `REQ-004 R4`) |
+| `completed_by_worker_id` | `TEXT` | `NULL` | 불변 완료 주체 워커 ID (최초 `done` 전환 시 고정) |
+| `completed_adapter_kind` | `TEXT` | `NULL` | 불변 완료 어댑터 스냅샷 (`completed_run_id` 또는 완료 시점 워커에서 파생) |
+| `completed_model_id` | `TEXT` | `NULL` | 불변 완료 모델 스냅샷 (`group_by=model` 미션 완료 건수 귀속 키, `REQ-004 R4`) |
+| `completed_at` | `TEXT` | `NULL` | 최초 `done` 전환 시각 (이후 제목/설명 편집 시 보존; 명시적 재오픈 시에만 `NULL` 초기화) |
 | `created_at` | `TEXT` | `NOT NULL` | 생성 시각 |
 | `updated_at` | `TEXT` | `NOT NULL` | 갱신 시각 |
 
-**인덱스:** `idx_mission_tasks_thread_seq` on `(thread_id, seq)` (B-Tree)
+**인덱스:** `idx_mission_tasks_thread_seq` on `(thread_id, seq)` · `idx_mission_tasks_completed` on `(completed_by_worker_id, completed_model_id, completed_at) WHERE status = 'done'` (B-Tree)
 
 ### 1.7 `messages`
 | 필드 | 타입 | 제약 | 설명 |
@@ -335,17 +342,24 @@
 | `idx_eval_worker_room` | `(worker_id, room_id, updated_at DESC)` | B-Tree |
 | `idx_eval_model_room` | `(adapter_kind, model_id, room_id, updated_at DESC)` | B-Tree (모델별 리더보드 집계) |
 
-### 1.16 삭제 및 이력 보존 정책 (`REQ-003 R2` — SQLite 복합 FK 안전 규약)
+### 1.16 `pending_file_deletions` (방 삭제 파일 정리 아웃박스, `REQ-004 R6`)
+| 필드 | 타입 | 제약 | 설명 |
+|---|---|---|---|
+| `path_rel` | `TEXT` | `PK` | `.nexus/files/...` 삭제 대기 상대 경로 |
+| `created_at` | `TEXT` | `NOT NULL` | 아웃박스 등록 시각 |
+| `attempts` | `INTEGER` | `NOT NULL DEFAULT 0` | 정리 재시도 횟수 |
 
-SQLite의 복합 FK `ON DELETE SET NULL`은 복합 키 전체 컬럼(`NOT NULL`인 `room_id`·`worker_id` 포함)을 `NULL`로 덮어쓰려다 제약 오류를 일으킨다. 따라서 모든 보존형 복합 FK는 **`ON DELETE RESTRICT`**로 선언하고, 허브의 단일 `BEGIN IMMEDIATE` 트랜잭션에서 아래 순서로 nullable 컬럼만 선택 분리한 뒤 부모를 삭제한다.
+### 1.17 삭제 및 이력 보존 정책 (`REQ-003 R2`, `REQ-004 R1, R6` — SQLite 복합 FK·디스크 복구 규약)
 
-| 삭제 작업 | 단일 트랜잭션 실행 순서 | 보존 / 삭제 결과 |
+SQLite의 복합 FK `ON DELETE SET NULL`은 복합 키 전체 컬럼(`NOT NULL`인 `room_id`·`worker_id` 포함)을 `NULL`로 덮어쓰려다 제약 오류를 일으킨다. 따라서 모든 보존형 복합 FK는 **`ON DELETE RESTRICT`**로 선언하고, 허브의 단일 `BEGIN IMMEDIATE` 트랜잭션에서 아래 순서로 nullable 컬럼만 선택 분리한 뒤 부모를 삭제한다. **디스크 파일 삭제는 절대 DB 커밋 전에 수행하지 않고 `pending_file_deletions` 아웃박스 커밋 후 멱등 처리한다(`NFR-006`).**
+
+| 삭제 작업 | 단일 트랜잭션 실행 순서 (`BEGIN IMMEDIATE` → `COMMIT`) | 보존 / 삭제 및 장애 복구 결과 |
 |---|---|---|
 | **메시지 단독 삭제** | ① `UPDATE attachments SET message_id = NULL WHERE message_id = ?` → ② `UPDATE threads SET root_message_id = NULL / conclusion_message_id = NULL` → ③ `DELETE FROM messages WHERE message_id = ?` | `attachments`는 `room_id`를 유지한 채 미연결 고아 GC 대상으로 보존 |
-| **스레드 단독 삭제** | ① `UPDATE worker_runs SET thread_id = NULL WHERE thread_id = ?` → ② `DELETE FROM worker_evaluations WHERE target_kind = 'thread' AND thread_id = ?` → ③ `DELETE FROM threads WHERE thread_id = ?` (하위 `messages`·`thread_participants`·`mission_tasks` 연쇄 삭제) | `worker_runs`와 `run` 평가는 `room_id`·`worker_id`를 유지하며 보존; 해당 스레드 자체 평가는 정리 |
-| **`worker_runs` 단독 삭제** | **기본 금지 (`ON DELETE RESTRICT`, Append-only 감사 이력)** — 방 삭제 또는 워커 삭제 경로에서만 정리 | 실행 이력·평가 무결성 보존 |
-| **방(`rooms`) 전체 삭제** | ① `DELETE FROM worker_evaluations WHERE room_id = ?` → ② `DELETE FROM attachments WHERE room_id = ?` (+ 디스크 `.nexus/files/<room_id>/` 제거) → ③ `DELETE FROM worker_runs WHERE room_id = ?` → ④ `UPDATE threads SET root_message_id = NULL, conclusion_message_id = NULL WHERE room_id = ?` → ⑤ `DELETE FROM messages WHERE room_id = ?` → ⑥ `DELETE FROM threads WHERE room_id = ?` → ⑦ `DELETE FROM rooms WHERE room_id = ?` | 방 소속 전 데이터·파일 무오류 일괄 삭제 |
-| **워커(`workers`) 삭제** | ① `DELETE FROM worker_evaluations WHERE worker_id = ?` → ② `DELETE FROM worker_runs WHERE worker_id = ?` → ③ `DELETE FROM workers WHERE worker_id = ?` (핸드오프·스킬·참여 연쇄 삭제) | 워커 이력 일괄 정리 |
+| **스레드 단독 삭제** (`REQ-004 R1`) | ① **`UPDATE attachments SET message_id = NULL WHERE message_id IN (SELECT message_id FROM messages WHERE thread_id = ?)`** → ② `UPDATE worker_runs SET thread_id = NULL WHERE thread_id = ?` → ③ `DELETE FROM worker_evaluations WHERE target_kind = 'thread' AND thread_id = ?` → ④ `UPDATE threads SET root_message_id = NULL, conclusion_message_id = NULL WHERE thread_id = ?` → ⑤ `DELETE FROM threads WHERE thread_id = ?` (하위 `messages`·`thread_participants`·`mission_tasks` 연쇄 삭제) | 하위 메시지 첨부는 `room_id` 유지하며 분리 보존, `worker_runs`·`run` 평가 보존, `thread` 평가 삭제, `RESTRICT` 위반 0건 |
+| **`worker_runs` 단독 삭제** | **기본 금지 (`ON DELETE RESTRICT`, Append-only 감사 이력)** — 방 삭제 또는 워커 삭제 경로에서만 정리 | 실행 이력·평가·`mission_tasks.completed_run_id` 무결성 보존 |
+| **방(`rooms`) 전체 삭제** (`REQ-004 R6`) | ① `INSERT OR IGNORE INTO pending_file_deletions(path_rel, created_at)`로 해당 방의 모든 `attachments.stored_rel_path`와 `.nexus/files/<room_id>` 등록 → ② `DELETE FROM worker_evaluations WHERE room_id = ?` → ③ `DELETE FROM attachments WHERE room_id = ?` → ④ `UPDATE threads SET root_message_id = NULL, conclusion_message_id = NULL WHERE room_id = ?` → ⑤ `DELETE FROM messages WHERE room_id = ?` → ⑥ `DELETE FROM threads WHERE room_id = ?` (`mission_tasks` 연쇄 삭제 후 `completed_run_id` 참조 해소) → ⑦ `DELETE FROM worker_runs WHERE room_id = ?` → ⑧ `DELETE FROM rooms WHERE room_id = ?` → **`COMMIT`** → **커밋 이후** 멱등 워커가 `pending_file_deletions` 파일/디렉터리 삭제(`ENOENT` 성공 간주) 및 행 제거 | 커밋 전 장애·롤백 시 디스크 파일 100% 보존(`NFR-006`); 커밋 후 장애·파일 잠금 시 재기동 스윕이 멱등 재시도로 완전 정리 |
+| **워커(`workers`) 삭제** | ① `UPDATE mission_tasks SET completed_run_id = NULL WHERE completed_run_id IN (SELECT run_id FROM worker_runs WHERE worker_id = ?)` → ② `DELETE FROM worker_evaluations WHERE worker_id = ?` → ③ `DELETE FROM worker_runs WHERE worker_id = ?` → ④ `DELETE FROM workers WHERE worker_id = ?` | 완료 스냅샷(`completed_model_id`/`completed_at`)은 보존하면서 워커 이력 무오류 정리 |
 
 ---
 
@@ -406,7 +420,7 @@ erDiagram
 
 | 버전 | 변경 내용 | 호환성 |
 |---|---|---|
-| `v1` (`0001_initial_schema.sql`) | `v0.1`~`v0.3` 전체 17개 테이블(`rooms`, `threads`, `thread_participants`, `mission_tasks`, `messages`, `attachments`, `workers`, `worker_runs`, `worker_evaluations`, `handoffs`, `locks`, `lock_waiters`, `skills`, `worker_skills`, `human_sessions`, `hub_state`, `schema_migrations`), 소속 일치 복합 FK/트리거 및 기본 방 `#general` 시드 | Forward (초기 기준선) |
+| `v1` (`0001_initial_schema.sql`) | `v0.1`~`v0.3` 전체 18개 테이블(`rooms`, `threads`, `thread_participants`, `mission_tasks`, `messages`, `attachments`, `workers`, `worker_runs`, `worker_evaluations`, `handoffs`, `locks`, `lock_waiters`, `skills`, `worker_skills`, `human_sessions`, `hub_state`, `pending_file_deletions`, `schema_migrations`), 소속 일치 복합 FK(`RESTRICT`)/트리거 및 기본 방 `#general` 시드 | Forward (초기 기준선) |
 | 향후 `v2+` | `nexus-core` 내장 SQL 파일(`include_str!`)을 부팅 시 트랜잭션 내 순차 적용, `schema_migrations`로 버전 추적. 파괴적 컬럼 삭제 없이 Additive 마이그레이션 원칙 준수 | Forward-compatible |
 
 ---

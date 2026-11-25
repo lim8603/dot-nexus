@@ -11,7 +11,7 @@
 | 인터페이스 이름 | `dot-nexus` Hub / Agent / MCP / Adapter / CLI 통합 프로토콜 v1 |
 | 관련 Intent | `INT-001` |
 | 프로토콜 | HTTP/1.1 & HTTPS(TLS 1.3 `rustls`) REST (JSON + Multipart + Range) · WS/WSS (JSON) · MCP (JSON-RPC 2.0 over stdio) · Rust Trait (`AgentAdapter`) |
-| 버전 | v1.2 (Review — `REQ-002`/`REQ-003` 전수 보완) |
+| 버전 | v1.3 (Review — `REQ-004` R1~R7 최종 마감 보완) |
 | 관련 ADR | `ADR-001`~`ADR-006` |
 
 ---
@@ -71,14 +71,15 @@
 
 ### 2.1 인증, 전송 보호(TLS), 자격 증명 스코프 및 권한 경계 (`ADR-002`, `BR-007`, `REQ-003 R5, R7, R9`)
 
-- **전송 보호 및 최초 브라우저 신뢰 (`R11`, `REQ-003 R9`):** 루프백(`127.0.0.1`/`::1`)은 평문 HTTP/WS 허용. 비루프백 LAN 바인딩(`hub` 기본 `0.0.0.0`, `up --host 0.0.0.0`)은 `.nexus/tls/` 자동 생성 로컬 CA+SAN 인증서(`rcgen`+`rustls`) 또는 사내 PKI `--tls-cert`/`--tls-key` 기반 **HTTPS/WSS 기본 강제** 및 세션 쿠키 **`Secure; HttpOnly; SameSite=Strict`** 적용. 원격 브라우저는 사내 PKI 인증서 사용 또는 `dot-nexus admin tls export-ca`로 배포된 `ca.pem`을 OS/브라우저 신뢰 루트에 1회 등록해 경고 우회 없이 접속한다. `up --host 0.0.0.0`은 LAN 전송은 암호화되나 OS 격리 등급은 여전히 **Tier 1(동일 OS 사용자)**임을 기동 로그·UI 배지에 명시한다(`REQ-003 R7`).
-- **토큰별 허용 경로 및 무효화 매트릭스 (`REQ-003 R5`):**
+- **전송 보호 및 최초 브라우저 신뢰 (`R11`, `REQ-003 R9`, `REQ-004 R7`):** 루프백(`127.0.0.1`/`::1`)은 평문 HTTP/WS 허용. 비루프백 LAN 바인딩(`hub` 기본 `0.0.0.0`, `up --host 0.0.0.0`)은 `.nexus/tls/` 자동 생성 로컬 CA+SAN 인증서(`rcgen`+`rustls`) 또는 사내 PKI `--tls-cert`/`--tls-key` 기반 **HTTPS/WSS 기본 강제** 및 세션 쿠키 **`Secure; HttpOnly; SameSite=Strict`** 적용. 내장 로컬 CA의 최초 배포는 원격 HTTPS 호출 없이 **허브 호스트 로컬에서** `dot-nexus admin tls export-ca --data-dir .nexus --out ca.pem`으로 공개 `ca.pem`과 SHA-256 지문을 추출해 검증된 경로(USB·사내 공유·MDM)로 원격 단말 OS/브라우저에 1회 등록한다(`GET /api/v1/admin/tls/ca.pem`은 이미 신뢰가 확보된 관리 연결에서의 재조회용). `up --host 0.0.0.0`은 LAN 전송은 암호화되나 OS 격리 등급은 여전히 **Tier 1(동일 OS 사용자)**임을 기동 로그·UI 배지에 명시한다(`REQ-003 R7`).
+- **토큰별 허용 경로 및 무효화 매트릭스 (`REQ-003 R5`, `REQ-004 R3`):**
 
 | 자격 증명 | 허용 경로 | 차단 경로 | 무효화 시점 (`--no-auth` 포함) |
 |---|---|---|---|
-| `dnx_h_` / `dnx_session` 쿠키 (`Human`) | 공용 API, `/api/v1/admin/*`, `WS /ws/ui` | 없음 | 로그아웃 / 세션 만료 / `up` 프로세스 종료(메모리 토큰) |
-| 장기 `dnx_w_` / 워커 전용 `dnx_w_<id>_` | **`WS /ws/worker` 핸드셰이크(`worker.register`)** 및 `/api/v1/health`만 허용 | **모든 REST 변이·락·메시지·스레드 호출 `401 ERR_CONNECTION_TOKEN_REQUIRED`**, `/api/v1/admin/*` `403` | `admin worker token` 회전 시 구 토큰 즉시 폐기 + 활성 연결 강제 `kick` |
-| 연결 세션 토큰 `dnx_c_` (WS 등록 시 메모리 발급) | 모든 워커 공용 REST(`/rooms`, `/messages`, `/files`, `/locks`, `/threads`, `/workers`, `/skills` 읽기) | `/api/v1/admin/*` `403`, `WS /ws/ui` `403` | WS 단절 · `kick` · 승인된 인수 · 토큰 회전 시 즉시 폐기(`409 ERR_STALE_CONNECTION`). **`--no-auth` 모드에서도 초기 등록 `dnx_w_` 검증만 생략할 뿐 `dnx_c_` 발급·연결 귀속·구 연결 무효화를 동일하게 강제** |
+| 없음 (`Public`) | `/`, 정적 UI 자산, `GET /api/v1/health`, `GET /api/v1/auth/mode`, `POST /api/v1/auth/login` | 기타 모든 `/api/v1/*`, `/ws/*` (`401`) | 해당 없음 |
+| `dnx_h_` / `dnx_session` 쿠키 (`Human`) | 공용 REST, `/api/v1/admin/*`, `WS /ws/ui` | 없음 | 로그아웃 / 세션 만료 / `up` 프로세스 종료(메모리 토큰) |
+| 장기 `dnx_w_` / 워커 전용 `dnx_w_<id>_` | **오직 `WS /ws/worker` 핸드셰이크(`worker.register`)만 허용** | **모든 공용 REST 호출 `401 ERR_CONNECTION_TOKEN_REQUIRED`**, `/api/v1/admin/*` `403` | `admin worker token` 회전 시 구 토큰 즉시 폐기 + 활성 연결 강제 `kick` |
+| 연결 세션 토큰 `dnx_c_` (WS 등록 시 메모리 발급) | 모든 워커 공용 REST(`/rooms`, `/messages`, `/files`, `/locks`, `/threads`, `/workers`, `/skills`·`/leaderboard` 읽기) | `/api/v1/admin/*` `403`, `WS /ws/ui` `403` | WS 단절 · `kick` · 승인된 인수 · 토큰 회전 시 즉시 폐기(`409 ERR_STALE_CONNECTION`). **`--no-auth` 모드에서도 초기 등록 `dnx_w_` 검증만 생략할 뿐 `dnx_c_` 발급·연결 귀속·구 연결 무효화를 동일하게 강제** |
 
 | 경로 | 메서드 | 접근 스코프 | 설명 |
 |---|---|---|---|
@@ -138,7 +139,7 @@
 | `/api/v1/workers/:worker_id/handoff` | `POST` | `{ "trigger_kind": "manual"\|"boundary", "note": "..." }` → `202 { "handoff_id": "...", "status": "scheduled"\|"pending" }` (`Human` 또는 방 현재 지휘자만 허용; `mcp_only` 워커는 `409` + 수동 요약 힌트 반환) |
 | `/api/v1/skills` | `GET` | `.nexus/skills/` 공용 스킬 목록(`slug`, `name`, `description`, `byte_size`, `sha256`) |
 | `/api/v1/skills/:slug` | `GET` | 스킬 본문(`SKILL.md`) 조회 (SQLite `sha256` 검증 실패 시 `409 ERR_SKILL_INTEGRITY_MISMATCH`, `R1`) |
-| `/api/v1/leaderboard` | `GET` | Query: `group_by?=worker\|model`, `room_id?`, `adapter_kind?`, `model_id?`, `days?`, `sort?=bayesian\|avg\|total\|success_rate` → 평가(`worker_evaluations`)·실행(`worker_runs`, `trigger_kind!='handoff'`, 분모=`succeeded+failed+cancelled`)·미션(`mission_tasks` `status='done'`) 원본 단위 선집계(CTE) 결합 순위 반환 (`bayesian=(9+sum)/(3+n)`, 무평가 `null` 하위, 동률 결정론적 정렬 `REQ-003 R4`) |
+| `/api/v1/leaderboard` | `GET` | Query: `group_by?=worker\|model`, `room_id?`, `adapter_kind?`, `model_id?`, `days?`, `sort?=bayesian\|avg\|total\|success_rate` → 평가(`worker_evaluations`, 재평가 시 최초 불변 모델 스냅샷 유지)·실행(`worker_runs`, `trigger_kind!='handoff'`, 분모=`succeeded+failed+cancelled`)·미션(`mission_tasks` `status='done'`, `completed_at >= cutoff`, 불변 `completed_by_worker_id`/`completed_model_id` 기준) 원본 단위 선집계(CTE) 결합 순위 반환 (`REQ-003 R4`, `REQ-004 R4`) |
 
 ### 2.6 Human 전용 관리 API (`/api/v1/admin/*` — `Human` ONLY, 워커 `403`)
 
@@ -150,8 +151,10 @@
 | `/api/v1/admin/locks/:resource/waiters/:worker_id` | `DELETE` | 특정 대기자 강제 취소 |
 | `/api/v1/admin/kill-switch` | `POST` | `{ "scope": "room"\|"global", "room_id": "...", "reason": "..." }` — 실행 중 호출 취소·대기 큐 비움·`Summarizing` 포함 전 활성 스레드 취소 (`R7`) |
 | `/api/v1/admin/resume` | `POST` | `{ "scope": "room"\|"global", "room_id": "..." }` — Kill Switch 명시적 해제 (`BR-006`) |
-| `/api/v1/admin/threads/:thread_id/approve` | `POST` | `{ "expected_plan_version": 3, "action": "approve"\|"revise"\|"cancel", "note"?: "..." }` — 버전 CAS 검증 후 `AwaitingApproval` → `Executing`(또는 `Planning`/`Cancelled`) 전이 (`409 ERR_PLAN_VERSION_MISMATCH`, `R5`) |
-| `/api/v1/admin/threads/:thread_id/moderator` | `PUT` | 토론/미션 의장 강제 교체 및 `Paused` 재개(타이머 재개) |
+| `/api/v1/admin/threads/:thread_id/approve` | `POST` | `{ "expected_plan_version": 3, "action": "approve"\|"revise"\|"cancel", "note"?: "..." }` — 버전 CAS 검증 후 `approved_plan_version = plan_version` 기록 및 `AwaitingApproval` → `Executing`(또는 `Planning`/`Cancelled`) 전이 (`409 ERR_PLAN_VERSION_MISMATCH`, `R5`) |
+| `/api/v1/admin/threads/:thread_id/ready-for-approval` | `POST` | `Paused`(`paused_from='planning'`) 상태에서 Human이 수동 계획 보정 완료 후 `AwaitingApproval`로 전환 (`REQ-004 R2`) |
+| `/api/v1/admin/threads/:thread_id/resume` | `POST` | `Paused` 스레드 재개 — 반드시 `paused_from_status`로 복귀(`paused_from='executing'` + `require_plan_approval=1`이면 `approved_plan_version == plan_version` 필수 검증, `REQ-004 R2`) |
+| `/api/v1/admin/threads/:thread_id/moderator` | `PUT` | 토론/미션 의장 강제 교체 (`resume: true` 동반 시 `paused_from_status` 복귀 규칙 및 승인 불변식 동일 적용, `REQ-004 R2`) |
 | `/api/v1/admin/workers/:worker_id/token` | `POST` | 특정 워커 전용 토큰(`dnx_w_<id>_...`) 발급·회전 (`R2`) |
 | `/api/v1/admin/workers/:worker_id/kick` | `POST` | 활성 워커 연결 강제 종료(`conn_epoch += 1`) (`R2`) |
 | `/api/v1/admin/workers/:worker_id/takeover-ticket` | `POST` | 1회성 인수 티켓(`dnx_t_...`, 유효 60초) 발급 (`R2`) |
@@ -160,7 +163,7 @@
 | `/api/v1/admin/workers/:worker_id/skills` | `PUT` | 워커별 할당 스킬 목록·우선순위 교체 (합산 `<= 64 KiB`) → 대상 데몬에 즉시 동기화 |
 | `/api/v1/admin/evaluations` | `POST` / `PUT` | `{ "target_kind": "run", "run_id": "...", "score": 1..5, "dimensions"?, "comment"? }` 또는 `{ "target_kind": "thread", "thread_id": "...", "worker_id": "...", "score": 1..5, ... }` — 종결 상태·참여 자격 검증 및 불변 `(adapter_kind, model_id)` 스냅샷 파생 후 단일 행 `UPSERT` (`FR-018`, `REQ-003 R3`) |
 | `/api/v1/admin/evaluations/:eval_id` | `DELETE` | 고유 `eval_id` 기준 평가 삭제 (`200` / `404`, `REQ-003 R3`) |
-| `/api/v1/admin/tls/ca.pem` | `GET` | 내장 로컬 CA 인증서(`ca.pem`) 및 SHA-256 지문 내보내기 (폐쇄망 브라우저 신뢰 등록용, `REQ-003 R9`) |
+| `/api/v1/admin/tls/ca.pem` | `GET` | 이미 신뢰가 확보된 관리 연결에서 공개 CA 인증서(`ca.pem`)·지문 재조회 (최초 신뢰 부트스트랩은 허브 로컬 `dot-nexus admin tls export-ca --data-dir .nexus` 사용, `REQ-004 R7`) |
 
 ---
 

@@ -49,9 +49,9 @@
 | 3 | 기능 명세서 | 필수 | Define | 2026-11-25 / Human | 주요 기능 흐름 변경 시 | `functional_spec.md` | 완료 | `v0.5 Approved` — `FUNC-001`~`010` (`REQ-002`/`REQ-003` 반영) |
 | 4 | 화면설계서 | 권장 | Design | 2026-11-24 / Human | UI 범위/클라이언트 추가 시 | `ui_spec.md` | 완료 | `v1.2 Review` — 3단 Web UI + 4모드 + LAN CA 신뢰/Tier 1 배지/모델 리더보드 |
 | 5 | WBS | 권장 | Design | 2026-11-24 / Human | 마일스톤 구조 변경 시 | `milestone_registry.md` + `task_registry.md` + `tasks/TASK-*.md` | 완료 | `MS-1`~`MS-6` (`v0.1`→`v0.2`→`v0.3`), `TASK-001`~`021` 초안 |
-| 6 | 시스템 아키텍처 설계서 | 필수 | Design | 2026-11-24 / Human | 핵심 컴포넌트/통신 변경 시 | `domain_model.md` + `tech_stack.md` + `adr_registry.md` + 관련 ADR | 완료 | `v1.2 Review` — `ADR-001`~`006` (`REQ-002`/`003` 보완), 5개 Bounded Context |
-| 7 | API 명세서 | 필수 | Design | 2026-11-24 / Human | HTTP/WS/MCP 계약 변경 시 | `interface_contract.md` | 완료 | `v1.2 Review` — HTTPS/WSS·`dnx_c_` 분리·재연결 조정·단계별 MCP 15툴·CTE 리더보드 |
-| 8 | DB 설계서 | 필수 | Design | 2026-11-24 / Human | SQLite 스키마 변경 시 | `data_model.md` | 완료 | `v1.2 Review` — SQLite WAL 17개 테이블(복합 FK `RESTRICT`·삭제 트랜잭션·모델 스냅샷) |
+| 6 | 시스템 아키텍처 설계서 | 필수 | Design | 2026-11-24 / Human | 핵심 컴포넌트/통신 변경 시 | `domain_model.md` + `tech_stack.md` + `adr_registry.md` + 관련 ADR | 완료 | `v1.3 Review` — `ADR-001`~`006` (`REQ-002`~`004` 보완), 5개 Bounded Context |
+| 7 | API 명세서 | 필수 | Design | 2026-11-24 / Human | HTTP/WS/MCP 계약 변경 시 | `interface_contract.md` | 완료 | `v1.3 Review` — HTTPS/WSS·`dnx_c_` 통일·재연결 조정·단계별 MCP 15툴·CTE 리더보드 |
+| 8 | DB 설계서 | 필수 | Design | 2026-11-24 / Human | SQLite 스키마 변경 시 | `data_model.md` | 완료 | `v1.3 Review` — SQLite WAL 18개 테이블(복합 FK `RESTRICT`·삭제 아웃박스·불변 완료 스냅샷) |
 | 9 | 테스트 시나리오 | 필수 | Verify | 2026-11-24 / Human | 핵심 품질 요구 변경 시 | `test_strategy.md` | 미수집 | 크로스 OS·폐쇄망·FIFO 락·루프 방지·권한 경계 시나리오 |
 | 10 | 테스트 케이스 | 권장 | Verify | 2026-11-24 / Human | 검증 범위 변경 시 | `test_case.md` | 미수집 | 자동화 테스트 + 수동 스모크 체크 병행 |
 | 11 | 릴리즈 노트 | 필수 | Deliver | 2026-11-24 / Human | 릴리즈 시마다 | `release_note.md` | 미수집 | 오픈소스 공개 릴리즈 필수 |

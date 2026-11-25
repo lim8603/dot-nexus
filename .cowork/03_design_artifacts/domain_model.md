@@ -10,7 +10,7 @@
 |---|---|
 | 관련 Intent | `INT-001` |
 | Bounded Context | Collaboration & Messaging · Thread Orchestration · Worker & Session Lifecycle · Shared Resource Coordination · Access Control & Safety |
-| 버전 | v1.2 (Review — `REQ-002`/`REQ-003` 전수 보완) |
+| 버전 | v1.3 (Review — `REQ-004` R1~R7 최종 마감 보완) |
 | 관련 ADR | `ADR-001`~`ADR-006` |
 
 ---
@@ -146,29 +146,36 @@ stateDiagram-v2
     Executing --> TimedOut: 시간 상한 도달 (동시 만료 시 요약보다 최우선)
     Executing --> Cancelled: Human Kill Switch
 
-    Paused --> Planning: 계획 파싱 실패 후 Human 재시도
-    Paused --> Executing: 의장 교체·복귀 후 Human 재개 (타이머 재개)
+    Paused --> Planning: paused_from=planning 재개 (의장 교체·재시도)
+    Paused --> AwaitingApproval: Human 수동 계획 보정 완료 후 승인 대기 전환
+    Paused --> Executing: paused_from=executing 재개 (approved_plan_version==plan_version 검증)
     Paused --> Cancelled: Human 종료 / Kill Switch
 
-    Summarizing --> Completed: 의장 결론 게시 또는 실패·파싱오류 시 허브 폴백 마감
+    Summarizing --> Completed: 기한 내 의장 결론 게시 또는 실패·파싱오류 시 허브 폴백 마감
+    Summarizing --> TimedOut: 요약 중 deadline_at 도달 (호출 취소·늦은 응답 폐기·허브 보고)
     Summarizing --> Cancelled: Human Kill Switch
 ```
 
-**완전 상태 전이 · 예산 예약 · 동시 만료 우선순위 (`R5`, `R6`, `R7`, `REQ-003 R8`):**
+**완전 상태 전이 · 예산 예약 · 동시 만료 우선순위 (`R5`, `R6`, `R7`, `REQ-003 R8`, `REQ-004 R2, R5`):**
 
-> **우선순위:** Kill Switch > 시간 상한(`now >= deadline_at`) > 예산 상한 > 정상 요약. `max_turns >= 2`이면 정규 실행 상한은 `max_turns - 1`, 마지막 1턴은 `Summarizing` 정상 결론 호출용으로 사전 예약한다(`max_turns == 1`이면 예약 슬롯 없이 정규 1턴 후 허브 결정론적 보고 마감).
+> **공유 일반 턴 상한 & 우선순위:** `regular_turn_cap = if max_turns >= 2 { max_turns - 1 } else { 1 }` (`Planning`과 `Executing`이 공유 — `Planning`이 결론 예약 턴을 소모할 수 없음). 우선순위: **Kill Switch > 절대 기한(`now >= deadline_at`) > 예산 상한(`used_turns >= regular_turn_cap`) > 정상 요약**.
+> **승인 불변식 (`REQ-004 R2`):** `require_plan_approval = 1` 미션에서 `Executing`에 진입하는 모든 경로(`approve`, `Paused` 재개, 의장 교체)는 **`approved_plan_version IS NOT NULL AND approved_plan_version == plan_version`**을 단일 트랜잭션에서 강제한다.
 
 | 현재 상태 | 트리거 | 다음 상태 | 타이머 / 추가 LLM 호출 규칙 |
 |---|---|---|---|
-| `Planning` | `nexus-plan` 파싱 실패 | `Paused` | 절대 `Completed` 마감 금지; 원문 보존 + `ERR_PLAN_PARSE_FAILED` 경고, 타이머 일시정지(`remaining_time_sec`) |
-| `Planning` | `now >= deadline_at` 또는 `used_turns >= max_turns` | `TimedOut` / `BudgetExhausted` | `Planning` 호출도 `used_turns`/타이머 차감; 진행 중 턴 1건만 완료, **추가 LLM 호출 0회**, 허브 중간 보고 마감 |
-| `Planning` | 계획 수립 완료 (`require_plan_approval=1`) | `AwaitingApproval` | 전용 타이머 일시 정지(`remaining_time_sec` 저장), 계획 동결(`409 ERR_PLAN_LOCKED`) |
-| `AwaitingApproval` | Human `approve(expected_plan_version)` 일치 | `Executing` | `deadline_at = now + remaining_time_sec` 재개 |
+| `Planning` | `nexus-plan` 파싱 실패 / 의장 Offline | `Paused` (`paused_from='planning'`) | 절대 `Completed` 금지; 원문 보존 + `ERR_PLAN_PARSE_FAILED` 경고, 타이머 정지(`remaining_time_sec`) |
+| `Planning` | `now >= deadline_at` 또는 `used_turns >= regular_turn_cap` | `TimedOut` / `BudgetExhausted` | `Planning`도 `regular_turn_cap`·타이머 차감(예약 결론 턴 보호); 진행 중 턴 1건만 완료, **추가 LLM 호출 0회**, 허브 중간 보고 마감 |
+| `Planning` | 계획 수립 완료 (`require_plan_approval=1`) | `AwaitingApproval` | 전용 타이머 정지(`remaining_time_sec` 저장), 계획 동결(`409 ERR_PLAN_LOCKED`) |
+| `AwaitingApproval` | Human `approve(expected_plan_version)` 일치 | `Executing` | `approved_plan_version = plan_version` 기록, `deadline_at = now + remaining_time_sec` 재개 |
+| `Paused` | Human 재개 / 의장 교체 (`paused_from='planning'`) | `Planning` | `Executing` 직행 금지; `deadline_at = now + remaining_time_sec` 재개 |
+| `Paused` | Human 수동 계획 보정 후 `ready-for-approval` | `AwaitingApproval` | 계획 동결 후 표준 `approve(expected_plan_version)` 경로 진입 |
+| `Paused` | Human 재개 / 의장 교체 (`paused_from='executing'`) | `Executing` | `require_plan_approval=1`이면 `approved_plan_version == plan_version` 검증 필수, 타이머 재개 |
 | `Executing` | `now >= deadline_at` (최종 라운드 종료와 동시 발생 포함) | `TimedOut` | **시간 상한 최우선** — 예약 요약 호출 없이 진행 중 턴 1건만 완료 후 허브 중간 보고 마감 |
-| `Executing` | 정규 턴 예산 소진 | `BudgetExhausted` | 진행 중 턴 1건만 완료, **추가 LLM 호출 0회**, 허브 결정론적 중간 보고 즉시 생성 |
-| `Executing` | 기한 내 정상 완료 조건 / 마지막 정규 라운드 종료 | `Summarizing` | 사전 예약 결론 슬롯 1회(최대 `60s`)로 의장 요약 호출 (`max_turns == 1`이면 호출 없이 허브 보고로 `Completed`) |
-| `Summarizing` | 의장 결론 정상 수신 | `Completed` | `conclusion_message_id` 고정 (`conclusion_fallback=0`) |
-| `Summarizing` | 의장 오프라인 · 호출 실패 · `60s` 타임아웃 · `nexus-conclude` 파싱 오류 | `Completed` | 허브 결정론적 폴백 보고(또는 원문 마크다운 저장) + `conclusion_fallback=1` + 경고 게시 |
+| `Executing` | `used_turns >= regular_turn_cap` | `BudgetExhausted` | 진행 중 턴 1건만 완료, **추가 LLM 호출 0회**, 허브 결정론적 중간 보고 즉시 생성 |
+| `Executing` | 기한 내 정상 완료 조건 / 마지막 정규 라운드 종료 | `Summarizing` | 사전 예약 결론 슬롯 1회, 유효 타임아웃 **`min(60s, max(0, deadline_at - now))`** (`max_turns == 1`이면 호출 없이 허브 보고로 `Completed`) |
+| `Summarizing` | 요약 진행 중 `now >= deadline_at` 도달 | `TimedOut` | 진행 중 요약 호출 즉시 취소, 늦은 응답 폐기(`ERR_RUN_CANCELLED`, 미저장), 허브 중간 보고 마감 |
+| `Summarizing` | 기한 내 의장 결론 정상 수신 | `Completed` | `conclusion_message_id` 고정 (`conclusion_fallback=0`) |
+| `Summarizing` | 기한 내 의장 오프라인 · 호출 실패 · `60s` 슬롯 타임아웃 · `nexus-conclude` 파싱 오류 | `Completed` | 허브 결정론적 폴백 보고(또는 원문 마크다운 저장) + `conclusion_fallback=1` + 경고 게시 |
 | `Open`/`Planning`/`AwaitingApproval`/`Executing`/`Paused`/`Summarizing` | Human Kill Switch | `Cancelled` | 실행 중 호출 취소(단절 시 데몬 최대 `disconnect_grace_sec=30s` 내 자발 종료), 늦은 완료 거부(`ERR_RUN_CANCELLED`) |
 
 **불변식 (Invariants):**

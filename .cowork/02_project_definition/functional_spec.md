@@ -526,16 +526,16 @@
 1. **[라운드테이블 토론 (`debate`)]** Human이 주제, 참여 워커, 의장(`moderator_id`, Human 또는 워커), 종료 조건(`max_rounds` 기본 3, `time_limit_sec` 기본 300초, 선택적 `completion_criteria`)을 지정해 토론 스레드를 시작한다.
 2. 허브 오케스트레이터는 라운드 단위로 참여 워커들의 발언을 수집·공유하고, 마지막 정규 라운드 완료 또는 의장의 종료 선언 시 **예약된 결론 슬롯(1회, 타임아웃 60초)**으로 의장에게 최종 **요약 · 합의/이견 · 결론** 작성을 지시해 `conclusion_message_id`로 고정하고 스레드를 `Completed`로 전환한다.
 3. **[자율 미션 (`mission`)]** Human이 목표(`goal`), 완료 기준(`done_criteria`), 리드(`moderator_id`), 참여 워커, 전용 상한(`max_turns` 기본 20, `time_limit_sec` 기본 1800초), 체크포인트 정책(기본 `require_plan_approval: true`, `완전 자율` 토글 가능)을 지정해 미션 스레드를 시작한다.
-4. `Planning` 단계에서 허브는 **강제 가능한 읽기 전용 실행 경계(`supports_readonly_plan=true`)를 지원하는 어댑터만 디스패치**한다(미지원 범용 어댑터는 계획 디스패치 전 `400 ERR_READONLY_PLAN_UNSUPPORTED`로 거부). 워커는 `ReadOnlyPlan` 모드로 실행되며 미션 락 획득이 차단되고, 리드가 `mission_tasks`를 등록·수정할 때마다 `plan_version`이 증가한다. `Planning` 중 LLM 호출도 전용 `used_turns`와 타이머를 차감한다.
-5. `require_plan_approval: true`이면 상태가 `AwaitingApproval`로 전이되며 **계획 변경이 동결되고 전용 타이머(`remaining_time_sec`)가 일시 정지**된다. Human이 Web UI/CLI에서 검토한 버전(`expected_plan_version`)을 지정해 `[계획 승인]`(Human 전용 권한 `BR-007`)을 수행해야 `Executing`으로 진입한다. (`완전 자율` 선택 시 바로 `Executing` 진입.)
-6. `Executing` 단계에서 워커들이 승인된 하위 작업을 분담 수행(진행 상태 갱신만 자율 허용, 승인 범위 변경 시 재승인 게이트)하고 리드가 검증·재토론을 조율한다. 완료 기준 충족 시 사전 예약된 결론 슬롯(`max_turns >= 2`일 때 마지막 1턴 예약, 타임아웃 60초)으로 리드가 최종 보고를 게시하고 `Completed`로 종료된다.
+4. `Planning` 단계에서 허브는 **강제 가능한 읽기 전용 실행 경계(`supports_readonly_plan=true`)를 지원하는 어댑터만 디스패치**한다(미지원 범용 어댑터는 계획 디스패치 전 `400 ERR_READONLY_PLAN_UNSUPPORTED`로 거부). 워커는 `ReadOnlyPlan` 모드로 실행되며 미션 락 획득이 차단되고, 리드가 `mission_tasks`를 등록·수정할 때마다 `plan_version`이 증가한다. `Planning`과 `Executing`은 공유 일반 턴 상한 **`regular_turn_cap`**(`max_turns >= 2`이면 `max_turns - 1`, `max_turns == 1`이면 `1`)과 전용 타이머를 함께 차감하므로 `Planning`이 결론 예약 턴을 소모할 수 없다.
+5. `require_plan_approval: true`이면 상태가 `AwaitingApproval`로 전이되며 **계획 변경이 동결되고 전용 타이머(`remaining_time_sec`)가 일시 정지**된다. Human이 Web UI/CLI에서 검토한 버전(`expected_plan_version`)을 지정해 `[계획 승인]`(Human 전용 권한 `BR-007`)을 수행해 `approved_plan_version == plan_version`이 성립해야 `Executing`으로 진입한다. (`완전 자율` 선택 시 바로 `Executing` 진입.)
+6. `Executing` 단계에서 워커들이 승인된 하위 작업을 분담 수행(진행 상태 갱신만 자율 허용, 승인 범위 변경 시 재승인 게이트)하고 리드가 검증·재토론을 조율한다. 기한 내 완료 기준 충족 시 사전 예약된 결론 슬롯(1회, 유효 타임아웃 `min(60s, max(0, deadline_at - now))`)으로 리드가 최종 보고를 게시하고 `Completed`로 종료된다.
 
 #### 예외 흐름 (Exception Flow)
 
-- **`Planning` 중 계획 파싱 실패(`nexus-plan` 오류):** 절대 `Completed`로 마감하지 않고 원문 마크다운을 스레드 메시지로 보존한 채 **`Paused` (`ERR_PLAN_PARSE_FAILED`, 타이머 일시 정지)**로 전이해 Human이 재시도(`Planning`) 또는 수동 보정을 결정하게 한다.
-- **전용 예산·시간 상한 도달 (`Planning` / `Executing` 공통):** `now >= deadline_at`(최우선) 또는 `used_turns >= max_turns`(정규 실행 상한 도달 포함)가 발생하면, 진행 중인 현재 턴 1건만 완료한 뒤 **추가 LLM 호출 없이 허브가 결정론적 중간 보고서**를 생성하고 즉시 `TimedOut` 또는 `BudgetExhausted`로 마감한다(`BR-008`). 마지막 정규 라운드 종료 시점에 이미 기한이 만료됐으면 예약 요약 호출보다 `TimedOut`을 우선한다.
-- **정상 종료(`Summarizing`) 중 실패·파싱 오류:** 의장이 오프라인이거나 요약 호출이 실패·타임아웃·`nexus-conclude` 파싱 오류를 겪으면, 허브가 결정론적 폴백 보고(또는 원문 마크다운 저장)로 `conclusion_fallback = 1`과 함께 `Completed`로 마감하여 무한 대기를 방지한다.
-- 의장 워커가 실행 중 `Offline`이 되면 스레드를 `Paused`로 전환(전용 타이머 일시 정지)하고 Human에게 알림을 게시해 의장 교체 후 재개 또는 종료할 수 있게 한다.
+- **`Planning` 중 계획 파싱 실패(`nexus-plan` 오류) 또는 의장 이탈:** 절대 `Completed`로 마감하지 않고 `paused_from_status = 'planning'`을 저장한 채 **`Paused` (타이머 일시 정지)**로 전이한다. 이후 의장 교체·재개는 반드시 `Planning`으로 복귀하거나 Human 수동 계획 보정 → `ready-for-approval` → `AwaitingApproval` 승인 경로를 거쳐야 하며, 승인 없이 `Executing`에 직행할 수 없다(`REQ-004 R2`).
+- **전용 예산·시간 상한 도달 (`Planning` / `Executing` / `Summarizing` 공통):** `now >= deadline_at`(최우선) 또는 `used_turns >= regular_turn_cap`가 발생하면, 진행 중인 일반 턴 1건만 완료한 뒤 **추가 LLM 호출 없이 허브가 결정론적 중간 보고서**를 생성하고 즉시 `TimedOut` 또는 `BudgetExhausted`로 마감한다(`BR-008`). `Summarizing` 진행 중에도 `now >= deadline_at`에 도달하면 요약 호출을 즉시 취소하고 늦은 응답을 폐기(`ERR_RUN_CANCELLED`, 미저장)한 뒤 허브 중간 보고로 `TimedOut` 마감한다(`REQ-004 R5`).
+- **정상 종료(`Summarizing`) 중 기한 내 실패·파싱 오류:** 의장이 오프라인이거나 요약 호출이 실패·`60s` 슬롯 타임아웃·`nexus-conclude` 파싱 오류를 겪으면, 허브가 결정론적 폴백 보고(또는 원문 마크다운 저장)로 `conclusion_fallback = 1`과 함께 `Completed`로 마감하여 무한 대기를 방지한다.
+- 의장 워커가 `Executing` 중 `Offline`이 되면 `paused_from_status = 'executing'`으로 `Paused`(타이머 정지) 전환하고, Human이 의장 교체·재개 시 승인 불변식(`approved_plan_version == plan_version`) 검증 후 `Executing`으로 복귀한다.
 - Human Kill Switch(`BR-007`)가 방 또는 전체 허브에 발동되면 `Summarizing`을 포함한 모든 활성 `debate`/`mission` 스레드가 즉시 `Cancelled`로 전이하고 대기 큐가 비워진다. 워커 채널의 체크포인트 승인이나 버전 불일치 승인은 `403`/`409`로 거부된다.
 
 #### 검증 기준 (Acceptance Criteria)
@@ -597,12 +597,12 @@
 1. Human이 Web UI(메시지/스레드 완료 카드 또는 워커 업무 이력 행) 또는 CLI(`dot-nexus admin eval add`)에서 정규 대상 키 **`target_kind='run'` + `run_id`** 또는 **`target_kind='thread'` + `thread_id` + `worker_id`**를 지정해 점수(`1`~`5`), 선택적 세부 기준(`accuracy`/`speed`/`autonomy`), 한 줄 평을 제출한다(`POST /api/v1/admin/evaluations`).
 2. 허브는 단일 트랜잭션에서 다음을 검증·파생한 뒤 `worker_evaluations`에 `UPSERT`한다:
    - `target_kind='run'`: `worker_runs(run_id)`에서 `worker_id`·`room_id`·실행 당시 불변 스냅샷 `(adapter_kind, model_id)`를 서버가 직접 파생하고, `status IN ('succeeded','failed','cancelled')`인지 검증한다(`thread_id`는 `NULL`로 저장해 대상 교차 모순 차단).
-   - `target_kind='thread'`: `threads(thread_id)`에서 `room_id`를 파생하고 `thread_participants(thread_id, worker_id)` 참여 자격과 `threads.status IN ('completed','budget_exhausted','timed_out','cancelled')` 종결 상태를 검증한다(`run_id`는 `NULL`; `(adapter_kind, model_id)`는 해당 스레드 내 해당 워커의 최신 `worker_run` 스냅샷에서 파생, 실행 0건이면 평가 시점 `workers` 스냅샷 사용).
+   - `target_kind='thread'`: `threads(thread_id)`에서 `room_id`를 파생하고 `thread_participants(thread_id, worker_id)` 참여 자격과 `threads.status IN ('completed','budget_exhausted','timed_out','cancelled')` 종결 상태를 검증한다(`run_id`는 `NULL`; 최초 등록 시 `(adapter_kind, model_id)`는 해당 스레드 내 해당 워커의 최신 `worker_run` 스냅샷에서 파생하고 실행 0건이면 평가 시점 `workers` 스냅샷을 고정한다. **동일 대상 재평가 `UPSERT` 시에는 점수·세부기준·코멘트·`updated_at`만 갱신하고 최초 `(adapter_kind, model_id)` 스냅샷은 변경하지 않는다**, `REQ-004 R4`).
 3. 평가 삭제는 고유 키 **`DELETE /api/v1/admin/evaluations/:eval_id`**로 수행한다.
 4. 사용자가 `GET /api/v1/leaderboard?group_by=worker|model&room_id?&adapter_kind?&model_id?&days?&sort=bayesian|avg|total|success_rate`를 조회하면 허브는 **평가(`worker_evaluations`), 실행(`worker_runs`), 미션 작업(`mission_tasks`)을 각각 원본 단위에서 선집계(CTE)한 뒤 그룹 키로 결합**한다(1:N 중복 합산 원천 차단):
    - 평가 집계(`updated_at >= cutoff`): `eval_count`, `score_sum`, `avg_score`, **`bayesian_score = (3.0 * 3 + score_sum) / (3 + eval_count)`** (`eval_count == 0`이면 `null`, 무평가 항목은 점수 정렬 시 하위 배치).
    - 실행 집계(`created_at >= cutoff`, `trigger_kind != 'handoff'`, `status IN ('succeeded','failed','cancelled')`만 분모): `terminal_runs`, `succeeded_runs`, **`success_rate = succeeded_runs / terminal_runs`**(`terminal_runs == 0`이면 `null`), `avg_duration_ms`(성공 실행 평균).
-   - 미션 작업 집계(`updated_at >= cutoff`): `completed_mission_tasks = count(status='done')`.
+   - 미션 작업 집계(`status = 'done'` AND **`completed_at >= cutoff`**, 최초 완료 시 고정된 불변 **`completed_by_worker_id` / `(completed_adapter_kind, completed_model_id)`** 기준; 완료 후 제목·설명 편집이 완료 시각이나 모델 귀속을 바꾸지 않으며, Human 수동 완료 작업은 `group_by=model`에서 제외): `completed_mission_tasks = count(*)`.
    - **결정론적 동률 처리(`sort=bayesian` 기본):** `bayesian_score DESC NULLS LAST` → `eval_count DESC` → `success_rate DESC NULLS LAST` → `completed_mission_tasks DESC` → `group_key ASC`.
 
 #### 예외 흐름 (Exception Flow)

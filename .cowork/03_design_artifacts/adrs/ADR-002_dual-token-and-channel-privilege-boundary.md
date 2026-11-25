@@ -62,14 +62,15 @@ Accepted *(2026-11-25 Human 확정 `D2`, `BR-007`, `NFR-005`)*
 3. **비루프백 LAN 보호 전송(내장 자동 TLS), 브라우저 신뢰 절차 및 `Secure` 쿠키 정책 (`R11`, `REQ-003 R9`):**
    - **루프백(`127.0.0.1` / `::1`, `up` 기본):** 평문 `http://` / `ws://` 허용, 쿠키는 `HttpOnly; SameSite=Strict`.
    - **비루프백 LAN(`hub` 기본 `0.0.0.0`, `up --host 0.0.0.0`):** `axum-server` + `rustls` + pure-Rust `rcgen`으로 최초 기동 시 외부 인터넷 없이 `.nexus/tls/`에 로컬 CA + LAN SAN 인증서를 자동 생성(또는 사내 PKI `--tls-cert`/`--tls-key` 지정)해 **기본 HTTPS/WSS**로 바인딩하며, 모든 세션 쿠키에 **`Secure; HttpOnly; SameSite=Strict`**를 강제한다.
-   - **최초 LAN 브라우저·클라이언트 신뢰 절차 (`REQ-003 R9`):**
+   - **최초 LAN 브라우저·클라이언트 신뢰 절차 (`REQ-003 R9`, `REQ-004 R7`):**
      - 권장 운영 경로: 이미 브라우저가 신뢰하는 사내 PKI 인증서(`--tls-cert`/`--tls-key`)를 사용한다.
-     - 내장 자동 CA(`rcgen`) 사용 시: `dot-nexus admin tls export-ca`로 `.nexus/tls/ca.pem`과 SHA-256 지문을 배포해 원격 단말(OS 루트 저장소 또는 브라우저 CA 관리자)에 1회 등록함으로써 **브라우저 인증서 경고 우회 없이** HTTPS 로그인과 WSS 연결을 성립시킨다. 원격 `agent`/`mcp`/`admin`은 `--tls-ca <ca.pem>` 또는 `--tls-pin <sha256>`으로 검증하며 비루프백 평문 HTTP/WS로는 자격 증명을 송신하지 않는다.
+     - 내장 자동 CA(`rcgen`) 최초 부트스트랩: 신뢰 확보 전에는 원격 HTTPS 호출 없이 **허브 호스트 로컬에서** `dot-nexus admin tls export-ca --data-dir .nexus --out ca.pem`을 실행해 공개 `ca.pem`과 SHA-256 지문을 추출하고, 검증된 경로(USB·사내 공유·MDM)로 원격 단말(OS 루트 저장소 또는 브라우저 CA 관리자)에 1회 등록·지문 대조한다. *(이미 신뢰가 확보된 이후의 추가 단말 배포는 원격 관리 API `GET /api/v1/admin/tls/ca.pem` 사용 가능.)* 원격 `agent`/`mcp`/`admin`은 `--tls-ca <ca.pem>` 또는 `--tls-pin <sha256>`으로 검증하며 비루프백 평문 HTTP/WS로는 자격 증명을 송신하지 않는다.
    - **명시적 평문 예외:** WireGuard/Tailscale 등 암호화 오버레이망이나 격리 스위치에서 평문 HTTP를 사용할 때만 서버·클라이언트 양측에 `--allow-insecure-http`를 명시한다(기동 시 위험 경고 출력).
-4. **라우트·채널 권한 매트릭스:**
-   - 공개(`Public`): `GET /`, 정적 UI 자산(`/assets/*`, `/manifest.webmanifest`, `/sw.js`, `/icons/*`), `GET /api/v1/health`, `POST /api/v1/auth/login`, `GET /api/v1/auth/mode`.
-   - 워커+휴먼 공용(`/api/v1/rooms/*`, `/api/v1/messages/*`, `/api/v1/files/*`, `/api/v1/locks/*`, `/api/v1/workers/*`, `/api/v1/threads/*`, `/api/v1/skills` 읽기, `/api/v1/leaderboard` 읽기): 유효 Human 세션/토큰 또는 연결 바인딩 워커 토큰(`dnx_c_` / 전용 `dnx_w_<id>_`) 허용.
-   - Human 전용(`/api/v1/admin/*`, `WS /ws/ui`): 유효 Human 세션 쿠키 또는 `Bearer dnx_h_...`만 허용. 워커 토큰 전달 시 **`403 Forbidden` (`ERR_HUMAN_PRIVILEGE_REQUIRED`)**. (대상: 지휘자 강제 교체, 락 강제 해제, Kill Switch/Resume, 스킬 등록·할당·리로드, 자율 미션 계획 승인, 워커 평가 등록·수정, 워커 강제 퇴출·인수 티켓 발급)
+4. **라우트·채널 권한 매트릭스 (`REQ-004 R3`):**
+   - 공개(`Public`, 무인증): `GET /`, 정적 UI 자산(`/assets/*`, `/manifest.webmanifest`, `/sw.js`, `/icons/*`), `GET /api/v1/health`, `POST /api/v1/auth/login`, `GET /api/v1/auth/mode`.
+   - `WS /ws/worker` 핸드셰이크 전용: 장기 `dnx_w_` 또는 워커 전용 `dnx_w_<id>_` (공용·관리 REST 호출 시 `401 ERR_CONNECTION_TOKEN_REQUIRED` / `403`).
+   - 워커+휴먼 공용 REST(`/api/v1/rooms/*`, `/api/v1/messages/*`, `/api/v1/files/*`, `/api/v1/locks/*`, `/api/v1/workers/*`, `/api/v1/threads/*`, `/api/v1/skills` 읽기, `/api/v1/leaderboard` 읽기): **유효 Human 세션/토큰(`dnx_h_`)** 또는 **활성 연결 세션 토큰(`dnx_c_`)만** 허용(`--no-auth`에서도 워커 REST는 `dnx_c_` 필수).
+   - Human 전용(`/api/v1/admin/*`, `WS /ws/ui`): 유효 Human 세션 쿠키 또는 `Bearer dnx_h_...`만 허용. 워커 토큰(`dnx_w_`·`dnx_c_`) 전달 시 **`403 Forbidden` (`ERR_HUMAN_PRIVILEGE_REQUIRED`)**. (대상: 지휘자 강제 교체, 락 강제 해제, Kill Switch/Resume, 스킬 등록·할당·리로드, 자율 미션 계획 승인, 워커 평가 등록·수정·삭제, 워커 강제 퇴출·인수 티켓 발급)
    - 워커 전용(`WS /ws/worker`, `dot-nexus mcp` 툴셋): 프로토콜 스키마에 Human 전용 명령을 미노출하며 수신 시 즉시 `403` 반환.
 5. **`--no-auth` 모드 규칙 및 위협 모델 경계:**
    - 기동 시 비인증 원격 위험 경고 로그를 출력한다.

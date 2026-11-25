@@ -47,7 +47,7 @@
 
 #### 개요 및 접근 경로
 - 경로: `/` (미인증 상태이면서 `GET /api/v1/auth/mode`가 `auth_enabled: true`일 때 자동 표시).
-- **원격 LAN 최초 접속 신뢰 절차 (`REQ-003 R9`):** 사내 PKI 인증서(`--tls-cert`/`--tls-key`)를 쓰지 않고 내장 로컬 CA(`rcgen`)를 사용하는 경우, 운영자가 `dot-nexus admin tls export-ca`로 내보낸 `ca.pem`(SHA-256 지문 대조)을 원격 단말의 OS/브라우저 신뢰 루트 저장소에 1회 등록한 뒤 `https://<LAN-IP>:7700`으로 경고 우회 없이 접속해 로그인한다.
+- **원격 LAN 최초 접속 신뢰 절차 (`REQ-003 R9`, `REQ-004 R7`):** 사내 PKI 인증서(`--tls-cert`/`--tls-key`)를 쓰지 않고 내장 로컬 CA(`rcgen`)를 사용하는 경우, 운영자가 **허브 호스트 로컬에서** `dot-nexus admin tls export-ca --data-dir .nexus --out ca.pem`으로 추출한 공개 `ca.pem`(SHA-256 지문 대조)을 원격 단말의 OS/브라우저 신뢰 루트 저장소에 1회 등록한 뒤 `https://<LAN-IP>:7700`으로 경고 우회 없이 접속해 로그인한다.
 - **`up` 모드 Tier 1 안내 (`REQ-003 R7`):** `dot-nexus up`으로 실행된 허브(특히 `up --host 0.0.0.0`)는 상단 상태 배지에 `"Tier 1 (동일 OS 사용자 로컬 워커 — 강한 OS 격리는 hub/agent 분리 실행)"` 안내를 표시한다.
 - `--no-auth` 모드에서는 `POST /api/v1/auth/no-auth-session`을 자동 호출해 `SCR-002`로 즉시 진입하며, 상단에 `"인증 비활성(--no-auth) 모드"` 경고 배너를 표시한다.
 

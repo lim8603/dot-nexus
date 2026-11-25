@@ -29,10 +29,10 @@
 | 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-11-25_001.md` |
 
 ### 한 줄 상태
-- **`REQ-003` 독립 리뷰(`Sage (GPT-6)`) Critical 0 · Major 8 · Minor 1 전수 보완 완료 (`2026-11-25`)** — `REQ-004` 최종 마감 검증 발행 완료, 통과 후 **Design Gate 3 승인 → Build(`MS-1`)** 진입 예정.
+- **`REQ-004` 독립 리뷰(`Sage (GPT-6)`) Critical 0 · Major 6 · Minor 1 전수 보완 완료 (`2026-11-25`)** — `REQ-005` 최종 마감 확인 발행 완료, 통과 후 **Design Gate 3 승인 → Build(`MS-1`)** 진입 예정.
 
 ### 현재 작업 스트림
-- **Design 최종 마감 검증 & Gate 3 (`REQ-004`):** `REQ-003` 지적 9건(강제 읽기 전용 `supports_readonly_plan`, SQLite 복합 FK `RESTRICT`+삭제 트랜잭션, F6 정규 평가 키·모델 불변 스냅샷·CTE 집계, 장기 `dnx_w_` vs 연결 `dnx_c_` 분리, 재연결 `rebound_runs` 원자 재귀속, Tier 1/2 경계, `nexus-plan` 파싱 실패 `Paused`·동시 만료 우선순위, LAN 브라우저 CA 신뢰 절차) 전수 반영 → `Sage` `REQ-004` 최종 확인 → Human Gate 3 승인 → Build(`MS-1`) 진입.
+- **Design 최종 마감 확인 & Gate 3 (`REQ-005`):** `REQ-004` 지적 7건(스레드 삭제 첨부 선분리, `Paused` 직전 단계 `paused_from_status` 복귀·승인 불변식, `ADR-002` 공용 REST `dnx_c_` 통일, `mission_tasks` 불변 완료 모델/시각 스냅샷·재평가 스냅샷 보존, `regular_turn_cap` 공유·`Summarizing` 기한 우선 취소, 방 삭제 `pending_file_deletions` 커밋 후 멱등 파일 정리, 로컬 `export-ca` 최초 부트스트랩 경로) 전수 반영 → `Sage` `REQ-005` 확인 → Human Gate 3 승인 → Build(`MS-1`) 진입.
 - **운영 방식:** 1인(`lim8603`, `solo`) + `dot-probe`(`PROP-006`) 준용 메인 작업 AI 세션 및 독립 리뷰 AI 세션(`../dot-nexus-review`, `review.py` 왕복 검증 완료).
 
 ---
@@ -41,13 +41,13 @@
 
 | Task ID | 제목 | 담당 | 상태 | 마지막 갱신일 | 다음 액션 |
 |---|---|---|---|---|---|
-| 없음 | - | - | - | - | `../dot-nexus-review`에서 `REQ-004` 최종 마감 검증 실행 → `review.py pull` 확인 → Human Gate 3 승인 후 `TASK-001` 착수 |
+| 없음 | - | - | - | - | `../dot-nexus-review`에서 `REQ-005` 최종 마감 확인 실행 → `review.py pull` 확인 → Human Gate 3 승인 후 `TASK-001` 착수 |
 
 ---
 
 ## 다음 시작점
 
-1. **최종 마감 검증 (`REQ-004`):** 리뷰 세션(`../dot-nexus-review`)에서 `"신규 리뷰 처리하자"`로 `REQ-004` 확인.
+1. **최종 마감 확인 (`REQ-005`):** 리뷰 세션(`../dot-nexus-review`)에서 `"신규 리뷰 처리하자"`로 `REQ-005` 확인.
 2. **Gate 3 통과 및 Build 착수:** `review.py pull` 확인 → Human Gate 3 최종 승인 → `MS-1` (`TASK-001` Cargo 워크스페이스 초기화) 착수. *(UI 번들 빌드용 Node/pnpm은 `TASK-005` 전까지 설치 확인.)*
 
 ### 이번 작업에서 다음에 읽을 문서
@@ -137,7 +137,7 @@
 | Intent | `INT-001` | 폐쇄망·로컬 퍼스트 병렬 멀티-에이전트 협업 허브(`dot-nexus`) 구축 | Approved | Gate 1·2 충족 |
 | User Story | `US-001`~`US-010` | 1차 제품 범위 사용자 스토리 10종 (`user_story_registry.md` 참조) | Approved | `MS-1`~`MS-6` 매핑 (`v0.1`~`v0.3`) |
 | ADR | `ADR-001`~`ADR-006` | 핵심 아키텍처 결정 6종 (`adr_registry.md` 참조) | Accepted | 2026-11-25 Human 확정 (`D1`~`D7`, `F1`~`F6`, R1~R11 보완) |
-| Design Docs | `tech_stack`, `domain_model`, `data_model`, `interface_contract`, `ui_spec` | Design 5대 기준 본문(`v1.2 Review`) + `MS-1`~`6` / `TASK-001`~`21` 초안 | Review | `REQ-004` 최종 검증 → Gate 3 승인 대기 |
+| Design Docs | `tech_stack`, `domain_model`, `data_model`, `interface_contract`, `ui_spec` | Design 5대 기준 본문(`v1.3 Review`) + `MS-1`~`6` / `TASK-001`~`21` 초안 | Review | `REQ-005` 최종 확인 → Gate 3 승인 대기 |
 
 ---
 
