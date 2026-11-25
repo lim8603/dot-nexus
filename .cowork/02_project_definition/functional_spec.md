@@ -9,8 +9,8 @@
 | 항목 | 내용 |
 | --- | --- |
 | 관련 Intent | `INT-001` |
-| 버전 | v0.3 |
-| 상태 | Approved *(2026-11-25 Gate 2 통과 + F1~F5 기능 명세 `FUNC-007`~`009` 증보)* |
+| 버전 | v0.4 |
+| 상태 | Approved *(2026-11-25 Gate 2 통과 + F1~F6 `FUNC-007`~`010` 증보 및 `REQ-002` R1~R11 정합 반영)* |
 
 ---
 
@@ -490,18 +490,18 @@
 
 1. Human이 입력창 모드를 `개별 응답(Parallel Ask)`으로 전환하고 대상 워커(2대 이상 또는 방 전체 활성 워커)와 **블라인드 응답 여부**(기본 `true`)를 선택해 질문을 전송한다.
 2. 허브는 질문 메시지를 루트로 하는 `parallel_ask` 스레드를 생성하고, 각 대상 워커에 대해 개별 `worker_run`을 생성해 병렬 디스패치한다(Human 직접 발신이므로 방 턴 예산 `BR-006`을 소모하지 않음).
-3. 블라인드 옵션이 켜진 경우, 허브는 각 워커에 프롬프트 컨텍스트를 전달할 때 **동일 스레드에 이미 도착한 타 워커의 답변을 제외**해 독립 견해를 보장한다.
-4. 각 워커의 응답이 도착하면 동일 `thread_id` 하위에 메시지로 저장되고 해당 `worker_run`이 `Succeeded`(소요시간·토큰·결과 메시지 ID 포함)로 갱신된다.
+3. 블라인드 옵션이 켜진 경우(`status='open'`), 허브는 `BlindGuard`를 프롬프트 조립뿐 아니라 Worker 스코프 REST(`GET /messages`, `GET /threads/:id`), MCP(`read_inbox`, `read_thread`), `WS /ws/worker` 전 경로에 공통 적용해 **동일 스레드에 이미 도착한 타 워커의 답변을 차단**한다. (Human UI에는 실시간 진행 현황과 도착 답변이 표시된다.)
+4. 각 워커의 응답이 도착하면 동일 `thread_id` 하위에 메시지로 저장되고 해당 `worker_run`이 `Succeeded`로 갱신된다. 모든 참여 워커가 종결(`responded`/`failed`/`cancelled`)되거나 Human이 조기 종료하면 스레드가 `Completed`로 전환되어 블라인드가 해제된다.
 5. 사용자가 우측 워커 패널에서 특정 워커 카드를 클릭하면 `워커 업무 이력` 뷰가 열려 해당 워커의 모든 `worker_runs`(일반 멘션·개별 응답·토론·미션·핸드오프)를 최신순으로 조회하고 지시/결과 메시지로 바로 이동할 수 있다.
 
 #### 예외 흐름 (Exception Flow)
 
 - 대상 워커 중 일부가 `Offline`이거나 타임아웃/실패해도 나머지 워커의 응답 수집은 계속 진행되며, 실패 워커는 스레드 카드와 `worker_run`에 `Failed` 상태 및 오류 사유로 명확히 표시된다.
-- Human Kill Switch 발동 시 아직 완료되지 않은 `Queued`/`Running` 워커 실행은 즉시 `Cancelled`로 전환된다.
+- Human Kill Switch 발동 시 아직 완료되지 않은 `Queued`/`Running` 워커 실행은 즉시 `Cancelled`로 전환되며, 스레드가 `Cancelled`로 종결되면 블라인드 잠금도 함께 해제된다.
 
 #### 검증 기준 (Acceptance Criteria)
 
-- [ ] `개별 응답` 발송 시 선택된 2대 이상 워커에 병렬 디스패치되어 질문 하위 스레드에 응답이 적재되고, 블라인드 모드에서 타 워커의 동일 스레드 답변이 컨텍스트에 주입되지 않음
+- [ ] `개별 응답` 발송 시 선택된 2대 이상 워커에 병렬 디스패치되어 질문 하위 스레드에 응답이 적재되고, 블라인드 모드(`open`)에서 프롬프트·REST·MCP·워커 WS 전 경로에서 타 워커의 동일 스레드 답변이 차단되는 반면 Human UI에는 진행률·도착 답변이 표시되며 전원 종결/조기 종료 시 공개됨
 - [ ] 일부 워커 실패/오프라인 시에도 나머지 워커 응답이 정상 수집되고 실패 사유가 표시됨
 - [ ] 우측 워커 패널에서 워커별 `worker_runs` 목록(지시·상태·소요시간·토큰·결과 링크)이 최신순으로 조회되고 원문 메시지로 점프 가능함
 
@@ -524,23 +524,24 @@
 #### 기본 흐름 (Main Flow)
 
 1. **[라운드테이블 토론 (`debate`)]** Human이 주제, 참여 워커, 의장(`moderator_id`, Human 또는 워커), 종료 조건(`max_rounds` 기본 3, `time_limit_sec` 기본 300초, 선택적 `completion_criteria`)을 지정해 토론 스레드를 시작한다.
-2. 허브 오케스트레이터는 라운드 단위로 참여 워커들의 발언을 수집·공유하고(또는 의장 지명 순서대로 진행), `max_rounds`·`time_limit_sec` 도달 또는 의장의 종료 선언 시 의장에게 최종 **요약 · 합의/이견 · 결론** 작성을 지시해 `conclusion_message_id`로 고정하고 스레드를 `Completed`로 전환한다.
+2. 허브 오케스트레이터는 라운드 단위로 참여 워커들의 발언을 수집·공유하고, 마지막 정규 라운드 완료 또는 의장의 종료 선언 시 **예약된 결론 슬롯(1회, 타임아웃 60초)**으로 의장에게 최종 **요약 · 합의/이견 · 결론** 작성을 지시해 `conclusion_message_id`로 고정하고 스레드를 `Completed`로 전환한다.
 3. **[자율 미션 (`mission`)]** Human이 목표(`goal`), 완료 기준(`done_criteria`), 리드(`moderator_id`), 참여 워커, 전용 상한(`max_turns` 기본 20, `time_limit_sec` 기본 1800초), 체크포인트 정책(기본 `require_plan_approval: true`, `완전 자율` 토글 가능)을 지정해 미션 스레드를 시작한다.
-4. `Planning` 단계에서 참여 워커들이 계획을 토론하고 리드가 구조화된 하위 작업 목록(`mission_tasks`)을 등록한다.
-5. `require_plan_approval: true`이면 상태가 `AwaitingApproval`로 일시 정지되며, Human이 Web UI/CLI에서 `[계획 승인]`(Human 전용 권한 `BR-007`)을 클릭해야 `Executing` 단계로 진입한다. (`완전 자율` 선택 시 바로 `Executing` 진입.)
-6. `Executing` 단계에서 워커들이 하위 작업을 분담 수행(공유 자원 락·핸드오프 자동 연계)하고 리드가 검증·재토론을 조율한다. 완료 기준 충족 시 리드가 최종 보고를 게시하고 스레드가 `Completed`로 종료된다.
+4. `Planning` 단계에서 워커는 **읽기 전용 계획 모드(`ReadOnlyPlan`)**로 호출되며(허브의 미션 락 획득도 차단), 참여 워커들이 계획을 토론하고 리드가 구조화된 하위 작업 목록(`mission_tasks`)을 등록할 때마다 `plan_version`이 증가한다.
+5. `require_plan_approval: true`이면 상태가 `AwaitingApproval`로 전이되며 **계획 변경이 동결되고 전용 타이머(`remaining_time_sec`)가 일시 정지**된다. Human이 Web UI/CLI에서 검토한 버전(`expected_plan_version`)을 지정해 `[계획 승인]`(Human 전용 권한 `BR-007`)을 수행해야 `Executing`으로 진입한다. (`완전 자율` 선택 시 바로 `Executing` 진입.)
+6. `Executing` 단계에서 워커들이 승인된 하위 작업을 분담 수행(진행 상태 갱신만 자율 허용, 승인 범위 변경 시 재승인 게이트)하고 리드가 검증·재토론을 조율한다. 완료 기준 충족 시 예약된 결론 슬롯으로 리드가 최종 보고를 게시하고 `Completed`로 종료된다.
 
 #### 예외 흐름 (Exception Flow)
 
-- 스레드 전용 `max_rounds`/`max_turns` 또는 `time_limit_sec`에 도달하면 오케스트레이터는 진행 중인 현재 턴만 완료한 뒤 추가 실행을 중지하고 의장에게 현재까지의 중간 요약·미완료 항목 보고를 생성하게 한 뒤 `BudgetExhausted`/`TimedOut` 상태로 마감한다(`BR-008`).
-- 의장 워커가 `Offline`이 되면 스레드를 `Paused`로 전환하고 Human에게 알림을 게시해 다른 의장으로 교체하거나 종료할 수 있게 한다.
-- Human Kill Switch(`BR-007`)가 방 또는 전체 허브에 발동되면 활성 `debate`/`mission` 스레드도 즉시 취소(`Cancelled`)되고 대기 큐가 비워진다. 워커 채널은 미션 체크포인트 승인이나 Kill Switch 해제를 호출할 수 없다(`403`).
+- 스레드 전용 `max_turns` 또는 `time_limit_sec`에 도달하면 오케스트레이터는 진행 중인 현재 턴 1건만 완료한 뒤 **추가 LLM 호출 없이 허브가 결정론적 중간 보고서**를 생성하고 즉시 `BudgetExhausted` 또는 `TimedOut`으로 마감한다(`BR-008`).
+- 정상 종료(`Summarizing`) 중 의장이 오프라인이거나 요약 호출이 실패·타임아웃·형식 파싱 오류를 겪으면, 허브가 결정론적 폴백 보고(또는 원문 마크다운 저장)로 `conclusion_fallback = 1`과 함께 `Completed`로 마감하여 무한 대기를 방지한다.
+- 의장 워커가 실행 중 `Offline`이 되면 스레드를 `Paused`로 전환(전용 타이머 일시 정지)하고 Human에게 알림을 게시해 의장 교체 후 재개 또는 종료할 수 있게 한다.
+- Human Kill Switch(`BR-007`)가 방 또는 전체 허브에 발동되면 `Summarizing`을 포함한 모든 활성 `debate`/`mission` 스레드가 즉시 `Cancelled`로 전이하고 대기 큐가 비워진다. 워커 채널의 체크포인트 승인이나 버전 불일치 승인은 `403`/`409`로 거부된다.
 
 #### 검증 기준 (Acceptance Criteria)
 
-- [ ] `debate` 스레드에서 의장·라운드/시간 제한 지정 시 질문 하위 스레드에 토론 로그가 쌓이고 종료 시 의장의 구조화된 요약·결론 메시지가 고정됨
-- [ ] `mission` 스레드에서 기본값(`require_plan_approval: true`)으로 시작 시 `AwaitingApproval`에서 실행이 정지되고 Human 승인 후에만 `Executing`으로 전환되며, 워커 채널의 승인 시도는 `403` 거부됨
-- [ ] 전용 턴/시간 상한 도달 시 추가 실행이 차단되고 중간 요약 보고 후 종료되며, Human Kill Switch 발동 시 활성 토론·미션이 즉시 취소됨(`BR-008`)
+- [ ] `debate` 스레드에서 의장·라운드/시간 제한 지정 시 질문 하위 스레드에 토론 로그가 쌓이고, 정상 종료 시 예약된 결론 슬롯으로 요약·결론이 고정되며 의장 실패/형식 오류 시 폴백 마감됨
+- [ ] `mission` 스레드에서 `Planning` 중 읽기 전용 모드·락 차단이 적용되고, `AwaitingApproval` 동안 계획 동결·타이머 일시 정지가 유지되며, Human의 `expected_plan_version` 일치 승인 후에만 `Executing` 진입(워커 `403`, 버전 불일치 `409`)됨
+- [ ] 전용 턴/시간 상한 도달 시 추가 LLM 호출 없이 허브 중간 보고 후 `BudgetExhausted`/`TimedOut`으로 마감되며, Human Kill Switch 발동 시 `Summarizing` 포함 전 활성 스레드가 즉시 취소됨(`BR-008`)
 
 ---
 
@@ -550,26 +551,58 @@
 | --- | --- |
 | 관련 User Story | `US-009` |
 | 관련 Milestone | `MS-6` |
-| 관련 요구사항 | `FR-017`, `FR-008`, `FR-009`, `BR-007` |
+| 관련 요구사항 | `FR-017`, `FR-008`, `FR-009`, `BR-007`, `NFR-005` |
 | 우선순위 | P1 |
 | 상태 | Approved |
 
 #### 설명
 
-- `.nexus/skills/<slug>/SKILL.md`에 공용 스킬을 저장·관리하고 워커별로 할당해, `dot-nexus-agent`가 어댑터 프롬프트를 조립하거나 핸드오프 새 세션을 부트스트랩할 때 할당된 스킬 지침을 자동 주입한다.
+- `.nexus/skills/<slug>/SKILL.md`에 공용 스킬을 저장·관리하고 SQLite에 SHA-256 해시를 고정한 뒤 워커별로 할당해, `dot-nexus agent`가 어댑터 프롬프트를 조립하거나 핸드오프 새 세션을 부트스트랩할 때 무결성이 검증된 스킬 지침을 자동 주입한다.
 
 #### 기본 흐름 (Main Flow)
 
-1. 허브가 `.nexus/skills/*/SKILL.md`를 스캔·인덱싱(또는 Human이 Web UI/CLI로 스킬 등록·수정)하여 공용 스킬 목록(`slug`, `name`, `description`, `sha256`, `byte_size`)을 유지한다.
+1. Human이 Admin API(`/api/v1/admin/skills`) 또는 명시적 `dot-nexus admin skill reload`로 `.nexus/skills/<slug>/SKILL.md`를 등록·갱신하면 허브가 `slug`, `name`, `description`, `byte_size`, `sha256`을 SQLite에 고정한다(디스크 무검증 자동 핫리로드 금지).
 2. Human이 **Human 전용 권한**(`BR-007`)으로 Web UI 워커 설정 또는 CLI에서 특정 워커에 하나 이상의 스킬을 할당(우선순위 순서 포함)한다.
-3. 허브는 워커 설정 변경 이벤트를 `dot-nexus-agent`에 동기화하고, 데몬은 다음 어댑터 실행·새 세션 부트스트랩 시 할당된 스킬 본문을 결정론적 순서와 크기 상한 내에서 시스템/컨텍스트 프롬프트에 자동 주입한다.
+3. 허브는 디스크 스킬 파일의 SHA-256을 SQLite 고정 해시와 검증한 뒤 `dot-nexus agent`에 동기화하고, 데몬은 다음 어댑터 실행·새 세션 부트스트랩 시 할당된 스킬 본문을 결정론적 순서와 크기 상한 내에서 프롬프트에 자동 주입한다.
 
 #### 예외 흐름 (Exception Flow)
 
-- 스킬 단건 크기(기본 상한 `32 KiB`) 또는 워커당 합산 주입 크기(기본 상한 `64 KiB`)를 초과하는 등록·할당 요청은 `400 Bad Request`로 거부한다(`RSK-008`).
-- 스킬 `slug`에 경로 이탈 문자(`..`, `/`, `\`)가 포함되면 `400`으로 차단하며, 워커 채널의 스킬 생성·수정·삭제·할당 변경 시도는 `403 Forbidden`으로 차단한다(`BR-007`).
+- 디스크 `.nexus/skills/<slug>/SKILL.md`가 Human API/리로드 없이 직접 변조되어 SQLite `sha256`과 불일치하면 허브는 해당 스킬 로드를 즉시 거부(`ERR_SKILL_INTEGRITY_MISMATCH`)하고 경고 이벤트를 게시한다(`R1`).
+- 스킬 단건 크기(기본 상한 `32 KiB`) 또는 워커당 합산 주입 크기(기본 상한 `64 KiB`) 초과 및 `slug` 경로 이탈 문자(`..`, `/`, `\`)는 `400`으로 차단하며, 워커 채널의 스킬 생성·수정·삭제·리로드·할당 변경 시도는 `403 Forbidden`으로 차단한다(`BR-007`).
 
 #### 검증 기준 (Acceptance Criteria)
 
-- [ ] `.nexus/skills/<slug>/SKILL.md` 스킬이 허브 목록에 노출되고, Human이 워커에 할당·해제 시 다음 어댑터 실행 및 핸드오프 부트스트랩 프롬프트에 반영됨
-- [ ] 스킬 크기 상한 초과 및 `slug` 경로 이탈 시도가 `400` 차단되고, 워커 채널의 스킬 변경·할당 요청이 기본/`--no-auth` 모드 모두에서 `403` 차단됨
+- [ ] Human Admin API/CLI로 등록·고정된 `.nexus/skills/<slug>/SKILL.md` 스킬을 워커에 할당·해제하면 다음 어댑터 실행 및 핸드오프 부트스트랩 프롬프트에 자동 주입됨
+- [ ] 디스크 스킬 파일이 무단 변조(해시 불일치)되면 로드가 거부되고 경고가 기록되며, 크기 상한 초과·`slug` 경로 이탈(`400`) 및 워커 채널의 스킬 변경·할당(`403`)이 차단됨
+
+---
+
+### FUNC-010: 워커 평가 및 리더보드 (`Worker Evaluation & Leaderboard`)
+
+| 항목 | 내용 |
+| --- | --- |
+| 관련 User Story | `US-010` |
+| 관련 Milestone | `MS-6` |
+| 관련 요구사항 | `FR-018`, `FR-016`, `FR-011`, `BR-007` |
+| 우선순위 | P1 |
+| 상태 | Approved |
+
+#### 설명
+
+- 사용자가 워커 실행(`worker_run`), 개별 응답, 토론·자율 미션의 진척과 결과에 따라 참여한 워커별로 점수(`1`~`5`점)·세부 기준·한 줄 평을 누적 기록하고, Human 평가와 `worker_runs` 객관 실행 지표를 결합해 워커/모델 순위(리더보드)를 조회한다.
+
+#### 기본 흐름 (Main Flow)
+
+1. Human이 Web UI(메시지/스레드 완료 카드 또는 워커 업무 이력 행) 또는 CLI(`dot-nexus admin eval add`)에서 특정 `run_id` 또는 `thread_id`의 참여 워커에 대해 점수(`1`~`5`), 선택적 세부 기준(`accuracy`/`speed`/`autonomy`), 한 줄 평을 제출한다(`POST /api/v1/admin/evaluations`).
+2. 허브는 `worker_id`·`room_id`·`thread_id`·`run_id`의 소속 일치를 트랜잭션에서 검증하고 `worker_evaluations`에 저장(동일 대상 재평가 시 `UPSERT` 갱신)한다.
+3. 사용자가 `GET /api/v1/leaderboard`(또는 Web UI `SCR-004` 리더보드 탭)를 조회하면 허브가 워커별 신뢰 가중 평균(Bayesian average, 사전 평균 `m=3.0`, 최소 가중치 `C=3`), 단순 평균, 누적 총점, 평가 건수, `worker_runs` 성공률·평균 소요시간·미션 작업 완료 수를 집계해 순위를 반환한다.
+
+#### 예외 흐름 (Exception Flow)
+
+- 워커 채널(`WS /ws/worker`, MCP, `dnx_w_`/`dnx_c_` 토큰)이 평가 등록·수정·삭제를 호출하면 기본/`--no-auth` 모드 모두에서 `403 Forbidden`으로 차단한다(`BR-007`).
+- 점수 범위(`1`~`5`) 초과나 타 방/타 워커 `run_id`·`thread_id` 조합 요청은 `400`(`ERR_VALIDATION` / `ERR_CROSS_ROOM_REFERENCE`)으로 거부한다.
+
+#### 검증 기준 (Acceptance Criteria)
+
+- [ ] Human이 워커 실행 또는 스레드에 1~5점 평가를 등록·수정하면 리더보드에 신뢰 가중 평균·누적 총점·평가 수·실행 완료율이 즉시 집계되며, 방·어댑터/모델별 필터 및 정렬 전환이 동작함
+- [ ] 동일 `(run_id, worker_id)` 또는 `(thread_id, worker_id)` 재평가 시 중복 행 없이 갱신되고, 타 방·타 워커 참조(`400`) 및 워커 채널의 평가 조작(`403`)이 100% 차단됨

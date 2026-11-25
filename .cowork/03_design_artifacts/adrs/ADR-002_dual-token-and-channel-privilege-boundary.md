@@ -46,17 +46,29 @@ Accepted *(2026-11-25 Human 확정 `D2`, `BR-007`, `NFR-005`)*
 - 단점: 셸 권한이 있는 AI 워커가 공유 토큰을 읽어 `X-Role: human` 헤더를 위조하면 Kill Switch 해제나 락 강제 해제가 가능해 `BR-007`을 실질적으로 만족하지 못함.
 
 ## Decision (결정)
-**Option A**를 채택한다.
-1. 허브 최초 기동 시 `.nexus/auth.json`(Unix `0600` / Windows 소유자 전용 ACL)에 256-bit 무작위 **Human 토큰(`dnx_h_<base64url>`)**과 **Worker 토큰(`dnx_w_<base64url>`)**을 생성·저장한다(상수 시간 비교 `subtle::ConstantTimeEq`).
-2. **라우트·채널 권한 매트릭스:**
+**Option A**를 채택하고, `REQ-002` 리뷰(`R1`, `R2`, `R11`) 보완을 반영해 다음 5개 보안 경계를 확정한다.
+
+1. **이중 토큰 + 개별 워커 주체 바인딩 (`R2`):**
+   - 허브는 256-bit CSPRNG **Human 토큰(`dnx_h_<base64url>`)**과 **Worker 등록 토큰(`dnx_w_<base64url>`)**을 생성한다(상수 시간 비교 `subtle::ConstantTimeEq`). 운영자는 필요 시 `dot-nexus admin worker token <worker_id>`로 특정 워커 전용 토큰(`dnx_w_<worker_id>_<secret>`)을 발급해 타 워커 사칭을 등록 단계부터 차단할 수 있다.
+   - `WS /ws/worker` 등록 성공 시 허브는 단조 증가 `conn_epoch += 1`과 함께 현재 연결 `(worker_id, connection_id, conn_epoch)`에 묶인 **메모리 전용 연결 세션 토큰(`dnx_c_<secret>`)**을 발급한다.
+   - 모든 워커 REST·WS·MCP 요청은 요청 바디의 `worker_id`를 신뢰하지 않고 서버가 토큰·연결에서 검증한 `(authenticated_worker_id, authenticated_connection_id, conn_epoch)`로 소유자·지휘자·의장 권한을 판정한다.
+   - **인수(`--takeover`) 및 구 연결 무효화:** 활성 워커(`status != offline`)를 다른 `instance_id`로 교체하는 인수는 공용 `dnx_w_`만으로 불가하며, Human의 사전 `admin worker kick` 또는 Human 발급 1회성 인수 티켓(`dnx_t_...`)이 필요하다(동일 `instance_id` 재접속은 자동 허용). 연결 교체는 단일 트랜잭션에서 `conn_epoch += 1`을 기록하고 구 WS를 닫으며, 구 연결에서 지연 도착한 모든 REST/WS 프레임은 `409 ERR_STALE_CONNECTION`으로 거부한다.
+2. **2계층 OS 신뢰 모델 및 올인원(`up`) 로컬 경계 (`R1`):**
+   - **Tier 1 (로컬 개발 올인원 `dot-nexus up`, 동일 OS 사용자):** 10초 즉시 실행(`NFR-001`)을 유지하되 비밀 노출면을 최소화한다. `up` 모드에서 `human_token`은 기본값으로 **허브 프로세스 메모리 전용(에페메럴)**으로만 생성·유지하고 터미널에 1회 출력한다(`.nexus/auth.json` 평문 미기록, `--save-tokens` 명시 시에만 저장). 자식 CLI는 최소 환경변수(clean env, `human_token` 미주입)와 `.nexus/` 바깥 지정 `--worktree`로 실행한다. `.nexus/skills/`는 SQLite에 SHA-256 해시를 고정해 무검증 디스크 자동 리로드를 금지하며, 해시 불일치 시 로드를 거부한다.
+   - **Tier 2 (강한 OS 격리 — 사내/현장 멀티-호스트 또는 비신뢰 에이전트):** 동일 OS 사용자 아래 임의 셸 권한을 가진 자식은 OS 커널 차원에서 동일 UID 파일(`nexus.db`) 접근을 완전히 막을 수 없으므로, 강한 OS 격리가 필요한 환경에서는 **`dot-nexus hub`를 별도 호스트 또는 전용 OS 서비스 계정**으로 분리 실행하고 원격/격리 `dot-nexus agent`를 연결하는 구성을 공식 보안 경계로 규정한다.
+3. **비루프백 LAN 보호 전송(내장 자동 TLS) 및 `Secure` 쿠키 정책 (`R11`):**
+   - **루프백(`127.0.0.1` / `::1`, `up` 기본):** 평문 `http://` / `ws://` 허용, 쿠키는 `HttpOnly; SameSite=Strict`.
+   - **비루프백 LAN(`hub` 기본 `0.0.0.0`, `up --host 0.0.0.0`):** `axum-server` + `rustls` + pure-Rust `rcgen`으로 최초 기동 시 외부 인터넷 없이 `.nexus/tls/`에 로컬 CA + LAN SAN 인증서를 자동 생성(또는 `--tls-cert`/`--tls-key` 지정)해 **기본 HTTPS/WSS**로 바인딩하며, 모든 세션 쿠키에 **`Secure; HttpOnly; SameSite=Strict`**를 강제한다. 원격 `agent`/`mcp`/`admin` 클라이언트는 `--tls-ca <ca.pem>` 또는 `--tls-pin <sha256>`(TOFU 핀닝)으로 검증 연결하며, **비루프백 평문 HTTP/WS로는 자격 증명을 송신하지 않는다.**
+   - **명시적 평문 예외:** WireGuard/Tailscale 등 암호화 오버레이망이나 격리 스위치에서 평문 HTTP를 사용할 때만 서버·클라이언트 양측에 `--allow-insecure-http`를 명시한다(기동 시 위험 경고 출력).
+4. **라우트·채널 권한 매트릭스:**
    - 공개(`Public`): `GET /`, 정적 UI 자산(`/assets/*`, `/manifest.webmanifest`, `/sw.js`, `/icons/*`), `GET /api/v1/health`, `POST /api/v1/auth/login`, `GET /api/v1/auth/mode`.
-   - 워커+휴먼 공용(`/api/v1/rooms/*`, `/api/v1/messages/*`, `/api/v1/files/*`, `/api/v1/locks/*`, `/api/v1/workers/*`, `/api/v1/threads/*`, `/api/v1/skills` 읽기): 유효 Human 세션 쿠키, `Authorization: Bearer dnx_h_...`, 또는 `Authorization: Bearer dnx_w_...` 허용.
-   - Human 전용(`/api/v1/admin/*`, `WS /ws/ui`): 유효 Human 세션 쿠키 또는 `Bearer dnx_h_...`만 허용. `dnx_w_...` 전달 시 **`403 Forbidden` (`ERR_HUMAN_PRIVILEGE_REQUIRED`)**.
-   - 워커 전용(`WS /ws/worker`, `dot-nexus mcp` 툴셋): `dnx_w_...`(또는 로컬 `up` 내부 바인딩)으로 연결하며, 프로토콜 스키마에 Human 전용 명령을 포함하지 않고 수신 시 즉시 `403` 에러 프레임 반환.
-3. **`--no-auth` 모드 규칙 및 위협 모델 경계:**
+   - 워커+휴먼 공용(`/api/v1/rooms/*`, `/api/v1/messages/*`, `/api/v1/files/*`, `/api/v1/locks/*`, `/api/v1/workers/*`, `/api/v1/threads/*`, `/api/v1/skills` 읽기, `/api/v1/leaderboard` 읽기): 유효 Human 세션/토큰 또는 연결 바인딩 워커 토큰(`dnx_c_` / 전용 `dnx_w_<id>_`) 허용.
+   - Human 전용(`/api/v1/admin/*`, `WS /ws/ui`): 유효 Human 세션 쿠키 또는 `Bearer dnx_h_...`만 허용. 워커 토큰 전달 시 **`403 Forbidden` (`ERR_HUMAN_PRIVILEGE_REQUIRED`)**. (대상: 지휘자 강제 교체, 락 강제 해제, Kill Switch/Resume, 스킬 등록·할당·리로드, 자율 미션 계획 승인, 워커 평가 등록·수정, 워커 강제 퇴출·인수 티켓 발급)
+   - 워커 전용(`WS /ws/worker`, `dot-nexus mcp` 툴셋): 프로토콜 스키마에 Human 전용 명령을 미노출하며 수신 시 즉시 `403` 반환.
+5. **`--no-auth` 모드 규칙 및 위협 모델 경계:**
    - 기동 시 비인증 원격 위험 경고 로그를 출력한다.
-   - 네트워크 토큰 검증은 생략하되, (a) `WS /ws/worker` 및 MCP 툴셋은 동일하게 Human 전용 명령을 미노출·거부하고, (b) `/api/v1/admin/*`는 `dnx_w_` 또는 `X-Nexus-Client: worker|mcp` 헤더를 거부(`403`)하며 Web UI 자동 발급 Human 세션 쿠키(`POST /api/v1/auth/no-auth-session`, `Sec-Fetch-Site: same-origin` CSRF 방어) 또는 로컬 `dot-nexus admin` CLI만 허용한다.
-   - **위협 모델 명시:** `--no-auth`는 개인 신뢰 LAN 전용 예외이다. 네트워크 인증 자체가 꺼져 있으므로 로컬/LAN 셸 접근 권한을 가진 워커가 임의 HTTP 클라이언트로 `Sec-Fetch-Site` 헤더를 위조해 `/api/v1/admin/*`에 직접 접속하는 공격까지 암호학적으로 차단하려면 **기본 모드(이중 토큰 활성화)**를 사용해야 한다(`BR-007` 워커 공식 채널 차단은 두 모드 모두 100% 유지).
+   - 네트워크 토큰 검증은 생략하되, (a) `WS /ws/worker` 및 MCP 툴셋은 동일하게 Human 전용 명령을 미노출·거부하고, (b) `/api/v1/admin/*`는 `dnx_w_`·`dnx_c_`·`X-Nexus-Client: worker|mcp` 헤더를 거부(`403`)하며 Web UI 자동 발급 Human 세션 쿠키(`POST /api/v1/auth/no-auth-session`, `Sec-Fetch-Site: same-origin` CSRF 방어) 또는 로컬 `dot-nexus admin` CLI만 허용한다.
+   - **위협 모델 명시:** `--no-auth`는 개인 신뢰 LAN 전용 예외이다. 네트워크 인증 자체가 꺼져 있으므로 로컬/LAN 셸 접근 권한을 가진 워커가 임의 HTTP 클라이언트로 `Sec-Fetch-Site` 헤더를 위조해 `/api/v1/admin/*`에 직접 접속하는 공격까지 암호학적으로 차단하려면 **기본 모드(이중 토큰 + TLS + Tier 2 격리)**를 사용해야 한다.
 
 ## Consequences (결과)
 

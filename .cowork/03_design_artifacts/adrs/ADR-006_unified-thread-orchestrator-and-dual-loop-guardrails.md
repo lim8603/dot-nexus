@@ -49,12 +49,15 @@ Accepted *(2026-11-25 Human 확정 `D6`, `FR-010`, `FR-014`, `FR-015`, `BR-006`,
    - 방 기본 턴 예산: **`6`턴** (방별 커스텀 `0`..=`50`, `0`=에이전트 간 자율 연쇄 차단).
    - **Per-Dispatch 차감 + Fan-out 상한:** 에이전트 발신 메시지 1건의 최대 자동 Fan-out은 **`4`명**으로 제한하며, 실제 디스패치 건수만큼 방 턴 예산을 1:1 차감한다. 잔여 예산이 멘션 수보다 적으면 멘션 순서대로 잔여분만 디스패치하고 초과분은 차단 후 `"턴 예산 도달 — Human 확인 필요"` 시스템 메시지를 게시한다.
    - Human 새 메시지는 방의 `auto_turn_count`를 `0`으로 리셋하되, 이전 소진으로 차단된 구 대기 작업은 자동 재개하지 않는다.
-2. **스레드(`threads`) 4대 모드 정책 (`BR-008`):**
-   - `parallel_ask` (`F1`): Human 발신 병렬 질의(방 턴 예산 미차감). `blind_mode = true`(기본) 시 완료 전 동일 `thread_id` 내 타 워커 메시지를 컨텍스트 필터에서 제외.
-   - `debate` (`F2`): 기본 `max_rounds = 3`(1..=20), `time_limit_sec = 300`(30..=3600). 종료 조건 도달 또는 의장의 구조화 종료 신호 시 의장이 요약·합의/이견·결론 메시지(`conclusion_message_id`)를 생성하고 `Completed` 전이.
-   - `mission` (`F5`): 기본 `max_turns = 20`(1..=100), `time_limit_sec = 1800`(60..=14400), `require_plan_approval = true`(기본값, 시작 시 `완전 자율` 토글 가능). `Planning` 완료 후 `AwaitingApproval`에서 Human 전용 승인(`POST /api/v1/admin/threads/:id/approve`) 대기 → 승인 시 `Executing` 전이 → 완료 또는 예산/시간 소진 시 의장 최종/중간 보고 후 마감.
-3. **Kill Switch 최우선 규칙 (`BR-007`):**
-   - Human Kill Switch(방 또는 전체 허브) 발동 시 실행 중인 일반 워커 호출뿐 아니라 해당 범위의 모든 활성 `parallel_ask`/`debate`/`mission` 스레드 워커 실행을 즉시 취소(`Cancelled`)하고 대기 큐를 비우며, Human 전용 `Resume` 전까지 일반 메시지로 해제되지 않는다.
+2. **스레드(`threads`) 4대 모드 정책 (`BR-008`, `R5`, `R6`, `R8`):**
+   - `parallel_ask` (`F1`): Human 발신 병렬 질의(방 턴 예산 미차감). `blind_mode = true`(기본) + `status = 'open'`인 동안 `BlindGuard`가 **프롬프트·REST·MCP·워커 WS 전 경로**에서 타 워커의 동일 스레드 답변을 차단한다(Human UI에는 실시간 진행률·도착 답변 표시). 모든 참여 워커가 종결(`responded`/`failed`/`cancelled`)되거나 Human이 조기 종료하면 블라인드가 해제된다.
+   - `debate` (`F2`): 기본 `max_rounds = 3`(1..=20), `time_limit_sec = 300`(30..=3600). 정상 종료 시 미리 예약된 결론 슬롯(1회, 타임아웃 `60s`)으로 의장 요약·결론을 생성하며, 의장 오프라인·실패·형식 파싱 오류 시 허브가 결정론적 폴백(또는 원문 마크다운 저장)으로 `conclusion_fallback = 1`과 함께 `Completed` 마감한다.
+   - `mission` (`F5`): 기본 `max_turns = 20`(1..=100), `time_limit_sec = 1800`(60..=14400), `require_plan_approval = true`(기본값, 시작 시 `완전 자율` 토글 가능).
+     - **`Planning` 읽기 전용 강제 & 계획 버전 CAS (`R5`):** `Planning` 중 어댑터는 `execution_mode = ReadOnlyPlan`으로 실행되며 허브는 해당 미션 워커의 `acquire_lock`을 차단한다. `mission_tasks` 변경마다 `plan_version += 1` 증가하며, `AwaitingApproval` 진입 시 계획 변경은 동결(`409 ERR_PLAN_LOCKED`)되고 전용 타이머(`remaining_time_sec`)는 일시 정지된다. Human 승인(`POST /api/v1/admin/threads/:id/approve`)은 `expected_plan_version` 일치를 원자 검증(`409 ERR_PLAN_VERSION_MISMATCH`)한 뒤에만 `Executing`으로 전이한다. `Executing` 중 워커는 승인된 작업의 진행 `status` 갱신만 자율 수행하며, 작업 추가·삭제·지시 변경은 `require_plan_approval = 1` 미션에서 다시 `AwaitingApproval` 재승인 게이트로 회귀한다.
+   - **상한 도달 마감 규칙 (`R6`):** `used_turns >= max_turns` 또는 `now >= deadline_at` 도달 시 진행 중인 현재 턴 1건만 완료를 허용한 뒤 **추가 LLM 호출 없이 허브가 결정론적 중간 보고서**(`kind='conclusion'`, `sender_type='system'`)를 즉시 생성하고 `BudgetExhausted` 또는 `TimedOut`으로 마감한다. `AwaitingApproval`과 `Paused` 상태에서는 전용 타이머가 정지(`remaining_time_sec` 보존)되며 재개 시 `deadline_at`을 재계산한다.
+3. **Kill Switch 최우선 규칙 및 네트워크 단절 데드맨 타이머 (`BR-007`, `R7`):**
+   - Human Kill Switch(방 또는 전체 허브) 발동 시 실행 중인 일반 워커 호출과 `Summarizing`을 포함한 해당 범위의 모든 활성 `parallel_ask`/`debate`/`mission` 스레드 실행을 즉시 취소(`Cancelled`)하고 대기 큐를 비우며, Human 전용 `Resume` 전까지 일반 메시지로 해제되지 않는다.
+   - **단절 중 실행 취소 시한 (`R7`):** `dot-nexus agent`가 `Busy` 상태로 어댑터를 실행 중일 때 허브 WS가 단절되어 **`disconnect_grace_sec`(기본 `30s`, 설정 `5..=120s`)** 내에 재연결되지 않으면, 데몬이 스스로 `CancellationToken`을 발동해 자식 프로세스 그룹을 강제 종료한다. 재접속 시 `worker.register(active_run_ids)`에 대해 허브가 `cancelled_run_ids`와 `kill_switch` 상태를 즉시 동기화하며, 이미 `cancelled`로 확정된 `run_id`의 뒤늦은 `run.completed`는 `409 ERR_RUN_CANCELLED`로 거부해 메시지 게시·후속 디스패치를 차단한다.
 
 ## Consequences (결과)
 

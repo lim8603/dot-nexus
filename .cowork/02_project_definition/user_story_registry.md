@@ -34,6 +34,7 @@
 | US-007 | 스레드 기반 개별 응답(`Parallel Ask`) 및 워커 업무 이력 조회 | `INT-001` | `MS-4` | Must | Approved | `02_project_definition/user_stories/US-007_parallel-ask-and-worker-run-history.md` | `FUNC-007` (2026-11-25 F1/F3 확장 확정) |
 | US-008 | 라운드테이블 토론 및 자율 미션 오케스트레이션 | `INT-001` | `MS-5` | Must | Approved | `02_project_definition/user_stories/US-008_roundtable-debate-and-autonomous-mission.md` | `FUNC-008` (2026-11-25 F2/F5 확장 확정) |
 | US-009 | 스킬 공유 저장소 및 워커별 스킬 할당·자동 주입 | `INT-001` | `MS-6` | Must | Approved | `02_project_definition/user_stories/US-009_skill-hub-and-worker-assignment.md` | `FUNC-009` (2026-11-25 F4 확장 확정) |
+| US-010 | 참여 AI 워커 평가 누적 및 순위(리더보드) 조회 | `INT-001` | `MS-6` | Must | Approved | `02_project_definition/user_stories/US-010_worker-evaluation-and-leaderboard.md` | `FUNC-010` (2026-11-25 F6 확장 확정) |
 
 - `우선순위`: `Must` / `Should` / `Could` / `Won't`
 - `상태`: `Draft` / `Approved` / `Implemented` / `Deferred`

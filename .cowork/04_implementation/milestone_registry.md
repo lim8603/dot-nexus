@@ -28,7 +28,7 @@
 | `MS-3` | `v0.1` 에이전트: `dot-nexus agent`(5종 어댑터) · `dot-nexus mcp`(Bounded Wait) · 2단계 원자 핸드오프 | `INT-001` | Build | Planned | `TASK-009`~`TASK-012` | 없음 | `US-005`, `US-006`, `ADR-003`, `ADR-005` |
 | `MS-4` | `v0.1` 완성: 스레드 기반 `개별 응답(Parallel Ask)` · 워커 업무 이력 · PWA/반응형 · 폐쇄망/크로스 OS 검증 | `INT-001` | Build / Verify | Planned | `TASK-013`~`TASK-015` | 없음 | `US-007`, `NFR-001`~`NFR-006` 1차 실사용 릴리즈 |
 | `MS-5` | `v0.2` 오케스트레이션: 라운드테이블 토론(`Debate`) & 자율 미션(`Autonomous Mission`) | `INT-001` | Build / Verify | Planned | `TASK-016`~`TASK-018` | 없음 | `US-008`, `FR-015`, `BR-008`, `ADR-006` |
-| `MS-6` | `v0.3` 스킬 확장: 스킬 공유 저장소(`.nexus/skills/`) · 워커별 스킬 할당 · 프롬프트 자동 주입 & 공식 산출물 | `INT-001` | Build / Deliver | Planned | `TASK-019`~`TASK-020` | 없음 | `US-009`, `FR-017`, `deliverable_plan.md` 영문 산출물 |
+| `MS-6` | `v0.3` 스킬·평가 확장: 스킬 공유(`.nexus/skills/` SHA-256 고정) · 워커 평가/리더보드 · 영문 공식 산출물 | `INT-001` | Build / Deliver | Planned | `TASK-019`~`TASK-021` | 없음 | `US-009`, `US-010`, `FR-017`, `FR-018`, `deliverable_plan.md` 영문 산출물 |
 
 - `주 Phase`: `Define` / `Design` / `Build` / `Verify` / `Evolve` / `Deliver`
 - `상태`: `Planned` / `In Progress` / `Review` / `Done` / `Deferred`

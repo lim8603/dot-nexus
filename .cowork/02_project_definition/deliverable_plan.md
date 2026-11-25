@@ -44,14 +44,14 @@
 
 | # | 산출물 | 필요 여부 | 확정 시점 | 마지막 승인 | 재검토 트리거 | 핵심 기준 문서 | 수집 상태 | 비고 |
 |---|---|---|---|---|---|---|---|---|
-| 1 | 요구사항 명세서 | 필수 | Define | 2026-11-25 / Human | `INT-001` 범위 변경 시 | `requirement_spec.md` | 완료 | `v0.3 Approved` — Gate 2 통과 + F1~F5 (`FR-014`~`017`) 증보 |
-| 2 | 도메인 정의서 | 필수 | Define | 2026-11-25 / Human | 핵심 개념/규칙 변경 시 | `domain_glossary.md` | 완료 | `v0.3 Approved` — 용어 22종·약어 8종·`BR-001`~`BR-008` |
-| 3 | 기능 명세서 | 필수 | Define | 2026-11-25 / Human | 주요 기능 흐름 변경 시 | `functional_spec.md` | 완료 | `v0.3 Approved` — `FUNC-001`~`009` (F1~F5 반영) |
-| 4 | 화면설계서 | 권장 | Design | 2026-11-24 / Human | UI 범위/클라이언트 추가 시 | `ui_spec.md` | 완료 | `v1.0 Review` — 3단 Web UI + 4모드 입력창 + 스레드/이력/스킬/PWA |
-| 5 | WBS | 권장 | Design | 2026-11-24 / Human | 마일스톤 구조 변경 시 | `milestone_registry.md` + `task_registry.md` + `tasks/TASK-*.md` | 완료 | `MS-1`~`MS-6` (`v0.1`→`v0.2`→`v0.3`), `TASK-001`~`020` 초안 |
-| 6 | 시스템 아키텍처 설계서 | 필수 | Design | 2026-11-24 / Human | 핵심 컴포넌트/통신 변경 시 | `domain_model.md` + `tech_stack.md` + `adr_registry.md` + 관련 ADR | 완료 | `v1.0 Review` — `ADR-001`~`006`, 5개 Bounded Context |
-| 7 | API 명세서 | 필수 | Design | 2026-11-24 / Human | HTTP/WS/MCP 계약 변경 시 | `interface_contract.md` | 완료 | `v1.0 Review` — REST/WS/MCP 15툴/`AgentAdapter`/CLI 서브커맨드 |
-| 8 | DB 설계서 | 필수 | Design | 2026-11-24 / Human | SQLite 스키마 변경 시 | `data_model.md` | 완료 | `v1.0 Review` — SQLite WAL 16개 테이블 + `.nexus/` 레이아웃 |
+| 1 | 요구사항 명세서 | 필수 | Define | 2026-11-25 / Human | `INT-001` 범위 변경 시 | `requirement_spec.md` | 완료 | `v0.4 Approved` — Gate 2 통과 + F1~F6 (`FR-014`~`018`) + `REQ-002` R1~R11 반영 |
+| 2 | 도메인 정의서 | 필수 | Define | 2026-11-25 / Human | 핵심 개념/규칙 변경 시 | `domain_glossary.md` | 완료 | `v0.4 Approved` — 용어 24종·약어 8종·`BR-001`~`BR-008` |
+| 3 | 기능 명세서 | 필수 | Define | 2026-11-25 / Human | 주요 기능 흐름 변경 시 | `functional_spec.md` | 완료 | `v0.4 Approved` — `FUNC-001`~`010` (F1~F6 및 `REQ-002` 반영) |
+| 4 | 화면설계서 | 권장 | Design | 2026-11-24 / Human | UI 범위/클라이언트 추가 시 | `ui_spec.md` | 완료 | `v1.1 Review` — 3단 Web UI + 4모드 입력창 + 스레드/이력/스킬/리더보드/PWA |
+| 5 | WBS | 권장 | Design | 2026-11-24 / Human | 마일스톤 구조 변경 시 | `milestone_registry.md` + `task_registry.md` + `tasks/TASK-*.md` | 완료 | `MS-1`~`MS-6` (`v0.1`→`v0.2`→`v0.3`), `TASK-001`~`021` 초안 |
+| 6 | 시스템 아키텍처 설계서 | 필수 | Design | 2026-11-24 / Human | 핵심 컴포넌트/통신 변경 시 | `domain_model.md` + `tech_stack.md` + `adr_registry.md` + 관련 ADR | 완료 | `v1.1 Review` — `ADR-001`~`006` (R1~R11 보완), 5개 Bounded Context |
+| 7 | API 명세서 | 필수 | Design | 2026-11-24 / Human | HTTP/WS/MCP 계약 변경 시 | `interface_contract.md` | 완료 | `v1.1 Review` — HTTPS/WSS·REST/WS·단계별 MCP 15툴·`AgentAdapter`·CLI |
+| 8 | DB 설계서 | 필수 | Design | 2026-11-24 / Human | SQLite 스키마 변경 시 | `data_model.md` | 완료 | `v1.1 Review` — SQLite WAL 17개 테이블(복합 FK·트리거·`worker_evaluations`) + `.nexus/` |
 | 9 | 테스트 시나리오 | 필수 | Verify | 2026-11-24 / Human | 핵심 품질 요구 변경 시 | `test_strategy.md` | 미수집 | 크로스 OS·폐쇄망·FIFO 락·루프 방지·권한 경계 시나리오 |
 | 10 | 테스트 케이스 | 권장 | Verify | 2026-11-24 / Human | 검증 범위 변경 시 | `test_case.md` | 미수집 | 자동화 테스트 + 수동 스모크 체크 병행 |
 | 11 | 릴리즈 노트 | 필수 | Deliver | 2026-11-24 / Human | 릴리즈 시마다 | `release_note.md` | 미수집 | 오픈소스 공개 릴리즈 필수 |

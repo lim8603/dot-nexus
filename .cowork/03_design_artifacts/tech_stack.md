@@ -20,7 +20,8 @@
 |---|---|---|---|---|
 | 주 언어 (Backend / CLI / Daemon / MCP) | Rust (Edition 2024, MSRV 1.85+) | 현재 개발 환경 `rustc 1.100.0` | `ADR-001` | Cargo 워크스페이스 5개 크레이트 → 단일 바이너리 `dot-nexus` |
 | 보조 언어 (Embedded Web UI) | TypeScript | 5.x (strict mode) | `ADR-001` | 정적 번들 빌드 전용(런타임 Node 불필요) |
-| 백엔드 HTTP / WS 프레임워크 | `axum` + `tokio` + `tower-http` | `axum 0.8`, `tokio 1.x` | `ADR-001` | HTTP/1.1, WebSocket, Multipart, Range 스트리밍, CORS/보안 헤더 |
+| 백엔드 HTTP / WS / TLS 프레임워크 | `axum` + `axum-server` (`tls-rustls`) + `tokio` + `tower-http` | `axum 0.8`, `tokio 1.x`, `rustls` | `ADR-001`, `ADR-002` | HTTP/1.1, HTTPS/WSS 자동 바인딩, WebSocket, Multipart, Range 스트리밍, 보안 헤더 |
+| 내장 자체서명 TLS / 로컬 CA | `rcgen` (pure Rust X.509) | OpenSSL 무의존 | `ADR-002` | 비루프백 LAN 최초 기동 시 `.nexus/tls/` 로컬 CA+SAN 인증서 자동 생성(`R11`, 폐쇄망 자립) |
 | CLI 인자 파싱 | `clap` | 4.x (`derive`) | `ADR-001` | 서브커맨드: `up`, `hub`, `agent`, `mcp`, `admin`, `status` |
 | 데이터 저장소 | 내장 SQLite (`rusqlite` `bundled` + WAL) | SQLite 3.x 정적 링크 | `ADR-001`, `ADR-004` | 외부 DB/DLL 0개, 단일 쓰기 `BEGIN IMMEDIATE` 직렬화 + 내장 SQL 마이그레이션 |
 | 로컬 미디어/스킬/핸드오프 저장소 | 로컬 파일시스템 (`.nexus/files/`, `.nexus/handoffs/`, `.nexus/skills/`) | OS 파일시스템 + atomic rename | `ADR-001`, `ADR-005` | 경로 정규화 및 UUID 기반 저장으로 Path Traversal 원천 차단 |

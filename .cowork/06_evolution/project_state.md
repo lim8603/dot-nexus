@@ -29,10 +29,10 @@
 | 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-11-25_001.md` |
 
 ### 한 줄 상태
-- **Design 5대 기준 문서 · 핵심 ADR(`ADR-001`~`006`) · Milestone/Task 초안(`MS-1`~`6`, `TASK-001`~`20`) 작성 및 셀프 리뷰 6건 보완 완료 (`2026-11-25`)** — `REQ-002` 독립 리뷰(`Sage`) 발행 완료, 리뷰 반영 후 **Gate 3 통과** 대기.
+- **`REQ-002` 독립 리뷰(`Sage (GPT-6)`) R1~R11 전수 반영 + F6(워커 평가/리더보드) 반영 완료 (`2026-11-25`)** — `REQ-003` 최종 재검증 발행 대기/완료, 통과 후 **Design Gate 3 승인 → Build(`MS-1`)** 진입 예정.
 
 ### 현재 작업 스트림
-- **Design 독립 리뷰 & Gate 3 (`REQ-002`):** `D1`~`D7` 및 1차 제품 범위 확장(`F1`~`F5`: 개별 응답 · 라운드테이블 토론 · 워커 업무 이력 · 스킬 공유/할당 · 자율 미션, `v0.1`→`v0.2`→`v0.3`)을 반영한 Design 기준 문서·ADR·WBS 초안 작성 및 셀프 리뷰 완료 → `Sage` 독립 리뷰(`REQ-002`) 수행 → 지적사항 반영 → Human Gate 3 승인 → Build(`MS-1`) 진입.
+- **Design 최종 재검증 & Gate 3 (`REQ-003`):** `REQ-002` 지적 11건(R1~R11: 2계층 OS 신뢰 모델·에페메럴 `human_token`·스킬 해시 고정, 비루프백 자동 TLS `rcgen`+`Secure` 쿠키, 워커 주체 바인딩·Fencing Token·세대 귀속·계획 버전 CAS·상한 후 허브 중간 보고·단절 30s 데드맨 취소·전 경로 블라인드·복합 FK·단계별 MCP 툴) + F6(워커 평가/리더보드 `US-010`) 전수 반영 → `Sage` `REQ-003` 재검증 → Human Gate 3 승인 → Build(`MS-1`) 진입.
 - **운영 방식:** 1인(`lim8603`, `solo`) + `dot-probe`(`PROP-006`) 준용 메인 작업 AI 세션 및 독립 리뷰 AI 세션(`../dot-nexus-review`, `review.py` 왕복 검증 완료).
 
 ---
@@ -41,15 +41,14 @@
 
 | Task ID | 제목 | 담당 | 상태 | 마지막 갱신일 | 다음 액션 |
 |---|---|---|---|---|---|
-| 없음 | - | - | - | - | `../dot-nexus-review`에서 `REQ-002` 독립 리뷰 실행 → `review.py pull` 반입·반영 → Human Gate 3 승인 후 `TASK-001` 착수 |
+| 없음 | - | - | - | - | `../dot-nexus-review`에서 `REQ-003` 최종 재검증 실행 → `review.py pull` 확인 → Human Gate 3 승인 후 `TASK-001` 착수 |
 
 ---
 
 ## 다음 시작점
 
-1. **독립 리뷰 수행 (`../dot-nexus-review`):** 리뷰 세션에서 `uv run --no-project python .cowork/tools/review.py sync` → `REQ-002` 감사 보고서 작성 → `finish --model "<model>" --advance <기준점>` 실행.
-2. **리뷰 반입 및 보완:** 메인 세션에서 `uv run --no-project python .cowork/tools/review.py pull` → 지적사항 검증·반영 및 `## 처리` 기록.
-3. **Design Gate 3 통과 및 Build 착수:** Human 최종 승인 후 `MS-1` (`TASK-001` Cargo 워크스페이스 초기화) 착수. *(UI 번들 빌드용 Node/pnpm은 `TASK-005` 전까지 설치 확인.)*
+1. **최종 독립 재검증 (`REQ-003`):** 리뷰 세션(`../dot-nexus-review`)에서 `"신규 리뷰 처리하자"`로 `REQ-003` 재검증 실행.
+2. **Gate 3 통과 및 Build 착수:** `review.py pull`로 Critical/Major 0건 확인 → Human Gate 3 최종 승인 → `MS-1` (`TASK-001` Cargo 워크스페이스 초기화) 착수. *(UI 번들 빌드용 Node/pnpm은 `TASK-005` 전까지 설치 확인.)*
 
 ### 이번 작업에서 다음에 읽을 문서
 
@@ -116,7 +115,8 @@
 | DEC-008 | 내·외부 교차 감사 권장안 6건 확정: 폐쇄망 범용 어댑터 종단 검증 분리, Human/Worker 권한 경계(`BR-007`), 턴 예산 vs Kill Switch 분리, 핸드오프 초기화 성공 후 완료·재시도, 기본 바인드 주소(`up`:`127.0.0.1`, `hub`:`0.0.0.0`), `arm64` 교차 빌드+x64 통합 검증 | `02_project_definition/requirement_spec.md` | 2026-11-25 |
 | DEC-009 | Define Gate 2 통과 승인: `US-001`~`US-006` 및 Define 3대 기준 문서(`requirement_spec`, `domain_glossary`, `functional_spec`) `Approved`, Design 단계 진입 (`B1` 선행) | `02_project_definition/user_story_registry.md` | 2026-11-25 |
 | DEC-010 | Design 핵심 결정 `D1`~`D7` 확정: Preact/Signals+Vite(`ADR-001`), 이중 토큰 `dnx_h_`/`dnx_w_`+채널 격리(`ADR-002`), 5종 어댑터(`ADR-003`), MCP Bounded Wait 30s & 락 기본 TTL 300s/큐 600s(`ADR-004`), 2단계 원자 핸드오프(`ADR-005`), 방 6턴 Per-Dispatch/Fan-out 4 & 중복 `@worker-id` `409`/`--takeover`(`ADR-006`) | `03_design_artifacts/adr_registry.md` | 2026-11-25 |
-| DEC-011 | 1차 제품 범위 확장(`F1`~`F5`: 개별 응답 · 라운드테이블 토론 · 워커 업무 이력 · 스킬 공유/할당 · 자율 미션[기본 계획 1회 Human 승인]) 및 `v0.1`→`v0.2`→`v0.3` 연속 마일스톤(`MS-1`~`MS-6`) 확정 | `02_project_definition/requirement_spec.md` | 2026-11-25 |
+| DEC-011 | 1차 제품 범위 확장(`F1`~`F6`: 개별 응답 · 라운드테이블 토론 · 워커 업무 이력 · 스킬 공유/할당 · 자율 미션[기본 계획 1회 Human 승인] · 워커 평가/리더보드) 및 `v0.1`→`v0.2`→`v0.3` 연속 마일스톤(`MS-1`~`MS-6`) 확정 | `02_project_definition/requirement_spec.md` | 2026-11-25 |
+| DEC-012 | `REQ-002` 독립 리뷰 R1~R11 전수 수용: 2계층 OS 신뢰 모델(Tier 1 로컬 `up` 메모리 Human 토큰·스킬 SHA-256 고정 / Tier 2 별도 호스트·OS 계정), 비루프백 자동 TLS(`rcgen`+`rustls`+`Secure` 쿠키, `--allow-insecure-http` 예외), 연결 바인딩 토큰(`dnx_c_`), 락 `lease_id` Fencing Token, 실행 `generation` 귀속, 미션 `plan_version` CAS·`ReadOnlyPlan`, 상한 시 추가 호출 금지·허브 중간 보고, 단절 `30s` 데드맨 취소, 전 경로 `BlindGuard`, 복합 FK, 단계별 MCP 툴 | `.cowork/members/sage/reviews/review_2026-11-25_002.md` | 2026-11-25 |
 
 ---
 
@@ -135,9 +135,9 @@
 | 유형 | ID | 제목 | 상태 | 비고 |
 |---|---|---|---|---|
 | Intent | `INT-001` | 폐쇄망·로컬 퍼스트 병렬 멀티-에이전트 협업 허브(`dot-nexus`) 구축 | Approved | Gate 1·2 충족 |
-| User Story | `US-001`~`US-009` | 1차 제품 범위 사용자 스토리 9종 (`user_story_registry.md` 참조) | Approved | `MS-1`~`MS-6` 매핑 (`v0.1`~`v0.3`) |
-| ADR | `ADR-001`~`ADR-006` | 핵심 아키텍처 결정 6종 (`adr_registry.md` 참조) | Accepted | 2026-11-25 Human 확정 (`D1`~`D7`, `F1`~`F5`) |
-| Design Docs | `tech_stack`, `domain_model`, `data_model`, `interface_contract`, `ui_spec` | Design 5대 기준 본문 + `MS-1`~`6` / `TASK-001`~`20` 초안 | Review | `REQ-002` 독립 리뷰 → Gate 3 승인 대기 |
+| User Story | `US-001`~`US-010` | 1차 제품 범위 사용자 스토리 10종 (`user_story_registry.md` 참조) | Approved | `MS-1`~`MS-6` 매핑 (`v0.1`~`v0.3`) |
+| ADR | `ADR-001`~`ADR-006` | 핵심 아키텍처 결정 6종 (`adr_registry.md` 참조) | Accepted | 2026-11-25 Human 확정 (`D1`~`D7`, `F1`~`F6`, R1~R11 보완) |
+| Design Docs | `tech_stack`, `domain_model`, `data_model`, `interface_contract`, `ui_spec` | Design 5대 기준 본문(`v1.1 Review`) + `MS-1`~`6` / `TASK-001`~`21` 초안 | Review | `REQ-003` 재검증 → Gate 3 승인 대기 |
 
 ---
 

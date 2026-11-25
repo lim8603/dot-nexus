@@ -54,9 +54,11 @@ Accepted *(2026-11-25 Human 확정 `D3`, `D5`, `OQ-003`, `BR-004`)*
    - FIFO 큐 기본 대기 만료 `default_queue_timeout_sec = 600` (허용 `10`..=`3600`초).
    - 허브 만료 스윕 타이머: `1`초 주기 + 모든 락 변경/조회 트랜잭션 진입 시 지연 스윕 병행.
    - 연결 단절 감지: WS Ping/Pong 하트비트 `5`초 주기, `15`초 무응답 시 단절 판정 → 해당 `connection_id`의 모든 대기 큐 항목 즉시 삭제.
-2. **원자적 승격 불변식:**
-   - `acquire_lock`: ① 만료 락/대기자 정리 → ② 요청자가 이미 소유자면 TTL 멱등 갱신(`acquired`) → ③ 요청자가 이미 큐에 있으면 기존 순번 유지(`queued`) → ④ 활성 소유자가 없고 활성 큐도 비어 있을 때만 즉시 `acquired` → ⑤ 그 외에는 큐 말미 등록(`queued`).
-   - `release_lock` / TTL 만료 / Human `force_release`: 단일 `BEGIN IMMEDIATE` 트랜잭션에서 기존 소유자 제거 + 최선두 활성 대기자(`ORDER BY seq ASC LIMIT 1`)를 즉시 새 소유자(`expires_at = now + requested_ttl_sec`)로 승격 + 커밋 후 `Notify` 및 WS 이벤트 브로드캐스트.
+2. **원자적 승격 불변식 및 Fencing Token (`lease_id`, `R3`):**
+   - `hub_state.next_lease_id` 단조 증가 카운터로 **모든 즉시 획득 및 FIFO 자동 승격마다 고유한 `lease_id`(Fencing Token)**를 발급해 반환한다.
+   - `acquire_lock`: ① 만료 락/대기자 정리 → ② 요청자(서버 인증 `authenticated_worker_id`)가 이미 소유자면 기존 `lease_id` 유지 + TTL 멱등 갱신(`acquired`) → ③ 요청자가 이미 큐에 있으면 기존 순번 유지(`queued`) → ④ 활성 소유자가 없고 활성 큐도 비어 있을 때만 새 `lease_id` 발급 후 즉시 `acquired` → ⑤ 그 외에는 큐 말미 등록(`queued`).
+   - `renew_lock` / `release_lock`: 반드시 **`(resource_name, authenticated_worker_id, lease_id)`** 일치를 단일 `BEGIN IMMEDIATE` 트랜잭션에서 검증한다. 만료된 이전 점유의 지연 `renew`/`release` 요청이 동일 워커·동일 연결의 새 점유에 도달해도 `lease_id` 불일치로 **`409 ERR_STALE_LEASE`**를 반환해 새 점유를 훼손하지 않는다.
+   - `release_lock` / TTL 만료 / Human `force_release`: 단일 `BEGIN IMMEDIATE` 트랜잭션에서 기존 소유자 제거 + 최선두 활성 대기자(`ORDER BY seq ASC LIMIT 1`)에 새 `lease_id`를 발급해 즉시 새 소유자(`expires_at = now + requested_ttl_sec`)로 승격 + 커밋 후 `Notify` 및 `lock.promoted`(새 `lease_id` 포함) 이벤트 브로드캐스트.
 3. **허브 재기동 복구 (`NFR-006`):**
    - 허브 부팅 직후 `locks`의 만료 항목을 삭제하고, 재기동 시점에는 모든 기존 TCP/WS 연결이 끊긴 상태이므로 `lock_waiters`의 고아 항목을 전량 정리(감사 로그 기록)한 뒤 서버 리스닝을 시작한다.
 

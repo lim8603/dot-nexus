@@ -11,7 +11,7 @@
 | 관련 Intent | `INT-001` |
 | 저장소 유형 | RDBMS (Embedded SQLite WAL) + 로컬 파일시스템 (`.nexus/`) |
 | 기술 스택 | `rusqlite` (`bundled`), SQLite 3.x |
-| 버전 | v1.0 (Review — Design 완료 후 Gate 3 승인 대상) |
+| 버전 | v1.1 (Review — `REQ-002` R1~R11 보완 + F6 `worker_evaluations` 반영) |
 | 관련 ADR | `ADR-001`, `ADR-002`, `ADR-004`, `ADR-005`, `ADR-006` |
 
 ---
@@ -44,6 +44,7 @@
 | `id` | `INTEGER` | `PK CHECK (id = 1)` | 싱글톤 보장 키 |
 | `global_kill_switch` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (global_kill_switch IN (0,1))` | 허브 전역 Kill Switch 활성 여부 |
 | `kill_reason` | `TEXT` | `NULL` | 전역 중단 사유 |
+| `next_lease_id` | `INTEGER` | `NOT NULL DEFAULT 1 CHECK (next_lease_id >= 1)` | 락 점유 세대(Fencing Token) 단조 증가 카운터 (`R3`) |
 | `updated_at` | `TEXT` | `NOT NULL` | 마지막 갱신 시각 |
 
 ### 1.3 `rooms`
@@ -79,19 +80,26 @@
 | `max_turns` | `INTEGER` | `NULL CHECK (max_turns IS NULL OR max_turns BETWEEN 1 AND 100)` | `mission` 전용 최대 턴 (기본 `20`) |
 | `used_turns` | `INTEGER` | `NOT NULL DEFAULT 0` | 스레드 누적 자율 턴 |
 | `time_limit_sec` | `INTEGER` | `NULL CHECK (time_limit_sec IS NULL OR time_limit_sec BETWEEN 30 AND 14400)` | 전용 제한 시간(초: `debate` 30~3600, `mission` 60~14400) |
-| `deadline_at` | `TEXT` | `NULL` | 절대 만료 시각(UTC) |
+| `remaining_time_sec` | `INTEGER` | `NULL CHECK (remaining_time_sec IS NULL OR remaining_time_sec >= 0)` | `AwaitingApproval`/`Paused` 일시정지 시 잔여 시간 보존 (`R6`) |
+| `deadline_at` | `TEXT` | `NULL` | 활성 실행 구간의 절대 만료 시각(UTC; 일시정지 시 `NULL`) |
 | `completion_criteria` | `TEXT` | `NULL` | 완료 기준(토론/미션) |
 | `require_plan_approval` | `INTEGER` | `NOT NULL DEFAULT 1 CHECK (require_plan_approval IN (0,1))` | `mission` 기본 `1`(Human 1회 계획 승인) |
-| `conclusion_message_id` | `TEXT` | `NULL FK -> messages(message_id) ON DELETE SET NULL` | 의장 최종 요약·결론 메시지 ID (스레드 내부 `kind='conclusion'` 메시지 참조) |
+| `plan_version` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (plan_version >= 0)` | `mission_tasks` 계획 변경 시마다 증가 (`R5`) |
+| `approved_plan_version` | `INTEGER` | `NULL` | Human이 최종 승인한 계획 버전 (`R5`) |
+| `conclusion_message_id` | `TEXT` | `NULL FK -> messages(message_id) ON DELETE SET NULL` | 의장 또는 허브 폴백 결론 메시지 ID (동일 `room_id`·`thread_id`, `kind='conclusion'`) |
+| `conclusion_fallback` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (conclusion_fallback IN (0,1))` | 의장 실패/파싱 오류 시 허브 폴백 마감 여부 (`R6`) |
 | `created_by` | `TEXT` | `NOT NULL` | 생성 주체 |
 | `created_at` | `TEXT` | `NOT NULL` | 생성 시각 |
 | `updated_at` | `TEXT` | `NOT NULL` | 갱신 시각 |
 
-**인덱스:**
-| 이름 | 컬럼 | 유형 |
+**복합 고유 제약·인덱스 및 소속 일치 트리거 (`R9`):**
+| 이름 | 컬럼 / 규칙 | 유형 |
 |---|---|---|
+| `uq_threads_room_thread` | `(room_id, thread_id)` | Unique B-Tree (타 테이블 복합 FK 타깃) |
 | `idx_threads_room_status` | `(room_id, status, updated_at DESC)` | B-Tree |
 | `idx_threads_active_deadline` | `(deadline_at) WHERE status IN ('planning','executing','summarizing')` | Partial B-Tree |
+| `trg_threads_root_same_room` | `root_message_id IS NOT NULL`이면 해당 메시지가 `messages.room_id = NEW.room_id AND messages.thread_id IS NULL`임을 검증 (`RAISE(ABORT, 'ERR_CROSS_ROOM_REFERENCE')`) | SQLite `BEFORE INSERT/UPDATE` Trigger |
+| `trg_threads_conclusion_same_thread` | `conclusion_message_id IS NOT NULL`이면 해당 메시지가 `messages.room_id = NEW.room_id AND messages.thread_id = NEW.thread_id AND messages.kind = 'conclusion'`임을 검증 | SQLite `BEFORE INSERT/UPDATE` Trigger |
 
 ### 1.5 `thread_participants`
 | 필드 | 타입 | 제약 | 설명 |
@@ -124,7 +132,7 @@
 | `seq_id` | `INTEGER` | `PK AUTOINCREMENT` | 전역 단조 증가 시퀀스 ID (`BR-001`) |
 | `message_id` | `TEXT` | `NOT NULL UNIQUE` | 외부 참조용 UUID v7 |
 | `room_id` | `TEXT` | `NOT NULL FK -> rooms(room_id) ON DELETE CASCADE` | 소속 방 |
-| `thread_id` | `TEXT` | `NULL FK -> threads(thread_id) ON DELETE CASCADE` | 소속 스레드 (`NULL`이면 메인 타임라인 일반 메시지 또는 스레드 루트 카드; 스레드 내부 답글·결론 메시지는 해당 `thread_id` 설정) |
+| `thread_id` | `TEXT` | `NULL, COMPOSITE FK (room_id, thread_id) -> threads(room_id, thread_id) ON DELETE CASCADE` | 소속 스레드 (`NULL`이면 메인 타임라인 일반/루트 카드; `R9` 타방 스레드 참조 원천 차단) |
 | `sender_type` | `TEXT` | `NOT NULL CHECK (sender_type IN ('human','worker','system'))` | 발신 주체 유형 |
 | `sender_id` | `TEXT` | `NOT NULL` | 발신자 ID (`human`, `@worker-id`, `system`) |
 | `kind` | `TEXT` | `NOT NULL DEFAULT 'text' CHECK (kind IN ('text','parallel_ask_root','debate_root','mission_root','conclusion','system_event'))` | 메시지 유형 |
@@ -132,9 +140,10 @@
 | `mentions_json` | `TEXT` | `NOT NULL DEFAULT '[]'` | 파싱된 유효 `@worker-id` JSON 배열 |
 | `created_at` | `TEXT` | `NOT NULL` | 생성 시각 (UTC) |
 
-**인덱스:**
+**인덱스 및 복합 고유 제약 (`R9`):**
 | 이름 | 컬럼 | 유형 |
 |---|---|---|
+| `uq_messages_room_msg` | `(room_id, message_id)` | Unique B-Tree (`attachments` 복합 FK 타깃) |
 | `idx_messages_room_seq` | `(room_id, seq_id)` | B-Tree |
 | `idx_messages_thread_seq` | `(thread_id, seq_id) WHERE thread_id IS NOT NULL` | Partial B-Tree |
 
@@ -142,7 +151,7 @@
 | 필드 | 타입 | 제약 | 설명 |
 |---|---|---|---|
 | `attachment_id` | `TEXT` | `PK` | 첨부 UUID v7 |
-| `message_id` | `TEXT` | `NULL FK -> messages(message_id) ON DELETE SET NULL` | 연결 메시지 (업로드 직후 연결 전 `NULL` 허용, 미연결 고아 파일은 GC 대상) |
+| `message_id` | `TEXT` | `NULL, COMPOSITE FK (room_id, message_id) -> messages(room_id, message_id) ON DELETE SET NULL` | 연결 메시지 (`R9` 타방 메시지 첨부 연결 원천 차단; 업로드 직후 연결 전 `NULL`) |
 | `room_id` | `TEXT` | `NOT NULL FK -> rooms(room_id) ON DELETE CASCADE` | 소속 방 |
 | `original_filename` | `TEXT` | `NOT NULL` | 표시용 원본 파일명 (디스크 경로로 사용 금지) |
 | `stored_rel_path` | `TEXT` | `NOT NULL UNIQUE` | `.nexus/files/<room_id>/<attachment_id>` 상대 경로 |
@@ -167,6 +176,8 @@
 | `status` | `TEXT` | `NOT NULL CHECK (status IN ('idle','busy','offline'))` | 현재 실행 상태 |
 | `instance_id` | `TEXT` | `NULL` | 데몬 프로세스 UUID (동일 프로세스 재연결 식별, `D7`) |
 | `connection_id` | `TEXT` | `NULL` | 현재 활성 WS 연결 UUID |
+| `conn_epoch` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (conn_epoch >= 0)` | 연결 교체 시마다 증가 — 구 연결 지연 프레임 무효화 (`R2`) |
+| `worker_token_hash` | `TEXT` | `NULL` | 선택적 워커 전용 토큰(`dnx_w_<id>_...`) SHA-256 해시 (`R2`) |
 | `active_generation` | `INTEGER` | `NOT NULL DEFAULT 1 CHECK (active_generation >= 1)` | 권위 활성 LLM 세션 세대 (`ADR-005`) |
 | `active_session_handle` | `TEXT` | `NULL` | 현재 CLI/로컬 세션 ID (`resume` 키) |
 | `context_pct` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (context_pct BETWEEN 0 AND 100)` | 현재 컨텍스트 점유율(%) |
@@ -181,8 +192,10 @@
 |---|---|---|---|
 | `run_id` | `TEXT` | `PK` | 실행 이력 UUID v7 (`FR-016`) |
 | `worker_id` | `TEXT` | `NOT NULL FK -> workers(worker_id) ON DELETE CASCADE` | 실행 워커 |
+| `generation` | `INTEGER` | `NOT NULL CHECK (generation >= 1)` | 디스패치 생성 시점의 서버 권위 `workers.active_generation` 고정값 (`R4`) |
+| `connection_id` | `TEXT` | `NULL` | 실행이 배정된 워커 연결 UUID (`R2`, `R4`) |
 | `room_id` | `TEXT` | `NOT NULL FK -> rooms(room_id) ON DELETE CASCADE` | 소속 방 |
-| `thread_id` | `TEXT` | `NULL FK -> threads(thread_id) ON DELETE SET NULL` | 소속 스레드 |
+| `thread_id` | `TEXT` | `NULL, COMPOSITE FK (room_id, thread_id) -> threads(room_id, thread_id) ON DELETE SET NULL` | 소속 스레드 (`R9`) |
 | `trigger_message_id` | `TEXT` | `NULL` | 지시 원문 메시지 ID |
 | `result_message_id` | `TEXT` | `NULL` | 결과 응답 메시지 ID |
 | `trigger_kind` | `TEXT` | `NOT NULL CHECK (trigger_kind IN ('mention','parallel_ask','debate','mission','handoff'))` | 호출 종류 |
@@ -201,6 +214,7 @@
 | 이름 | 컬럼 | 유형 |
 |---|---|---|
 | `idx_worker_runs_worker_created` | `(worker_id, created_at DESC)` | B-Tree |
+| `uq_worker_runs_room_worker_run` | `(room_id, worker_id, run_id)` | Unique B-Tree (`worker_evaluations` 복합 FK 타깃, `R9`) |
 | `idx_worker_runs_room_status` | `(room_id, status)` | B-Tree |
 | `idx_worker_runs_thread` | `(thread_id, created_at ASC) WHERE thread_id IS NOT NULL` | Partial B-Tree |
 
@@ -231,6 +245,7 @@
 | 필드 | 타입 | 제약 | 설명 |
 |---|---|---|---|
 | `resource_name` | `TEXT` | `PK` | 정규화 자원명 (예: `docker`, `robot-rig`) |
+| `lease_id` | `INTEGER` | `NOT NULL` | 점유 건별 단조 증가 Fencing Token (`hub_state.next_lease_id` 할당, `R3`) |
 | `owner_worker_id` | `TEXT` | `NOT NULL` | 현재 락 소유자 ID |
 | `owner_connection_id` | `TEXT` | `NULL` | 소유자 활성 연결 ID (단기 재접속/핸드오프 중에도 락 소유권은 TTL 만료·반납 전까지 유지됨; 반면 `lock_waiters.connection_id`는 단절 즉시 큐 제거에 사용) |
 | `reason` | `TEXT` | `NOT NULL DEFAULT ''` | 점유 사유 |
@@ -268,7 +283,7 @@
 | `description` | `TEXT` | `NOT NULL DEFAULT ''` | 요약 설명 |
 | `file_rel_path` | `TEXT` | `NOT NULL UNIQUE` | `.nexus/skills/<slug>/SKILL.md` |
 | `byte_size` | `INTEGER` | `NOT NULL CHECK (byte_size <= 32768)` | 단건 최대 `32 KiB` (`RSK-008`) |
-| `sha256` | `TEXT` | `NOT NULL` | 변경 감지용 해시 |
+| `sha256` | `TEXT` | `NOT NULL` | SQLite 고정 무결성 해시 — 디스크 읽기 시 불일치하면 로드 거부 (`R1`) |
 | `updated_at` | `TEXT` | `NOT NULL` | 갱신 시각 |
 
 **`worker_skills`:**
@@ -288,6 +303,28 @@
 | `expires_at` | `TEXT` | `NOT NULL` | 만료 시각 (기본 7일 슬라이딩) |
 | `last_seen_at` | `TEXT` | `NOT NULL` | 마지막 활동 시각 |
 
+### 1.15 `worker_evaluations` (`FR-018`)
+| 필드 | 타입 | 제약 | 설명 |
+|---|---|---|---|
+| `eval_id` | `TEXT` | `PK` | 평가 UUID v7 |
+| `worker_id` | `TEXT` | `NOT NULL FK -> workers(worker_id) ON DELETE CASCADE` | 평가 대상 워커 |
+| `room_id` | `TEXT` | `NOT NULL FK -> rooms(room_id) ON DELETE CASCADE` | 소속 방 |
+| `thread_id` | `TEXT` | `NULL, COMPOSITE FK (room_id, thread_id) -> threads(room_id, thread_id) ON DELETE SET NULL` | 소속 스레드 (`R9`) |
+| `run_id` | `TEXT` | `NULL, COMPOSITE FK (room_id, worker_id, run_id) -> worker_runs(room_id, worker_id, run_id) ON DELETE SET NULL` | 평가 대상 개별 실행 (`R9` 방·워커·실행 소속 일치 DB 레벨 강제) |
+| `score` | `INTEGER` | `NOT NULL CHECK (score BETWEEN 1 AND 5)` | Human 부여 점수 (`1`~`5`) |
+| `dimensions_json` | `TEXT` | `NULL` | 선택적 세부 기준 JSON (`accuracy`, `speed`, `autonomy`) |
+| `comment` | `TEXT` | `NOT NULL DEFAULT ''` | 한 줄 평 |
+| `evaluator_id` | `TEXT` | `NOT NULL DEFAULT 'human'` | 평가 주체 (`Human` 전용) |
+| `created_at` | `TEXT` | `NOT NULL` | 최초 기록 시각 |
+| `updated_at` | `TEXT` | `NOT NULL` | 마지막 수정 시각 |
+
+**인덱스 (중복 평가 방지 및 리더보드 집계):**
+| 이름 | 컬럼 | 유형 |
+|---|---|---|
+| `uq_eval_run_worker` | `(run_id, worker_id) WHERE run_id IS NOT NULL` | Partial Unique B-Tree |
+| `uq_eval_thread_worker` | `(thread_id, worker_id) WHERE thread_id IS NOT NULL AND run_id IS NULL` | Partial Unique B-Tree |
+| `idx_eval_worker_room` | `(worker_id, room_id, updated_at DESC)` | B-Tree |
+
 ---
 
 ## 2. 관계도 (ERD)
@@ -298,12 +335,15 @@ erDiagram
     rooms ||--o{ threads : hosts
     rooms ||--o{ attachments : stores
     rooms ||--o{ worker_runs : logs
+    rooms ||--o{ worker_evaluations : scopes
     threads ||--o{ messages : groups
     threads ||--o{ thread_participants : involves
     threads ||--o{ mission_tasks : tracks
     threads ||--o{ worker_runs : executes
+    threads ||--o{ worker_evaluations : evaluated_in
     messages ||--o{ attachments : links
     workers ||--o{ worker_runs : runs
+    workers ||--o{ worker_evaluations : rated_by
     workers ||--o{ handoffs : rotates
     workers ||--o{ thread_participants : participates
     workers ||--o{ worker_skills : assigned
@@ -318,7 +358,11 @@ erDiagram
 ```text
 .nexus/
 ├── config.toml                          # 허브/에이전트 선택 설정 (바인드, 포트, 기본 예산/TTL, 어댑터 정의)
-├── auth.json                            # dnx_h_ / dnx_w_ 이중 토큰 (Unix 0600 / Windows 소유자 전용 ACL)
+├── auth.json                            # worker 등록 토큰(및 hub/--save-tokens 시 human 토큰 해시); up 기본 human_token은 메모리 전용 (R1)
+├── tls/                                 # 비루프백 LAN 자동 생성 로컬 CA + SAN 인증서 (rcgen, R11)
+│   ├── ca.pem
+│   ├── cert.pem
+│   └── key.pem                          # Unix 0600 / Windows 소유자 전용 ACL
 ├── nexus.db                             # SQLite 메인 DB (WAL: nexus.db-wal, nexus.db-shm)
 ├── files/
 │   └── <room_id>/
@@ -328,7 +372,7 @@ erDiagram
 │       └── <handoff_id>.md              # 필수 5개 섹션 구조화 핸드오프 요약 (atomic write)
 ├── skills/
 │   └── <slug>/
-│       └── SKILL.md                     # 공용 스킬 정의 (최대 32 KiB)
+│       └── SKILL.md                     # 공용 스킬 정의 (최대 32 KiB, SQLite sha256 고정 검증)
 └── agent_sessions/
     └── <worker_id>/
         └── gen_<N>.jsonl                # OpenAiCompatibleAdapter용 로컬 대화 히스토리
@@ -340,7 +384,7 @@ erDiagram
 
 | 버전 | 변경 내용 | 호환성 |
 |---|---|---|
-| `v1` (`0001_initial_schema.sql`) | `v0.1`~`v0.3` 전체 테이블(`rooms`, `threads`, `thread_participants`, `mission_tasks`, `messages`, `attachments`, `workers`, `worker_runs`, `handoffs`, `locks`, `lock_waiters`, `skills`, `worker_skills`, `human_sessions`, `hub_state`) 및 기본 방 `#general` 시드 | Forward (초기 기준선) |
+| `v1` (`0001_initial_schema.sql`) | `v0.1`~`v0.3` 전체 17개 테이블(`rooms`, `threads`, `thread_participants`, `mission_tasks`, `messages`, `attachments`, `workers`, `worker_runs`, `worker_evaluations`, `handoffs`, `locks`, `lock_waiters`, `skills`, `worker_skills`, `human_sessions`, `hub_state`, `schema_migrations`), 소속 일치 복합 FK/트리거 및 기본 방 `#general` 시드 | Forward (초기 기준선) |
 | 향후 `v2+` | `nexus-core` 내장 SQL 파일(`include_str!`)을 부팅 시 트랜잭션 내 순차 적용, `schema_migrations`로 버전 추적. 파괴적 컬럼 삭제 없이 Additive 마이그레이션 원칙 준수 | Forward-compatible |
 
 ---
