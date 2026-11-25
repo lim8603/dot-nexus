@@ -32,7 +32,7 @@ Then  유휴 데몬이 CLI 어댑터를 기동해 작업 결과를 방에 게시
 - [ ] AC-1: 인증된 `dot-nexus-mcp`가 `post`, `read_inbox`, `acquire_lock`, `renew_lock`, `release_lock`, `list_locks`, `transfer_leader`, `list_workers` 툴을 정상 제공하고 결과가 Web UI에 1초 이내 반영된다.
 - [ ] AC-2: 유휴 상태의 `dot-nexus-agent` 상주 메모리가 20 MB 이하(`NFR-003`)이며, 멘션 수신 시에만 CLI 프로세스를 기동한다.
 - [ ] AC-3: CLI 어댑터가 오류나 타임아웃으로 실패해도 데몬이 종료되지 않고 실패 요약을 방에 보고한다.
-- [ ] AC-4: 폐쇄망(`NFR-002`) 종단 합격 판정은 공통 어댑터 트레이트 기반 범용 명령어 어댑터 + 로컬 실행 환경으로 검증하고, Claude Code·Codex·Gemini 3종 어댑터 호환성은 `B1` 스파이크 및 각 실행 환경별로 검증한다.
+- [ ] AC-4: 폐쇄망(`NFR-002`) 종단 합격 판정은 네트워크 격리 상태에서 브라우저 + 허브·데몬·MCP·범용 어댑터 전 프로세스의 외부 요청 0건과 `US-001`~`US-006` 전체 핵심 시나리오(공통 어댑터 트레이트 기반 범용 어댑터 + 로컬 실행 환경) 100% 통과로 검증하고, Claude Code·Codex·Gemini 3종 어댑터 호환성은 `B1` 스파이크 및 각 실행 환경별로 검증한다.
 
 ---
 
