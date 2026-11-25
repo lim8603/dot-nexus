@@ -14,5 +14,5 @@
 ## 운영 규칙
 
 - 주 클론은 `.cowork/members/sage/requests/REQ-NNN_<요약>.md`에 리뷰 요청을 쓰고 커밋한다.
-- 리뷰 클론은 `python .cowork/tools/review.py sync`로 최신 `main`과 열린 요청을 가져오고, `.cowork/members/sage/reviews/review_YYYY-MM-DD_NNN.md`만 작성한 뒤 `review.py finish --model "<모델>"`로 커밋한다.
-- 주 클론은 `python .cowork/tools/review.py pull`로 새 보고서 커밋을 `main`에 cherry-pick하고, 각 지적을 검증·반영한 뒤 보고서 하단에 `## 처리` 절(`> 처리 = ...`)을 기록한다.
+- 리뷰 클론은 `uv run --no-project python .cowork/tools/review.py sync`로 최신 `main`과 열린 요청을 가져오고, `.cowork/members/sage/reviews/review_YYYY-MM-DD_NNN.md`만 작성한 뒤 `uv run --no-project python .cowork/tools/review.py finish --model "<모델>"`로 커밋한다.
+- 주 클론은 `uv run --no-project python .cowork/tools/review.py pull`로 새 보고서 커밋을 `main`에 cherry-pick하고, 각 지적을 검증·반영한 뒤 보고서 하단에 `## 처리` 절(`> 처리 = ...`)을 기록한다.

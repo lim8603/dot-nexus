@@ -139,7 +139,7 @@ def cmd_sync(args):
     for line in requests:
         print(f"  {line}")
     print(f"write your report as: {REVIEWS}/{next_report_name('HEAD')}")
-    print("then: python .cowork/tools/review.py finish --model \"<model name>\" [--advance [<commit>]]")
+    print("then: uv run --no-project python .cowork/tools/review.py finish --model \"<model name>\" [--advance [<commit>]]")
 
 
 def cmd_finish(args):
