@@ -1,35 +1,34 @@
 # Milestone Registry
 
-> 마일스톤 인덱스 — Intent와 Task 사이의 중간 완료 지점을 관리한다
+> 마일스톤 인덱스 — `INT-001`의 1차 제품 범위(`v0.1` → `v0.2` → `v0.3`) 점진 구현 마일스톤
 
 ---
 
 ## 목적
 
-Milestone은 `Phase`와 다르다.
-`Phase`가 프레임워크의 고정 라이프사이클이라면, Milestone은 프로젝트별 중간 완료 단위다.
-
 - 어떤 묶음이 "의미 있게 끝났다"고 볼 수 있는지 정의한다
 - Task를 묶는 중간 계층으로 사용한다
-- 작은 프로젝트에서는 상세 파일 없이 이 문서만으로 경량 운영할 수 있다
+- 1인 개발(`solo`) 특성상 상세 파일 없이 이 문서와 `task_registry.md`로 경량 운영한다
 
 ---
 
 ## 기록 규칙
 
 - registry에는 `MS-000` 같은 더미 ID를 남기지 않는다.
-- 항목이 없을 때는 표에 예시 행을 넣지 않고 `현재 등록 Milestone 없음`만 남긴다.
-- `문서 경로`는 상세 Milestone 문서를 만든 경우에만 채우고, 경량 운영이면 비워둘 수 있다.
-- `관련 Task`에는 현재 진행을 대표하는 `TASK-*`만 짧게 적고, 연결된 Task가 없으면 `없음`으로 적거나 비운다.
+- `관련 Task`에는 해당 마일스톤에 속하는 `TASK-*` 범위를 적는다.
 
 ---
 
 ## Milestone 목록
 
 | Milestone ID | 제목 | 관련 Intent | 주 Phase | 상태 | 관련 Task | 문서 경로 | 비고 |
-|--------------|------|-------------|----------|------|-----------|----------|------|
-
-> 현재 등록 Milestone 없음
+|---|---|---|---|---|---|---|---|
+| `MS-1` | `v0.1` 기반: Rust 워크스페이스 · SQLite WAL · 이중 토큰 인증 · 방/메시지/미디어 · 내장 Web UI 뼈대 | `INT-001` | Build | Planned | `TASK-001`~`TASK-005` | 없음 | `US-001`, `US-002`, `ADR-001`, `ADR-002` |
+| `MS-2` | `v0.1` 조율: 공유 자원 락(FIFO 원자 승격) · 동적 지휘자 · 방 턴 예산 & Human Kill Switch | `INT-001` | Build | Planned | `TASK-006`~`TASK-008` | 없음 | `US-003`, `US-004`, `ADR-004`, `ADR-006` |
+| `MS-3` | `v0.1` 에이전트: `dot-nexus agent`(5종 어댑터) · `dot-nexus mcp`(Bounded Wait) · 2단계 원자 핸드오프 | `INT-001` | Build | Planned | `TASK-009`~`TASK-012` | 없음 | `US-005`, `US-006`, `ADR-003`, `ADR-005` |
+| `MS-4` | `v0.1` 완성: 스레드 기반 `개별 응답(Parallel Ask)` · 워커 업무 이력 · PWA/반응형 · 폐쇄망/크로스 OS 검증 | `INT-001` | Build / Verify | Planned | `TASK-013`~`TASK-015` | 없음 | `US-007`, `NFR-001`~`NFR-006` 1차 실사용 릴리즈 |
+| `MS-5` | `v0.2` 오케스트레이션: 라운드테이블 토론(`Debate`) & 자율 미션(`Autonomous Mission`) | `INT-001` | Build / Verify | Planned | `TASK-016`~`TASK-018` | 없음 | `US-008`, `FR-015`, `BR-008`, `ADR-006` |
+| `MS-6` | `v0.3` 스킬 확장: 스킬 공유 저장소(`.nexus/skills/`) · 워커별 스킬 할당 · 프롬프트 자동 주입 & 공식 산출물 | `INT-001` | Build / Deliver | Planned | `TASK-019`~`TASK-020` | 없음 | `US-009`, `FR-017`, `deliverable_plan.md` 영문 산출물 |
 
 - `주 Phase`: `Define` / `Design` / `Build` / `Verify` / `Evolve` / `Deliver`
 - `상태`: `Planned` / `In Progress` / `Review` / `Done` / `Deferred`
@@ -38,6 +37,5 @@ Milestone은 `Phase`와 다르다.
 
 ## 운영 규칙
 
-- AI가 초안을 제안하고 Human이 승인하여 확정한다.
-- 상세 계획이 필요한 경우 `milestones/MS-*.md`를 생성한다.
-- 짧은 프로젝트에서는 이 문서의 행 단위로만 관리할 수 있다.
+- 초안은 Gate 3(`REQ-002` 독립 리뷰 + Human 승인)을 통해 확정한다.
+- 마일스톤 착수 시 `project_state.md`의 활성 Milestone·Task를 동기화한다.

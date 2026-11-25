@@ -14,9 +14,8 @@
 
 ## 기록 규칙
 
-- registry에는 `ADR-000` 같은 더미 ID를 남기지 않는다.
-- 항목이 없을 때는 표에 예시 행을 넣지 않고 `현재 등록 ADR 없음`만 남긴다.
-- `관련 Intent`, `관련 Milestone`에는 실제 연결된 ID만 적고, 관계가 없으면 `없음`으로 적거나 비운다.
+- registry에는 더미 ID를 남기지 않는다.
+- `관련 Intent`, `관련 Milestone`에는 실제 연결된 ID만 적고, 관계가 없으면 `없음`으로 적는다.
 - 대체되거나 폐기된 ADR도 삭제하지 않되, 상태를 실제 값으로 갱신하고 대체 ADR이 있으면 `비고`에 남긴다.
 
 ---
@@ -25,8 +24,12 @@
 
 | ADR ID | 제목 | 상태 | 날짜 | 관련 Intent | 관련 Milestone | 문서 경로 | 비고 |
 |--------|------|------|------|-------------|----------------|----------|------|
-
-> 현재 등록 ADR 없음
+| ADR-001 | 단일 Rust 워크스페이스 바이너리 · 내장 SQLite(WAL) · Preact/Vite(`rust-embed`) 기술 스택 | Accepted | 2026-11-25 | `INT-001` | `MS-1` | `03_design_artifacts/adrs/ADR-001_rust-single-binary-and-embedded-preact-ui.md` | `D1`, `CON-001`, `OQ-005` |
+| ADR-002 | 이중 토큰(`dnx_h_`/`dnx_w_`) 및 채널 격리 기반 Human/Worker 권한 경계 | Accepted | 2026-11-25 | `INT-001` | `MS-1`, `MS-2`, `MS-5`, `MS-6` | `03_design_artifacts/adrs/ADR-002_dual-token-and-channel-privilege-boundary.md` | `D2`, `BR-007`, `NFR-005` |
+| ADR-003 | 공통 `AgentAdapter` 트레이트 및 MVP 5종 어댑터 구성 | Accepted | 2026-11-25 | `INT-001` | `MS-3` | `03_design_artifacts/adrs/ADR-003_agent-adapter-trait-and-five-adapters.md` | `D4`, `OQ-001`, `B1` |
+| ADR-004 | SQLite 단일 원자 트랜잭션 공유 자원 락 · FIFO 대기 큐 및 MCP Bounded Wait 프로토콜 | Accepted | 2026-11-25 | `INT-001` | `MS-2`, `MS-3` | `03_design_artifacts/adrs/ADR-004_atomic-fifo-lock-and-mcp-bounded-wait.md` | `D3`, `D5`, `BR-004`, `OQ-003` |
+| ADR-005 | 정체성-세션 분리 및 2단계 원자적 컨텍스트 핸드오프 프로토콜 | Accepted | 2026-11-25 | `INT-001` | `MS-3` | `03_design_artifacts/adrs/ADR-005_two-phase-atomic-context-handoff.md` | `FR-009`, `OQ-004`, `BR-002` |
+| ADR-006 | 통합 스레드 오케스트레이터(`Chat`/`Parallel Ask`/`Debate`/`Mission`) 및 이중 루프 가드레일 | Accepted | 2026-11-25 | `INT-001` | `MS-2`, `MS-4`, `MS-5` | `03_design_artifacts/adrs/ADR-006_unified-thread-orchestrator-and-dual-loop-guardrails.md` | `D6`, `BR-006`, `BR-008`, `FR-014`, `FR-015` |
 
 - `상태`: `Proposed` / `Accepted` / `Deprecated` / `Superseded`
 - `날짜`: `YYYY-MM-DD`
@@ -35,8 +38,6 @@
 
 ## 운영 규칙
 
-- 모든 설계 메모를 ADR로 만들지 않는다. `제약`, `비용`, `확장성`, `보안`, `운영 영향` 중 하나라도 장기적이고 되돌리기 어렵거나 두 축 이상이 함께 얽힌 결정만 ADR로 승격한다.
-- 위 기준에 못 미치는 소규모 결정은 관련 canonical 문서 또는 세션 로그에 남기고, ADR registry에는 등록하지 않는다.
-- ADR 승격이 필요하다고 판단되면 `adrs/ADR-*.md`를 생성하고 이 문서에 등록한다.
+- `제약`, `비용`, `확장성`, `보안`, `운영 영향` 중 하나라도 장기적이고 되돌리기 어렵거나 두 축 이상이 함께 얽힌 결정만 ADR로 승격한다.
+- 소규모 결정(예: 동일 `@worker-id` 중복 접속 `409 Conflict` + `instance_id` 재접속 + `--takeover`)은 `interface_contract.md`와 `domain_model.md`에 기록한다.
 - `tech_stack.md`, `domain_model.md`, `interface_contract.md`의 주요 결정은 관련 ADR과 연결한다.
-- 폐기된 ADR도 삭제하지 않고 상태를 갱신한다.

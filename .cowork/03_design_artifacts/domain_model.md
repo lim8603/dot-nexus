@@ -1,83 +1,282 @@
 # Domain Model
 
-> 도메인 모델링 — 비즈니스 로직의 구조적 표현
+> 도메인 모델링 — `dot-nexus`의 바운디드 컨텍스트, 애그리거트, 불변식, 상태 전이 및 서비스 책임 정의
 
 ---
 
 ## 문서 정보
 
 | 항목 | 내용 |
-|------|------|
-| 관련 Intent | 활성 Intent 또는 관련 `INT-*` 참조 |
-| Bounded Context | |
-| 버전 | 프로젝트 기준 |
+|---|---|
+| 관련 Intent | `INT-001` |
+| Bounded Context | Collaboration & Messaging · Thread Orchestration · Worker & Session Lifecycle · Shared Resource Coordination · Access Control & Safety |
+| 버전 | v1.0 (Review — Design 완료 후 Gate 3 승인 대상) |
+| 관련 ADR | `ADR-001`~`ADR-006` |
 
 ---
 
-## 1. Ubiquitous Language (공통 어휘)
+## 1. 시스템 아키텍처 개요
+
+```mermaid
+flowchart LR
+    subgraph Clients["클라이언트 & 참여 계층"]
+        UI["내장 Web UI / PWA<br/>(Preact + Signals)"]
+        CLI["Human CLI<br/>(dot-nexus admin)"]
+        MCP["MCP Bridge<br/>(dot-nexus mcp / stdio)"]
+        AGENT["Agent Daemon<br/>(dot-nexus agent)"]
+    end
+
+    subgraph Hub["중앙 허브 (nexus-core / single binary)"]
+        AUTH["Auth & Privilege Guard<br/>(dnx_h_ / dnx_w_ / Cookie)"]
+        ROOM["Room & Messaging<br/>+ Turn Budget Guard"]
+        ORCH["Thread Orchestrator<br/>(Parallel / Debate / Mission)"]
+        LOCK["Lock & FIFO Coordinator"]
+        WREG["Worker Registry<br/>+ Run History + Skills"]
+        STORE[("SQLite WAL<br/>+ .nexus/ Files")]
+    end
+
+    subgraph Adapters["AgentAdapter 5종"]
+        A1["ClaudeCodeAdapter"]
+        A2["CodexAdapter"]
+        A3["GeminiAdapter"]
+        A4["OpenAiCompatibleAdapter"]
+        A5["GenericCommandAdapter"]
+    end
+
+    UI <-->|"HTTP + WS /ws/ui (Human)"| AUTH
+    CLI -->|"HTTP /api/v1/admin/* (Human)"| AUTH
+    MCP <-->|"HTTP + WS /ws/worker (Worker)"| AUTH
+    AGENT <-->|"WS /ws/worker + HTTP Files (Worker)"| AUTH
+
+    AUTH --> ROOM & ORCH & LOCK & WREG
+    ROOM & ORCH & LOCK & WREG --> STORE
+    AGENT --> A1 & A2 & A3 & A4 & A5
+```
+
+---
+
+## 2. Ubiquitous Language (공통 어휘)
+
+공통 도메인 용어 22종과 비즈니스 규칙 `BR-001`~`BR-008`의 단일 기준은 [domain_glossary.md](../02_project_definition/domain_glossary.md)를 따른다. 설계 모델에서 직접 매핑되는 핵심 엔티티 어휘는 다음과 같다.
 
 | 용어 | 정의 | 영문 |
-|------|------|------|
-| | | |
+|---|---|---|
+| 방 | 대화·지휘자·턴 예산·Kill Switch의 기본 협업 단위 | `Room` |
+| 스레드 | 질문 루트 메시지 하위에 계층화된 대화·병렬 응답·토론·자율 미션 컨테이너 | `Thread` |
+| 미션 하위 작업 | 자율 미션(`mission`) 스레드에서 리드가 분배하고 추적하는 체크리스트 항목 | `MissionTask` |
+| 워커 | 고정 정체성(`@worker-id`)으로 식별되는 데몬 또는 MCP 참여 주체 | `Worker` |
+| 워커 실행 이력 | 워커의 단일 호출 1회(지시·상태·소요시간·토큰·결과)를 기록하는 단위 | `WorkerRun` |
+| 핸드오프 | 워커 정체성을 유지한 채 배후 LLM 세션 세대를 `#N → #N+1`로 원자 교체하는 절차 | `Handoff` |
+| 공유 자원 락 / 대기자 | 이름 기반 상호 배제 락과 서버 측 FIFO 대기 큐 항목 | `ResourceLock` / `LockWaiter` |
+| 스킬 | `.nexus/skills/<slug>/SKILL.md`에 저장되어 워커 프롬프트에 자동 주입되는 지침 | `Skill` |
+| 실행 주체 권한 | `Human`(관리·승인·중단 가능)과 `Worker`(협업·실행 전용)의 보안 스코프 | `ActorScope` |
 
 ---
 
-## 2. Aggregate 정의
+## 3. Aggregate 정의
 
-### Aggregate: `[이름]`
+### Aggregate 1: `Room` (Collaboration & Messaging)
 
-**Root Entity:**
+**Root Entity:** `Room` (`room_id`)
 
 **구성 요소:**
 | 타입 | 이름 | 설명 |
-|------|------|------|
-| Entity | | |
-| Value Object | | |
+|---|---|---|
+| Entity | `Room` | 방 메타데이터, 현재 동적 지휘자(`leader_type`, `leader_id`), 방 턴 예산(`turn_budget`, `auto_turn_count`), 방 Kill Switch 플래그 |
+| Entity | `Message` | 단조 증가 `seq_id`, 발신자(`human`/`worker`/`system`), 선택적 `thread_id`, 마크다운 본문, 파싱된 유효 멘션 목록 |
+| Entity | `Attachment` | `.nexus/files/` 로컬 파일 메타데이터(UUID 저장 경로, MIME, 크기, SHA-256, `is_inline_safe`) |
+| Value Object | `DynamicLeader` | `(actor_type: Human|Worker|None, actor_id: Option<String>)` |
+| Value Object | `RoomTurnGuard` | `(budget: u32, used: u32, max_fanout: u32)` |
 
 **불변식 (Invariants):**
--
+- `BR-001`: 같은 방의 모든 참여자(Human, 연결 워커, MCP)는 동일 `seq_id` 순서의 메시지를 조회한다.
+- `BR-003`: 방당 활성 지휘자는 시점당 최대 1명이다. 비지휘자 워커의 `transfer_leader`는 거부된다(`403`). Human은 언제든 강제 지정·교체할 수 있다.
+- `BR-006`: 자기 멘션 및 코드블록/인용문 내 멘션은 자동 디스패치하지 않는다. 에이전트 발신 1건의 최대 Fan-out은 `4`명이며, 실제 자율 디스패치 건수(Per-Dispatch)만큼 `auto_turn_count`를 증가시킨다. `auto_turn_count >= turn_budget` 도달 시 진행 중 턴은 완료하되 추가 자율 디스패치 및 해당 방의 미실행 자율 대기 작업을 차단한다. Human 새 메시지는 `auto_turn_count`를 `0`으로 초기화하되 차단된 구 대기 작업은 자동 재개하지 않으며, Kill Switch 활성 중에는 일반 메시지로 해제되지 않는다.
+- `NFR-005`: 첨부 파일은 UUID 경로로만 디스크에 저장되어 경로 이탈이 불가능하며, `.html`/`.svg` 등 스크립트 위험 MIME은 `is_inline_safe = false`(`Content-Disposition: attachment`)로 강제한다.
 
 **도메인 이벤트:**
 | 이벤트 | 트리거 조건 | 설명 |
-|--------|-----------|------|
-| | | |
+|---|---|---|
+| `RoomCreated` | 새 방 생성 | 방 목록 갱신 브로드캐스트 |
+| `MessagePosted` | 메시지 SQLite 커밋 완료 | 동일 `seq_id`로 Web UI 및 참여 워커 브로드캐스트 |
+| `LeaderChanged` | Human 강제 지정 또는 현재 지휘자 위임 | 시스템 메시지 게시 및 헤더/워커 카드 왕관 갱신 |
+| `TurnBudgetExhausted` | 방 `auto_turn_count >= turn_budget` | 해당 방 추가 자율 디스패치 차단 및 Human 확인 알림 게시 |
 
 ---
 
-## 3. 컨텍스트 간 관계
+### Aggregate 2: `Thread` (Thread Orchestration)
+
+**Root Entity:** `Thread` (`thread_id`)
+
+**구성 요소:**
+| 타입 | 이름 | 설명 |
+|---|---|---|
+| Entity | `Thread` | `kind`(`chat`/`parallel_ask`/`debate`/`mission`), 상태 머신, 의장(`moderator_id`), 블라인드 옵션, 라운드/턴/시간 상한, 완료 기준, 결론 메시지 링크 |
+| Entity | `ThreadParticipant` | 참여 워커 목록, 역할(`participant`/`moderator`), 응답 상태 |
+| Entity | `MissionTask` | 자율 미션 하위 작업(`seq`, 제목, 설명, 담당 워커, 상태 `todo`/`in_progress`/`done`/`blocked`/`cancelled`, 결과 메시지 링크) |
+| Value Object | `OrchestrationBudget` | `(max_rounds, current_round, max_turns, used_turns, time_limit_sec, deadline_at)` |
+
+**상태 전이 (`debate` / `mission`):**
+
+```mermaid
+stateDiagram-v2
+    [*] --> Open: chat / parallel_ask 시작
+    [*] --> Planning: debate / mission 시작
+
+    Open --> Completed: parallel_ask 전원 완료 또는 수동 종료
+
+    Planning --> Executing: debate 즉시 진입 / mission 완전 자율
+    Planning --> AwaitingApproval: mission 계획 수립 완료 (기본)
+    AwaitingApproval --> Executing: Human 계획 승인 (BR-007)
+    AwaitingApproval --> Planning: Human 수정 요청
+    AwaitingApproval --> Cancelled: Human 거절 / Kill Switch
+
+    Executing --> Summarizing: 완료 조건 충족 / 예산·시간 도달
+    Executing --> Paused: 의장 Offline / Human 일시정지
+    Paused --> Executing: 의장 교체·복귀 후 Human 재개
+    Paused --> Cancelled: Human 종료 / Kill Switch
+
+    Summarizing --> Completed: 의장 최종 요약·결론 게시
+    Summarizing --> BudgetExhausted: 예산 소진 중간 요약 완료
+    Summarizing --> TimedOut: 시간 초과 중간 요약 완료
+
+    Open --> Cancelled: Human Kill Switch
+    Planning --> Cancelled: Human Kill Switch
+    Executing --> Cancelled: Human Kill Switch
+```
+
+**불변식 (Invariants):**
+- `FR-014`: `parallel_ask`에서 `blind_mode = true`이면 스레드가 `Completed`되기 전까지 동일 `thread_id` 내 타 워커의 답변 메시지를 컨텍스트 조립에서 제외한다.
+- `BR-008`: `debate`와 `mission`은 일반 방 턴 예산(`BR-006`)과 독립된 스레드 전용 예산(`max_rounds`/`max_turns`/`deadline_at`)을 강제하며, 상한 도달 시 진행 중 턴만 완료하고 `Summarizing`을 거쳐 종료한다.
+- `BR-007`: `AwaitingApproval → Executing` 전환은 오직 `Human` 스코프만 수행할 수 있으며, Kill Switch 발동 시 해당 범위의 모든 활성 스레드는 즉시 `Cancelled`로 전이한다.
+
+**도메인 이벤트:**
+| 이벤트 | 트리거 조건 | 설명 |
+|---|---|---|
+| `ThreadCreated` | `parallel_ask`/`debate`/`mission` 시작 | 루트 카드 및 참여 워커 초기 상태 브로드캐스트 |
+| `ThreadStateChanged` | 상태 머신 전이(`AwaitingApproval`, `Executing`, `Paused`, `Completed` 등) | UI 배지·승인 배너 갱신 및 시스템 알림 |
+| `MissionTasksUpdated` | 리드가 하위 작업 생성/상태 갱신 | 미션 체크리스트 보드 실시간 갱신 |
+| `ThreadConcluded` | 의장이 결론 메시지 게시 | `conclusion_message_id` 고정 및 메인 타임라인 카드 요약 표시 |
+
+---
+
+### Aggregate 3: `Worker` (Worker & Session Lifecycle)
+
+**Root Entity:** `Worker` (`worker_id`, 예: `claude-desk`)
+
+**구성 요소:**
+| 타입 | 이름 | 설명 |
+|---|---|---|
+| Entity | `Worker` | 고정 정체성, 모드(`daemon`/`mcp_only`), 어댑터, 호스트/OS, 워크트리, 연결 상태(`idle`/`busy`/`offline`), `instance_id`, `connection_id`, 권위 활성 세대(`active_generation`, `active_session_handle`), `context_pct`, `context_metric_kind` |
+| Entity | `WorkerRun` | 개별 실행 이력(`run_id`, 트리거 종류, 발신 주체, 방/스레드/지시/결과 메시지 링크, 상태, 소요시간, 토큰, 오류) |
+| Entity | `Handoff` | 2단계 핸드오프 상태(`handoff_id`, `from_generation`, `to_generation`, `status: pending|completed|failed`, 요약 파일 경로, `cowork_linked`, `announced_at`) |
+| Entity | `Skill` & `WorkerSkill` | `.nexus/skills/<slug>/SKILL.md` 메타데이터와 워커별 할당 매핑(우선순위 포함) |
+
+**불변식 (Invariants):**
+- `D7`: 이미 활성 연결(`status != offline`) 중인 `@worker-id`에 다른 `instance_id`가 등록을 시도하면 기본 `409 Conflict`로 거부한다. 동일 `instance_id` 재접속은 허용하고, 명시적 `takeover = true` 시에만 기존 연결을 종료하고 인수한다.
+- `BR-002` / `ADR-005`: 워커의 활성 세션 권위 기준은 SQLite의 `(active_generation, active_session_handle)`이다. 동일 워커에 동시 `pending` 핸드오프는 최대 1건이며, 동일 `(worker_id, from_generation)`의 `completed` 전이는 최대 1회만 커밋된다.
+- `FR-017` / `RSK-008`: 스킬 단건 크기는 최대 `32 KiB`, 워커당 할당 스킬 합산 크기는 최대 `64 KiB`이며, 스킬 등록·수정·삭제·할당은 `Human` 스코프만 가능하다.
+
+**도메인 이벤트:**
+| 이벤트 | 트리거 조건 | 설명 |
+|---|---|---|
+| `WorkerPresenceChanged` | 등록·하트비트·상태 전환·단절 | 3초 이내 Web UI 워커 패널 반영 |
+| `WorkerRunUpdated` | 실행 큐 적재·시작·스트리밍·완료·실패·취소 | 업무 이력 드로어 및 스레드 카드 실시간 갱신 |
+| `HandoffCompleted` | SQLite `#N → #N+1` 커밋 후 1회 멱등 게시 | 컨텍스트 % 초기화 및 방 시스템 메시지 |
+| `WorkerSkillsUpdated` | Human이 워커 스킬 할당 변경 | 대상 데몬에 최신 스킬 페이로드 즉시 동기화 |
+
+---
+
+### Aggregate 4: `ResourceLock` (Shared Resource Coordination)
+
+**Root Entity:** `ResourceLock` (`resource_name`, 예: `docker`)
+
+**구성 요소:**
+| 타입 | 이름 | 설명 |
+|---|---|---|
+| Entity | `ResourceLock` | 자원명, 소유자 워커 ID, `owner_connection_id`, 사유, TTL(`10`~`3600s`), 획득·만료 시각 |
+| Entity | `LockWaiter` | 단조 증가 `seq`, 대기자 워커 ID, `connection_id`, 요청 TTL, 대기 만료 시각 |
+
+**불변식 (Invariants):**
+- `BR-004` / `ADR-004`: 자원당 활성 소유자는 최대 1명이며 모든 락은 유한 TTL을 가진다.
+- 활성 선두 대기자가 존재할 때 신규 `acquire_lock` 요청은 승격을 추월할 수 없고 반드시 큐 말미에 등록된다.
+- 해제·TTL 만료·Human 강제 해제 시 단일 `BEGIN IMMEDIATE` 트랜잭션 안에서 선두 활성 대기자를 즉시 다음 소유자로 승격시킨다.
+- 동일 소유자의 중복 `acquire`는 TTL 멱등 갱신, 동일 대기자의 중복 `acquire`는 기존 순번을 유지한다.
+- 비소유자의 `release`/`renew`와 워커 채널의 `force_release`는 `403`으로 거부한다.
+- 연결 단절(`connection_id` 종료/하트비트 15초 타임아웃) 또는 허브 재기동 시 만료 락과 고아 대기자는 즉시 정리한다(`NFR-006`).
+
+**도메인 이벤트:**
+| 이벤트 | 트리거 조건 | 설명 |
+|---|---|---|
+| `LockAcquired` | 즉시 획득 또는 FIFO 자동 승격 | 소유자 및 만료 시각 브로드캐스트, 승격 대상 워커/MCP에 `lock.promoted` 통지 |
+| `LockQueued` | 경합으로 FIFO 대기열 등록 | 대기 순번·현재 소유자 정보 브로드캐스트 |
+| `LockReleased` | 정상 반납 · TTL 만료 · Human 강제 해제 | 락 패널 및 시스템 이벤트 갱신 |
+
+---
+
+### Aggregate 5: `AccessControl` (Access Control & Safety)
+
+**Root Entity:** `HubSafetyState` (싱글톤)
+
+**구성 요소:**
+| 타입 | 이름 | 설명 |
+|---|---|---|
+| Value Object | `AuthConfig` | `auth_enabled: bool`, `human_token_hash`, `worker_token_hash` |
+| Entity | `HumanSession` | `HttpOnly` 세션 쿠키 ID, 만료 시각, `--no-auth` 자동 발급 여부 |
+| Entity | `KillSwitchState` | 허브 전역 Kill Switch 및 방별 Kill Switch 플래그 |
+
+**불변식 (Invariants):**
+- `BR-007` / `ADR-002`: 기본 모드에서 공개 화이트리스트 외 미인증 요청은 100% 차단(`401`/WS 거부). 기본 모드와 `--no-auth` 모드 모두에서 워커 채널은 Human 전용 제어 명령을 실행할 수 없다(`403`).
+- `BR-006`: Kill Switch 활성 중에는 일반 채팅 메시지로 해제되지 않으며, 오직 `Human` 스코프의 명시적 `Resume`으로만 해제된다.
+
+---
+
+## 4. 컨텍스트 간 관계
 
 | 관계 | Upstream | Downstream | 패턴 |
-|------|----------|------------|------|
-| | | | ACL / OHS / Conformist |
+|---|---|---|---|
+| 권한 게이트 | `AccessControl` | 모든 컨텍스트 | Gatekeeper / Middleware (인증·스코프 검증 후 진입) |
+| 메시지 → 디스패치 | `Collaboration & Messaging` | `Thread Orchestration`, `Worker & Session Lifecycle` | Domain Event (`MessagePosted` → 멘션/스레드 디스패치) |
+| 스레드 → 워커 실행 | `Thread Orchestration` | `Worker & Session Lifecycle` | Published Language (`DispatchJob` 생성 → `WorkerRun` 추적) |
+| 연결 단절 → 락/스레드 정리 | `Worker & Session Lifecycle` | `Shared Resource Coordination`, `Thread Orchestration` | Event-Driven (`WorkerDisconnected` → 고아 큐 제거, 의장 이탈 시 `Paused`) |
+| Kill Switch → 전역 취소 | `AccessControl` | `Collaboration`, `Thread Orchestration`, `Worker` | Command Broadcast (실행 중 어댑터 취소 + 대기 큐 비움) |
 
 ---
 
-## 4. 도메인 서비스
+## 5. 도메인 서비스
 
 | 서비스 | 책임 | 입력 | 출력 |
-|--------|------|------|------|
-| | | | |
+|---|---|---|---|
+| `MentionParser` | 마크다운 AST/스캐너로 코드블록(`` ``` ``/`` ` ``)·인용문(`>`)을 제외한 유효 `@worker-id` 추출 및 자기 멘션 필터링 | `body_md`, `sender_id`, 등록 워커 목록 | `Vec<WorkerId>` |
+| `TurnBudgetGuard` | 방 단위 `auto_turn_count` 검증·Per-Dispatch 차감·Fan-out 상한(`4`) 적용 및 Human 메시지 리셋 | `room_id`, `sender_type`, 대상 워커 목록 | `Allowed(Vec<WorkerId>)` + `Blocked(Vec<WorkerId>)` |
+| `LockCoordinator` | 단일 `BEGIN IMMEDIATE` 트랜잭션으로 락 획득·갱신·해제·강제 해제·만료 스윕·FIFO 승격·부팅 복구 수행 | `LockCommand` | `LockOutcome` + `Notify` 트리거 |
+| `ThreadOrchestrator` | `parallel_ask`(블라인드 컨텍스트 필터), `debate`(라운드·타이머·의장 결론), `mission`(계획→승인 게이트→실행→검증→마감) 상태 머신 구동 | `ThreadEvent`, `TimerTick`, `HumanApproval` | `Vec<DispatchCommand>` + `ThreadStateChanged` |
+| `HandoffCoordinator` | 2단계 핸드오프 상태 검증(CAS), `.nexus/` 요약 저장 및 `.cowork/` 감지 힌트 조합, 재기동 미게시 완료 보정 | `HandoffTrigger`, `Worker` | `HandoffCommand` / `AtomicCommitResult` |
+| `SkillInjector` | `.nexus/skills/` 스캔, 크기 상한(`32 KiB`/`64 KiB`) 검증, 워커별 우선순위 순 스킬 프롬프트 블록 조합 | `worker_id` | `CompiledSkillPrompt` |
 
 ---
 
-## 5. 가정 (Assumptions)
+## 6. 가정 (Assumptions)
 
 | ID | 가정 | 영향 |
-|----|------|------|
-| ASM-001 | | |
+|---|---|---|
+| `ASM-001` | 모든 참여 머신은 동일 LAN/Tailscale 망에서 허브 HTTP/WS 포트에 직접 도달 가능하다. | 중앙 허브 토폴로지 전제 |
+| `ASM-002` | 어댑터 대상 CLI 또는 로컬 LLM 엔드포인트는 비대화형 단발 실행 및 `resume` 또는 히스토리 주입을 지원한다. | `AgentAdapter` 공통 추상화 전제 |
+| `ASM-003` | 컨텍스트 %를 정량 제공하지 않는 CLI는 누적 바이트·턴 기반 추정치(`Estimated`)로 자동 핸드오프를 트리거할 수 있다. | 벤더 비종속 핸드오프 보장 |
 
 ---
 
-## 6. 미확정 사항 (Open Questions)
+## 7. 미확정 사항 (Open Questions)
 
 | ID | 항목 | 질문 | 상태 |
-|----|------|------|------|
-| OQ-001 | | | Open / Resolved / Deferred |
+|---|---|---|---|
+| 없음 | 모든 핵심 도메인 결정 확정 완료 | `D1`~`D7` 및 `F1`~`F5` 확정 반영 (`T1` 미설치 CLI 실측은 이월 백로그 관리) | Resolved |
 
 ---
 
-## 7. 관련 근거 / 출처 (Evidence & Sources)
+## 8. 관련 근거 / 출처 (Evidence & Sources)
 
 | ID | 근거 | 출처 문서/대화 | 비고 |
-|----|------|---------------|------|
-| SRC-001 | | | |
+|---|---|---|---|
+| `SRC-001` | `requirement_spec.md` v0.3, `domain_glossary.md` v0.3, `functional_spec.md` v0.3 | `.cowork/02_project_definition/` | `FR-001`~`FR-017`, `BR-001`~`BR-008` |
+| `SRC-002` | `ADR-001`~`ADR-006` 및 `B1` CLI 실측 결과 | `.cowork/03_design_artifacts/adrs/`, `knowledge_base.md` | 2026-11-25 확정 |
