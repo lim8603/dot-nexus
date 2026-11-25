@@ -29,20 +29,20 @@
 | 세션 | 날짜 | 세션 Intent | 대상 Milestone | 대상 Task | 결과 |
 |---|---|---|---|---|---|
 | #001 | 2026-11-24 | 온보딩 완료 및 Define 기준 문서 정식화 | 공통 | 프로젝트 공통 | 완료 |
-| #002 | 2026-11-25 | 라이선스 추가, 로컬 Git 초기화 및 GitHub 원격 저장소 초기 업로드 | 공통 | 프로젝트 공통 | 완료 |
+| #002 | 2026-11-25 | GitHub 초기 업로드, 독립 리뷰 체계 구축, `REQ-001` 반입·반영 및 Define Gate 2 통과 | 공통 | 프로젝트 공통 | 완료 |
 
 ---
 
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: 독립 리뷰 AI 세션 교차 감사 & `HQ-004`(`US-001`~`US-006` 승인·Gate 2 통과) → CLI 스파이크(`B1`) / Design 진입.
+- 다음 순서: CLI 연동 스파이크(`B1`) 실측 검증 → Design 기준 문서·ADR 작성 → `REQ-002` 독립 리뷰 & Gate 3 통과.
 
 ---
 
 ## 최근 결정/작업 메모
 
-- 2026-11-25: `lim8603/dot-nexus` Private 저장소 생성, GitHub Flow(`main` + 기능별 단기 브랜치), `LICENSE-MIT`·`LICENSE-APACHE` 추가 및 초기 커밋 푸시 완료.
+- 2026-11-25: GitHub `lim8603/dot-nexus` Private 생성·초기 업로드, `Sage` 독립 리뷰 왕복 체계(`review.py`, `../dot-nexus-review`) 구축·검증, `REQ-001` (`Sage (GPT-6)`) R1~R7 전수 반영, **Define Gate 2 통과 및 Design 단계 진입 (`DEC-009`)**.
 - 2026-11-24: `INT-001` 승인, `deliverable_plan.md` 14종 확정, `OQ-001`~`OQ-005` 전부 해소 (`MIT OR Apache-2.0` + 내장 Web UI 경량 SPA 옵션 B). Gate 1 충족 완료.
 
 ---
@@ -58,4 +58,4 @@
 | 세션 | 날짜 | 주요 내용 |
 |---|---|---|
 | #001 | 2026-11-24 | 프로젝트 온보딩, 4대 진입점 동기화, Define 기준 문서(`INT-001`, 요구사항·기능·용어집·US 6종·리스크·산출물 계획) 초안 작성 |
-| #002 | 2026-11-25 | `LICENSE-MIT`·`LICENSE-APACHE` 생성, 로컬 Git 초기화(`main`), `lim8603/dot-nexus` Private 저장소 생성 및 초기 푸시 |
+| #002 | 2026-11-25 | GitHub 초기 업로드, `Sage` 독립 리뷰 왕복 체계 구축, `REQ-001` 반입·R1~R7 반영, Define Gate 2 통과 및 Design 진입 |

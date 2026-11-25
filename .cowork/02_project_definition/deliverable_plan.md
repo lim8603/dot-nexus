@@ -44,9 +44,9 @@
 
 | # | 산출물 | 필요 여부 | 확정 시점 | 마지막 승인 | 재검토 트리거 | 핵심 기준 문서 | 수집 상태 | 비고 |
 |---|---|---|---|---|---|---|---|---|
-| 1 | 요구사항 명세서 | 필수 | Define | 2026-11-24 / Human | `INT-001` 범위 변경 시 | `requirement_spec.md` | 완료 | `v0.2 Review` — `OQ-001`~`OQ-005` 및 교차 감사 보완 반영 완료 |
-| 2 | 도메인 정의서 | 필수 | Define | 2026-11-24 / Human | 핵심 개념/규칙 변경 시 | `domain_glossary.md` | 완료 | `v0.2 Review` — 용어 15종·약어 8종·`BR-001`~`BR-007` 동기화 완료 |
-| 3 | 기능 명세서 | 필수 | Define | 2026-11-24 / Human | 주요 기능 흐름 변경 시 | `functional_spec.md` | 완료 | `v0.2 Review` — `FUNC-001`~`FUNC-006` 교차 감사 보완 완료 (어댑터 CLI 실측 상세는 `B1` 스파이크 후 Design 계약 확정) |
+| 1 | 요구사항 명세서 | 필수 | Define | 2026-11-25 / Human | `INT-001` 범위 변경 시 | `requirement_spec.md` | 완료 | `v0.2 Approved` — Gate 2 통과 (`OQ-001`~`005`·`REQ-001` 반영) |
+| 2 | 도메인 정의서 | 필수 | Define | 2026-11-25 / Human | 핵심 개념/규칙 변경 시 | `domain_glossary.md` | 완료 | `v0.2 Approved` — Gate 2 통과 (용어 15종·약어 8종·`BR-001`~`BR-007`) |
+| 3 | 기능 명세서 | 필수 | Define | 2026-11-25 / Human | 주요 기능 흐름 변경 시 | `functional_spec.md` | 완료 | `v0.2 Approved` — Gate 2 통과 (`FUNC-001`~`006`, 어댑터 CLI 실측 상세는 `B1` 후 Design 계약 확정) |
 | 4 | 화면설계서 | 권장 | Design | 2026-11-24 / Human | UI 범위/클라이언트 추가 시 | `ui_spec.md` | 미수집 | 초경량 3단 Web UI + PWA (참고 시안 존재) |
 | 5 | WBS | 권장 | Design | 2026-11-24 / Human | 마일스톤 구조 변경 시 | `milestone_registry.md` + `task_registry.md` + `tasks/TASK-*.md` | 미수집 | 1인 프로젝트이므로 경량 Milestone/Task 중심 |
 | 6 | 시스템 아키텍처 설계서 | 필수 | Design | 2026-11-24 / Human | 핵심 컴포넌트/통신 변경 시 | `domain_model.md` + `tech_stack.md` + `adr_registry.md` + 관련 ADR | 미수집 | 오픈소스 기여자·폐쇄망 아키텍처 이해 핵심 |

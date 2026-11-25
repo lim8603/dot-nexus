@@ -25,12 +25,12 @@
 
 | User Story ID | 제목 | 관련 Intent | 관련 Milestone | 우선순위 | 상태 | 문서 경로 | 비고 |
 |---|---|---|---|---|---|---|---|
-| US-001 | 단일 바이너리 즉시 실행 및 멀티 디바이스 연결 | `INT-001` | 없음 | Must | Draft | `02_project_definition/user_stories/US-001_single-binary-and-multi-device-connect.md` | `FUNC-001` (`OQ-002`·교차 감사 반영) |
-| US-002 | 방 기반 멀티 에이전트 대화 및 로컬 파일·미디어 공유 | `INT-001` | 없음 | Must | Draft | `02_project_definition/user_stories/US-002_room-messaging-and-media-sharing.md` | `FUNC-002` (PWA·XSS 반영) |
-| US-003 | 공유 자원 락 조율 및 FIFO 대기 큐 관리 | `INT-001` | 없음 | Must | Draft | `02_project_definition/user_stories/US-003_shared-resource-locks.md` | `FUNC-003` (`OQ-003`·재기동 정리 반영) |
-| US-004 | 동적 지휘자 지정·위임 및 에이전트 무한 루프 방지 | `INT-001` | 없음 | Must | Draft | `02_project_definition/user_stories/US-004_dynamic-leader-and-loop-guardrails.md` | `FUNC-004` (권한 경계·턴 예산/Kill Switch 분리) |
-| US-005 | MCP 능동 참여 및 상시 대기 에이전트 멘션 호출 | `INT-001` | 없음 | Must | Draft | `02_project_definition/user_stories/US-005_hybrid-mcp-and-agent-daemon.md` | `FUNC-005` (`OQ-001`·폐쇄망 검증 분리 반영) |
-| US-006 | 에이전트 정체성 유지 컨텍스트 자동 로테이션 및 수동 핸드오프 | `INT-001` | 없음 | Must | Draft | `02_project_definition/user_stories/US-006_context-auto-rotation-and-handoff.md` | `FUNC-006` (`OQ-004`·완료 시점·재시도 반영) |
+| US-001 | 단일 바이너리 즉시 실행 및 멀티 디바이스 연결 | `INT-001` | 없음 | Must | Approved | `02_project_definition/user_stories/US-001_single-binary-and-multi-device-connect.md` | `FUNC-001` (2026-11-25 Human 승인) |
+| US-002 | 방 기반 멀티 에이전트 대화 및 로컬 파일·미디어 공유 | `INT-001` | 없음 | Must | Approved | `02_project_definition/user_stories/US-002_room-messaging-and-media-sharing.md` | `FUNC-002` (2026-11-25 Human 승인) |
+| US-003 | 공유 자원 락 조율 및 FIFO 대기 큐 관리 | `INT-001` | 없음 | Must | Approved | `02_project_definition/user_stories/US-003_shared-resource-locks.md` | `FUNC-003` (2026-11-25 Human 승인) |
+| US-004 | 동적 지휘자 지정·위임 및 에이전트 무한 루프 방지 | `INT-001` | 없음 | Must | Approved | `02_project_definition/user_stories/US-004_dynamic-leader-and-loop-guardrails.md` | `FUNC-004` (2026-11-25 Human 승인) |
+| US-005 | MCP 능동 참여 및 상시 대기 에이전트 멘션 호출 | `INT-001` | 없음 | Must | Approved | `02_project_definition/user_stories/US-005_hybrid-mcp-and-agent-daemon.md` | `FUNC-005` (2026-11-25 Human 승인) |
+| US-006 | 에이전트 정체성 유지 컨텍스트 자동 로테이션 및 수동 핸드오프 | `INT-001` | 없음 | Must | Approved | `02_project_definition/user_stories/US-006_context-auto-rotation-and-handoff.md` | `FUNC-006` (2026-11-25 Human 승인) |
 
 - `우선순위`: `Must` / `Should` / `Could` / `Won't`
 - `상태`: `Draft` / `Approved` / `Implemented` / `Deferred`

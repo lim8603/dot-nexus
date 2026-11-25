@@ -16,7 +16,7 @@
 | 팀 규모 | 1인 |
 | 협업 모드 | Inactive(준비 중) |
 | 협업 실행 모드 | solo |
-| 현재 Phase | Define |
+| 현재 Phase | Design |
 | 활성 Intent | `INT-001` |
 | 활성 Milestone | 없음 |
 | 활성 Task | 없음 |
@@ -29,11 +29,11 @@
 | 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-11-25_001.md` |
 
 ### 한 줄 상태
-- **Gate 1 충족, `OQ-001`~`OQ-005` 해소, `REQ-001` 독립 리뷰(`Sage (GPT-6)`) R1~R7 전수 반영 완료** (`v0.2 Review` 정렬, Critical 0); `US-001`~`US-006` 및 Define 3대 기준 문서 Human 최종 승인(`HQ-004`) 대기.
+- **Define Gate 2 통과 완료 (`2026-11-25`)** — `INT-001`, `US-001`~`US-006`, Define 3대 기준 문서 전부 `Approved` (`REQ-001` 독립 리뷰 R1~R7 전수 반영); **Design 단계 진입**, 첫 행동은 `B1`(CLI 연동 스파이크).
 
 ### 현재 작업 스트림
-- **Define 최종 승인 대기 (`HQ-004`):** `REQ-001` 독립 리뷰 보고서([review_2026-11-25_001.md](../members/sage/reviews/review_2026-11-25_001.md)) 반입·R1~R7 전수 반영 및 `## 처리` 기록 완료 → `US-001`~`US-006`·3대 Define 기준 문서 승인(`Approved`) 및 Gate 2 통과 판정 대기.
-- **운영 방식:** 1인(`lim8603`, `solo`) + `dot-probe`(`PROP-006`) 준용 메인 작업 AI 세션 및 독립 리뷰 AI 세션(`../dot-nexus-review`) 왕복 운영.
+- **Design 착수 (`B1` 선행):** Claude Code / Codex / Gemini CLI 비대화형 실행·`resume`·컨텍스트 추적 실측 스파이크(`B1`) → Design 기준 문서(`tech_stack.md`, `domain_model.md`, `interface_contract.md`, `data_model.md`, `ui_spec.md`, 핵심 ADR) 작성 → 독립 리뷰(`REQ-002`) → Gate 3.
+- **운영 방식:** 1인(`lim8603`, `solo`) + `dot-probe`(`PROP-006`) 준용 메인 작업 AI 세션 및 독립 리뷰 AI 세션(`../dot-nexus-review`, `review.py` 왕복 검증 완료).
 
 ---
 
@@ -41,14 +41,15 @@
 
 | Task ID | 제목 | 담당 | 상태 | 마지막 갱신일 | 다음 액션 |
 |---|---|---|---|---|---|
-| 없음 | - | - | - | - | `US-001`~`US-006` 승인 및 Define Gate 2 통과 후 CLI 스파이크(`B1`) · Design 착수 |
+| 없음 | - | - | - | - | CLI 연동 스파이크(`B1`) 수행 후 Design 기준 문서·ADR 작성 및 Milestone/Task 구조화 |
 
 ---
 
 ## 다음 시작점
 
-1. **독립 리뷰 & Define Gate 2 통과:** 독립 리뷰 AI 세션으로 Define 기준 문서 전체 교차 감사 → 피드백 반영 → `US-001`~`US-006` 및 요구사항·기능 명세 승인(`Approved`) → Gate 2 판정.
-2. **다음 단계 진입:** CLI 연동 스파이크(`B1`: Claude/Codex/Gemini 비대화형 실행·세션 `resume`·컨텍스트 추적 실측) 수행 후 Design 단계 진입.
+1. **CLI 연동 스파이크 (`B1`):** Claude Code / Codex / Gemini CLI 비대화형 실행, 세션 `resume`, 컨텍스트 사용량 추적 방식 실측 검증 (`RSK-001`, `DEP-001`).
+2. **Design 기준 문서 및 ADR 작성:** `tech_stack.md`, `domain_model.md`, `interface_contract.md`, `data_model.md`, `ui_spec.md` 및 핵심 ADR(웹 프레임워크, Human/Worker 자격 증명 분리, MCP FIFO 대기 프로토콜, CLI 어댑터 트레이트) 작성.
+3. **Design 독립 리뷰 & Gate 3 통과:** `REQ-002` 발행 → `Sage` 독립 리뷰 반영 → Milestone/Task 초안 작성 → Gate 3 통과.
 
 ### 이번 작업에서 다음에 읽을 문서
 
@@ -77,9 +78,9 @@
 
 ## AI 핸드오프 메모
 
-- Gate 1 충족 및 `OQ-001`~`OQ-005` 전부 해소 완료: `INT-001` Approved, `deliverable_plan.md` 14종 확정(Define 3대 필수 산출물 `완료`), 3종+범용 어댑터 트레이트, 공유 토큰 기본 활성화, 서버 FIFO 락 대기 큐, `.nexus/` 독립+`.cowork/` 선택 연계, `MIT OR Apache-2.0` 듀얼 라이선스(`dot-logger` 확인), 내장 Web UI 경량 SPA(Preact/Svelte + TS + Vite → `rust-embed`).
-- 외부망·클라우드 푸시 게이트웨이(APNs/FCM)만 영구 비목표이며, 동일 LAN 기반 모바일/태블릿 네이티브 앱·로컬 알림은 Post-MVP 확장성(`B2`, `FR-013`)으로 열어둠.
-- 잔여 Gate 2 조건은 `US-001`~`US-006` 승인(및 권장 독립 리뷰 AI 세션 교차 감사).
+- Define Gate 2 통과(`2026-11-25`): `INT-001`, `US-001`~`US-006`, `requirement_spec.md`, `domain_glossary.md`, `functional_spec.md` 전부 `Approved`. `REQ-001` 독립 리뷰(`Sage (GPT-6)`) R1~R7 전수 반영 완료.
+- 독립 리뷰 왕복 체계(`.cowork/tools/review.py`, `../dot-nexus-review` `REVIEWER.md`, `uv run --no-project python`) 실동작 검증 완료.
+- Design에서 확정할 위임 항목: Web UI 세부 프레임워크(Preact vs Svelte), Human/Worker 자격 증명 분리 방식, MCP FIFO 대기 수신 프로토콜, 락 기본 TTL/대기 타임아웃, 턴 예산 기본값/Fan-out 카운트, 동일 `@worker-id` 충돌 정책.
 - 공식 산출물(`docs/`, `README`)·소스코드·주석은 영어, 대화·`.cowork/` 작업 문서는 한국어.
 
 ---
@@ -88,7 +89,7 @@
 
 | ID | 항목 | 우선순위 | 관련 문서 | 상태 |
 |---|---|---|---|---|
-| HQ-004 | `US-001`~`US-006` 승인 및 Define Gate 2 통과 판정 (독립 리뷰 AI 세션 교차 감사 실행 여부 포함) | High | `02_project_definition/user_story_registry.md` | Open |
+| 없음 | - | - | - | - |
 
 ---
 
@@ -114,6 +115,7 @@
 | DEC-006 | `OQ-005` 확정: `MIT OR Apache-2.0` 듀얼 라이선스(`dot-logger` 확인) + 내장 Web UI 경량 SPA(Preact/Svelte + TS + Vite → `rust-embed`, 세부 프레임워크 Design 확정) | `02_project_definition/requirement_spec.md` | 2026-11-24 |
 | DEC-007 | GitHub 원격 저장소 `lim8603/dot-nexus` Private 생성, GitHub Flow(`main` + 기능별 단기 브랜치), `LICENSE-MIT`·`LICENSE-APACHE` 초기 커밋 반영 | `session_2026-11-25_001.md` | 2026-11-25 |
 | DEC-008 | 내·외부 교차 감사 권장안 6건 확정: 폐쇄망 범용 어댑터 종단 검증 분리, Human/Worker 권한 경계(`BR-007`), 턴 예산 vs Kill Switch 분리, 핸드오프 초기화 성공 후 완료·재시도, 기본 바인드 주소(`up`:`127.0.0.1`, `hub`:`0.0.0.0`), `arm64` 교차 빌드+x64 통합 검증 | `02_project_definition/requirement_spec.md` | 2026-11-25 |
+| DEC-009 | Define Gate 2 통과 승인: `US-001`~`US-006` 및 Define 3대 기준 문서(`requirement_spec`, `domain_glossary`, `functional_spec`) `Approved`, Design 단계 진입 (`B1` 선행) | `02_project_definition/user_story_registry.md` | 2026-11-25 |
 
 ---
 
@@ -121,10 +123,9 @@
 
 | 파일 | 변경 요약 | 관련 작업 |
 |---|---|---|
-| `.cowork/members/sage/*`, `.cowork/tools/review.py` | 독립 리뷰어(`Sage`) 왕복 체계(`sync`/`finish`/`pull`, `requests/`, `reviews/`) 구축 | 독립 리뷰 체계 구축 |
-| `.cowork/02_project_definition/` (`domain_glossary`, `requirement_spec`, `functional_spec`, `US-001`~`006`, `user_story_registry`, `risk_register`, `deliverable_plan`) | 내·외부 독립 교차 감사 지적사항 및 권장안 6건 일괄 반영, `v0.2 Review` 정렬 | Define Gate 2 보완 |
+| `.cowork/02_project_definition/` (`user_story_registry`, `requirement_spec`, `domain_glossary`, `functional_spec`, `intent_registry`, `deliverable_plan`), `project_state.md` | `REQ-001` R1~R7 반영 및 Human Gate 2 최종 승인(`Approved`), Design 전환 | Define Gate 2 통과 |
+| `.cowork/members/sage/*`, `.cowork/tools/review.py` | 독립 리뷰어(`Sage`) 왕복 체계 구축, `REQ-001` 및 `review_2026-11-25_001.md` 반입·처리 | 독립 리뷰 체계 구축 |
 | `LICENSE-MIT`, `LICENSE-APACHE` | `MIT OR Apache-2.0` 듀얼 라이선스(Copyright 2026 LIM SEUNG HYUN) 추가 및 GitHub 초기 업로드 | GitHub 초기화 |
-| `.cowork/02_project_definition/intents/INT-001_*.md`, `intent_registry.md` | `INT-001` 승인 및 LAN 모바일/태블릿 Post-MVP 확장성 반영 | Gate 1 승인 |
 
 ---
 
@@ -132,8 +133,8 @@
 
 | 유형 | ID | 제목 | 상태 | 비고 |
 |---|---|---|---|---|
-| Intent | `INT-001` | 폐쇄망·로컬 퍼스트 병렬 멀티-에이전트 협업 허브(`dot-nexus`) 구축 | Approved | Gate 1 충족 |
-| User Story | `US-001`~`US-006` | MVP 핵심 사용자 스토리 6종 (`user_story_registry.md` 참조) | Draft | `US-003` FIFO 큐 반영, 승인 대기 |
+| Intent | `INT-001` | 폐쇄망·로컬 퍼스트 병렬 멀티-에이전트 협업 허브(`dot-nexus`) 구축 | Approved | Gate 1·2 충족 |
+| User Story | `US-001`~`US-006` | MVP 핵심 사용자 스토리 6종 (`user_story_registry.md` 참조) | Approved | 2026-11-25 Human 승인 (Gate 2 통과) |
 
 ---
 

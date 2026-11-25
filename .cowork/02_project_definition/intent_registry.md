@@ -25,7 +25,7 @@
 
 | Intent ID | 제목 | 상태 | 우선순위 | 현재 초점 Phase | 관련 Milestone | 문서 경로 | 비고 |
 |-----------|------|------|----------|-----------------|----------------|----------|------|
-| INT-001 | 폐쇄망·로컬 퍼스트 병렬 멀티-에이전트 협업 허브(`dot-nexus`) 구축 | Approved | Must | Define | 없음 | `02_project_definition/intents/INT-001_local-first-multi-agent-nexus.md` | 2026-11-24 Human 승인 (LAN 모바일/태블릿 확장성 보완 반영) |
+| INT-001 | 폐쇄망·로컬 퍼스트 병렬 멀티-에이전트 협업 허브(`dot-nexus`) 구축 | Approved | Must | Design | 없음 | `02_project_definition/intents/INT-001_local-first-multi-agent-nexus.md` | 2026-11-24 Human 승인, 2026-11-25 Define Gate 2 통과 |
 
 - `상태`: `Draft` / `Approved` / `Superseded` / `Split` / `Closed`
 - `우선순위`: `Must` / `Should` / `Could`
@@ -36,8 +36,8 @@
 ## 활성 Intent 요약
 
 - 현재 활성 Intent: `INT-001` (Approved)
-- 다음 승인 대상: `US-001`~`US-006` 승인 및 Define Gate 2 통과 판정
-- Human 확인 필요 사항: `US-001`~`US-006` 승인 및 독립 리뷰 AI 세션 교차 감사 여부 확인 (`OQ-001`~`OQ-005` 전부 해소)
+- 현재 단계: **Design** (2026-11-25 Define Gate 2 통과 완료 — `US-001`~`US-006` 및 Define 3대 기준 문서 `Approved`)
+- 다음 행동: CLI 연동 스파이크(`B1`) 실측 검증 후 Design 기준 문서 및 핵심 ADR 작성
 
 ---
 
