@@ -63,7 +63,7 @@
 
 | ID | 의존 대상 | 영향 | 상태 |
 |---|---|---|---|
-| DEP-001 | **외부 AI CLI 도구 인터페이스** (Claude Code CLI, Codex CLI, Gemini CLI 등) | 비대화형 실행, 세션 `resume`, 컨텍스트/토큰 사용량 출력 형식에 따라 CLI 어댑터 설계와 MVP 검증 우선순위가 결정됨 | 스파이크 미실시 (`B1`, Design 전 검증 필요) |
+| DEP-001 | **외부 AI CLI 도구 인터페이스** (Claude Code CLI, Codex CLI, Gemini CLI, Antigravity `agy` CLI 등) | 비대화형 실행, 세션 `resume`, 컨텍스트/토큰 사용량 출력 형식에 따라 CLI 어댑터 설계와 MVP 검증 우선순위가 결정됨 | 1차 스파이크 완료 (`B1`: Claude `2.1.330` 실측 완료, Codex/Gemini/`agy` 공식 사양 확보 및 로컬 LLM OpenAI-Compatible 경로 도출; 미설치 CLI 실측은 환경 확보 시 보완) |
 | DEP-002 | **MCP(Model Context Protocol) 표준 스펙 및 클라이언트 호환성** | `dot-nexus-mcp`의 전송 계층(stdio/SSE/Streamable HTTP) 및 툴 스키마 호환성 결정 | 검토 예정 (Design 단계) |
 | DEP-003 | **로컬 OS 방화벽 및 LAN 네트워크 정책** | Windows Defender 방화벽·사내망 mDNS 차단 여부에 따라 멀티 디바이스 연결 UX 영향 | 완화 전략 수립 필요 (`FR-012`, `RSK-006`) |
 

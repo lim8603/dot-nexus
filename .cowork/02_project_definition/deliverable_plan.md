@@ -78,7 +78,7 @@
 | 산출물 | 필요 데이터 | 수집 방법 | 담당 | 우선순위 | 상태 |
 |---|---|---|---|---|---|
 | 요구사항 명세서 / 도메인 정의서 / 기능 명세서 | `OQ-001`~`OQ-005` 확정 및 내·외부 독립 교차 감사 보완 완료 | 질문 + 교차 감사 | Joint | High | 완료 |
-| API 명세서 / 시스템 아키텍처 설계서 | Claude/Codex/Gemini CLI 비대화형 실행·세션 `resume`·컨텍스트 사용량 실측 결과 (필요 시 기능 명세서 어댑터 상세 보완) | 분석 (CLI 스파이크 `B1`) | AI | High | 미수집 |
+| API 명세서 / 시스템 아키텍처 설계서 | Claude/Codex/Gemini/`agy` CLI 비대화형 실행·세션 `resume`·컨텍스트 추적 및 로컬 LLM(Qwen/DeepSeek) 연동 기준 | 분석 (CLI 스파이크 `B1`) | AI | High | 수집중 *(Claude 실측 완료, Codex/Gemini/`agy` 사양 조사 및 로컬 LLM OpenAI-Compatible 설계 기준 도출; 미설치 CLI 실측은 환경 확보 시 보완)* |
 | 시스템 아키텍처 설계서 / API 명세서 | Hub-Agent-MCP 프로토콜 계약(추후 LAN 모바일/태블릿 확장 고려), Human/Worker 자격 증명 분리, CLI 어댑터 트레이트, 동적 지휘자·FIFO 락 상태 머신 | 분석 + 설계 | Joint | High | 미수집 |
 | DB 설계서 | SQLite 테이블 스키마(방, 메시지, 첨부, 워커, 락+FIFO 큐, 핸드오프 스냅샷) 및 WAL/마이그레이션 전략 | 분석 + 설계 | AI | Medium | 미수집 |
 | 화면설계서 | 내장 초경량 Web UI 3단 레이아웃 최소 와이어프레임·컴포넌트 상태·토큰 로그인 진입(참고 시안 기준 정식화) | 분석 + 질문 | Joint | Medium | 미수집 |

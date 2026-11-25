@@ -47,8 +47,8 @@
 
 ## 다음 시작점
 
-1. **CLI 연동 스파이크 (`B1`):** Claude Code / Codex / Gemini CLI 비대화형 실행, 세션 `resume`, 컨텍스트 사용량 추적 방식 실측 검증 (`RSK-001`, `DEP-001`).
-2. **Design 기준 문서 및 ADR 작성:** `tech_stack.md`, `domain_model.md`, `interface_contract.md`, `data_model.md`, `ui_spec.md` 및 핵심 ADR(웹 프레임워크, Human/Worker 자격 증명 분리, MCP FIFO 대기 프로토콜, CLI 어댑터 트레이트) 작성.
+1. **Design 핵심 결정 확정 및 ADR 작성:** `B1` 1차 스파이크 결과(`knowledge_base.md`)를 바탕으로 Design 핵심 결정 확정 — Web UI 프레임워크(Preact vs Svelte), Human/Worker 자격 증명 분리, MCP FIFO 대기 프로토콜, 어댑터 구성(`OpenAiCompatibleAdapter` + `agy` 어댑터 포함 여부).
+2. **Design 기준 문서 작성:** `tech_stack.md`, `domain_model.md`, `interface_contract.md`, `data_model.md`, `ui_spec.md` 및 핵심 ADR(`ADR-001`~) 작성.
 3. **Design 독립 리뷰 & Gate 3 통과:** `REQ-002` 발행 → `Sage` 독립 리뷰 반영 → Milestone/Task 초안 작성 → Gate 3 통과.
 
 ### 이번 작업에서 다음에 읽을 문서
@@ -59,28 +59,28 @@
 
 ## 이월 백로그 (Carryover Backlog)
 
-**채번:** 다음 `T` = `T1` · 다음 `B` = `B3`
+**채번:** 다음 `T` = `T2` · 다음 `B` = `B3`
 
 **트리거 대기 (T) — 무엇이 풀려야 착수할 수 있는 일**
 
 | ID | 항목 | 트리거 | 관련 | 출처 |
 |---|---|---|---|---|
-| 없음 | - | - | - | - |
+| T1 | 미설치 CLI(`codex`, `gemini`, `agy`) 및 로컬 LLM 실기기 실측 | 대상 CLI 설치 머신 또는 로컬 LLM(Ollama/vLLM) 테스트 환경 확보 시 | `RSK-001`, `DEP-001` | `session_2026-11-25_001.md` |
 
 **백로그 (B) — 지금 당장 처리하지 못했거나 새로 떠올라 쌓아둔 일**
 
 | ID | 항목 | 내용 | 구분 | 관련 | 출처 |
 |---|---|---|---|---|---|
-| B1 | CLI 연동 스파이크 | Claude Code / Codex / Gemini CLI의 비대화형 실행, 세션 `resume`, 컨텍스트 사용량 추적 방식 실측 검증 (`RSK-001`, `DEP-001`) | 착수 가능 | `INT-001` | `session_2026-11-24_001.md` |
+| B1 | CLI 연동 스파이크 | **[1차 완료]** Claude Code(`2.1.330`) 실측 완료(`-p`, `--resume`, `stream-json`, 컨텍스트 % 함정 검증) + Codex/Gemini/`agy` 사양 조사 + 로컬 LLM(Qwen/DeepSeek) `OpenAiCompatibleAdapter` 설계 기준 도출(`knowledge_base.md`). 미설치 CLI 실기기 검증은 `T1`으로 이관 | 완료(1차) | `INT-001` | `session_2026-11-25_001.md` |
 | B2 | Phase 2+ 확장 클라이언트 | VS Code 확장 패널(Webview), SSH 관제용 `dot-nexus tui`, 사내 메신저 브리지 어댑터, **동일 LAN 기반 모바일/태블릿 네이티브 앱 및 로컬 알림** (`FR-013`) | 기록 | `INT-001` | `session_2026-11-24_001.md` |
 
 ---
 
 ## AI 핸드오프 메모
 
-- Define Gate 2 통과(`2026-11-25`): `INT-001`, `US-001`~`US-006`, `requirement_spec.md`, `domain_glossary.md`, `functional_spec.md` 전부 `Approved`. `REQ-001` 독립 리뷰(`Sage (GPT-6)`) R1~R7 전수 반영 완료.
-- 독립 리뷰 왕복 체계(`.cowork/tools/review.py`, `../dot-nexus-review` `REVIEWER.md`, `uv run --no-project python`) 실동작 검증 완료.
-- Design에서 확정할 위임 항목: Web UI 세부 프레임워크(Preact vs Svelte), Human/Worker 자격 증명 분리 방식, MCP FIFO 대기 수신 프로토콜, 락 기본 TTL/대기 타임아웃, 턴 예산 기본값/Fan-out 카운트, 동일 `@worker-id` 충돌 정책.
+- Define Gate 2 통과(`2026-11-25`) 및 `B1` 1차 스파이크 완료(`knowledge_base.md` 기록).
+- `B1` 핵심 발견: Claude `2.1.330`은 stdin EOF 닫기 필수(미닫기 시 3초 지연), 컨텍스트 %는 누적 `modelUsage`가 아니라 `usage.iterations[-1]` 기준 계산; 로컬 LLM(Qwen/DeepSeek)은 `OpenAiCompatibleAdapter`(`/v1/chat/completions`) + `GenericCommandAdapter` 2트랙으로 Mock HTTP 자동 테스트 가능.
+- Design에서 확정할 항목: Web UI 프레임워크(Preact vs Svelte), Human/Worker 자격 증명 분리, MCP FIFO 대기 프로토콜, 어댑터 구성(`OpenAiCompatibleAdapter`·`agy` 포함 여부), 락 기본 TTL/대기 타임아웃, 턴 예산 기본값/Fan-out 카운트, 동일 `@worker-id` 충돌 정책.
 - 공식 산출물(`docs/`, `README`)·소스코드·주석은 영어, 대화·`.cowork/` 작업 문서는 한국어.
 
 ---
