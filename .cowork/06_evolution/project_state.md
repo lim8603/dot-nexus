@@ -29,10 +29,10 @@
 | 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-11-25_002.md` |
 
 ### 한 줄 상태
-- **Design 5대 기준 문서(`v1.7 Review`) · `ADR-001`~`006` · `US-001`~`012` · `MS-1`~`6`/`TASK-001`~`22` 보완 완료 (`2026-11-26`)** — `REQ-008` R1~R4 전수 해소 완료 → **`REQ-009` 최종 사인오프 후 Human Gate 3 승인 & Build(`MS-1`) 진입**.
+- **Design 5대 기준 문서(`v1.8 Review`) · `ADR-001`~`006` · `US-001`~`012` · `MS-1`~`6`/`TASK-001`~`22` 보완 완료 (`2026-11-26`)** — `REQ-009` R1~R2 전수 해소 완료 → **`REQ-010` 최종 사인오프 후 Human Gate 3 승인 & Build(`MS-1`) 진입**.
 
 ### 현재 작업 스트림
-- **Design `v1.7` 최종 사인오프 (`REQ-009`):** `REQ-008` 지적 4건(R1 `mission_tasks.task_revision`·`worker_runs.mission_task_revision` 불변 개정 귀속, R2 데몬 `nexus-task-result` 구조화 결과 규약, R3 호스트 로컬 `reset-admin-token` 복구 절차, R4 상시 청취 `worker_runs(queued)` 동시 원자 예약·`uq_worker_runs_ambient_dedup`·전송 전 Kill Switch/실패/재기동 정리) 전수 반영 및 `REQ-009` 발행 완료.
+- **Design `v1.8` 최종 사인오프 (`REQ-010`):** `REQ-009` 지적 2건(R1 `worker_runs.mission_task_outcome` 영속화 및 데몬·REST·MCP 완료 판정 단일화 `409 ERR_RUN_OUTCOME_NOT_DONE`, R2 허브 `WorkerOutboundGate` 단일 FIFO 송신/취소 직렬화 + 데몬 `cancelled_run_ids` 툼스톤) 전수 반영 및 `REQ-010` 발행 완료.
 - **운영 방식:** 1인(`lim8603`, `solo`) + `dot-probe`(`PROP-006`) 준용 메인 작업 AI 세션 및 독립 리뷰 AI 세션(`../dot-nexus-review`, `review.py` 왕복 검증 완료).
 
 ---
@@ -41,13 +41,13 @@
 
 | Task ID | 제목 | 담당 | 상태 | 마지막 갱신일 | 다음 액션 |
 |---|---|---|---|---|---|
-| 없음 | - | - | - | - | `../dot-nexus-review`에서 `REQ-009` 최종 사인오프 실행 → `review.py pull` 확인 → Human Gate 3 승인 후 `TASK-001` 착수 |
+| 없음 | - | - | - | - | `../dot-nexus-review`에서 `REQ-010` 최종 사인오프 실행 → `review.py pull` 확인 → Human Gate 3 승인 후 `TASK-001` 착수 |
 
 ---
 
 ## 다음 시작점
 
-1. **독립 리뷰 최종 사인오프 (`REQ-009`):** `../dot-nexus-review`에서 `REQ-009` 실행 → 메인 세션 `review.py pull` → **Human Design Gate 3 승인**.
+1. **독립 리뷰 최종 사인오프 (`REQ-010`):** `../dot-nexus-review`에서 `REQ-010` 실행 → 메인 세션 `review.py pull` → **Human Design Gate 3 승인**.
 2. **Build 착수 (`MS-1`):** Gate 3 승인 직후 `TASK-001`(Cargo 워크스페이스 5크레이트 · 실용적 헥사고날 계층 + `HubStore` 스캐폴드) → `TASK-002`(SQLite WAL 20개 테이블) → `TASK-003`(다중 Human RBAC/TLS) 순차 구현. *(UI 번들 빌드용 Node/pnpm은 `TASK-005` 전까지 설치 확인.)*
 
 ### 이번 작업에서 다음에 읽을 문서
@@ -121,6 +121,7 @@
 | DEC-014 | `REQ-006` R1~R8 전수 수용(`worker_runs.mission_phase/mission_task_id`·`running` 실패 롤백, `threads.approved_by_human_id/approved_at`, SQLite `humans` 단일 권위 저장소·`auth.json` 워커 해시 전용, 상시 청취 혼합 디바운스·직접 멘션 공용 팬아웃 4·원자 예약·`message.stream_delta` 비노출, `service → infra::store::HubStore` 명시적 의존, 평가 본인 수정/`Admin` 삭제 전용, 모든 미션 `max_turns 3..100`) 및 `REQ-007` 최종 사인오프 진행 확정 | `.cowork/members/sage/reviews/review_2026-11-26_002.md` | 2026-11-26 |
 | DEC-015 | `REQ-007` R1~R6 전수 해소(`worker_runs.mission_task_id` 불변 감사 키, `mission_tasks` `done` `status=='succeeded'` 엄격 확정·`409 ERR_RUN_NOT_SUCCEEDED`·데몬 `run.completed` 원자 커밋, `approve` 3액션 `approve`/`revise`/`cancel` 분기, `up` 메모리 `admin`→영속 모드 자동 전환, `messages.auto_fanout_used` 공용 팬아웃·`selected.len()` 실선택 차감, `threads.max_turns IS NOT NULL` `CHECK`) — Design `v1.6` 완료 | `.cowork/members/sage/reviews/review_2026-11-26_003.md` | 2026-11-26 |
 | DEC-016 | `REQ-008` R1~R4 전수 해소(`mission_tasks.task_revision`·`worker_runs.mission_task_revision` 불변 개정 귀속·`409 ERR_STALE_TASK_REVISION`, 데몬 `nexus-task-result` 구조화 결과 규약, 호스트 로컬 `reset-admin-token` 복구 CLI, 상시 청취 `worker_runs(queued)` 동시 원자 예약·`uq_worker_runs_ambient_dedup`·전송 전 Kill Switch/실패/재기동 정리) — Design `v1.7` 및 `REQ-009` 발행 | `.cowork/members/sage/reviews/review_2026-11-26_004.md` | 2026-11-26 |
+| DEC-017 | `REQ-009` R1~R2 전수 해소(`worker_runs.mission_task_outcome` 영속화 및 데몬·REST·MCP 3경로 완료 판정 단일화 `409 ERR_RUN_OUTCOME_NOT_DONE`, 허브 워커 연결별 `WorkerOutboundGate` 단일 FIFO 송신/취소 직렬화 + 데몬 `cancelled_run_ids` 툼스톤) — Design `v1.8` 및 `REQ-010` 최종 사인오프 발행 | `.cowork/members/sage/reviews/review_2026-11-26_005.md` | 2026-11-26 |
 
 ---
 
@@ -128,12 +129,13 @@
 
 | 파일 | 변경 요약 | 관련 작업 |
 |---|---|---|
+| `.cowork/02_project_definition/` (`requirement_spec`, `domain_glossary`, `functional_spec`, `deliverable_plan`, `US-008/010/012`), `.cowork/03_design_artifacts/` (`ADR-006`, `domain_model`, `data_model`, `interface_contract`), `.cowork/04_implementation/task_registry.md`, `review_2026-11-26_005.md`, `project_state.md`, `my_state.md` | `REQ-009` R1~R2 전수 해소(`v1.8 Review`) 및 `REQ-010` 최종 사인오프 발행 | Design `v1.8` & `REQ-010` |
 | `.cowork/02_project_definition/` (`requirement_spec`, `domain_glossary`, `functional_spec`, `deliverable_plan`, `US-008/010/011/012`), `.cowork/03_design_artifacts/` (`ADR-002/006`, `domain_model`, `data_model`, `interface_contract`), `.cowork/04_implementation/task_registry.md`, `review_2026-11-26_004.md`, `project_state.md`, `my_state.md` | `REQ-008` R1~R4 전수 해소(`v1.7 Review`) 및 `REQ-009` 최종 사인오프 발행 | Design `v1.7` & `REQ-009` |
 | `.cowork/02_project_definition/` (`requirement_spec`, `domain_glossary`, `functional_spec`, `deliverable_plan`, `US-008/010/011/012`), `.cowork/03_design_artifacts/` (`ADR-002/006`, `domain_model`, `data_model`, `interface_contract`, `ui_spec`), `.cowork/04_implementation/task_registry.md`, `review_2026-11-26_003.md`, `project_state.md`, `my_state.md` | `REQ-007` R1~R6 전수 해소(`v1.6 Review`) 및 `## 처리` 기록 완료 | Design `v1.6` 완료 |
 | `.cowork/02_project_definition/` (`requirement_spec`, `domain_glossary`, `functional_spec`, `deliverable_plan`, `US-008/010/011/012`), `.cowork/03_design_artifacts/` (`ADR-001/002/006`, `domain_model`, `data_model`, `interface_contract`, `ui_spec`), `.cowork/04_implementation/` (`coding_convention`, `task_registry`), `review_2026-11-26_002.md`, `project_state.md`, `my_state.md` | `REQ-006` R1~R8 전수 해소(`v1.5 Review`) 및 `REQ-007` 최종 사인오프 발행 | Design `v1.5` & `REQ-007` |
 | `.cowork/02_project_definition/` (`requirement_spec`, `domain_glossary`, `functional_spec`, `risk_register`, `user_story_registry`, `US-008`, `US-010`, `US-011`, `US-012`), `.cowork/03_design_artifacts/` (`ADR-001/002/006`, `adr_registry`, `tech_stack`, `domain_model`, `data_model`, `interface_contract`, `ui_spec`), `.cowork/04_implementation/` (`coding_convention`, `milestone_registry`, `task_registry`), `review_2026-11-26_001.md` | `REQ-005` R1~R3 전수 보완 + 다중 Human RBAC(`FR-019`) + 방별 상시 청취(`FR-020`) + 실용적 헥사고날 모듈 경계(`ADR-001`) `v1.4` 반영 및 `REQ-006` 발행 | Design `v1.4` & `REQ-006` |
 | `.cowork/02_project_definition/` (`user_story_registry`, `requirement_spec`, `domain_glossary`, `functional_spec`, `intent_registry`, `deliverable_plan`), `project_state.md` | `REQ-001` R1~R7 반영 및 Human Gate 2 최종 승인(`Approved`), Design 전환 | Define Gate 2 통과 |
-| `.cowork/members/sage/*`, `.cowork/tools/review.py` | 독립 리뷰어(`Sage`) 왕복 체계 구축, `REQ-001`~`008` 반입·처리 | 독립 리뷰 체계 구축 |
+| `.cowork/members/sage/*`, `.cowork/tools/review.py` | 독립 리뷰어(`Sage`) 왕복 체계 구축, `REQ-001`~`009` 반입·처리 | 독립 리뷰 체계 구축 |
 | `LICENSE-MIT`, `LICENSE-APACHE` | `MIT OR Apache-2.0` 듀얼 라이선스(Copyright 2026 LIM SEUNG HYUN) 추가 및 GitHub 초기 업로드 | GitHub 초기화 |
 
 ---
@@ -145,7 +147,7 @@
 | Intent | `INT-001` | 폐쇄망·로컬 퍼스트 병렬 멀티-에이전트 협업 허브(`dot-nexus`) 구축 | Approved | Gate 1·2 충족 |
 | User Story | `US-001`~`US-012` | 1차 제품 범위 사용자 스토리 12종 (`user_story_registry.md` 참조) | Approved | `MS-1`~`MS-6` 매핑 (`v0.1`~`v0.3`) |
 | ADR | `ADR-001`~`ADR-006` | 핵심 아키텍처 결정 6종 (`adr_registry.md` 참조) | Accepted | 2026-11-26 Human 확정 (`D1`~`D7`, `F1`~`F6`, `FR-019`~`020`, Hexagonal + `HubStore`) |
-| Design Docs | `tech_stack`, `domain_model`, `data_model`, `interface_contract`, `ui_spec` | Design 5대 기준 본문(`v1.7 Review`) + `coding_convention.md` + `MS-1`~`6` / `TASK-001`~`22` | Review | `REQ-009` 최종 사인오프 → Human Gate 3 승인 대기 |
+| Design Docs | `tech_stack`, `domain_model`, `data_model`, `interface_contract`, `ui_spec` | Design 5대 기준 본문(`v1.8 Review`) + `coding_convention.md` + `MS-1`~`6` / `TASK-001`~`22` | Review | `REQ-010` 최종 사인오프 → Human Gate 3 승인 대기 |
 
 ---
 

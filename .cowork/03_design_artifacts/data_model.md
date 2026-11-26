@@ -11,7 +11,7 @@
 | 관련 Intent | `INT-001` |
 | 저장소 유형 | RDBMS (Embedded SQLite WAL) + 로컬 파일시스템 (`.nexus/`) |
 | 기술 스택 | `rusqlite` (`bundled`), SQLite 3.x |
-| 버전 | v1.7 (Review — `REQ-008` R1~R4 보완: `mission_tasks.task_revision`·`worker_runs.mission_task_revision`·`uq_worker_runs_ambient_dedup`·로컬 복구 절차) |
+| 버전 | v1.8 (Review — `REQ-009` R1~R2 보완: `worker_runs.mission_task_outcome` 컬럼·CHECK 추가 및 완료 판정 3경로 단일화) |
 | 관련 ADR | `ADR-001`, `ADR-002`, `ADR-004`, `ADR-005`, `ADR-006` |
 
 ---
@@ -130,7 +130,7 @@
 | `assignee_worker_id` | `TEXT` | `NULL FK -> workers(worker_id) ON DELETE SET NULL` | 담당 워커 |
 | `status` | `TEXT` | `NOT NULL DEFAULT 'todo' CHECK (status IN ('todo','in_progress','done','blocked','cancelled'))` | 진행 상태 |
 | `result_message_id` | `TEXT` | `NULL` | 완료 근거 메시지 ID |
-| `completed_run_id` | `TEXT` | `NULL FK -> worker_runs(run_id) ON DELETE RESTRICT` | 워커 완료 시 필수 검증 실행 ID (`worker_runs` 동일 방·스레드·`trigger_kind='mission'`·`mission_phase='executing'`·**불변 `(worker_runs.mission_task_id, worker_runs.mission_task_revision) == (task_id, task_revision)`**·**`worker_runs.status == 'succeeded'`**만 허용; 구 개정 `409 ERR_STALE_TASK_REVISION`·`running` `409 ERR_RUN_NOT_SUCCEEDED` 거부; 데몬 `nexus-task-result` 유효 `outcome='done'`은 `run.completed` 단일 트랜잭션 원자 커밋; Human 수동 완료 또는 워커 삭제 후 `NULL`, `REQ-005 R2`, `REQ-007 R1, R2`, `REQ-008 R1, R2`) |
+| `completed_run_id` | `TEXT` | `NULL FK -> worker_runs(run_id) ON DELETE RESTRICT` | 워커 완료 시 필수 검증 실행 ID (`worker_runs` 동일 방·스레드·`trigger_kind='mission'`·`mission_phase='executing'`·불변 `(worker_runs.mission_task_id, worker_runs.mission_task_revision) == (task_id, task_revision)`·`worker_runs.status == 'succeeded'`·**`worker_runs.mission_task_outcome == 'done'`**만 허용; `in_progress`/`blocked`/`invalid`/`NULL` 시 **`409 ERR_RUN_OUTCOME_NOT_DONE`**, 구 개정 `409 ERR_STALE_TASK_REVISION`, `running` `409 ERR_RUN_NOT_SUCCEEDED` 거부; 데몬 `nexus-task-result` 유효 `outcome='done'`은 `run.completed` 단일 트랜잭션 원자 커밋; Human 수동 완료 또는 워커 삭제 후 `NULL`, `REQ-005 R2`, `REQ-007 R1, R2`, `REQ-008 R1, R2`, `REQ-009 R1`) |
 | `completed_by_worker_id` | `TEXT` | `NULL` | 불변 완료 주체 워커 ID — **오직 검증된 `completed_run_id`의 `worker_runs.worker_id`에서만 파생** (Human 수동 완료 시 `NULL`) |
 | `completed_adapter_kind` | `TEXT` | `NULL` | 불변 완료 어댑터 스냅샷 — **오직 `worker_runs.adapter_kind`에서만 파생** (완료 시점 워커 폴백 금지, `REQ-005 R2`) |
 | `completed_model_id` | `TEXT` | `NULL` | 불변 완료 모델 스냅샷 — **오직 `worker_runs.model_id`에서만 파생** (`group_by=model` 귀속 키; Human 수동 완료 시 `NULL`로 집계 제외, `REQ-005 R2`) |
@@ -223,6 +223,7 @@
 | `mission_phase` | `TEXT` | `NULL CHECK (mission_phase IS NULL OR mission_phase IN ('planning','executing','summarizing'))` | `trigger_kind='mission'` 전용 단계 구분 — `completed_run_id` 검증 시 `'executing'`만 허용 (`REQ-006 R1`) |
 | `mission_task_id` | `TEXT` | `NULL` | `mission_phase='executing'`에서 배정 실행된 하위 작업 ID (**불변 감사 키 — `ON DELETE SET NULL` 미사용**: 작업 삭제·재생성 후에도 원래 작업 ID를 영구 보존, `REQ-007 R1`) |
 | `mission_task_revision` | `INTEGER` | `NULL CHECK (mission_task_revision IS NULL OR mission_task_revision >= 1)` | 디스패치 시점의 불변 `mission_tasks.task_revision` 스냅샷 — 재오픈·범위 변경 후 구 개정의 성공·지연 완료가 새 완료로 승격되는 것을 차단 (`REQ-008 R1`) |
+| `mission_task_outcome` | `TEXT` | `NULL CHECK (mission_task_outcome IS NULL OR mission_task_outcome IN ('done','in_progress','blocked','invalid'))` | 배정 작업 데몬 `run.completed`의 `` ```nexus-task-result `` 파싱 결과 영속 판정 — 데몬·REST·MCP 세 경로 모두 `mission_task_outcome == 'done'`일 때만 `mission_tasks.status='done'` 승격을 허용(`in_progress`/`blocked`/`invalid`/`NULL` 시 `409 ERR_RUN_OUTCOME_NOT_DONE`, `REQ-009 R1`) |
 | `origin_actor_type` | `TEXT` | `NOT NULL CHECK (origin_actor_type IN ('human','worker','orchestrator'))` | 발신 주체 (방 턴 예산/차단 판별 근거) |
 | `status` | `TEXT` | `NOT NULL CHECK (status IN ('queued','running','succeeded','failed','cancelled','blocked_budget'))` | 실행 상태 (`ambient` 예약 시 카운터 갱신과 동일 트랜잭션에서 `queued` 생성, 부팅 복구 시 미종결 `queued`/`running` 일괄 `cancelled` 정리, `REQ-008 R4`) |
 | `suppressed_no_reply` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (suppressed_no_reply IN (0,1))` | `ambient` 실행이 `[[NO_REPLY]]` 침묵 마커로 메시지 미게시 종료된 여부 (리더보드 실행 성공률 분모 제외, `FR-020`) |
@@ -235,8 +236,8 @@
 | `error_message` | `TEXT` | `NULL` | 실패/취소 사유 |
 | `created_at` | `TEXT` | `NOT NULL` | 큐 적재 시각 |
 
-**테이블 수준 제약 (`REQ-006 R1`, `REQ-008 R1`):**
-- `CHECK ((trigger_kind = 'mission' AND mission_phase IS NOT NULL AND ((mission_task_id IS NULL AND mission_task_revision IS NULL) OR (mission_phase = 'executing' AND mission_task_id IS NOT NULL AND mission_task_revision IS NOT NULL))) OR (trigger_kind != 'mission' AND mission_phase IS NULL AND mission_task_id IS NULL AND mission_task_revision IS NULL))`
+**테이블 수준 제약 (`REQ-006 R1`, `REQ-008 R1`, `REQ-009 R1`):**
+- `CHECK ((status = 'succeeded' OR mission_task_outcome IS NULL) AND ((trigger_kind = 'mission' AND mission_phase IS NOT NULL AND ((mission_task_id IS NULL AND mission_task_revision IS NULL AND mission_task_outcome IS NULL) OR (mission_phase = 'executing' AND mission_task_id IS NOT NULL AND mission_task_revision IS NOT NULL))) OR (trigger_kind != 'mission' AND mission_phase IS NULL AND mission_task_id IS NULL AND mission_task_revision IS NULL AND mission_task_outcome IS NULL)))`
 
 **인덱스:**
 | 이름 | 컬럼 | 유형 |

@@ -9,8 +9,8 @@
 | 항목 | 내용 |
 | --- | --- |
 | 관련 Intent | `INT-001` |
-| 버전 | v0.9 |
-| 상태 | Approved *(2026-11-26 Gate 2 통과 + F1~F6 · `FR-019`~`020` 및 `REQ-002`~`008` 정합 반영)* |
+| 버전 | v1.0 |
+| 상태 | Approved *(2026-11-26 Gate 2 통과 + F1~F6 · `FR-019`~`020` 및 `REQ-002`~`009` 정합 반영)* |
 
 ---
 
@@ -533,8 +533,8 @@
    - `action = "cancel"`: 기존 승인 기록을 변경하지 않고 `Cancelled`로 종결(타이머 정지 유지).
    (`완전 자율` 선택 시 바로 `Executing` 진입.)
 6. `Executing` 단계에서 워커들이 승인된 하위 작업을 분담 수행(`worker_runs.mission_phase='executing'`, 배정 작업 실행 시 **불변 감사 쌍 `(mission_task_id, mission_task_revision)` 기록 — 작업 삭제·재생성·재오픈·범위 변경 시 `mission_tasks.task_revision += 1`로 구 실행과 분리**, `REQ-007 R1`, `REQ-008 R1`)하고 리드가 검증·재토론을 조율한다.
-   - **데몬 작업 결과 구조화 규약 (`nexus-task-result`, `REQ-008 R2`):** 배정 작업 실행의 `run.completed`는 항상 `worker_runs.status='succeeded'`와 응답 메시지를 저장하되, 펜스드 JSON 블록 `` ```nexus-task-result `` (`{ "task_id", "task_revision", "outcome": "done"|"in_progress"|"blocked", "summary_md" }`)이 유효하고 `(task_id, task_revision)`이 현재 `mission_tasks`와 일치할 때만 작업 상태를 갱신한다(`in_progress`/`blocked`는 완료 스냅샷 없이 상태만 갱신; `outcome='done'`만 `run.completed` 단일 `BEGIN IMMEDIATE` 트랜잭션에서 `worker_runs.status='succeeded'`와 `mission_tasks.status='done'`을 원자 커밋; 블록 누락·형식 오류·구 `task_revision`은 `worker_runs`만 성공 기록하고 작업은 미승격).
-   - **REST/MCP 완료 검증 (`REQ-007 R1, R2`, `REQ-008 R1`):** 워커의 `status='done'` 전이는 동일 방·스레드·`trigger_kind='mission'`·`mission_phase='executing'`·`worker_runs.mission_task_id == task_id`·**`worker_runs.mission_task_revision == mission_tasks.task_revision`**(불일치 시 `409 ERR_STALE_TASK_REVISION`)·`worker_runs.status == 'succeeded'`(`running` 시 `409 ERR_RUN_NOT_SUCCEEDED`)가 모두 검증된 `completed_run_id`만 허용한다.
+   - **데몬 작업 결과 구조화 규약 및 `mission_task_outcome` 영속화 (`nexus-task-result`, `REQ-008 R2`, `REQ-009 R1`):** 배정 작업 실행의 `run.completed`는 항상 `worker_runs.status='succeeded'`와 응답 메시지를 저장하면서, 펜스드 JSON 블록 `` ```nexus-task-result `` (`{ "task_id", "task_revision", "outcome": "done"|"in_progress"|"blocked", "summary_md" }`) 파싱 결과를 서버 **`worker_runs.mission_task_outcome`**(`'done'` | `'in_progress'` | `'blocked'` | `'invalid'`)에 영속 기록한다. 블록 누락·JSON/필드 오류·`(task_id, task_revision)`과 `worker_runs` 불일치 시 `mission_task_outcome='invalid'`로 기록하고 작업을 승격하지 않으며 경고 노트를 남긴다. 유효한 `in_progress`/`blocked`는 `mission_task_outcome` 영속화 후 완료 스냅샷 없이 `mission_tasks.status`만 갱신한다. 유효한 `outcome='done'` AND `threads.status == 'executing'` AND 현재 `mission_tasks.task_revision == worker_runs.mission_task_revision`일 때만 `run.completed` 단일 `BEGIN IMMEDIATE` 트랜잭션에서 `worker_runs.status='succeeded'`, `mission_task_outcome='done'`, `mission_tasks.status='done'`(완료 스냅샷 5개 컬럼)을 원자 커밋한다.
+   - **REST/MCP 완료 판정 단일화 (`REQ-007 R1, R2`, `REQ-008 R1`, `REQ-009 R1`):** REST `PATCH /tasks`와 MCP `upsert_mission_task`의 워커 `status='done'` 전이도 데몬과 **완전히 동일한 단일 판정 규칙**을 강제한다 — 동일 방·스레드·`trigger_kind='mission'`·`mission_phase='executing'`·불변 `(worker_runs.mission_task_id, worker_runs.mission_task_revision) == (task_id, task_revision)`(구 개정 `409 ERR_STALE_TASK_REVISION`)·`worker_runs.status == 'succeeded'`(`running` 등 `409 ERR_RUN_NOT_SUCCEEDED`)·**`worker_runs.mission_task_outcome == 'done'`**(`in_progress`/`blocked`/`invalid`/`NULL`이면 **`409 ERR_RUN_OUTCOME_NOT_DONE`** 거부).
    - 일반 턴 종료 시 평가 순서는 **Kill Switch(`Cancelled`) > 절대 기한(`now >= deadline_at` → `TimedOut`) > 기한 내 완료 기준 충족(`used_turns == regular_turn_cap` 마지막 일반 턴 포함 → `Summarizing → Completed`) > 미완료 상태의 예산 소진(`used_turns >= regular_turn_cap` → 추가 호출 0회, 허브 중간 보고 후 `BudgetExhausted`)**으로 상호 배타 적용한다(`REQ-006 R7`).
 
 #### 예외 흐름 (Exception Flow)
@@ -549,6 +549,7 @@
 
 - [ ] `debate` 스레드에서 의장·라운드/시간 제한 지정 시 질문 하위 스레드에 토론 로그가 쌓이고, 정상 종료 시 사전 예약된 결론 슬롯으로 요약·결론이 고정되며 의장 실패/형식 오류 시 폴백 마감됨(단, 마지막 라운드 종료와 기한 만료가 겹치면 추가 호출 없이 `TimedOut` 우선)
 - [ ] `mission` 스레드에서 모든 미션 `max_turns < 3` 요청(`400`) 및 미지원 어댑터 `Planning`(`400`)이 거부되고, `nexus-plan` 파싱 실패 시 `Paused(paused_from='planning')`로 격리되어 Human 수동 계획 보정(`plan_version += 1`, 타이머 정지 유지) → `ready-for-approval(expected_plan_version)` → `AwaitingApproval` 동결 → `approve(expected_plan_version)`(`approved_by_human_id`/`approved_at` 기록) 순서로만 `Executing`에 진입함(`REQ-005 R1`, `REQ-006 R2, R7`)
+- [ ] **완료 판정 3경로 단일화 (`REQ-008 R1, R2`, `REQ-009 R1`):** 현재 개정의 배정 작업에서 데몬이 `blocked`/`in_progress`/형식 오류를 반환해 `worker_runs.status='succeeded'`·`mission_task_outcome IN ('blocked','in_progress','invalid')`로 기록된 실행을 의장이 REST `PATCH /tasks`와 MCP `upsert_mission_task`에 완료 근거로 제출하면 모두 `409 ERR_RUN_OUTCOME_NOT_DONE`으로 거부되며, 유효 `outcome='done'` 실행만 원자 완료 및 리더보드 완료 지표로 집계됨(구 개정 실행은 `409 ERR_STALE_TASK_REVISION`)
 - [ ] 마지막 일반 턴(`used_turns == regular_turn_cap`)에서 기한 내 완료 기준을 충족하면 `Summarizing → Completed`로, 미충족이면 추가 호출 0회 + 허브 중간 보고 후 `BudgetExhausted`로 상호 배타 마감되며, 절대 기한 만료(`TimedOut`)와 `Admin` Kill Switch(`Cancelled`)가 최우선함(`BR-008`, `REQ-005 R3`, `REQ-006 R7`)
 
 ---
@@ -609,7 +610,7 @@
 4. 사용자가 `GET /api/v1/leaderboard?group_by=worker|model&room_id?&adapter_kind?&model_id?&days?&sort=bayesian|avg|total|success_rate`를 조회하면 허브는 **평가(`worker_evaluations`), 실행(`worker_runs`), 미션 작업(`mission_tasks`)을 각각 원본 단위에서 선집계(CTE)한 뒤 그룹 키로 결합**한다(1:N 중복 합산 원천 차단):
    - 평가 집계(`updated_at >= cutoff`): `eval_count`, `score_sum`, `avg_score`, **`bayesian_score = (3.0 * 3 + score_sum) / (3 + eval_count)`** (`eval_count == 0`이면 `null`, 무평가 항목은 점수 정렬 시 하위 배치).
    - 실행 집계(`created_at >= cutoff`, `trigger_kind != 'handoff'`, `suppressed_no_reply = 0`, `status IN ('succeeded','failed','cancelled')`만 분모): `terminal_runs`, `succeeded_runs`, **`success_rate = succeeded_runs / terminal_runs`**(`terminal_runs == 0`이면 `null`), `avg_duration_ms`(성공 실행 평균).
-   - 미션 작업 집계(`status = 'done'` AND **`completed_at >= cutoff`**, **`completed_by_worker_id IS NOT NULL`** — 워커 완료 전이 시 `mission_phase='executing'`·불변 `(worker_runs.mission_task_id, worker_runs.mission_task_revision) == (task_id, task_revision)`·**`worker_runs.status == 'succeeded'`**가 검증된 `completed_run_id`의 `worker_runs` 불변 스냅샷 `(worker_id, adapter_kind, model_id)`에서만 파생; 구 `task_revision`·`running` 미확정 실행은 거부; Human 수동 완료는 `NULL`로 제외; 명시적 재오픈 시 5개 완료 컬럼 전체 `NULL` 초기화 및 `task_revision += 1`, `REQ-005 R2`, `REQ-007 R1, R2`, `REQ-008 R1`): `completed_mission_tasks = count(*)`.
+   - 미션 작업 집계(`status = 'done'` AND **`completed_at >= cutoff`**, **`completed_by_worker_id IS NOT NULL`** — 워커 완료 전이 시 `mission_phase='executing'`·불변 `(worker_runs.mission_task_id, worker_runs.mission_task_revision) == (task_id, task_revision)`·`worker_runs.status == 'succeeded'`·**`worker_runs.mission_task_outcome == 'done'`**가 검증된 `completed_run_id`의 `worker_runs` 불변 스냅샷 `(worker_id, adapter_kind, model_id)`에서만 파생; 구 `task_revision`·`running`·`in_progress`/`blocked`/`invalid` 실행은 거부; Human 수동 완료는 `NULL`로 제외; 명시적 재오픈 시 5개 완료 컬럼 전체 `NULL` 초기화 및 `task_revision += 1`, `REQ-005 R2`, `REQ-007 R1, R2`, `REQ-008 R1`, `REQ-009 R1`): `completed_mission_tasks = count(*)`.
    - **결정론적 동률 처리(`sort=bayesian` 기본):** `bayesian_score DESC NULLS LAST` → `eval_count DESC` → `success_rate DESC NULLS LAST` → `completed_mission_tasks DESC` → `group_key ASC`.
 
 #### 예외 흐름 (Exception Flow)
@@ -620,7 +621,9 @@
 #### 검증 기준 (Acceptance Criteria)
 
 - [ ] **정규 대상 & 다중 평가자 수렴:** `target_kind='run'`과 `target_kind='thread'` 각각의 본인 평가 등록·수정(`UPSERT`)·`DELETE /evaluations/:eval_id`(본인 또는 `admin`)가 동작하며, 동일 평가자 재평가는 단일 행 수렴·다른 Human 평가는 독립 합산되고, 타인 평가 삭제(`member` `403`)·진행 중 대상(`409`)·미참여 워커(`400`)·워커 채널 조작(`403`)이 100% 차단됨(`REQ-006 R6`)
-- [ ] **불변 작업 개정 귀속 & 확정 완료 CTE 리더보드:** 워커의 미션 `done` 전이는 `mission_phase='executing'`·불변 `(mission_task_id, mission_task_revision) == (task_id, task_revision)`·`worker_runs.status == 'succeeded'`가 검증된 `completed_run_id`만 허용(구 개정·재오픈/범위변경 후 v1 실행·지연 완료는 `worker_runs`에만 남고 새 완료 승격 거부 `409 ERR_STALE_TASK_REVISION`, `running` 실행 `409 ERR_RUN_NOT_SUCCEEDED`, 데몬 `nexus-task-result`의 유효 `done`만 `run.completed` 단일 트랜잭션 원자 커밋, Human 수동 완료 제외)되며 `group_by=worker|model` CTE 결합·동률 결정론적 정렬이 정확히 동작함(`REQ-005 R2`, `REQ-007 R1, R2`, `REQ-008 R1, R2`)
+- [ ] **불변 작업 개정 귀속 · `mission_task_outcome` 단일 판정 & CTE 리더보드:** 워커의 미션 `done` 전이(데몬 `run.completed` · REST `PATCH /tasks` · MCP `upsert_mission_task` 공통)는 `mission_phase='executing'`·불변 `(mission_task_id, mission_task_revision) == (task_id, task_revision)`·`worker_runs.status == 'succeeded'`·**`worker_runs.mission_task_outcome == 'done'`**가 검증된 `completed_run_id`만 허용(`blocked`/`in_progress`/`invalid` 실행을 의장이 REST/MCP로 제출해도 `409 ERR_RUN_OUTCOME_NOT_DONE` 거부 및 리더보드 미집계, 구 개정 `409 ERR_STALE_TASK_REVISION`, `running` `409 ERR_RUN_NOT_SUCCEEDED`, Human 수동 완료 제외)되며 `group_by=worker|model` CTE 결합·동률 결정론적 정렬이 정확히 동작함(`REQ-005 R2`, `REQ-007 R1, R2`, `REQ-008 R1, R2`, `REQ-009 R1`)
+- [ ] **모델 변경 이력 분리 & 집계 예시 검증:** 동일 워커가 `model-A`로 성공 2·실패 1(성공률 `66.7%`) 및 5점 평가 2건(`bayesian = (9+10)/5 = 3.80`), 이후 `model-B`로 모델 변경해 성공 1·취소 1(성공률 `50.0%`) 및 4점 평가 1건(`bayesian = (9+4)/4 = 3.25`)을 남겼을 때 `group_by=model` 필터·정렬 시 두 모델이 분리 집계되어 `model-A(3.80) > model-B(3.25) > 무평가(null)` 순으로 정확히 산출됨
+- [ ] **Tier 2 저장소 격리:** 분리된 OS 주체/호스트 환경에서 워커 프로세스의 평가 저장소(`nexus.db`) 직접 파일 접근이 OS 권한으로 거부됨(`NFR-005`)
 
 ---
 
@@ -685,22 +688,24 @@
 3. **디바운스 만료 시점 `worker_runs(queued)` 동시 원자 예약 (`BEGIN IMMEDIATE`, `REQ-006 R4`, `REQ-007 R5`, `REQ-008 R4`):** 각 워커의 `debounce_ms` 타이머가 만료될 때마다 허브가 단일 트랜잭션으로 현재 설정(`enabled=1`), 방/전역 Kill Switch, 워커 `idle` 상태, `now - last_triggered_at >= cooldown_sec`, 중복 예약 방지(`uq_worker_runs_ambient_dedup` on `(trigger_message_id, worker_id)`)를 재검증하고, 선택된 워커별 `worker_runs(trigger_kind='ambient', trigger_message_id=M, status='queued')` 행을 생성한다:
    - `origin == 'human'`: 적격 활성 상시 청취 워커(방당 최대 `3`명, 직접 멘션 중복 제외)의 `worker_runs(queued)`를 `auto_turn_count` 차감 없이 생성 후 디스패치.
    - `origin == 'worker'`: `listen_worker_messages = 1` 적격 후보 `eligible`을 추린 뒤 `allowed = min(eligible.len(), max(0, 4 - messages.auto_fanout_used), max(0, rooms.turn_budget - rooms.auto_turn_count))`만큼 `worker_id ASC` 순으로 선택(`selected = eligible[..allowed]`)하고, **같은 트랜잭션에서 `worker_runs(queued)` 행 생성과 `messages.auto_fanout_used += selected.len()`, `rooms.auto_turn_count += selected.len()`을 원자 기록**한다(`[[NO_REPLY]]` 여부와 무관).
-4. **예약 후 전송 전 취소·실패·재기동 경계 (`REQ-008 R4`):**
-   - 커밋 직후 WS 전송 전 Kill Switch 발동 시 표준 Kill Switch 트랜잭션이 `worker_runs(queued)`를 `cancelled`로 전환하며, 디스패처는 전송 직전 `queued → running` CAS 검증으로 이미 취소된 예약을 전송하지 않는다.
-   - WS 전송 실패 시 `worker_runs`를 `failed`(`ERR_DISPATCH_SEND_FAILED`)로 마감하고 자동 재시도하지 않는다.
-   - 커밋 후 허브 중단·재기동 시 부팅 복구가 모든 미종결 `worker_runs(queued/running)`를 `cancelled`(`ERR_HUB_RESTARTED`)로 일괄 정리하며 `uq_worker_runs_ambient_dedup`로 중복 호출·중복 차감을 방지한다. 미전송 취소·실패·재기동 시 이미 차감된 예산은 보수적 단조 안전 정책에 따라 환불하지 않는다.
+4. **예약 후 전송·취소 순서 권위 및 실패·재기동 경계 (`REQ-008 R4`, `REQ-009 R2`):**
+   - **허브 워커 연결별 단일 직렬 아웃바운드 게이트(`WorkerOutboundGate` + 단일 FIFO WS 송신 큐):** 모든 활성 워커 연결은 `dispatch.request`와 `dispatch.cancel`을 직렬화하는 단일 아웃바운드 게이트와 단일 FIFO WS 송신 큐를 가진다.
+     - **경계 1 (CAS 전 Kill Switch):** Kill Switch가 `queued → cancelled`를 먼저 커밋하면 디스패처의 `queued → running` CAS가 0행 실패해 WS 프레임을 0건 송신한다.
+     - **경계 2 (CAS 성공 직후 · WS 송신 큐 적재 전 Kill Switch):** Kill Switch가 DB `running → cancelled`를 커밋한 뒤 해당 연결의 `WorkerOutboundGate`에 `cancelled_run_ids`를 등록한다. 디스패처가 WS 송신 큐 적재 직전 게이트에 진입하면 이미 취소 확정된 `run_id`를 즉시 감지해 `dispatch.request` 송신을 중단한다(워커 실행 0회, 예약·예산 각 1건 유지).
+     - **경계 3 (WS 송신 큐 적재 후 Kill Switch):** `dispatch.request`가 단일 FIFO 큐에 먼저 적재된 경우, `dispatch.cancel`이 동일 FIFO 큐에서 `dispatch.request` 뒤에 엄격 순서로 전송되어 데몬이 해당 실행을 취소(`CancellationToken` + 프로세스 그룹 종료)로 수렴시킨다.
+   - **데몬 측 이중 방어선 (`cancelled_run_ids` 툼스톤):** `dot-nexus agent`는 연결 단위 `cancelled_run_ids` 툼스톤(최근 1,024건 / 10분 TTL; 미시작 `dispatch.cancel` 및 `worker.registered.cancelled_run_ids` 적재)을 유지해 툼스톤에 등록된 `run_id`의 뒤늦은 `dispatch.request`를 자식 프로세스 기동 없이 즉시 폐기한다.
+   - **전송 실패 · 허브 재기동 · 보수적 단조 예산:** WS 전송 실패 시 `worker_runs`를 `failed`(`ERR_DISPATCH_SEND_FAILED`)로 마감하고 자동 재시도하지 않는다. 커밋 후 허브 중단·재기동 시 부팅 복구가 모든 미종결 `worker_runs(queued/running)`를 `cancelled`(`ERR_HUB_RESTARTED`)로 일괄 정리하며 `uq_worker_runs_ambient_dedup`로 중복 호출·중복 차감을 방지한다. 미전송 취소·실패·재기동 시 이미 차감된 예산은 보수적 단조 안전 정책에 따라 환불하지 않는다.
 5. **실시간 스트림 보류 및 침묵 판정 (`REQ-006 R8`):** `trigger_kind == 'ambient'` 실행은 최종 판정 전까지 `WS /ws/ui`에 `message.stream_delta`를 일체 발행하지 않는다. `run.completed`의 `final_text.trim() == "[[NO_REPLY]]"`이면 채팅 메시지와 UI 스트림을 생성하지 않고 `worker_runs(trigger_kind='ambient', status='succeeded', suppressed_no_reply=1)` 및 `worker_run.updated`만 기록한다(리더보드 `terminal_runs`/`success_rate` 분모 제외). 그 외 응답은 `message.created`로 원자 게시하고 `last_triggered_at`을 갱신한다.
 
 #### 예외 흐름 (Exception Flow)
 
-- 스레드 내부 메시지(`thread_id IS NOT NULL`, 특히 `parallel_ask` 블라인드 스레드)는 상시 청취 트리거 및 컨텍스트 스냅샷에서 원천 제외한다(`BlindGuard`).
+- 스레드 내부 메시지(`thread_id IS NULL` 외, 특히 `parallel_ask` 블라인드 스레드)는 상시 청취 트리거 및 컨텍스트 스냅샷에서 원천 제외한다(`BlindGuard`).
 - 방당 활성 상시 청취 워커가 `3`명을 초과하는 설정 요청은 `400 ERR_VALIDATION`으로 거부하고, `member`/`worker`의 상시 청취 설정 변경은 `403`으로 차단한다.
-- 방 또는 전체 Kill Switch 발동 시 대기 중인 디바운스 타이머를 즉시 폐기하고 `queued`/`running` 상태의 `ambient` 워커 실행을 `Cancelled`로 중단(채팅 메시지 미게시, `worker_run.updated`만 반영)한다.
+- 방 또는 전체 Kill Switch 발동 시 대기 중인 디바운스 타이머를 즉시 폐기하고 `queued`/`running` 상태의 `ambient` 워커 실행을 `WorkerOutboundGate`·데몬 툼스톤 직렬화 하에 `Cancelled`로 중단(채팅 메시지 미게시, `worker_run.updated`만 반영)한다.
 
 #### 검증 기준 (Acceptance Criteria)
 
 - [ ] 방에 배치된 상시 청취 로컬 AI가 멘션 없는 Human 메시지에 디바운스 후 반응해 개입 시 `message.created`로 응답을 게시하고, 스트리밍 델타로 분할된 `[[NO_REPLY]]` 반환 시 UI 스트림·채팅 메시지 노출 0건으로 `worker_runs(suppressed_no_reply=1)`만 기록함(`REQ-006 R8`)
-- [ ] 직접 멘션 3~4명 + 서로 다른 `debounce_ms`의 상시 청취 워커들, 적격 0·1명, 잔여 예산 `0`/`1`/`3`, 혼합 디바운스 묶음에서 `worker_runs(queued)` 동시 생성·`messages.auto_fanout_used` 상한 `4`명·실선택(`selected.len()`) 차감, 그리고 예약 커밋 직후 전송 전 Kill Switch·전송 실패·허브 중단/재기동 시 정확히 1건으로 정리되고 중복 호출·차감이 0건임(`REQ-006 R4`, `REQ-007 R5`, `REQ-008 R4`)
+- [ ] 직접 멘션 3~4명 + 서로 다른 `debounce_ms`의 상시 청취 워커들, 적격 0·1명, 잔여 예산 `0`/`1`/`3`, 혼합 디바운스 묶음에서 `worker_runs(queued)` 동시 생성·`messages.auto_fanout_used` 상한 `4`명·실선택(`selected.len()`) 차감이 정확히 동작함(`REQ-006 R4`, `REQ-007 R5`, `REQ-008 R4`)
+- [ ] **Kill Switch 3경계 & 장애 정리:** ① CAS 전 Kill Switch, ② CAS 성공 직후·WS 송신 큐 적재 전 Kill Switch(디스패처 일시 정지 후 취소 확정 → 재개 시 워커 실행 0회, 예약·예산 각 1건 유지), ③ WS 송신 큐 적재 후 Kill Switch(동일 FIFO 순서로 취소 수렴), 및 전송 실패·허브 중단/재기동 시 정확히 1건으로 정리되고 워커 오기동·중복 차감이 0건임(`REQ-008 R4`, `REQ-009 R2`)
 - [ ] `parallel_ask` 블라인드 및 기타 스레드 내부 메시지는 상시 청취 대상에서 100% 제외되고, `member`/`worker`의 상시 청취 설정 변경은 `403`으로 거부됨
-- [ ] **모델 변경 이력 분리 & 집계 예시 검증:** 동일 워커가 `model-A`로 성공 2·실패 1(성공률 `66.7%`) 및 5점 평가 2건(`bayesian = (9+10)/5 = 3.80`), 이후 `model-B`로 모델 변경해 성공 1·취소 1(성공률 `50.0%`) 및 4점 평가 1건(`bayesian = (9+4)/4 = 3.25`)을 남겼을 때 `group_by=model` 필터·정렬 시 두 모델이 분리 집계되어 `model-A(3.80) > model-B(3.25) > 무평가(null)` 순으로 정확히 산출됨
-- [ ] **Tier 2 저장소 격리:** 분리된 OS 주체/호스트 환경에서 워커 프로세스의 평가 저장소(`nexus.db`) 직접 파일 접근이 OS 권한으로 거부됨(`NFR-005`)
