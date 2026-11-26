@@ -53,7 +53,18 @@ Accepted *(2026-11-25 Human 확정 `D1`, `CON-001`, `OQ-005`)*
 - 단점: Electron/Node 런타임은 유휴 RSS <= 20 MB(`NFR-003`) 및 단일 초경량 바이너리(`CON-001`) 목표에 불리함.
 
 ## Decision (결정)
-**Option A**를 채택한다. Cargo 워크스페이스 5개 크레이트(`nexus-protocol`, `nexus-core`, `nexus-agent`, `nexus-mcp`, `nexus-cli`)를 단일 `dot-nexus` 바이너리로 빌드하고, `web/`(Preact + `@preact/signals` + TypeScript + Vite + 순수 CSS 변수 토큰) 정적 산출물을 `rust-embed`로 내장한다. SQLite는 `rusqlite(bundled)` WAL 모드를 사용하고, TLS가 필요한 클라이언트는 `rustls`를 사용한다.
+**Option A**를 채택하고, 내부 구현 구조의 큰 틀로 **실용적 헥사고날 모듈러 모놀리스(Pragmatic Hexagonal Modular Monolith)**를 확정한다 (`2026-11-26` Human 확정).
+
+1. **워크스페이스 & 스택:** Cargo 워크스페이스 5개 크레이트(`nexus-protocol`, `nexus-core`, `nexus-agent`, `nexus-mcp`, `nexus-cli`)를 단일 `dot-nexus` 바이너리로 빌드하고, `web/`(Preact + `@preact/signals` + TypeScript + Vite + 순수 CSS 변수 토큰) 정적 산출물을 `rust-embed`로 내장한다. SQLite는 `rusqlite(bundled)` WAL 모드를 사용하고, TLS가 필요한 클라이언트는 `rustls`를 사용한다.
+2. **내부 모듈 의존 경계 (`nexus-core` 기준 단방향 의존):**
+   - `transport` (`http/`, `ws/`): `axum` 라우터·인증/RBAC 미들웨어·요청 파싱·응답 직렬화만 담당하며 SQL 및 상태 전이 로직을 직접 작성하지 않는다.
+   - `service` (`orchestrator/`, `lock/`, `ambient/`, `handoff/`, `eval/`, `auth/`): 유스케이스 조율, 트랜잭션 호출, 이벤트 발행 담당.
+   - `domain` (`model/`, `mention/`, `blind_guard/`, `state_machine/`): 순수 도메인 타입·불변식·파서·상태 전이 규칙(I/O 및 `axum`/`rusqlite` 무의존).
+   - `infra` (`store/`, `fs/`, `tls/`, `mdns/`): SQLite 단일 쓰기 `BEGIN IMMEDIATE` 유스케이스 단위 원자 저장소(Unit-of-Work 스타일), `.nexus/` 파일, TLS, mDNS 어댑터.
+   - **의존 방향:** `transport → service → (domain, ports)` 및 `infra → (domain, ports)`만 허용하며 `domain`은 바깥 계층을 역참조하지 않는다.
+3. **핵심 Port(Trait) 3종 한정 원칙:**
+   - 교체 가능성과 결정론적 테스트가 실질적으로 필요한 3개 경계에만 트레이트를 도입한다: **`AgentAdapter`**(`ADR-003`), **`Clock`**(TTL·기한·쿨다운·디바운스의 무지연 결정론적 테스트), **`EventPublisher`**(도메인 서비스와 WebSocket 전송 구현 분리).
+   - SQLite는 불변 제약(`CON-001`)이므로 테이블별 미세 Repository 트레이트와 수동 `InMemoryMock`을 남발하지 않고, 유스케이스 단위 원자 `Store` + 인메모리 SQLite(`:memory:`) 통합 테스트로 복합 FK·트리거·트랜잭션을 실제 엔진에서 검증한다.
 
 ## Consequences (결과)
 

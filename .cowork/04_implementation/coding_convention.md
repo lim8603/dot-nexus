@@ -116,12 +116,38 @@
 
 ## 언어/프레임워크별 컨벤션
 
-> 이 섹션은 `03_design_artifacts/tech_stack.md`에 기술스택이 확정되면,
-> AI가 해당 기술에 맞는 컨벤션을 자동으로 구성한다.
->
-> - 확정된 기술에 해당하는 컨벤션 섹션만 생성한다
-> - 프로젝트에서 사용하지 않는 기술의 컨벤션은 포함하지 않는다
-> - 기존에 없는 기술이 선정되면 AI가 모범 사례 기반으로 초안을 제안한다
+### 아키텍처 경계 규칙 (Pragmatic Hexagonal Modular Monolith — `ADR-001`)
 
-- 아직 확정된 기술스택별 추가 규칙 없음
-- 기술스택 확정 후 이 아래에 실제 언어/프레임워크별 컨벤션 섹션을 추가한다
+`nexus-core` 내부는 아래 단방향 의존 경계를 강제한다.
+
+```text
+transport (http/, ws/)  ──▶  service (orchestrator/, lock/, ambient/, handoff/, eval/, auth/)
+                                  │                        │
+                                  ▼                        ▼
+                            domain (model/, parser/,    ports (Clock, EventPublisher,
+                                    blind_guard/)              AgentAdapter in nexus-agent)
+                                  ▲                        ▲
+                                  └──────── infra (store/, fs/, tls/, mdns/) ──┘
+```
+
+- **`transport` 금지 사항:** `axum` 핸들러와 WS 라우터에서 SQL을 직접 실행하거나 상태 머신·예산·권한 불변식을 인라인 작성하지 않는다. 요청 파싱·인증 컨텍스트 추출·서비스 호출·에러 엔벨로프 매핑만 수행한다.
+- **`domain` 순수성:** `domain` 모듈은 `axum`, `rusqlite`, `tokio::fs`, 네트워크 I/O에 의존하지 않으며 순수 함수·불변식 단위 테스트로 빠르게 검증한다.
+- **`infra/store` 원자성:** SQLite 쓰기 경로는 전용 단일 쓰기 커넥션의 `BEGIN IMMEDIATE` 유스케이스 단위 메서드(Unit-of-Work 스타일)로 구현하며, 테이블별 과도한 미세 Repository 트레이트 대신 인메모리 SQLite(`:memory:`)로 실제 FK·트리거·트랜잭션을 검증한다.
+- **Port 3종 한정:** `AgentAdapter`, `Clock`, `EventPublisher` 트레이트만 경계 인터페이스로 유지해 결정론적 단위·통합 테스트를 보장한다.
+
+### Rust (Backend / CLI / Daemon / MCP — Edition 2024, MSRV 1.85+)
+
+- **포맷 & 린트:** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` 통과 필수.
+- **에러 처리:** 라이브러리 크레이트(`nexus-protocol`, `nexus-core`, `nexus-agent`, `nexus-mcp`)는 `thiserror` 기반 구조화 도메인 에러 타입(`DomainError` → HTTP 에러 코드 1:1 매핑) 사용, `unwrap()`/`expect()`는 프로덕션 경로 금지(테스트 전용).
+- **보안 코딩:**
+  - 토큰·시크릿·쿠키 원문을 `tracing` 로그나 에러 메시지에 절대 출력하지 않는다(`Debug` 수동 마스킹).
+  - 토큰 해시 비교는 상수 시간 비교(`subtle::ConstantTimeEq`)를 사용한다.
+  - 파일·스킬 경로는 정규화 및 UUID/슬러그 화이트리스트 정규식으로 Path Traversal을 차단한다.
+- **비동기 & SQLite:** `rusqlite` 블로킹 호출은 전용 쓰기 스레드/채널 또는 `tokio::task::spawn_blocking`으로 격리해 Tokio 워커 스레드 차단을 방지한다.
+
+### TypeScript / Preact / Vite (`web/` Embedded UI)
+
+- **엄격 모드:** `tsconfig.json` `strict: true`, `noUncheckedIndexedAccess: true` 유지.
+- **외부 네트워크 0건 (`BR-005`):** CDN 스크립트·외부 웹폰트·외부 아이콘 URL 금지. 모든 정적 자산은 `web/dist/` 로컬 번들로 빌드해 `rust-embed`에 포함한다.
+- **XSS 방어 (`NFR-005`):** 마크다운은 반드시 `marked` + `DOMPurify`를 거쳐 렌더링하며 `dangerouslySetInnerHTML`에 비정제 HTML을 직접 전달하지 않는다.
+- **상태 관리:** `@preact/signals` 스토어와 API 클라이언트(`api/`, `ws/`)를 UI 컴포넌트(`components/`)와 분리한다.

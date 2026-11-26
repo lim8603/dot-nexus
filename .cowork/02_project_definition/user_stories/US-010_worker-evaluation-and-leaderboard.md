@@ -29,9 +29,9 @@ When  Human이 해당 실행 또는 스레드의 참여 워커에 점수(1~5점)
 Then  평가가 누적·갱신되어 객관 실행 지표(완료율·소요시간)와 결합된 리더보드 순위에 즉시 반영된다.
 ```
 
-- [ ] AC-1: Human이 `target_kind='run'`(`run_id`) 또는 `target_kind='thread'`(`thread_id`+참여 `worker_id`)의 종결 대상에 1~5점 평가를 등록·수정·삭제(`eval_id`)하면, 원본 단위별 선집계(CTE)로 계산된 신뢰 가중 평균(Bayesian `m=3.0, C=3`), 단순 평균, 누적 총점, 실행 성공률(`succeeded / terminal`, 핸드오프 제외), 평균 소요시간, 미션 작업 완료 수가 리더보드에 즉시 반영된다.
-- [ ] AC-2: 동일 워커가 `model-A`로 미션 작업을 완료하고 이후 `model-B`로 모델을 변경한 뒤 완료된 작업 설명을 편집하거나 무실행 스레드를 재평가해도, `model-A`의 `completed_mission_tasks`·`completed_at`과 기존 평가의 불변 모델 스냅샷이 보존되며 모델별 분리 필터·정렬(`bayesian` 동률 결정론적 규칙 및 무평가 하위 배치)과 동시 재평가 단일 행 수렴이 정확히 동작한다.
-- [ ] AC-3: 진행 중 대상(`409`), 스레드 미참여 워커(`400`), ID 누락/동시 지정(`400`), 워커 채널 평가 조작(`403`, 기본/`--no-auth` 공통)이 차단되며, Tier 2 분리 환경에서는 워커 프로세스의 평가 저장소(`nexus.db`) 직접 OS 파일 접근이 거부된다(`BR-007`, `NFR-005`).
+- [ ] AC-1: Human(`admin`/`member`)이 `target_kind='run'`(`run_id`) 또는 `target_kind='thread'`(`thread_id`+참여 `worker_id`)의 종결 대상에 평가자(`evaluator_human_id`) 단위로 1~5점 평가를 등록·수정·삭제(작성자 본인 또는 `admin`, `eval_id`)하면, 원본 단위별 선집계(CTE)로 계산된 신뢰 가중 평균(Bayesian `m=3.0, C=3`), 단순 평균, 누적 총점, 실행 성공률(`succeeded / terminal`, `handoff` 및 `suppressed_no_reply=1` 제외), 평균 소요시간, 미션 작업 완료 수가 리더보드에 즉시 반영된다.
+- [ ] AC-2: 동일 워커가 같은 미션에서 `model-A`로 작업 결과를 만든 뒤 `model-B`로 전환해 `model-A`의 실행(`completed_run_id`)을 근거로 작업을 `done` 처리하면, 서버가 `completed_run_id`의 `worker_runs` 불변 스냅샷에서 `model-A`를 파생해 `model-A`에 귀속시킨다(`completed_run_id` 없는 워커 `done` 요청은 `400`, Human 수동 완료는 워커/모델 집계 제외, 명시적 재오픈 시 완료 스냅샷 5개 컬럼 전체 초기화 후 재완료 시 새 실행 스냅샷 기록). 또한 완료 작업 설명 편집·무실행 스레드 재평가 시에도 기존 불변 모델 스냅샷이 보존되며, 다중 평가자 합산·동일 평가자 재평가 단일 행 수렴·`bayesian` 동률 결정론적 정렬이 정확히 동작한다(`REQ-005 R2`).
+- [ ] AC-3: 진행 중 대상(`409`), 스레드 미참여 워커(`400`), ID 누락/동시 지정(`400`), 타인 평가 삭제(`member` `403`), 워커 채널 평가 조작(`403`, 기본/`--no-auth` 공통)이 차단되며, Tier 2 분리 환경에서는 워커 프로세스의 평가 저장소(`nexus.db`) 직접 OS 파일 접근이 거부된다(`BR-007`, `NFR-005`).
 
 ---
 

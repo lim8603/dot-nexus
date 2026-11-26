@@ -11,7 +11,7 @@
 | 관련 Intent | `INT-001` |
 | 저장소 유형 | RDBMS (Embedded SQLite WAL) + 로컬 파일시스템 (`.nexus/`) |
 | 기술 스택 | `rusqlite` (`bundled`), SQLite 3.x |
-| 버전 | v1.3 (Review — `REQ-004` R1~R7 스레드 첨부 분리·`paused_from_status`·미션 완료 스냅샷·파일 삭제 아웃박스 반영) |
+| 버전 | v1.4 (Review — `REQ-005` R1~R3 + 다중 Human(`humans`) · 방별 상시 청취(`room_ambient_workers`) 포함 20개 테이블 확정) |
 | 관련 ADR | `ADR-001`, `ADR-002`, `ADR-004`, `ADR-005`, `ADR-006` |
 
 ---
@@ -54,7 +54,7 @@
 | `name` | `TEXT` | `NOT NULL UNIQUE` | 방 이름 (소문자 슬러그, 예: `general`, `dot-probe`) |
 | `description` | `TEXT` | `NOT NULL DEFAULT ''` | 방 설명 |
 | `leader_type` | `TEXT` | `NOT NULL DEFAULT 'none' CHECK (leader_type IN ('none','human','worker'))` | 현재 지휘자 유형 (`BR-003`) |
-| `leader_id` | `TEXT` | `NULL` | 지휘자 ID (`human` 또는 `@worker-id`) |
+| `leader_id` | `TEXT` | `NULL` | 지휘자 ID (`humans.human_id` 또는 `@worker-id`) |
 | `turn_budget` | `INTEGER` | `NOT NULL DEFAULT 6 CHECK (turn_budget BETWEEN 0 AND 50)` | 방 단위 자율 턴 예산 상한 (`D6`, `BR-006`) |
 | `auto_turn_count` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (auto_turn_count >= 0)` | Human 개입 이후 누적 자율 디스패치 횟수 |
 | `kill_switch` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (kill_switch IN (0,1))` | 방 단위 Kill Switch 활성 여부 |
@@ -75,24 +75,27 @@
 | `paused_from_status` | `TEXT` | `NULL CHECK (paused_from_status IS NULL OR paused_from_status IN ('planning','executing'))` | `Paused` 진입 직전 단계 보존 — 재개 시 복귀 대상 강제 (`REQ-004 R2`) |
 | `pause_reason` | `TEXT` | `NULL` | 일시정지 사유 (`ERR_PLAN_PARSE_FAILED`, `MODERATOR_OFFLINE`, `HUMAN_PAUSE`) |
 | `moderator_type` | `TEXT` | `NOT NULL DEFAULT 'none' CHECK (moderator_type IN ('none','human','worker'))` | 의장/리드 유형 |
-| `moderator_id` | `TEXT` | `NULL` | 의장/리드 ID |
+| `moderator_id` | `TEXT` | `NULL` | 의장/리드 ID (`humans.human_id` 또는 `@worker-id`) |
 | `blind_mode` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (blind_mode IN (0,1))` | `parallel_ask` 블라인드 응답 여부 (`FR-014`) |
 | `max_rounds` | `INTEGER` | `NULL CHECK (max_rounds IS NULL OR max_rounds BETWEEN 1 AND 20)` | `debate` 최대 라운드 (기본 `3`) |
 | `current_round` | `INTEGER` | `NOT NULL DEFAULT 0` | 현재 진행 라운드 |
-| `max_turns` | `INTEGER` | `NULL CHECK (max_turns IS NULL OR max_turns BETWEEN 1 AND 100)` | `mission` 전용 최대 턴 (기본 `20`) |
+| `max_turns` | `INTEGER` | `NULL` | `mission` 전용 최대 턴 (기본 `20`; 테이블 제약: `require_plan_approval=1`이면 `3..=100`, `0`이면 `1..=100`, `REQ-005 R3`) |
 | `used_turns` | `INTEGER` | `NOT NULL DEFAULT 0` | 스레드 누적 자율 턴 |
 | `time_limit_sec` | `INTEGER` | `NULL CHECK (time_limit_sec IS NULL OR time_limit_sec BETWEEN 30 AND 14400)` | 전용 제한 시간(초: `debate` 30~3600, `mission` 60~14400) |
 | `remaining_time_sec` | `INTEGER` | `NULL CHECK (remaining_time_sec IS NULL OR remaining_time_sec >= 0)` | `AwaitingApproval`/`Paused` 일시정지 시 잔여 시간 보존 (`R6`) |
 | `deadline_at` | `TEXT` | `NULL` | 활성 실행 구간의 절대 만료 시각(UTC; 일시정지 시 `NULL`) |
 | `completion_criteria` | `TEXT` | `NULL` | 완료 기준(토론/미션) |
 | `require_plan_approval` | `INTEGER` | `NOT NULL DEFAULT 1 CHECK (require_plan_approval IN (0,1))` | `mission` 기본 `1`(Human 1회 계획 승인) |
-| `plan_version` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (plan_version >= 0)` | `mission_tasks` 계획 변경 시마다 증가 (`R5`) |
-| `approved_plan_version` | `INTEGER` | `NULL` | Human이 최종 승인한 계획 버전 (`R5`) |
+| `plan_version` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (plan_version >= 0)` | `mission_tasks` 계획 변경 시마다 증가 (`R5`, `REQ-005 R1`) |
+| `approved_plan_version` | `INTEGER` | `NULL` | `Human(Owner|Admin)`이 최종 승인한 계획 버전 (`R5`) |
 | `conclusion_message_id` | `TEXT` | `NULL FK -> messages(message_id) ON DELETE SET NULL` | 의장 또는 허브 폴백 결론 메시지 ID (동일 `room_id`·`thread_id`, `kind='conclusion'`) |
 | `conclusion_fallback` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (conclusion_fallback IN (0,1))` | 의장 실패/파싱 오류 시 허브 폴백 마감 여부 (`R6`) |
-| `created_by` | `TEXT` | `NOT NULL` | 생성 주체 |
+| `created_by` | `TEXT` | `NOT NULL FK -> humans(human_id) ON DELETE RESTRICT` | 스레드 생성자 `human_id` (본인 미션 승인/보정 소유권 검증 키, `FR-019`) |
 | `created_at` | `TEXT` | `NOT NULL` | 생성 시각 |
 | `updated_at` | `TEXT` | `NOT NULL` | 갱신 시각 |
+
+**테이블 수준 제약 (`REQ-005 R3`):**
+- `CHECK ((kind != 'mission' AND max_turns IS NULL) OR (kind = 'mission' AND require_plan_approval = 1 AND max_turns BETWEEN 3 AND 100) OR (kind = 'mission' AND require_plan_approval = 0 AND max_turns BETWEEN 1 AND 100))`
 
 **복합 고유 제약·인덱스 및 소속 일치 트리거 (`R9`):**
 | 이름 | 컬럼 / 규칙 | 유형 |
@@ -123,15 +126,17 @@
 | `assignee_worker_id` | `TEXT` | `NULL FK -> workers(worker_id) ON DELETE SET NULL` | 담당 워커 |
 | `status` | `TEXT` | `NOT NULL DEFAULT 'todo' CHECK (status IN ('todo','in_progress','done','blocked','cancelled'))` | 진행 상태 |
 | `result_message_id` | `TEXT` | `NULL` | 완료 근거 메시지 ID |
-| `completed_run_id` | `TEXT` | `NULL FK -> worker_runs(run_id) ON DELETE RESTRICT` | 완료를 발생시킨 워커 실행 ID (Human 수동 완료 시 `NULL`, `REQ-004 R4`) |
-| `completed_by_worker_id` | `TEXT` | `NULL` | 불변 완료 주체 워커 ID (최초 `done` 전환 시 고정) |
-| `completed_adapter_kind` | `TEXT` | `NULL` | 불변 완료 어댑터 스냅샷 (`completed_run_id` 또는 완료 시점 워커에서 파생) |
-| `completed_model_id` | `TEXT` | `NULL` | 불변 완료 모델 스냅샷 (`group_by=model` 미션 완료 건수 귀속 키, `REQ-004 R4`) |
-| `completed_at` | `TEXT` | `NULL` | 최초 `done` 전환 시각 (이후 제목/설명 편집 시 보존; 명시적 재오픈 시에만 `NULL` 초기화) |
+| `completed_run_id` | `TEXT` | `NULL FK -> worker_runs(run_id) ON DELETE RESTRICT` | 워커 완료 시 필수 검증 실행 ID (`worker_runs` 동일 방·스레드·`trigger_kind='mission'`·`status IN ('running','succeeded')` 검증; Human 수동 완료 또는 워커 삭제 후에는 `NULL`, `REQ-005 R2`) |
+| `completed_by_worker_id` | `TEXT` | `NULL` | 불변 완료 주체 워커 ID — **오직 검증된 `completed_run_id`의 `worker_runs.worker_id`에서만 파생** (Human 수동 완료 시 `NULL`) |
+| `completed_adapter_kind` | `TEXT` | `NULL` | 불변 완료 어댑터 스냅샷 — **오직 `worker_runs.adapter_kind`에서만 파생** (완료 시점 워커 폴백 금지, `REQ-005 R2`) |
+| `completed_model_id` | `TEXT` | `NULL` | 불변 완료 모델 스냅샷 — **오직 `worker_runs.model_id`에서만 파생** (`group_by=model` 귀속 키; Human 수동 완료 시 `NULL`로 집계 제외, `REQ-005 R2`) |
+| `completed_at` | `TEXT` | `NULL` | 최초 `done` 전환 시각 (`done` 유지 중 제목/설명 편집 시 보존; `done` → 비완료 명시적 재오픈 시 5개 완료 컬럼 전체 `NULL` 초기화, `REQ-005 R2`) |
 | `created_at` | `TEXT` | `NOT NULL` | 생성 시각 |
 | `updated_at` | `TEXT` | `NOT NULL` | 갱신 시각 |
 
-**인덱스:** `idx_mission_tasks_thread_seq` on `(thread_id, seq)` · `idx_mission_tasks_completed` on `(completed_by_worker_id, completed_model_id, completed_at) WHERE status = 'done'` (B-Tree)
+**테이블 수준 제약 및 인덱스 (`REQ-005 R2`):**
+- `CHECK ((status != 'done' AND completed_run_id IS NULL AND completed_by_worker_id IS NULL AND completed_adapter_kind IS NULL AND completed_model_id IS NULL AND completed_at IS NULL) OR (status = 'done' AND completed_at IS NOT NULL AND ((completed_by_worker_id IS NOT NULL AND completed_adapter_kind IS NOT NULL AND completed_model_id IS NOT NULL) OR (completed_run_id IS NULL AND completed_by_worker_id IS NULL AND completed_adapter_kind IS NULL AND completed_model_id IS NULL))))` — 비완료 상태의 잔여 스냅샷 및 부분 스냅샷 튜플을 DB 수준에서 차단(단, 워커 삭제 시 `completed_run_id = NULL` 분리와 호환).
+- **인덱스:** `idx_mission_tasks_thread_seq` on `(thread_id, seq)` · `idx_mission_tasks_completed` on `(completed_by_worker_id, completed_model_id, completed_at) WHERE status = 'done' AND completed_by_worker_id IS NOT NULL` (B-Tree)
 
 ### 1.7 `messages`
 | 필드 | 타입 | 제약 | 설명 |
@@ -141,7 +146,7 @@
 | `room_id` | `TEXT` | `NOT NULL FK -> rooms(room_id) ON DELETE CASCADE` | 소속 방 |
 | `thread_id` | `TEXT` | `NULL, COMPOSITE FK (room_id, thread_id) -> threads(room_id, thread_id) ON DELETE CASCADE` | 소속 스레드 (`NULL`이면 메인 타임라인 일반/루트 카드; `R9` 타방 스레드 참조 원천 차단) |
 | `sender_type` | `TEXT` | `NOT NULL CHECK (sender_type IN ('human','worker','system'))` | 발신 주체 유형 |
-| `sender_id` | `TEXT` | `NOT NULL` | 발신자 ID (`human`, `@worker-id`, `system`) |
+| `sender_id` | `TEXT` | `NOT NULL` | 발신자 ID (`humans.human_id`, `@worker-id`, `system`) |
 | `kind` | `TEXT` | `NOT NULL DEFAULT 'text' CHECK (kind IN ('text','parallel_ask_root','debate_root','mission_root','conclusion','system_event'))` | 메시지 유형 |
 | `body_md` | `TEXT` | `NOT NULL` | 마크다운 본문 |
 | `mentions_json` | `TEXT` | `NOT NULL DEFAULT '[]'` | 파싱된 유효 `@worker-id` JSON 배열 |
@@ -205,13 +210,14 @@
 | `connection_id` | `TEXT` | `NULL` | 실행이 배정된 워커 연결 UUID (동일 인스턴스 재연결 시 `rebound_runs`로 원자 갱신, `REQ-003 R6`) |
 | `adapter_kind` | `TEXT` | `NOT NULL` | 실행 당시 불변 어댑터 스냅샷 (`REQ-003 R4`) |
 | `model_id` | `TEXT` | `NOT NULL` | 실행 당시 불변 모델 스냅샷 (`REQ-003 R4`) |
-| `room_id` | `TEXT` | `NOT NULL FK -> rooms(room_id) ON DELETE RESTRICT` | 소속 방 (§1.16 방 삭제 트랜잭션에서 자식 우선 정리) |
-| `thread_id` | `TEXT` | `NULL, COMPOSITE FK (room_id, thread_id) -> threads(room_id, thread_id) ON DELETE RESTRICT` | 소속 스레드 (`R9`, `REQ-003 R2` §1.16 분리 삭제 트랜잭션 사용) |
+| `room_id` | `TEXT` | `NOT NULL FK -> rooms(room_id) ON DELETE RESTRICT` | 소속 방 (§1.19 방 삭제 트랜잭션에서 자식 우선 정리) |
+| `thread_id` | `TEXT` | `NULL, COMPOSITE FK (room_id, thread_id) -> threads(room_id, thread_id) ON DELETE RESTRICT` | 소속 스레드 (`R9`, `REQ-003 R2` §1.19 분리 삭제 트랜잭션 사용) |
 | `trigger_message_id` | `TEXT` | `NULL` | 지시 원문 메시지 ID |
-| `result_message_id` | `TEXT` | `NULL` | 결과 응답 메시지 ID |
-| `trigger_kind` | `TEXT` | `NOT NULL CHECK (trigger_kind IN ('mention','parallel_ask','debate','mission','handoff'))` | 호출 종류 |
+| `result_message_id` | `TEXT` | `NULL` | 결과 응답 메시지 ID (`suppressed_no_reply=1` 시 `NULL`) |
+| `trigger_kind` | `TEXT` | `NOT NULL CHECK (trigger_kind IN ('mention','parallel_ask','debate','mission','handoff','ambient'))` | 호출 종류 (`ambient` = 방별 상시 청취, `FR-020`) |
 | `origin_actor_type` | `TEXT` | `NOT NULL CHECK (origin_actor_type IN ('human','worker','orchestrator'))` | 발신 주체 (방 턴 예산/차단 판별 근거) |
 | `status` | `TEXT` | `NOT NULL CHECK (status IN ('queued','running','succeeded','failed','cancelled','blocked_budget'))` | 실행 상태 |
+| `suppressed_no_reply` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (suppressed_no_reply IN (0,1))` | `ambient` 실행이 `[[NO_REPLY]]` 침묵 마커로 메시지 미게시 종료된 여부 (리더보드 실행 성공률 분모 제외, `FR-020`) |
 | `prompt_preview` | `TEXT` | `NOT NULL DEFAULT ''` | 지시 요약(최대 240자, 업무 이력 리스트용) |
 | `started_at` | `TEXT` | `NULL` | 실행 시작 시각 |
 | `finished_at` | `TEXT` | `NULL` | 종료 시각 |
@@ -305,19 +311,36 @@
 | `priority` | `INTEGER` | `NOT NULL DEFAULT 100` | 주입 정렬 우선순위 (오름차순) |
 | `assigned_at` | `TEXT` | `NOT NULL` | 할당 시각 |
 
-### 1.14 `human_sessions`
+### 1.14 `humans` (다중 Human 계정 · RBAC, `FR-019`)
+| 필드 | 타입 | 제약 | 설명 |
+|---|---|---|---|
+| `human_id` | `TEXT` | `PK` | 정규화 사용자 ID 슬러그 (`^[a-z0-9][a-z0-9_-]{0,31}$`, 기본 시드: `admin`, `--no-auth` 시드: `local-admin`) |
+| `display_name` | `TEXT` | `NOT NULL` | UI 표시 이름 |
+| `role` | `TEXT` | `NOT NULL DEFAULT 'member' CHECK (role IN ('admin','member'))` | 실용 협업형 RBAC 역할 (`ADR-002`, `BR-007`) |
+| `token_hash` | `TEXT` | `NULL UNIQUE` | 개별 토큰 `dnx_h_<human_id>_<secret>` SHA-256 해시 (`up` 메모리 전용 `admin` 또는 `--no-auth` 시 `NULL` 허용) |
+| `is_active` | `INTEGER` | `NOT NULL DEFAULT 1 CHECK (is_active IN (0,1))` | 계정 활성 여부 (`revoke` 시 `0`, 과거 이력 보존) |
+| `created_by_human_id` | `TEXT` | `NULL FK -> humans(human_id) ON DELETE SET NULL` | 계정을 발급한 `admin` ID |
+| `created_at` | `TEXT` | `NOT NULL` | 생성 시각 |
+| `revoked_at` | `TEXT` | `NULL` | 폐기 시각 |
+| `updated_at` | `TEXT` | `NOT NULL` | 갱신 시각 |
+
+### 1.15 `human_sessions`
 | 필드 | 타입 | 제약 | 설명 |
 |---|---|---|---|
 | `session_id` | `TEXT` | `PK` | 세션 쿠키 식별자 (256-bit random) |
+| `human_id` | `TEXT` | `NOT NULL FK -> humans(human_id) ON DELETE CASCADE` | 소유 Human 계정 (`revoke`/`rotate-token` 시 일괄 삭제) |
+| `display_name_override` | `TEXT` | `NULL` | `--no-auth` 모드에서 브라우저가 지정한 표시명 |
 | `is_no_auth` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (is_no_auth IN (0,1))` | `--no-auth` 자동 발급 세션 여부 |
 | `created_at` | `TEXT` | `NOT NULL` | 발급 시각 |
 | `expires_at` | `TEXT` | `NOT NULL` | 만료 시각 (기본 7일 슬라이딩) |
 | `last_seen_at` | `TEXT` | `NOT NULL` | 마지막 활동 시각 |
 
-### 1.15 `worker_evaluations` (`FR-018`, `REQ-003 R2, R3, R4`)
+**인덱스:** `idx_human_sessions_human` on `(human_id)` (B-Tree — `revoke`/`rotate-token` 즉시 일괄 폐기)
+
+### 1.16 `worker_evaluations` (`FR-018`, `FR-019`, `REQ-003 R2, R3, R4`)
 | 필드 | 타입 | 제약 | 설명 |
 |---|---|---|---|
-| `eval_id` | `TEXT` | `PK` | 평가 UUID v7 (`DELETE /api/v1/admin/evaluations/:eval_id` 고유 키) |
+| `eval_id` | `TEXT` | `PK` | 평가 UUID v7 (`DELETE /api/v1/evaluations/:eval_id` 고유 키) |
 | `target_kind` | `TEXT` | `NOT NULL CHECK (target_kind IN ('run','thread'))` | 정규 평가 대상 구분자 (`run`과 `thread` 상호 배타) |
 | `worker_id` | `TEXT` | `NOT NULL FK -> workers(worker_id) ON DELETE RESTRICT` | 평가 대상 워커 |
 | `room_id` | `TEXT` | `NOT NULL FK -> rooms(room_id) ON DELETE RESTRICT` | 소속 방 (서버 파생) |
@@ -328,7 +351,7 @@
 | `score` | `INTEGER` | `NOT NULL CHECK (score BETWEEN 1 AND 5)` | Human 부여 점수 (`1`~`5`) |
 | `dimensions_json` | `TEXT` | `NULL` | 선택적 세부 기준 JSON (`accuracy`, `speed`, `autonomy`) |
 | `comment` | `TEXT` | `NOT NULL DEFAULT ''` | 한 줄 평 |
-| `evaluator_id` | `TEXT` | `NOT NULL DEFAULT 'human'` | 평가 주체 (`Human` 전용) |
+| `evaluator_human_id` | `TEXT` | `NOT NULL FK -> humans(human_id) ON DELETE RESTRICT` | 평가 작성자 `human_id` (`FR-019`, 다중 평가자 독립 합산·본인/Admin 삭제 검증) |
 | `created_at` | `TEXT` | `NOT NULL` | 최초 기록 시각 |
 | `updated_at` | `TEXT` | `NOT NULL` | 마지막 수정 시각 |
 
@@ -337,19 +360,35 @@
 
 | 이름 | 컬럼 | 유형 |
 |---|---|---|
-| `uq_eval_run_worker` | `(run_id, worker_id) WHERE target_kind = 'run'` | Partial Unique B-Tree (실행 재평가 단일 행 수렴) |
-| `uq_eval_thread_worker` | `(thread_id, worker_id) WHERE target_kind = 'thread'` | Partial Unique B-Tree (스레드 재평가 단일 행 수렴) |
+| `uq_eval_evaluator_run` | `(evaluator_human_id, run_id) WHERE target_kind = 'run'` | Partial Unique B-Tree (동일 평가자 실행 재평가 단일 행 수렴, 다중 평가자 독립 합산) |
+| `uq_eval_evaluator_thread_worker` | `(evaluator_human_id, thread_id, worker_id) WHERE target_kind = 'thread'` | Partial Unique B-Tree (동일 평가자 스레드 재평가 단일 행 수렴) |
 | `idx_eval_worker_room` | `(worker_id, room_id, updated_at DESC)` | B-Tree |
 | `idx_eval_model_room` | `(adapter_kind, model_id, room_id, updated_at DESC)` | B-Tree (모델별 리더보드 집계) |
 
-### 1.16 `pending_file_deletions` (방 삭제 파일 정리 아웃박스, `REQ-004 R6`)
+### 1.17 `room_ambient_workers` (방별 상시 청취 · 자율 개입 워커, `FR-020`, `MS-5`)
+| 필드 | 타입 | 제약 | 설명 |
+|---|---|---|---|
+| `room_id` | `TEXT` | `PK (room_id, worker_id), FK -> rooms(room_id) ON DELETE CASCADE` | 대상 방 |
+| `worker_id` | `TEXT` | `PK (room_id, worker_id), FK -> workers(worker_id) ON DELETE CASCADE` | 상시 청취 워커 |
+| `enabled` | `INTEGER` | `NOT NULL DEFAULT 1 CHECK (enabled IN (0,1))` | 활성 여부 (방당 `enabled = 1` 최대 `3`명 애플리케이션·트랜잭션 강제) |
+| `listen_worker_messages` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (listen_worker_messages IN (0,1))` | 타 워커 메시지 청취 여부 (기본 `0` OFF; `1` 시 `auto_turn_count` Per-Dispatch 차감) |
+| `debounce_ms` | `INTEGER` | `NOT NULL DEFAULT 1500 CHECK (debounce_ms BETWEEN 500 AND 10000)` | 연속 메시지 묶음 디바운스(ms) |
+| `cooldown_sec` | `INTEGER` | `NOT NULL DEFAULT 15 CHECK (cooldown_sec BETWEEN 5 AND 300)` | 워커별 최소 개입 간격(초) |
+| `interjection_policy_md` | `TEXT` | `NOT NULL DEFAULT ''` | 개입 기준 지침 프롬프트 (최대 `8 KiB`) |
+| `last_triggered_at` | `TEXT` | `NULL` | 마지막 개입 응답 게시 시각 |
+| `updated_by_human_id` | `TEXT` | `NOT NULL FK -> humans(human_id) ON DELETE RESTRICT` | 최종 변경 `admin` ID |
+| `updated_at` | `TEXT` | `NOT NULL` | 갱신 시각 |
+
+**인덱스:** `idx_room_ambient_enabled` on `(room_id) WHERE enabled = 1` (Partial B-Tree)
+
+### 1.18 `pending_file_deletions` (방 삭제 파일 정리 아웃박스, `REQ-004 R6`)
 | 필드 | 타입 | 제약 | 설명 |
 |---|---|---|---|
 | `path_rel` | `TEXT` | `PK` | `.nexus/files/...` 삭제 대기 상대 경로 |
 | `created_at` | `TEXT` | `NOT NULL` | 아웃박스 등록 시각 |
 | `attempts` | `INTEGER` | `NOT NULL DEFAULT 0` | 정리 재시도 횟수 |
 
-### 1.17 삭제 및 이력 보존 정책 (`REQ-003 R2`, `REQ-004 R1, R6` — SQLite 복합 FK·디스크 복구 규약)
+### 1.19 삭제 및 이력 보존 정책 (`REQ-003 R2`, `REQ-004 R1, R6`, `FR-019` — SQLite 복합 FK·디스크 복구 규약)
 
 SQLite의 복합 FK `ON DELETE SET NULL`은 복합 키 전체 컬럼(`NOT NULL`인 `room_id`·`worker_id` 포함)을 `NULL`로 덮어쓰려다 제약 오류를 일으킨다. 따라서 모든 보존형 복합 FK는 **`ON DELETE RESTRICT`**로 선언하고, 허브의 단일 `BEGIN IMMEDIATE` 트랜잭션에서 아래 순서로 nullable 컬럼만 선택 분리한 뒤 부모를 삭제한다. **디스크 파일 삭제는 절대 DB 커밋 전에 수행하지 않고 `pending_file_deletions` 아웃박스 커밋 후 멱등 처리한다(`NFR-006`).**
 
@@ -358,8 +397,9 @@ SQLite의 복합 FK `ON DELETE SET NULL`은 복합 키 전체 컬럼(`NOT NULL`�
 | **메시지 단독 삭제** | ① `UPDATE attachments SET message_id = NULL WHERE message_id = ?` → ② `UPDATE threads SET root_message_id = NULL / conclusion_message_id = NULL` → ③ `DELETE FROM messages WHERE message_id = ?` | `attachments`는 `room_id`를 유지한 채 미연결 고아 GC 대상으로 보존 |
 | **스레드 단독 삭제** (`REQ-004 R1`) | ① **`UPDATE attachments SET message_id = NULL WHERE message_id IN (SELECT message_id FROM messages WHERE thread_id = ?)`** → ② `UPDATE worker_runs SET thread_id = NULL WHERE thread_id = ?` → ③ `DELETE FROM worker_evaluations WHERE target_kind = 'thread' AND thread_id = ?` → ④ `UPDATE threads SET root_message_id = NULL, conclusion_message_id = NULL WHERE thread_id = ?` → ⑤ `DELETE FROM threads WHERE thread_id = ?` (하위 `messages`·`thread_participants`·`mission_tasks` 연쇄 삭제) | 하위 메시지 첨부는 `room_id` 유지하며 분리 보존, `worker_runs`·`run` 평가 보존, `thread` 평가 삭제, `RESTRICT` 위반 0건 |
 | **`worker_runs` 단독 삭제** | **기본 금지 (`ON DELETE RESTRICT`, Append-only 감사 이력)** — 방 삭제 또는 워커 삭제 경로에서만 정리 | 실행 이력·평가·`mission_tasks.completed_run_id` 무결성 보존 |
-| **방(`rooms`) 전체 삭제** (`REQ-004 R6`) | ① `INSERT OR IGNORE INTO pending_file_deletions(path_rel, created_at)`로 해당 방의 모든 `attachments.stored_rel_path`와 `.nexus/files/<room_id>` 등록 → ② `DELETE FROM worker_evaluations WHERE room_id = ?` → ③ `DELETE FROM attachments WHERE room_id = ?` → ④ `UPDATE threads SET root_message_id = NULL, conclusion_message_id = NULL WHERE room_id = ?` → ⑤ `DELETE FROM messages WHERE room_id = ?` → ⑥ `DELETE FROM threads WHERE room_id = ?` (`mission_tasks` 연쇄 삭제 후 `completed_run_id` 참조 해소) → ⑦ `DELETE FROM worker_runs WHERE room_id = ?` → ⑧ `DELETE FROM rooms WHERE room_id = ?` → **`COMMIT`** → **커밋 이후** 멱등 워커가 `pending_file_deletions` 파일/디렉터리 삭제(`ENOENT` 성공 간주) 및 행 제거 | 커밋 전 장애·롤백 시 디스크 파일 100% 보존(`NFR-006`); 커밋 후 장애·파일 잠금 시 재기동 스윕이 멱등 재시도로 완전 정리 |
-| **워커(`workers`) 삭제** | ① `UPDATE mission_tasks SET completed_run_id = NULL WHERE completed_run_id IN (SELECT run_id FROM worker_runs WHERE worker_id = ?)` → ② `DELETE FROM worker_evaluations WHERE worker_id = ?` → ③ `DELETE FROM worker_runs WHERE worker_id = ?` → ④ `DELETE FROM workers WHERE worker_id = ?` | 완료 스냅샷(`completed_model_id`/`completed_at`)은 보존하면서 워커 이력 무오류 정리 |
+| **Human 계정 폐기(`revoke`)** (`FR-019`) | **물리 삭제 금지 (`ON DELETE RESTRICT`)** — ① 마지막 활성 `admin` 검증(`409 ERR_LAST_ADMIN_PROTECTED`) → ② `UPDATE humans SET is_active = 0, token_hash = NULL, revoked_at = now WHERE human_id = ?` → ③ `DELETE FROM human_sessions WHERE human_id = ?` → 커밋 후 해당 `human_id`의 활성 `WS /ws/ui` 즉시 종료 | 과거 메시지·스레드 소유·평가·감사 이력 100% 보존 + 즉시 접속 차단 |
+| **방(`rooms`) 전체 삭제** (`REQ-004 R6`) | ① `INSERT OR IGNORE INTO pending_file_deletions(path_rel, created_at)`로 해당 방의 모든 `attachments.stored_rel_path`와 `.nexus/files/<room_id>` 등록 → ② `DELETE FROM worker_evaluations WHERE room_id = ?` → ③ `DELETE FROM attachments WHERE room_id = ?` → ④ `UPDATE threads SET root_message_id = NULL, conclusion_message_id = NULL WHERE room_id = ?` → ⑤ `DELETE FROM messages WHERE room_id = ?` → ⑥ `DELETE FROM threads WHERE room_id = ?` (`mission_tasks` 연쇄 삭제 후 `completed_run_id` 참조 해소) → ⑦ `DELETE FROM worker_runs WHERE room_id = ?` → ⑧ `DELETE FROM rooms WHERE room_id = ?` (`room_ambient_workers` 연쇄 삭제) → **`COMMIT`** → **커밋 이후** 멱등 워커가 `pending_file_deletions` 파일/디렉터리 삭제(`ENOENT` 성공 간주) 및 행 제거 | 커밋 전 장애·롤백 시 디스크 파일 100% 보존(`NFR-006`); 커밋 후 장애·파일 잠금 시 재기동 스윕이 멱등 재시도로 완전 정리 |
+| **워커(`workers`) 삭제** | ① `UPDATE mission_tasks SET completed_run_id = NULL WHERE completed_run_id IN (SELECT run_id FROM worker_runs WHERE worker_id = ?)` → ② `DELETE FROM worker_evaluations WHERE worker_id = ?` → ③ `DELETE FROM worker_runs WHERE worker_id = ?` → ④ `DELETE FROM workers WHERE worker_id = ?` (`room_ambient_workers`·`worker_skills` 연쇄 삭제) | 완료 스냅샷(`completed_by_worker_id`/`completed_adapter_kind`/`completed_model_id`/`completed_at`)은 보존하면서 워커 이력 무오류 정리 |
 
 ---
 
@@ -367,11 +407,16 @@ SQLite의 복합 FK `ON DELETE SET NULL`은 복합 키 전체 컬럼(`NOT NULL`�
 
 ```mermaid
 erDiagram
+    humans ||--o{ human_sessions : owns
+    humans ||--o{ threads : creates
+    humans ||--o{ worker_evaluations : writes
+    humans ||--o{ room_ambient_workers : configures
     rooms ||--o{ messages : contains
     rooms ||--o{ threads : hosts
     rooms ||--o{ attachments : stores
     rooms ||--o{ worker_runs : logs
     rooms ||--o{ worker_evaluations : scopes
+    rooms ||--o{ room_ambient_workers : listens_via
     threads ||--o{ messages : groups
     threads ||--o{ thread_participants : involves
     threads ||--o{ mission_tasks : tracks
@@ -383,6 +428,7 @@ erDiagram
     workers ||--o{ handoffs : rotates
     workers ||--o{ thread_participants : participates
     workers ||--o{ worker_skills : assigned
+    workers ||--o{ room_ambient_workers : ambient_in
     skills ||--o{ worker_skills : bound_to
     locks ||--o{ lock_waiters : queues_by_resource
 ```
@@ -394,7 +440,7 @@ erDiagram
 ```text
 .nexus/
 ├── config.toml                          # 허브/에이전트 선택 설정 (바인드, 포트, 기본 예산/TTL, 어댑터 정의)
-├── auth.json                            # worker 등록 토큰(및 hub/--save-tokens 시 human 토큰 해시); up 기본 human_token은 메모리 전용 (R1)
+├── auth.json                            # worker 등록 토큰(및 hub/--save-tokens 시 기본 admin 토큰 해시); up 기본 admin 토큰은 메모리 전용 (R1)
 ├── tls/                                 # 비루프백 LAN 자동 생성 로컬 CA + SAN 인증서 (rcgen, R11)
 │   ├── ca.pem
 │   ├── cert.pem
@@ -420,7 +466,7 @@ erDiagram
 
 | 버전 | 변경 내용 | 호환성 |
 |---|---|---|
-| `v1` (`0001_initial_schema.sql`) | `v0.1`~`v0.3` 전체 18개 테이블(`rooms`, `threads`, `thread_participants`, `mission_tasks`, `messages`, `attachments`, `workers`, `worker_runs`, `worker_evaluations`, `handoffs`, `locks`, `lock_waiters`, `skills`, `worker_skills`, `human_sessions`, `hub_state`, `pending_file_deletions`, `schema_migrations`), 소속 일치 복합 FK(`RESTRICT`)/트리거 및 기본 방 `#general` 시드 | Forward (초기 기준선) |
+| `v1` (`0001_initial_schema.sql`) | `v0.1`~`v0.3` 전체 **20개 테이블**(`rooms`, `threads`, `thread_participants`, `mission_tasks`, `messages`, `attachments`, `workers`, `worker_runs`, `worker_evaluations`, `handoffs`, `locks`, `lock_waiters`, `skills`, `worker_skills`, `humans`, `human_sessions`, `room_ambient_workers`, `hub_state`, `pending_file_deletions`, `schema_migrations`), 소속 일치 복합 FK(`RESTRICT`)/트리거 및 기본 방 `#general` · 기본 `admin` 계정 시드 | Forward (초기 기준선) |
 | 향후 `v2+` | `nexus-core` 내장 SQL 파일(`include_str!`)을 부팅 시 트랜잭션 내 순차 적용, `schema_migrations`로 버전 추적. 파괴적 컬럼 삭제 없이 Additive 마이그레이션 원칙 준수 | Forward-compatible |
 
 ---

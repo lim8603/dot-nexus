@@ -35,6 +35,8 @@
 | US-008 | 라운드테이블 토론 및 자율 미션 오케스트레이션 | `INT-001` | `MS-5` | Must | Approved | `02_project_definition/user_stories/US-008_roundtable-debate-and-autonomous-mission.md` | `FUNC-008` (2026-11-25 F2/F5 확장 확정) |
 | US-009 | 스킬 공유 저장소 및 워커별 스킬 할당·자동 주입 | `INT-001` | `MS-6` | Must | Approved | `02_project_definition/user_stories/US-009_skill-hub-and-worker-assignment.md` | `FUNC-009` (2026-11-25 F4 확장 확정) |
 | US-010 | 참여 AI 워커 평가 누적 및 순위(리더보드) 조회 | `INT-001` | `MS-6` | Must | Approved | `02_project_definition/user_stories/US-010_worker-evaluation-and-leaderboard.md` | `FUNC-010` (2026-11-25 F6 확장 확정) |
+| US-011 | 다중 Human 계정·개별 토큰·실용 협업형 RBAC 및 접속자 표시 | `INT-001` | `MS-1` | Must | Approved | `02_project_definition/user_stories/US-011_multi-human-accounts-and-rbac.md` | `FUNC-011` (2026-11-26 Human 확장 확정) |
+| US-012 | 방별 상시 청취·자율 개입 워커(`Ambient Listener`) 운영 | `INT-001` | `MS-5` | Must | Approved | `02_project_definition/user_stories/US-012_ambient-room-listener-workers.md` | `FUNC-012` (2026-11-26 Human 확장 확정) |
 
 - `우선순위`: `Must` / `Should` / `Could` / `Won't`
 - `상태`: `Draft` / `Approved` / `Implemented` / `Deferred`
