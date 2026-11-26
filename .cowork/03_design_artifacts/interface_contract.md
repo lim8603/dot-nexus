@@ -11,7 +11,7 @@
 | 인터페이스 이름 | `dot-nexus` Hub / Agent / MCP / Adapter / CLI 통합 프로토콜 v1 |
 | 관련 Intent | `INT-001` |
 | 프로토콜 | HTTP/1.1 & HTTPS(TLS 1.3 `rustls`) REST (JSON + Multipart + Range) · WS/WSS (JSON) · MCP (JSON-RPC 2.0 over stdio) · Rust Trait (`AgentAdapter`) |
-| 버전 | v1.4 (Review — `REQ-005` R1~R3 해소 + 다중 Human 3계층 RBAC(`FR-019`) + 상시 청취(`FR-020`) 계약 반영) |
+| 버전 | v1.5 (Review — `REQ-006` R1~R8 전수 보완: 작업-실행 귀속·승인자 필드·`humans` 단일 권위·상시 청취 스트림 보류·미션 최소 3턴·평가 권한 정렬) |
 | 관련 ADR | `ADR-001`~`ADR-006` |
 
 ---
@@ -81,7 +81,7 @@
 |---|---|---|---|
 | 없음 (`Public`) | `/`, 정적 UI 자산, `GET /api/v1/health`, `GET /api/v1/auth/mode`, `POST /api/v1/auth/login` | 기타 모든 `/api/v1/*`, `/ws/*` (`401`) | 해당 없음 |
 | `dnx_h_<id>_` / `dnx_session` (`Admin`) | 공용 REST, Human 공용, `Owner\|Admin`, `/api/v1/admin/*`, `WS /ws/ui` | 없음 | 로그아웃 / 만료 / 토큰 회전·폐기 / `up` 프로세스 종료(메모리 토큰) |
-| `dnx_h_<id>_` / `dnx_session` (`Member`) | 공용 REST, Human 공용(방 생성·스레드 생성·평가 등록), 본인 소유 미션/평가 제어, `WS /ws/ui` | `/api/v1/admin/*` (`403 ERR_ADMIN_PRIVILEGE_REQUIRED`), 타인 미션·평가 제어 (`403 ERR_FORBIDDEN_NOT_OWNER_OR_ADMIN`) | 로그아웃 / 만료 / `Admin`의 토큰 회전·폐기 시 기존 세션·WS 즉시 종료 |
+| `dnx_h_<id>_` / `dnx_session` (`Member`) | 공용 REST, Human 공용(방 생성·스레드 생성·**본인 평가 행 등록/수정/삭제**), 본인 소유 미션 제어, `WS /ws/ui` | `/api/v1/admin/*` (`403 ERR_ADMIN_PRIVILEGE_REQUIRED`), 타인 미션 제어·타인 평가 삭제 (`403 ERR_FORBIDDEN_NOT_OWNER_OR_ADMIN`) | 로그아웃 / 만료 / `Admin`의 토큰 회전·폐기 시 기존 세션·WS 즉시 종료 |
 | 장기 `dnx_w_` / 워커 전용 `dnx_w_<id>_` | **오직 `WS /ws/worker` 핸드셰이크(`worker.register`)만 허용** | **모든 공용 REST 호출 `401 ERR_CONNECTION_TOKEN_REQUIRED`**, Human/Admin 경로 `403` | `admin worker token` 회전 시 구 토큰 즉시 폐기 + 활성 연결 강제 `kick` |
 | 연결 세션 토큰 `dnx_c_` (WS 등록 시 메모리 발급) | 모든 워커 공용 REST(`/rooms` 조회, `/messages`, `/files`, `/locks`, `/threads` 조회·작업·결론, `/workers`, `/skills`·`/leaderboard` 읽기) | Human 공용·`Owner\|Admin`·`/api/v1/admin/*`·`WS /ws/ui` (`403 ERR_HUMAN_PRIVILEGE_REQUIRED`) | WS 단절 · `kick` · 승인된 인수 · 토큰 회전 시 즉시 폐기(`409 ERR_STALE_CONNECTION`). **`--no-auth`에서도 `dnx_c_` 강제 동일** |
 
@@ -114,12 +114,12 @@
 
 | 경로 | 메서드 | 접근 스코프 | 요청 / 응답 핵심 |
 |---|---|---|---|
-| `/api/v1/rooms/:room_id/threads` | `GET` | `Human \| Worker` | 방 내 스레드 목록(상태·`created_by`·`plan_version`·결론 요약·참여자 현황) |
-| `/api/v1/rooms/:room_id/threads` | `POST` | `Human (Admin \| Member)` | `kind`: `parallel_ask` \| `debate` \| `mission`, `prompt_md`, `participant_worker_ids`, `blind_mode?`, `moderator_id?`, `max_rounds?`, `max_turns?`(`require_plan_approval=true` 시 `3..=100`, `false` 시 `1..=100`, 위반 시 `400 ERR_VALIDATION` `REQ-005 R3`), `time_limit_sec?`, `completion_criteria?`, `require_plan_approval?` → `201 { thread, root_message }` |
-| `/api/v1/threads/:thread_id` | `GET` | `Human \| Worker` | 스레드 메타 + 참여자 + `mission_tasks` + 하위 메시지 (`parallel_ask` 블라인드 `open` 중 Worker 요청에 `BlindGuard` 적용, Human은 진행률·답변 전체 조회 `R8`) |
-| `/api/v1/threads/:thread_id/tasks` | `POST` / `PATCH` / `DELETE` | `Human(Owner\|Admin) \| Moderator Worker` | **단계별 규칙 (`R5`, `REQ-005 R1, R2`):** ① `Planning`: 작업 생성·수정·삭제 시 `plan_version += 1`. ② **`Paused`(`paused_from_status='planning'`)**: **`Human(Owner\|Admin)` 전용 수동 계획 보정 허용** (`title`, `description`, `assignee_worker_id`, `seq` 편집 및 추가/삭제, 편집마다 `plan_version += 1`, 타이머 정지 유지; 워커 호출 `409 ERR_PLAN_LOCKED`, 비소유 `Member` `403 ERR_FORBIDDEN_NOT_OWNER_OR_ADMIN`). ③ `AwaitingApproval`: 워커·비승인 경로 변경 동결(`409 ERR_PLAN_LOCKED`). ④ `Executing`: 워커는 `status`/`result_message_id`/`completed_run_id` 갱신만 자율 허용(범위 변경 시 `AwaitingApproval` 재승인 회귀). **워커의 `status='done'` 전이는 동일 방·스레드의 `trigger_kind='mission'`, `status IN ('running','succeeded')`인 `completed_run_id` 필수 검증(미제공·불일치 `400`)** → 해당 `worker_runs`의 불변 `(worker_id, adapter_kind, model_id)` 스냅샷 고정. Human 수동 완료는 `completed_run_id = NULL`·모델 스냅샷 `NULL`(리더보드 제외). `done → 비완료` 명시적 재오픈 시 완료 스냅샷 5개 컬럼 전체 `NULL` 초기화. |
+| `/api/v1/rooms/:room_id/threads` | `GET` | `Human \| Worker` | 방 내 스레드 목록(상태·`created_by`·`plan_version`·`approved_plan_version`·`approved_by_human_id`·`approved_by_display_name`·`approved_at`·결론 요약·참여자 현황, `REQ-006 R2`) |
+| `/api/v1/rooms/:room_id/threads` | `POST` | `Human (Admin \| Member)` | `kind`: `parallel_ask` \| `debate` \| `mission`, `prompt_md`, `participant_worker_ids`, `blind_mode?`, `moderator_id?`, `max_rounds?`, `max_turns?`(**모든 미션 `3..=100`**, 미만 시 `400 ERR_VALIDATION`, `REQ-006 R7`), `time_limit_sec?`, `completion_criteria?`, `require_plan_approval?` → `201 { thread, root_message }` |
+| `/api/v1/threads/:thread_id` | `GET` | `Human \| Worker` | 스레드 메타(`approved_by_human_id`·`approved_by_display_name`·`approved_at` 포함) + 참여자 + `mission_tasks` + 하위 메시지 (`parallel_ask` 블라인드 `open` 중 Worker 요청에 `BlindGuard` 적용, Human은 진행률·답변 전체 조회 `R8`) |
+| `/api/v1/threads/:thread_id/tasks` | `POST` / `PATCH` / `DELETE` | `Human(Owner\|Admin) \| Moderator Worker` | **단계별 규칙 (`R5`, `REQ-005 R1, R2`, `REQ-006 R1`):** ① `Planning`: 작업 생성·수정·삭제 시 `plan_version += 1`. ② **`Paused`(`paused_from_status='planning'`)**: **`Human(Owner\|Admin)` 전용 수동 계획 보정 허용** (`title`, `description`, `assignee_worker_id`, `seq` 편집 및 추가/삭제, 편집마다 `plan_version += 1`, 타이머 정지 유지; 워커 호출 `409 ERR_PLAN_LOCKED`, 비소유 `Member` `403 ERR_FORBIDDEN_NOT_OWNER_OR_ADMIN`). ③ `AwaitingApproval`: 워커·비승인 경로 변경 동결(`409 ERR_PLAN_LOCKED`). ④ `Executing`: 워커는 `status`/`result_message_id`/`completed_run_id` 갱신만 자율 허용(범위 변경 시 `AwaitingApproval` 재승인 회귀, 이전 승인 기록 보존). **워커의 `status='done'` 전이는 동일 방·스레드·`trigger_kind='mission'`·`mission_phase='executing'`·작업 일치(`worker_runs.mission_task_id == task_id` 또는 미지정 시 `worker_runs.worker_id == assignee_worker_id`)를 만족하는 `completed_run_id`가 필수이며, `status='succeeded'` 또는 호출자 활성 연결의 `status='running'`만 허용한다(위반 `400`, 후속 `failed`/`cancelled` 시 동일 트랜잭션에서 자동 `in_progress` 롤백 및 5개 완료 컬럼 `NULL` 초기화).** 완료 스냅샷은 해당 `worker_runs`에서만 파생. Human 수동 완료는 `completed_run_id = NULL`·모델 스냅샷 `NULL`(리더보드 제외). `done → 비완료` 명시적 재오픈 시 완료 스냅샷 5개 컬럼 전체 `NULL` 초기화. |
 | `/api/v1/threads/:thread_id/ready-for-approval` | `POST` | `Human (Owner \| Admin)` | `{ "expected_plan_version": N }` — `Paused`(`paused_from='planning'`) 상태에서 Human 수동 계획 보정 완료 후 `expected_plan_version == plan_version` CAS 검증(`409 ERR_PLAN_VERSION_MISMATCH`) → 타이머 정지 유지한 채 `AwaitingApproval`로 동결 전환 (`REQ-004 R2`, `REQ-005 R1`) |
-| `/api/v1/threads/:thread_id/approve` | `POST` | `Human (Owner \| Admin)` | `{ "expected_plan_version": N, "action": "approve"\|"revise"\|"cancel", "note"?: "..." }` — 버전 CAS 검증 후 `approved_plan_version = plan_version` 기록 및 `AwaitingApproval` → `Executing`(또는 `Planning`/`Cancelled`) 전이 (`409 ERR_PLAN_VERSION_MISMATCH`, `R5`) |
+| `/api/v1/threads/:thread_id/approve` | `POST` | `Human (Owner \| Admin)` | `{ "expected_plan_version": N, "action": "approve"\|"revise"\|"cancel", "note"?: "..." }` — 버전 CAS 검증 후 `approved_plan_version = plan_version`, **`approved_by_human_id = current_human_id`, `approved_at = now`** 기록 → `200 { thread(approved_by_human_id, approved_by_display_name, approved_at 포함) }` 반환 및 `Executing` 전이 (`409 ERR_PLAN_VERSION_MISMATCH`, `R5`, `REQ-006 R2`) |
 | `/api/v1/threads/:thread_id/resume` | `POST` | `Human (Owner \| Admin)` | `Paused` 스레드 재개 — 반드시 `paused_from_status`로 복귀(`paused_from='executing'` + `require_plan_approval=1`이면 `approved_plan_version == plan_version` 필수 검증, `REQ-004 R2`) |
 | `/api/v1/threads/:thread_id/moderator` | `PUT` | `Human (Owner \| Admin)` | 토론/미션 의장 교체 (`resume: true` 동반 시 `paused_from_status` 복귀 규칙 및 승인 불변식 동일 적용, `REQ-004 R2`) |
 | `/api/v1/threads/:thread_id/conclude` | `POST` | `Human(Owner\|Admin) \| Moderator Worker` | 토론/미션 의장의 최종 요약·결론 제출 → 동일 `thread_id` 내 `kind='conclusion'` 저장 후 `conclusion_message_id` 고정 및 `Completed` 전이 (`R9`) |
@@ -145,13 +145,13 @@
 | 경로 | 메서드 | 접근 스코프 | 요청 / 응답 핵심 |
 |---|---|---|---|
 | `/api/v1/workers` | `GET` | `Human \| Worker` | 등록 워커 전체 상태(`status`, `context_pct`, `context_metric_kind`, `active_generation`, `skills`, `host_name`, `worktree_path`) |
-| `/api/v1/workers/:worker_id/runs` | `GET` | `Human \| Worker` | Query: `status?`, `room_id?`, `limit?(default 50)` → 워커별 업무 지시 이력(`worker_runs`, `generation`, `suppressed_no_reply` 포함) 최신순 조회 (`FR-016`) |
+| `/api/v1/workers/:worker_id/runs` | `GET` | `Human \| Worker` | Query: `status?`, `room_id?`, `limit?(default 50)` → 워커별 업무 지시 이력(`worker_runs`, `generation`, `mission_phase`, `mission_task_id`, `suppressed_no_reply` 포함) 최신순 조회 (`FR-016`, `REQ-006 R1`) |
 | `/api/v1/workers/:worker_id/handoff` | `POST` | `Human \| Room Leader Worker` | `{ "trigger_kind": "manual"\|"boundary", "note": "..." }` → `202 { "handoff_id": "...", "status": "scheduled"\|"pending" }` (`mcp_only` 워커는 `409` + 수동 요약 힌트 반환) |
 | `/api/v1/skills` | `GET` | `Human \| Worker` | `.nexus/skills/` 공용 스킬 목록(`slug`, `name`, `description`, `byte_size`, `sha256`) |
 | `/api/v1/skills/:slug` | `GET` | `Human \| Worker` | 스킬 본문(`SKILL.md`) 조회 (SQLite `sha256` 검증 실패 시 `409 ERR_SKILL_INTEGRITY_MISMATCH`, `R1`) |
-| `/api/v1/evaluations` | `POST` / `PUT` | `Human (Admin \| Member)` | `{ "target_kind": "run", "run_id": "...", "score": 1..5, "dimensions"?, "comment"? }` 또는 `{ "target_kind": "thread", "thread_id": "...", "worker_id": "...", "score": 1..5, ... }` — 인증된 `evaluator_human_id` 단위 단일 행 `UPSERT` (종결·참여 검증 및 불변 모델 스냅샷 파생; 워커 `403 ERR_HUMAN_PRIVILEGE_REQUIRED`, `FR-018`, `FR-019`) |
-| `/api/v1/evaluations/:eval_id` | `DELETE` | `Human (Evaluator \| Admin)` | 고유 `eval_id` 기준 평가 삭제 — 작성자 본인 또는 `Admin`만 허용 (비소유 `Member` `403 ERR_FORBIDDEN_NOT_OWNER_OR_ADMIN`, 워커 `403`) |
-| `/api/v1/leaderboard` | `GET` | `Human \| Worker` | Query: `group_by?=worker\|model`, `room_id?`, `adapter_kind?`, `model_id?`, `days?`, `sort?=bayesian\|avg\|total\|success_rate` → 평가(`worker_evaluations`, 다중 평가자 합산·재평가 시 최초 모델 스냅샷 유지)·실행(`worker_runs`, `trigger_kind!='handoff'`, `suppressed_no_reply=0`, 분모=`succeeded+failed+cancelled`)·미션(`mission_tasks` `status='done'`, `completed_at >= cutoff`, 검증된 `completed_run_id` 유래 `completed_by_worker_id IS NOT NULL` 기준, Human 수동 완료 제외) 원본 단위 선집계(CTE) 결합 순위 반환 (`REQ-003 R4`, `REQ-004 R4`, `REQ-005 R2`) |
+| `/api/v1/evaluations` | `POST` / `PUT` | `Human (Self Only: Admin \| Member)` | `{ "target_kind": "run", "run_id": "...", "score": 1..5, "dimensions"?, "comment"? }` 또는 `{ "target_kind": "thread", "thread_id": "...", "worker_id": "...", "score": 1..5, ... }` — **요청자 본인(`evaluator_human_id == current_human_id`) 행만 등록·수정(`UPSERT`)**(`Admin`도 타인 평가 덮어쓰기 불가, 본인 평가만 독립 작성; 종결·참여 검증 및 불변 모델 스냅샷 파생; 워커 `403 ERR_HUMAN_PRIVILEGE_REQUIRED`, `FR-018`, `REQ-006 R6`) |
+| `/api/v1/evaluations/:eval_id` | `DELETE` | `Human (Evaluator \| Admin)` | 고유 `eval_id` 기준 평가 **삭제** — 작성자 본인 또는 `Admin`만 허용 (비소유 `Member` `403 ERR_FORBIDDEN_NOT_OWNER_OR_ADMIN`, 워커 `403`, `REQ-006 R6`) |
+| `/api/v1/leaderboard` | `GET` | `Human \| Worker` | Query: `group_by?=worker\|model`, `room_id?`, `adapter_kind?`, `model_id?`, `days?`, `sort?=bayesian\|avg\|total\|success_rate` → 평가(`worker_evaluations`, 다중 평가자 합산·재평가 시 최초 모델 스냅샷 유지)·실행(`worker_runs`, `trigger_kind!='handoff'`, `suppressed_no_reply=0`, 분모=`succeeded+failed+cancelled`)·미션(`mission_tasks` `status='done'`, `completed_at >= cutoff`, `mission_phase='executing'`·작업 일치 검증된 `completed_run_id` 유래 `completed_by_worker_id IS NOT NULL` 기준, Human 수동 완료 제외) 원본 단위 선집계(CTE) 결합 순위 반환 (`REQ-003 R4`, `REQ-004 R4`, `REQ-005 R2`, `REQ-006 R1`) |
 
 ### 2.6 `Admin` 전용 관리 API (`/api/v1/admin/*` — `Admin` ONLY, `Member` `403 ERR_ADMIN_PRIVILEGE_REQUIRED`, `Worker` `403 ERR_HUMAN_PRIVILEGE_REQUIRED`)
 
@@ -189,8 +189,8 @@
 - **Server → Client 이벤트:**
   - `snapshot.init`: 현재 사용자(`me`), 접속 중 Human 목록(`humans_online`), 초기 방 목록, 워커 목록, 락/FIFO 큐, 전역/방 Kill Switch 상태
   - `human.presence_updated` (다중 Human 접속·이탈·방 이동 실시간 브로드캐스트, `FR-019`)
-  - `room.updated` / `ambient.updated` / `message.created` / `message.stream_delta` (실시간 진행 표시용 임시 스트림)
-  - `thread.created` / `thread.updated` / `mission_tasks.updated`
+  - `room.updated` / `ambient.updated` / `message.created` / `message.stream_delta` (실시간 진행 표시용 임시 스트림 — **`trigger_kind == 'ambient'` 실행은 최종 `[[NO_REPLY]]` 판정 전까지 `message.stream_delta`를 발행하지 않는다**, `REQ-006 R8`)
+  - `thread.created` / `thread.updated` (`approved_plan_version`, `approved_by_human_id`, `approved_by_display_name`, `approved_at` 포함 `REQ-006 R2`) / `mission_tasks.updated`
   - `worker.updated` / `worker_run.updated`
   - `lock.updated` (락 소유자 + FIFO 대기 목록 스냅샷)
   - `kill_switch.updated` / `skills.updated` / `handoff.updated`
@@ -206,11 +206,11 @@
     - **재연결 조정 프로토콜 (`REQ-003 R6`):** 동일 `instance_id`가 `disconnect_grace_sec` 내 재연결 시 데몬은 `worker.registered`를 받기 전까지 결과 보고·신규 실행을 보류한다. 허브는 단일 `BEGIN IMMEDIATE` 트랜잭션에서 `active_run_ids`를 분류해 `rebound_runs`의 `worker_runs.connection_id`를 새 `connection_id`로 원자 갱신하고 아래 응답을 반환한다.
     - 응답: `worker.registered` (`{ "connection_id", "conn_epoch", "conn_token": "dnx_c_...", "active_generation", "active_session_handle", "assigned_skills": [...], "pending_handoff": { "handoff_id", "from_generation", "summary_rel_path" } | null, "rebound_runs": [{ "run_id", "generation" }], "cancelled_run_ids": [...], "unknown_run_ids": [...], "kill_switch": { "global": bool, "rooms": [...] } }`) 또는 충돌 시 `error` (`ERR_WORKER_ID_CONFLICT`, `409`, `R2`). 데몬은 `cancelled_run_ids`와 `unknown_run_ids`의 로컬 자식 프로세스를 즉시 종료·폐기하고, `rebound_runs`만 새 `conn_epoch`로 정상 완료 보고를 이어간다.
   - `worker.heartbeat`: `{ "conn_epoch", "generation", "status": "idle"|"busy", "context_pct", "context_metric_kind", "turn_count_in_gen" }` (구 `conn_epoch` 거부, 구 `generation`은 생존만 갱신 `R4`)
-  - `run.started` / `run.stream_delta` / `run.completed` / `run.failed`: `{ "run_id", "conn_epoch", "generation", ... }` — 이미 `cancelled`인 `run_id`는 `ERR_RUN_CANCELLED` 거부(`R7`), 구 세대 완료는 이력만 기록하고 활성 세대 핸들·지표 미덮어쓰기(`R4`). `trigger_kind == "ambient"` 실행의 `final_text.trim() == "[[NO_REPLY]]"`이면 허브가 채팅 메시지를 생성하지 않고 `worker_runs.suppressed_no_reply = 1`로 마감한다(`FR-020`).
+  - `run.started` / `run.stream_delta` / `run.completed` / `run.failed`: `{ "run_id", "conn_epoch", "generation", ... }` — 이미 `cancelled`인 `run_id`는 `ERR_RUN_CANCELLED` 거부(`R7`), 구 세대 완료는 이력만 기록하고 활성 세대 핸들·지표 미덮어쓰기(`R4`). `run.failed` 또는 `cancelled` 확정 시 해당 `run_id`가 `running` 상태에서 `mission_tasks.completed_run_id`로 참조돼 있었다면 동일 `BEGIN IMMEDIATE` 트랜잭션에서 작업을 `in_progress`로 자동 롤백하고 완료 컬럼 5개를 `NULL` 초기화한 뒤 `mission_tasks.updated`를 발행한다(`REQ-006 R1`). `trigger_kind == "ambient"` 실행은 `run.stream_delta`를 `WS /ws/ui`로 중계하지 않고 최종 판정까지 보류하며, `final_text.trim() == "[[NO_REPLY]]"`이면 채팅 메시지·UI 스트림 노출 없이 `worker_runs.suppressed_no_reply = 1`과 `worker_run.updated`만 발행한다(`FR-020`, `REQ-006 R8`).
   - `handoff.phase1_saved`: `{ "handoff_id", "conn_epoch", "from_generation", "summary_rel_path", "cowork_linked" }`
   - `handoff.commit`: `{ "handoff_id", "conn_epoch", "from_generation", "new_session_handle" }` → 허브가 단일 `BEGIN IMMEDIATE` 트랜잭션 커밋(`turn_count_in_gen = 0`, `handoff_requested = 0`, 완료 공지 포함) 후 `handoff.committed` 응답; 이미 `completed`인 `handoff_id` 재전송 시 멱등 재응답(`ADR-005`, `R4`).
 - **Server → Client 프레임:**
-  - `dispatch.request`: `{ "run_id", "generation", "execution_mode": "normal"|"read_only_plan", "room_id", "thread_id", "trigger_kind": "mention"|"parallel_ask"|"debate"|"mission"|"ambient", "prompt_md", "ambient_policy_md": string | null, "recent_context": [...], "assigned_skills": [...], "session_handle", "blind_mode": bool }` (`BlindGuard` 적용 완료본 전달 `R8`; `ambient` 시 `[[NO_REPLY]]` 침묵 지침 포함)
+  - `dispatch.request`: `{ "run_id", "generation", "execution_mode": "normal"|"read_only_plan", "room_id", "thread_id", "trigger_kind": "mention"|"parallel_ask"|"debate"|"mission"|"ambient", "mission_phase": "planning"|"executing"|"summarizing" | null, "mission_task_id": string | null, "prompt_md", "ambient_policy_md": string | null, "recent_context": [...], "assigned_skills": [...], "session_handle", "blind_mode": bool }` (`BlindGuard` 적용 완료본 전달 `R8`; `ambient` 시 `[[NO_REPLY]]` 침묵 지침 포함)
   - `dispatch.cancel`: `{ "run_id", "reason": "kill_switch"|"timeout"|"thread_cancelled" }` — 데몬이 `CancellationToken` 발동 및 자식 프로세스 그룹 강제 종료
   - `handoff.trigger`: `{ "handoff_id", "trigger_kind", "from_generation", "note" }`
   - `lock.promoted`: `{ "resource_name", "lock": { ..., "lease_id": 43 } }` — FIFO 선두 승격 + 새 `lease_id` 즉시 통지 (`R3`)
@@ -238,7 +238,7 @@
 | `v0.1` · `MS-3` (`TASK-011`) | `list_workers` | *(없음)* | `{ workers: [...] }` | 워커 상태·컨텍스트 % 조회 |
 | `v0.1` · `MS-4` (`TASK-013`) | `list_threads` | `room_id`, `status?` | `{ threads: [...] }` | 스레드 목록 조회 |
 | `v0.1` · `MS-4` (`TASK-013`) | `read_thread` | `thread_id` | `{ thread, tasks, messages }` | `BlindGuard` 적용 (`R8`) |
-| `v0.2` · `MS-5` (`TASK-017`) | `upsert_mission_task` | `thread_id`, `task_id?`, `title`, `description?`, `assignee_worker_id?`, `status?`, `result_message_id?`, `completed_run_id?` | `{ task, plan_version }` | 자율 미션 의장 전용 (`R5` 동결/범위변경 규칙 준수; **`status='done'` 전이 시 동일 방·스레드의 검증된 `completed_run_id` 필수**, `REQ-005 R2`) |
+| `v0.2` · `MS-5` (`TASK-017`) | `upsert_mission_task` | `thread_id`, `task_id?`, `title`, `description?`, `assignee_worker_id?`, `status?`, `result_message_id?`, `completed_run_id?` | `{ task, plan_version }` | 자율 미션 의장 전용 (`R5` 동결/범위변경 규칙 준수; **`status='done'` 전이 시 동일 방·스레드·`mission_phase='executing'`·작업 일치가 검증된 `completed_run_id` 필수**, `REQ-005 R2`, `REQ-006 R1`) |
 | `v0.2` · `MS-5` (`TASK-017`) | `conclude_thread` | `thread_id`, `summary_md`, `consensus_md?`, `conclusion_md` | `{ thread, conclusion_message_id }` | 토론/미션 의장 전용 (비의장 `403`) |
 | `v0.3` · `MS-6` (`TASK-019`) | `list_skills` | *(없음)* | `{ skills: [...] }` | 공용 스킬 목록 읽기 전용 |
 

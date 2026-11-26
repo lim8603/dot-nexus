@@ -11,7 +11,7 @@
 | 관련 Intent | `INT-001` |
 | 저장소 유형 | RDBMS (Embedded SQLite WAL) + 로컬 파일시스템 (`.nexus/`) |
 | 기술 스택 | `rusqlite` (`bundled`), SQLite 3.x |
-| 버전 | v1.4 (Review — `REQ-005` R1~R3 + 다중 Human(`humans`) · 방별 상시 청취(`room_ambient_workers`) 포함 20개 테이블 확정) |
+| 버전 | v1.5 (Review — `REQ-006` R1~R8 보완: `threads.approved_by_human_id`/`approved_at`, `worker_runs.mission_phase`/`mission_task_id`, `humans` 단일 권위, 미션 최소 3턴) |
 | 관련 ADR | `ADR-001`, `ADR-002`, `ADR-004`, `ADR-005`, `ADR-006` |
 
 ---
@@ -79,7 +79,7 @@
 | `blind_mode` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (blind_mode IN (0,1))` | `parallel_ask` 블라인드 응답 여부 (`FR-014`) |
 | `max_rounds` | `INTEGER` | `NULL CHECK (max_rounds IS NULL OR max_rounds BETWEEN 1 AND 20)` | `debate` 최대 라운드 (기본 `3`) |
 | `current_round` | `INTEGER` | `NOT NULL DEFAULT 0` | 현재 진행 라운드 |
-| `max_turns` | `INTEGER` | `NULL` | `mission` 전용 최대 턴 (기본 `20`; 테이블 제약: `require_plan_approval=1`이면 `3..=100`, `0`이면 `1..=100`, `REQ-005 R3`) |
+| `max_turns` | `INTEGER` | `NULL` | `mission` 전용 최대 턴 (기본 `20`; 모든 미션 `3..=100`, `REQ-006 R7`) |
 | `used_turns` | `INTEGER` | `NOT NULL DEFAULT 0` | 스레드 누적 자율 턴 |
 | `time_limit_sec` | `INTEGER` | `NULL CHECK (time_limit_sec IS NULL OR time_limit_sec BETWEEN 30 AND 14400)` | 전용 제한 시간(초: `debate` 30~3600, `mission` 60~14400) |
 | `remaining_time_sec` | `INTEGER` | `NULL CHECK (remaining_time_sec IS NULL OR remaining_time_sec >= 0)` | `AwaitingApproval`/`Paused` 일시정지 시 잔여 시간 보존 (`R6`) |
@@ -87,15 +87,18 @@
 | `completion_criteria` | `TEXT` | `NULL` | 완료 기준(토론/미션) |
 | `require_plan_approval` | `INTEGER` | `NOT NULL DEFAULT 1 CHECK (require_plan_approval IN (0,1))` | `mission` 기본 `1`(Human 1회 계획 승인) |
 | `plan_version` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (plan_version >= 0)` | `mission_tasks` 계획 변경 시마다 증가 (`R5`, `REQ-005 R1`) |
-| `approved_plan_version` | `INTEGER` | `NULL` | `Human(Owner|Admin)`이 최종 승인한 계획 버전 (`R5`) |
+| `approved_plan_version` | `INTEGER` | `NULL` | `Human(Owner|Admin)`이 최종 승인한 계획 버전 (`R5`; 재승인 대기 중에는 이전 승인 버전 보존) |
+| `approved_by_human_id` | `TEXT` | `NULL FK -> humans(human_id) ON DELETE RESTRICT` | 해당 `approved_plan_version`을 승인한 `human_id` (`REQ-006 R2`) |
+| `approved_at` | `TEXT` | `NULL` | 해당 `approved_plan_version` 승인 시각 (ISO-8601 UTC, `REQ-006 R2`) |
 | `conclusion_message_id` | `TEXT` | `NULL FK -> messages(message_id) ON DELETE SET NULL` | 의장 또는 허브 폴백 결론 메시지 ID (동일 `room_id`·`thread_id`, `kind='conclusion'`) |
 | `conclusion_fallback` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (conclusion_fallback IN (0,1))` | 의장 실패/파싱 오류 시 허브 폴백 마감 여부 (`R6`) |
 | `created_by` | `TEXT` | `NOT NULL FK -> humans(human_id) ON DELETE RESTRICT` | 스레드 생성자 `human_id` (본인 미션 승인/보정 소유권 검증 키, `FR-019`) |
 | `created_at` | `TEXT` | `NOT NULL` | 생성 시각 |
 | `updated_at` | `TEXT` | `NOT NULL` | 갱신 시각 |
 
-**테이블 수준 제약 (`REQ-005 R3`):**
-- `CHECK ((kind != 'mission' AND max_turns IS NULL) OR (kind = 'mission' AND require_plan_approval = 1 AND max_turns BETWEEN 3 AND 100) OR (kind = 'mission' AND require_plan_approval = 0 AND max_turns BETWEEN 1 AND 100))`
+**테이블 수준 제약 (`REQ-006 R2, R7`):**
+- `CHECK ((kind != 'mission' AND max_turns IS NULL) OR (kind = 'mission' AND max_turns BETWEEN 3 AND 100))`
+- `CHECK ((approved_plan_version IS NULL AND approved_by_human_id IS NULL AND approved_at IS NULL) OR (approved_plan_version IS NOT NULL AND approved_by_human_id IS NOT NULL AND approved_at IS NOT NULL))`
 
 **복합 고유 제약·인덱스 및 소속 일치 트리거 (`R9`):**
 | 이름 | 컬럼 / 규칙 | 유형 |
@@ -126,7 +129,7 @@
 | `assignee_worker_id` | `TEXT` | `NULL FK -> workers(worker_id) ON DELETE SET NULL` | 담당 워커 |
 | `status` | `TEXT` | `NOT NULL DEFAULT 'todo' CHECK (status IN ('todo','in_progress','done','blocked','cancelled'))` | 진행 상태 |
 | `result_message_id` | `TEXT` | `NULL` | 완료 근거 메시지 ID |
-| `completed_run_id` | `TEXT` | `NULL FK -> worker_runs(run_id) ON DELETE RESTRICT` | 워커 완료 시 필수 검증 실행 ID (`worker_runs` 동일 방·스레드·`trigger_kind='mission'`·`status IN ('running','succeeded')` 검증; Human 수동 완료 또는 워커 삭제 후에는 `NULL`, `REQ-005 R2`) |
+| `completed_run_id` | `TEXT` | `NULL FK -> worker_runs(run_id) ON DELETE RESTRICT` | 워커 완료 시 필수 검증 실행 ID (`worker_runs` 동일 방·스레드·`trigger_kind='mission'`·`mission_phase='executing'`·작업 일치[`mission_task_id = task_id` 또는 미지정 시 `worker_id = assignee_worker_id`]·`status='succeeded'` 또는 호출자 활성 연결 `status='running'` 검증; 후속 `failed`/`cancelled` 시 동일 트랜잭션에서 자동 `in_progress` 롤백 및 5개 완료 컬럼 `NULL` 초기화; Human 수동 완료 또는 워커 삭제 후 `NULL`, `REQ-005 R2`, `REQ-006 R1`) |
 | `completed_by_worker_id` | `TEXT` | `NULL` | 불변 완료 주체 워커 ID — **오직 검증된 `completed_run_id`의 `worker_runs.worker_id`에서만 파생** (Human 수동 완료 시 `NULL`) |
 | `completed_adapter_kind` | `TEXT` | `NULL` | 불변 완료 어댑터 스냅샷 — **오직 `worker_runs.adapter_kind`에서만 파생** (완료 시점 워커 폴백 금지, `REQ-005 R2`) |
 | `completed_model_id` | `TEXT` | `NULL` | 불변 완료 모델 스냅샷 — **오직 `worker_runs.model_id`에서만 파생** (`group_by=model` 귀속 키; Human 수동 완료 시 `NULL`로 집계 제외, `REQ-005 R2`) |
@@ -215,6 +218,8 @@
 | `trigger_message_id` | `TEXT` | `NULL` | 지시 원문 메시지 ID |
 | `result_message_id` | `TEXT` | `NULL` | 결과 응답 메시지 ID (`suppressed_no_reply=1` 시 `NULL`) |
 | `trigger_kind` | `TEXT` | `NOT NULL CHECK (trigger_kind IN ('mention','parallel_ask','debate','mission','handoff','ambient'))` | 호출 종류 (`ambient` = 방별 상시 청취, `FR-020`) |
+| `mission_phase` | `TEXT` | `NULL CHECK (mission_phase IS NULL OR mission_phase IN ('planning','executing','summarizing'))` | `trigger_kind='mission'` 전용 단계 구분 — `completed_run_id` 검증 시 `'executing'`만 허용 (`REQ-006 R1`) |
+| `mission_task_id` | `TEXT` | `NULL FK -> mission_tasks(task_id) ON DELETE SET NULL` | `mission_phase='executing'`에서 배정 실행된 하위 작업 ID (`REQ-006 R1`) |
 | `origin_actor_type` | `TEXT` | `NOT NULL CHECK (origin_actor_type IN ('human','worker','orchestrator'))` | 발신 주체 (방 턴 예산/차단 판별 근거) |
 | `status` | `TEXT` | `NOT NULL CHECK (status IN ('queued','running','succeeded','failed','cancelled','blocked_budget'))` | 실행 상태 |
 | `suppressed_no_reply` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (suppressed_no_reply IN (0,1))` | `ambient` 실행이 `[[NO_REPLY]]` 침묵 마커로 메시지 미게시 종료된 여부 (리더보드 실행 성공률 분모 제외, `FR-020`) |
@@ -226,6 +231,9 @@
 | `output_tokens` | `INTEGER` | `NULL` | 출력 토큰 수 |
 | `error_message` | `TEXT` | `NULL` | 실패/취소 사유 |
 | `created_at` | `TEXT` | `NOT NULL` | 큐 적재 시각 |
+
+**테이블 수준 제약 (`REQ-006 R1`):**
+- `CHECK ((trigger_kind = 'mission' AND mission_phase IS NOT NULL AND (mission_task_id IS NULL OR mission_phase = 'executing')) OR (trigger_kind != 'mission' AND mission_phase IS NULL AND mission_task_id IS NULL))`
 
 **인덱스:**
 | 이름 | 컬럼 | 유형 |
@@ -311,13 +319,13 @@
 | `priority` | `INTEGER` | `NOT NULL DEFAULT 100` | 주입 정렬 우선순위 (오름차순) |
 | `assigned_at` | `TEXT` | `NOT NULL` | 할당 시각 |
 
-### 1.14 `humans` (다중 Human 계정 · RBAC, `FR-019`)
+### 1.14 `humans` (다중 Human 계정 · RBAC · **단일 권위 저장소**, `FR-019`, `REQ-006 R3`)
 | 필드 | 타입 | 제약 | 설명 |
 |---|---|---|---|
-| `human_id` | `TEXT` | `PK` | 정규화 사용자 ID 슬러그 (`^[a-z0-9][a-z0-9_-]{0,31}$`, 기본 시드: `admin`, `--no-auth` 시드: `local-admin`) |
+| `human_id` | `TEXT` | `PK` | 정규화 사용자 ID 슬러그 (`^[a-z0-9][a-z0-9_-]{0,31}$`, 빈 DB 최초 기동 `COUNT(*)=0` 시에만 기본 `admin` 시드; 재기동 시 기존 회전·폐기 상태 불변 보존) |
 | `display_name` | `TEXT` | `NOT NULL` | UI 표시 이름 |
 | `role` | `TEXT` | `NOT NULL DEFAULT 'member' CHECK (role IN ('admin','member'))` | 실용 협업형 RBAC 역할 (`ADR-002`, `BR-007`) |
-| `token_hash` | `TEXT` | `NULL UNIQUE` | 개별 토큰 `dnx_h_<human_id>_<secret>` SHA-256 해시 (`up` 메모리 전용 `admin` 또는 `--no-auth` 시 `NULL` 허용) |
+| `token_hash` | `TEXT` | `NULL UNIQUE` | 개별 토큰 `dnx_h_<human_id>_<secret>` SHA-256 해시의 **유일한 영속 저장 위치** (`auth.json` 중복 저장 금지; `up` 메모리 전용 `admin` 또는 `--no-auth` 시 `NULL` 허용, `REQ-006 R3`) |
 | `is_active` | `INTEGER` | `NOT NULL DEFAULT 1 CHECK (is_active IN (0,1))` | 계정 활성 여부 (`revoke` 시 `0`, 과거 이력 보존) |
 | `created_by_human_id` | `TEXT` | `NULL FK -> humans(human_id) ON DELETE SET NULL` | 계정을 발급한 `admin` ID |
 | `created_at` | `TEXT` | `NOT NULL` | 생성 시각 |
@@ -440,7 +448,7 @@ erDiagram
 ```text
 .nexus/
 ├── config.toml                          # 허브/에이전트 선택 설정 (바인드, 포트, 기본 예산/TTL, 어댑터 정의)
-├── auth.json                            # worker 등록 토큰(및 hub/--save-tokens 시 기본 admin 토큰 해시); up 기본 admin 토큰은 메모리 전용 (R1)
+├── auth.json                            # 클러스터 worker 등록 토큰 해시(worker_token_hash) 전용 — Human 토큰 해시는 SQLite humans가 단일 권위 저장소 (`REQ-006 R3`)
 ├── tls/                                 # 비루프백 LAN 자동 생성 로컬 CA + SAN 인증서 (rcgen, R11)
 │   ├── ca.pem
 │   ├── cert.pem
@@ -466,7 +474,7 @@ erDiagram
 
 | 버전 | 변경 내용 | 호환성 |
 |---|---|---|
-| `v1` (`0001_initial_schema.sql`) | `v0.1`~`v0.3` 전체 **20개 테이블**(`rooms`, `threads`, `thread_participants`, `mission_tasks`, `messages`, `attachments`, `workers`, `worker_runs`, `worker_evaluations`, `handoffs`, `locks`, `lock_waiters`, `skills`, `worker_skills`, `humans`, `human_sessions`, `room_ambient_workers`, `hub_state`, `pending_file_deletions`, `schema_migrations`), 소속 일치 복합 FK(`RESTRICT`)/트리거 및 기본 방 `#general` · 기본 `admin` 계정 시드 | Forward (초기 기준선) |
+| `v1` (`0001_initial_schema.sql`) | `v0.1`~`v0.3` 전체 **20개 테이블**(`rooms`, `threads`, `thread_participants`, `mission_tasks`, `messages`, `attachments`, `workers`, `worker_runs`, `worker_evaluations`, `handoffs`, `locks`, `lock_waiters`, `skills`, `worker_skills`, `humans`, `human_sessions`, `room_ambient_workers`, `hub_state`, `pending_file_deletions`, `schema_migrations`), 소속 일치 복합 FK(`RESTRICT`)/트리거 및 기본 방 `#general` 시드 *(기본 `admin` 계정은 빈 DB 최초 기동 `SELECT COUNT(*) FROM humans == 0` 시에만 부트스트랩 시드 — 재기동 시 폐기·회전 계정 미복원, `REQ-006 R3`)* | Forward (초기 기준선) |
 | 향후 `v2+` | `nexus-core` 내장 SQL 파일(`include_str!`)을 부팅 시 트랜잭션 내 순차 적용, `schema_migrations`로 버전 추적. 파괴적 컬럼 삭제 없이 Additive 마이그레이션 원칙 준수 | Forward-compatible |
 
 ---

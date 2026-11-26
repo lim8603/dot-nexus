@@ -29,10 +29,10 @@
 | 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-11-25_002.md` |
 
 ### 한 줄 상태
-- **Design 5대 기준 문서(`v1.4 Review`) · `ADR-001`~`006` · `US-001`~`012` · `MS-1`~`6`/`TASK-001`~`22` 보완 완료 (`2026-11-26`)** — `REQ-005` R1~R3 전수 해소 + 다중 Human 개별 토큰/실용 협업형 RBAC(`FR-019`, `MS-1`) + 방별 상시 청취 모드(`FR-020`, `MS-5`) + 실용적 헥사고날 모듈러 모놀리스(`ADR-001`) 반영 → **`REQ-006` 최종 확인 후 Gate 3 승인 & Build(`MS-1`) 진입**.
+- **Design 5대 기준 문서(`v1.5 Review`) · `ADR-001`~`006` · `US-001`~`012` · `MS-1`~`6`/`TASK-001`~`22` 보완 완료 (`2026-11-26`)** — `REQ-006` R1~R8 전수 해소 완료 → **`REQ-007` 최종 사인오프 확인 후 Gate 3 승인 & Build(`MS-1`) 진입**.
 
 ### 현재 작업 스트림
-- **Design `v1.4` 최종 확인 & Gate 3 (`REQ-006`):** `REQ-005` Major 3건(R1 `Paused` 수동 보정·`ready-for-approval` CAS, R2 `mission_tasks` 검증 `completed_run_id` 불변 스냅샷, R3 마지막 일반 턴 상호 배타 종료 판정·승인형 `max_turns>=3`) + Human 확정 확장 3건(다중 Human `Admin`/`Member` RBAC, 방별 상시 청취 `Ambient Listener`, `ADR-001` 실용적 헥사고날 모듈 경계) 전수 반영 → `Sage` `REQ-006` 1회 확인 → Human Gate 3 승인 → Build(`MS-1`) 진입.
+- **Design `v1.5` 최종 사인오프 & Gate 3 (`REQ-007`):** `REQ-006` 지적 8건(R1 `worker_runs.mission_phase/mission_task_id`·`running` 롤백, R2 `threads.approved_by_human_id/approved_at`, R3 SQLite `humans` 단일 권위 저장소, R4 혼합 디바운스·공용 팬아웃 4·원자 예약, R5 `service → infra::store::HubStore` 의존도 정합, R6 평가 본인 수정/`Admin` 삭제 전용, R7 모든 미션 `max_turns 3..100`, R8 상시 청취 `message.stream_delta` 비노출) 전수 반영 → `Sage` `REQ-007` 최종 사인오프 → Human Gate 3 승인 → Build(`MS-1`) 진입.
 - **운영 방식:** 1인(`lim8603`, `solo`) + `dot-probe`(`PROP-006`) 준용 메인 작업 AI 세션 및 독립 리뷰 AI 세션(`../dot-nexus-review`, `review.py` 왕복 검증 완료).
 
 ---
@@ -41,14 +41,14 @@
 
 | Task ID | 제목 | 담당 | 상태 | 마지막 갱신일 | 다음 액션 |
 |---|---|---|---|---|---|
-| 없음 | - | - | - | - | `../dot-nexus-review`에서 `REQ-006` 최종 확인 실행 → `review.py pull` 확인 → Human Gate 3 승인 후 `TASK-001` 착수 |
+| 없음 | - | - | - | - | `../dot-nexus-review`에서 `REQ-007` 최종 사인오프 실행 → `review.py pull` 확인 → Human Gate 3 승인 후 `TASK-001` 착수 |
 
 ---
 
 ## 다음 시작점
 
-1. **독립 리뷰 최종 사인오프 (`REQ-006`):** `../dot-nexus-review`에서 `REQ-006` 실행 → 메인 세션 `review.py pull` 확인 → **Human Design Gate 3 승인**.
-2. **Build 착수 (`MS-1`):** Gate 3 승인 직후 `TASK-001`(Cargo 워크스페이스 5크레이트 · 실용적 헥사고날 계층 스캐폴드) → `TASK-002`(SQLite WAL 20개 테이블) → `TASK-003`(다중 Human RBAC/TLS) 순차 구현. *(UI 번들 빌드용 Node/pnpm은 `TASK-005` 전까지 설치 확인.)*
+1. **독립 리뷰 최종 사인오프 (`REQ-007`):** `../dot-nexus-review`에서 `REQ-007` 실행 → 메인 세션 `review.py pull` 확인 → **Human Design Gate 3 승인**.
+2. **Build 착수 (`MS-1`):** Gate 3 승인 직후 `TASK-001`(Cargo 워크스페이스 5크레이트 · 실용적 헥사고날 계층 + `HubStore` 스캐폴드) → `TASK-002`(SQLite WAL 20개 테이블) → `TASK-003`(다중 Human RBAC/TLS) 순차 구현. *(UI 번들 빌드용 Node/pnpm은 `TASK-005` 전까지 설치 확인.)*
 
 ### 이번 작업에서 다음에 읽을 문서
 
@@ -118,6 +118,7 @@
 | DEC-011 | 1차 제품 범위 확장(`F1`~`F6`: 개별 응답 · 라운드테이블 토론 · 워커 업무 이력 · 스킬 공유/할당 · 자율 미션[기본 계획 1회 Human 승인] · 워커 평가/리더보드) 및 `v0.1`→`v0.2`→`v0.3` 연속 마일스톤(`MS-1`~`MS-6`) 확정 | `02_project_definition/requirement_spec.md` | 2026-11-25 |
 | DEC-012 | `REQ-002` 독립 리뷰 R1~R11 전수 수용: 2계층 OS 신뢰 모델(Tier 1 로컬 `up` 메모리 Human 토큰·스킬 SHA-256 고정 / Tier 2 별도 호스트·OS 계정), 비루프백 자동 TLS(`rcgen`+`rustls`+`Secure` 쿠키, `--allow-insecure-http` 예외), 연결 바인딩 토큰(`dnx_c_`), 락 `lease_id` Fencing Token, 실행 `generation` 귀속, 미션 `plan_version` CAS·`ReadOnlyPlan`, 상한 시 추가 호출 금지·허브 중간 보고, 단절 `30s` 데드맨 취소, 전 경로 `BlindGuard`, 복합 FK, 단계별 MCP 툴 | `.cowork/members/sage/reviews/review_2026-11-25_002.md` | 2026-11-25 |
 | DEC-013 | `REQ-005` R1~R3 전수 보완(`Paused` 수동 계획 보정·`ready-for-approval` CAS, `mission_tasks` 검증 `completed_run_id` 불변 스냅샷, 마지막 일반 턴 상호 배타 종료 판정·승인형 `max_turns>=3`) + 다중 Human 개별 토큰/실용 협업형 RBAC(`FR-019`, `US-011`, `MS-1`) + 방별 상시 청취 모드(`FR-020`, `US-012`, `MS-5`) + 실용적 헥사고날 모듈러 모놀리스(`ADR-001`, Port 3종) 확정 및 `REQ-006` 1회 검증 후 Gate 3 승인 결정 | `.cowork/members/sage/reviews/review_2026-11-26_001.md` | 2026-11-26 |
+| DEC-014 | `REQ-006` R1~R8 전수 수용(`worker_runs.mission_phase/mission_task_id`·`running` 실패 롤백, `threads.approved_by_human_id/approved_at`, SQLite `humans` 단일 권위 저장소·`auth.json` 워커 해시 전용, 상시 청취 혼합 디바운스·직접 멘션 공용 팬아웃 4·원자 예약·`message.stream_delta` 비노출, `service → infra::store::HubStore` 명시적 의존, 평가 본인 수정/`Admin` 삭제 전용, 모든 미션 `max_turns 3..100`) 및 `REQ-007` 최종 사인오프 진행 확정 | `.cowork/members/sage/reviews/review_2026-11-26_002.md` | 2026-11-26 |
 
 ---
 
@@ -125,9 +126,10 @@
 
 | 파일 | 변경 요약 | 관련 작업 |
 |---|---|---|
+| `.cowork/02_project_definition/` (`requirement_spec`, `domain_glossary`, `functional_spec`, `deliverable_plan`, `US-008/010/011/012`), `.cowork/03_design_artifacts/` (`ADR-001/002/006`, `domain_model`, `data_model`, `interface_contract`, `ui_spec`), `.cowork/04_implementation/` (`coding_convention`, `task_registry`), `review_2026-11-26_002.md`, `project_state.md`, `my_state.md` | `REQ-006` R1~R8 전수 해소(`v1.5 Review`) 및 `REQ-007` 최종 사인오프 발행 | Design `v1.5` & `REQ-007` |
 | `.cowork/02_project_definition/` (`requirement_spec`, `domain_glossary`, `functional_spec`, `risk_register`, `user_story_registry`, `US-008`, `US-010`, `US-011`, `US-012`), `.cowork/03_design_artifacts/` (`ADR-001/002/006`, `adr_registry`, `tech_stack`, `domain_model`, `data_model`, `interface_contract`, `ui_spec`), `.cowork/04_implementation/` (`coding_convention`, `milestone_registry`, `task_registry`), `review_2026-11-26_001.md` | `REQ-005` R1~R3 전수 보완 + 다중 Human RBAC(`FR-019`) + 방별 상시 청취(`FR-020`) + 실용적 헥사고날 모듈 경계(`ADR-001`) `v1.4` 반영 및 `REQ-006` 발행 | Design `v1.4` & `REQ-006` |
 | `.cowork/02_project_definition/` (`user_story_registry`, `requirement_spec`, `domain_glossary`, `functional_spec`, `intent_registry`, `deliverable_plan`), `project_state.md` | `REQ-001` R1~R7 반영 및 Human Gate 2 최종 승인(`Approved`), Design 전환 | Define Gate 2 통과 |
-| `.cowork/members/sage/*`, `.cowork/tools/review.py` | 독립 리뷰어(`Sage`) 왕복 체계 구축, `REQ-001`~`005` 반입·처리 | 독립 리뷰 체계 구축 |
+| `.cowork/members/sage/*`, `.cowork/tools/review.py` | 독립 리뷰어(`Sage`) 왕복 체계 구축, `REQ-001`~`006` 반입·처리 | 독립 리뷰 체계 구축 |
 | `LICENSE-MIT`, `LICENSE-APACHE` | `MIT OR Apache-2.0` 듀얼 라이선스(Copyright 2026 LIM SEUNG HYUN) 추가 및 GitHub 초기 업로드 | GitHub 초기화 |
 
 ---
@@ -138,8 +140,8 @@
 |---|---|---|---|---|
 | Intent | `INT-001` | 폐쇄망·로컬 퍼스트 병렬 멀티-에이전트 협업 허브(`dot-nexus`) 구축 | Approved | Gate 1·2 충족 |
 | User Story | `US-001`~`US-012` | 1차 제품 범위 사용자 스토리 12종 (`user_story_registry.md` 참조) | Approved | `MS-1`~`MS-6` 매핑 (`v0.1`~`v0.3`) |
-| ADR | `ADR-001`~`ADR-006` | 핵심 아키텍처 결정 6종 (`adr_registry.md` 참조) | Accepted | 2026-11-26 Human 확정 (`D1`~`D7`, `F1`~`F6`, `FR-019`~`020`, Hexagonal) |
-| Design Docs | `tech_stack`, `domain_model`, `data_model`, `interface_contract`, `ui_spec` | Design 5대 기준 본문(`v1.4 Review`) + `coding_convention.md` + `MS-1`~`6` / `TASK-001`~`22` | Review | `REQ-006` 최종 확인 → Gate 3 승인 대기 |
+| ADR | `ADR-001`~`ADR-006` | 핵심 아키텍처 결정 6종 (`adr_registry.md` 참조) | Accepted | 2026-11-26 Human 확정 (`D1`~`D7`, `F1`~`F6`, `FR-019`~`020`, Hexagonal + `HubStore`) |
+| Design Docs | `tech_stack`, `domain_model`, `data_model`, `interface_contract`, `ui_spec` | Design 5대 기준 본문(`v1.5 Review`) + `coding_convention.md` + `MS-1`~`6` / `TASK-001`~`22` | Review | `REQ-007` 최종 사인오프 → Gate 3 승인 대기 |
 
 ---
 

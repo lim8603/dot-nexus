@@ -29,9 +29,9 @@ When  다수의 사람이 각자 개별 dnx_h_ 토큰으로 로그인해 같은 
 Then  모든 메시지·지휘자·미션 승인·평가·접속자 목록이 각 human_id/display_name으로 구분되고 admin/member/worker 3계층 권한 경계가 강제된다.
 ```
 
-- [ ] AC-1: `admin`이 Web UI 또는 `dot-nexus admin user create`로 `member`/`admin` 계정을 생성·토큰 회전·비활성화(`revoke`)할 수 있으며, `revoke` 또는 `rotate-token` 시 기존 세션과 활성 `WS /ws/ui`가 즉시 무효화된다(마지막 활성 `admin` 폐기·강등은 `409` 거부).
-- [ ] AC-2: 두 명 이상의 사람이 동시 접속해 같은 방에서 채팅하면 `messages.sender_id`와 실시간 접속자 목록(`human.presence_updated`)이 각 사용자의 `human_id`·`display_name`·`role`로 정확히 구분 표시된다.
-- [ ] AC-3: `member`는 방 생성·채팅·파일·스레드 생성·본인 생성 미션의 보정/승인/재개·본인 워커 평가 등록/삭제가 가능하고, `admin` 전용 경로(`/api/v1/admin/*` → `403 ERR_ADMIN_PRIVILEGE_REQUIRED`) 및 타인 미션/평가 제어(`403 ERR_FORBIDDEN_NOT_OWNER_OR_ADMIN`)는 100% 차단되며, 워커 채널은 모든 Human/Admin 경로에서 `403 ERR_HUMAN_PRIVILEGE_REQUIRED`로 차단된다.
+- [ ] AC-1: `admin`이 Web UI 또는 `dot-nexus admin user create`로 `member`/`admin` 계정을 생성·토큰 회전·비활성화(`revoke`)할 수 있으며, `revoke` 또는 `rotate-token` 시 기존 세션과 활성 `WS /ws/ui`가 즉시 무효화된다. SQLite `humans`가 단일 권위 저장소이므로 기본 `admin` 회전·폐기 후 허브를 재기동해도 폐기된 계정이 복원되거나 구 토큰이 다시 허용되지 않으며, 마지막 활성 `admin` 폐기·강등은 `409` 거부된다(`REQ-006 R3`).
+- [ ] AC-2: 두 명 이상의 사람이 동시 접속해 같은 방에서 채팅하고, `member`가 생성한 미션을 `admin`이 대신 승인하면 메시지 발신자(`sender_id`), 실시간 접속자 목록(`human.presence_updated`), 스레드 생성자(`created_by`) 및 **승인자(`approved_by_human_id`, `approved_by_display_name`, `approved_at`)**가 브로드캐스트와 재접속·재기동 후 조회 모두에서 각 계정별로 정확히 구분 표시된다(`REQ-006 R2`).
+- [ ] AC-3: `member`는 방 생성·채팅·파일·스레드 생성·본인 생성 미션의 보정/승인/재개·**본인 평가 행의 등록/수정/삭제**가 가능하고, `admin` 전용 경로(`/api/v1/admin/*` → `403 ERR_ADMIN_PRIVILEGE_REQUIRED`) 및 타인 미션/평가 삭제(`403 ERR_FORBIDDEN_NOT_OWNER_OR_ADMIN`)는 100% 차단되며(`admin`은 타인 평가 삭제만 가능하고 본인 평가만 독립 작성, `REQ-006 R6`), 워커 채널은 모든 Human/Admin 경로에서 `403 ERR_HUMAN_PRIVILEGE_REQUIRED`로 차단된다.
 
 ---
 

@@ -116,24 +116,25 @@
 
 ## 언어/프레임워크별 컨벤션
 
-### 아키텍처 경계 규칙 (Pragmatic Hexagonal Modular Monolith — `ADR-001`)
+### 아키텍처 경계 규칙 (Pragmatic Hexagonal Modular Monolith — `ADR-001`, `REQ-006 R5`)
 
-`nexus-core` 내부는 아래 단방향 의존 경계를 강제한다.
+`nexus-core` 내부는 아래 단방향 의존 경계를 강제한다. 최상위 조립 지점(`AppState`)이 `HubStore`, `Clock`, `EventPublisher`를 생성해 각 `service`에 주입하고 `transport`에 연결한다.
 
 ```text
 transport (http/, ws/)  ──▶  service (orchestrator/, lock/, ambient/, handoff/, eval/, auth/)
-                                  │                        │
-                                  ▼                        ▼
-                            domain (model/, parser/,    ports (Clock, EventPublisher,
-                                    blind_guard/)              AgentAdapter in nexus-agent)
-                                  ▲                        ▲
-                                  └──────── infra (store/, fs/, tls/, mdns/) ──┘
+                                  │                 │                   │
+                                  ▼                 ▼                   ▼
+                            domain (model/,    ports (Clock,       infra::store (HubStore —
+                                    parser/,          EventPublisher)   concrete SQLite UoW)
+                                    blind_guard/)       ▲               │
+                                  ▲                     │               ▼
+                                  └────── infra (store/, fs/, tls/, mdns/) ──┘
 ```
 
 - **`transport` 금지 사항:** `axum` 핸들러와 WS 라우터에서 SQL을 직접 실행하거나 상태 머신·예산·권한 불변식을 인라인 작성하지 않는다. 요청 파싱·인증 컨텍스트 추출·서비스 호출·에러 엔벨로프 매핑만 수행한다.
 - **`domain` 순수성:** `domain` 모듈은 `axum`, `rusqlite`, `tokio::fs`, 네트워크 I/O에 의존하지 않으며 순수 함수·불변식 단위 테스트로 빠르게 검증한다.
-- **`infra/store` 원자성:** SQLite 쓰기 경로는 전용 단일 쓰기 커넥션의 `BEGIN IMMEDIATE` 유스케이스 단위 메서드(Unit-of-Work 스타일)로 구현하며, 테이블별 과도한 미세 Repository 트레이트 대신 인메모리 SQLite(`:memory:`)로 실제 FK·트리거·트랜잭션을 검증한다.
-- **Port 3종 한정:** `AgentAdapter`, `Clock`, `EventPublisher` 트레이트만 경계 인터페이스로 유지해 결정론적 단위·통합 테스트를 보장한다.
+- **`service → infra::store::HubStore` 명시적 허용:** SQLite는 불변 제약(`CON-001`)이므로 `service`는 유스케이스 단위 원자 `BEGIN IMMEDIATE` 저장소(`HubStore`, Unit-of-Work 스타일)를 구체 타입으로 직접 호출한다. 테이블별 과도한 미세 Repository 트레이트 대신 인메모리 SQLite(`:memory:`)로 실제 FK·트리거·트랜잭션을 검증한다.
+- **Port 3종 한정:** `AgentAdapter`(`nexus-agent`), `Clock`, `EventPublisher` 트레이트만 경계 인터페이스로 유지해 결정론적 단위·통합 테스트를 보장한다.
 
 ### Rust (Backend / CLI / Daemon / MCP — Edition 2024, MSRV 1.85+)
 
