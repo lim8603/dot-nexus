@@ -10,7 +10,7 @@
 |---|---|
 | 관련 Intent | `INT-001` |
 | Bounded Context | Collaboration & Messaging · Thread Orchestration · Worker & Session Lifecycle · Shared Resource Coordination · Access Control & Safety |
-| 버전 | v1.6 (Review — `REQ-007` R1~R6 전수 보완: 불변 `mission_task_id`·`succeeded` 완료 확정·승인 3액션 분기·모드 전환 영속화·`auto_fanout_used` 공용 예약·`max_turns NOT NULL`) |
+| 버전 | v1.7 (Review — `REQ-008` R1~R4 전수 보완: 작업 개정 `task_revision`·데몬 `nexus-task-result` 규약·로컬 `reset-admin-token` 복구·상시 청취 `worker_runs(queued)` 동시 원자 예약) |
 | 관련 ADR | `ADR-001`~`ADR-006` |
 
 ---
@@ -103,7 +103,7 @@ flowchart LR
 **불변식 (Invariants):**
 - `BR-001`: 같은 방의 모든 참여자(다중 Human, 연결 워커, MCP)는 동일 `seq_id` 순서의 메시지를 조회한다.
 - `BR-003`: 방당 활성 지휘자는 시점당 최대 1명이다. 비지휘자 워커의 `transfer_leader`는 거부된다(`403`). `Admin`은 언제든 강제 지정·교체할 수 있고, 현재 지휘자인 `Member`는 지휘권을 위임할 수 있다.
-- `BR-006`: 자기 멘션 및 코드블록/인용문 내 멘션은 자동 디스패치하지 않는다. 방별 상시 청취 워커(`AmbientWorkerBinding`, 방당 활성 최대 `3`명)는 메인 타임라인(`thread_id IS NULL`)만 청취하며, 디바운스·쿨다운·침묵 마커(`[[NO_REPLY]]`, 최종 판정 전 UI 스트림 비노출)·`listen_worker_messages` 기본 OFF를 따른다. 워커 유발 메시지/묶음에서는 직접 `@멘션`이 먼저 예약되고 상시 청취가 잔여분을 예약하되 **공용 팬아웃 상한(`4`명)과 방 `auto_turn_count`/`turn_budget`(Per-Dispatch, `NO_REPLY` 포함)**을 단일 원자 트랜잭션에서 공유하며, 디바운스 창 중 Human 도착 시 `auto_turn_count=0` 리셋 및 최신 비시스템 발신자 기준 분류·만료 시점 상태 재검증을 적용한다(`REQ-006 R4, R8`). `auto_turn_count >= turn_budget` 도달 시 진행 중 턴은 완료하되 추가 자율 디스패치 및 해당 방의 미실행 자율 대기 작업을 차단한다. Human 새 메시지는 `auto_turn_count`를 `0`으로 초기화하되 차단된 구 대기 작업은 자동 재개하지 않으며, Kill Switch 활성 중에는 일반 메시지로 해제되지 않는다.
+- `BR-006`: 자기 멘션 및 코드블록/인용문 내 멘션은 자동 디스패치하지 않는다. 방별 상시 청취 워커(`AmbientWorkerBinding`, 방당 활성 최대 `3`명)는 메인 타임라인(`thread_id IS NULL`)만 청취하며, 디바운스·쿨다운·침묵 마커(`[[NO_REPLY]]`, 최종 판정 전 UI 스트림 비노출)·`listen_worker_messages` 기본 OFF를 따른다. 워커 유발 메시지에서는 직접 `@멘션`이 먼저 예약되고 복수 워커의 상시 청취 타이머가 각각 만료될 때마다 단일 `BEGIN IMMEDIATE` 트랜잭션에서 **`worker_runs(queued)` 생성(`uq_worker_runs_ambient_dedup` 중복 방지)**과 `messages.auto_fanout_used`(공용 팬아웃 상한 `4`명)·방 `auto_turn_count`/`turn_budget`(Per-Dispatch, `selected.len()` 차감, `NO_REPLY` 포함)을 동시 커밋하며, 전송 전 Kill Switch·전송 실패·허브 중단/재기동 시 정확히 1건으로 `cancelled`/`failed` 정리하고 보수적 단조 예산을 유지한다(`REQ-006 R4, R8`, `REQ-007 R5`, `REQ-008 R4`). 디바운스 창 중 Human 도착 시 `auto_turn_count=0` 리셋 및 최신 비시스템 발신자 기준 분류를 적용한다. `auto_turn_count >= turn_budget` 도달 시 진행 중 턴은 완료하되 추가 자율 디스패치 및 해당 방의 미실행 자율 대기 작업을 차단한다. Human 새 메시지는 `auto_turn_count`를 `0`으로 초기화하되 차단된 구 대기 작업은 자동 재개하지 않으며, Kill Switch 활성 중에는 일반 메시지로 해제되지 않는다.
 - `NFR-005`: 첨부 파일은 UUID 경로로만 디스크에 저장되어 경로 이탈이 불가능하며, `.html`/`.svg` 등 스크립트 위험 MIME은 `is_inline_safe = false`(`Content-Disposition: attachment`)로 강제한다.
 
 **도메인 이벤트:**
@@ -197,7 +197,7 @@ stateDiagram-v2
 
 **불변식 (Invariants):**
 - `FR-014` (`R8`): `parallel_ask` + `blind_mode = 1` + `status = 'open'`인 동안 `BlindGuard`가 프롬프트·REST·MCP·워커 WS 전 경로에서 타 워커의 동일 스레드 답변을 차단한다(Human UI에는 실시간 진행률·도착 답변 표시). 전원 종결 또는 `Human(Owner|Admin)` 조기 종료 시 블라인드 해제.
-- `BR-008` (`R5`, `R6`, `REQ-003 R1`, `REQ-005 R1, R2, R3`, `REQ-006 R1, R7`, `REQ-007 R1, R2`): 게이트 `Planning`은 `supports_readonly_plan == true` 어댑터만 허용하며 미션 락 획득을 차단한다. 워커의 `mission_tasks` `status='done'` 전이는 동일 `room_id`/`thread_id`·`mission_phase='executing'`·**불변 `worker_runs.mission_task_id == task_id`**(작업 삭제·재생성 후에도 불변 유지)·**`worker_runs.status == 'succeeded'`**가 검증된 `completed_run_id`만 허용하며(`running` 실행 조기 완료는 `409 ERR_RUN_NOT_SUCCEEDED` 거부; 데몬 구조화 완료는 `run.completed` 단일 트랜잭션에서 `succeeded`와 `done` 원자 커밋) 완료 스냅샷은 오직 해당 `worker_runs`에서만 파생한다(명시적 재오픈 시 5개 완료 컬럼 전체 `NULL` 초기화; Human 수동 완료는 워커/모델 집계 제외).
+- `BR-008` (`R5`, `R6`, `REQ-003 R1`, `REQ-005 R1, R2, R3`, `REQ-006 R1, R7`, `REQ-007 R1, R2`, `REQ-008 R1, R2`): 게이트 `Planning`은 `supports_readonly_plan == true` 어댑터만 허용하며 미션 락 획득을 차단한다. 작업 재오픈(`done → 비완료`) 또는 비완료 작업의 실행 범위 수정 시 `mission_tasks.task_revision += 1`을 증가하며, 워커의 `mission_tasks` `status='done'` 전이(REST/MCP 및 데몬 `nexus-task-result` 공통)는 동일 `room_id`/`thread_id`·`mission_phase='executing'`·**불변 `(worker_runs.mission_task_id, worker_runs.mission_task_revision) == (task_id, task_revision)`**·**`worker_runs.status == 'succeeded'`**가 검증된 실행만 허용한다(구 개정 `409 ERR_STALE_TASK_REVISION`·`running` 조기 완료 `409 ERR_RUN_NOT_SUCCEEDED` 거부; 데몬 `nexus-task-result`의 유효 `outcome='done'`만 `run.completed` 단일 트랜잭션에서 `succeeded`와 `done` 원자 커밋, `in_progress`/`blocked`/형식 오류는 미승격; 완료 스냅샷은 오직 해당 `worker_runs`에서만 파생, Human 수동 완료는 워커/모델 집계 제외).
 - `BR-007` (`R7`, `R9`, `REQ-006 R2`, `REQ-007 R3`): `AwaitingApproval` 3액션(`approve`/`revise`/`cancel`)·`Paused` 수동 보정·`ready-for-approval`은 `Human(Owner|Admin)`만 가능하며 `action='approve'`만 `approved_by_human_id`/`approved_at`을 갱신한다. 모든 스레드·메시지·결론·실행 참조는 동일 `room_id` 소속을 강제한다.
 
 **도메인 이벤트:**
@@ -302,7 +302,7 @@ stateDiagram-v2
 |---|---|---|---|
 | `MentionParser` | 마크다운 AST/스캐너로 코드블록(`` ``` ``/`` ` ``)·인용문(`>`)을 제외한 유효 `@worker-id` 추출 및 자기 멘션 필터링 | `body_md`, `sender_id`, 등록 워커 목록 | `Vec<WorkerId>` |
 | `TurnBudgetGuard` | 방 단위 `auto_turn_count` 검증·Per-Dispatch 차감·Fan-out 상한(`4`) 적용 및 Human 메시지 리셋 | `room_id`, `sender_type`, 대상 워커 목록 | `Allowed(Vec<WorkerId>)` + `Blocked(Vec<WorkerId>)` |
-| `AmbientCoordinator` | 방별 상시 청취 워커(`room_ambient_workers`, 방당 최대 3명) 대상 선별, 혼합 디바운스 분류·만료 시점 원자 재검증, 직접 멘션과 공용 팬아웃 상한(`4`명)·방 `turn_budget` 원자 차감, 실시간 스트림 보류 및 `[[NO_REPLY]]` 침묵 억제·`BlindGuard` 스레드 제외 (`FR-020`, `REQ-006 R4, R8`) | `MessagePosted`, `Clock` | `Vec<AmbientDispatchCommand>` / `SuppressedRun` |
+| `AmbientCoordinator` | 방별 상시 청취 워커(`room_ambient_workers`, 방당 최대 3명) 대상 선별, 혼합 디바운스 분류·만료 시점 단일 트랜잭션 `worker_runs(queued)` 동시 생성(`uq_worker_runs_ambient_dedup`), 직접 멘션 공용 팬아웃(`messages.auto_fanout_used` 상한 `4`)·실선택(`selected.len()`) 차감, 전송 전 Kill Switch/실패/재기동 정리, 실시간 스트림 보류 및 `[[NO_REPLY]]` 침묵 억제·`BlindGuard` 스레드 제외 (`FR-020`, `REQ-006 R4, R8`, `REQ-007 R5`, `REQ-008 R4`) | `MessagePosted`, `Clock` | `Vec<AmbientDispatchCommand>` / `SuppressedRun` |
 | `LockCoordinator` | 단일 `BEGIN IMMEDIATE` 트랜잭션으로 락 획득·갱신·해제·강제 해제·만료 스윕·FIFO 승격·부팅 복구 수행 | `LockCommand` | `LockOutcome` + `Notify` 트리거 |
 | `ThreadOrchestrator` | `parallel_ask`(블라인드 컨텍스트 필터), `debate`(라운드·타이머·의장 결론), `mission`(계획→`Paused` 보정→승인 게이트→실행→상호 배타 종료 판정) 상태 머신 구동 | `ThreadEvent`, `TimerTick`, `HumanApproval` | `Vec<DispatchCommand>` + `ThreadStateChanged` |
 | `HandoffCoordinator` | 2단계 핸드오프 상태 검증(CAS), `.nexus/` 요약 저장 및 `.cowork/` 감지 힌트 조합, 재기동 미게시 완료 보정 | `HandoffTrigger`, `Worker` | `HandoffCommand` / `AtomicCommitResult` |
