@@ -11,7 +11,7 @@
 | 관련 Intent | `INT-001` |
 | 저장소 유형 | RDBMS (Embedded SQLite WAL) + 로컬 파일시스템 (`.nexus/`) |
 | 기술 스택 | `rusqlite` (`bundled`), SQLite 3.x |
-| 버전 | v1.5 (Review — `REQ-006` R1~R8 보완: `threads.approved_by_human_id`/`approved_at`, `worker_runs.mission_phase`/`mission_task_id`, `humans` 단일 권위, 미션 최소 3턴) |
+| 버전 | v1.6 (Review — `REQ-007` R1~R6 보완: 불변 `worker_runs.mission_task_id`·`succeeded` 확정 완료·`messages.auto_fanout_used`·`threads.max_turns NOT NULL`·`humans` 모드 전환) |
 | 관련 ADR | `ADR-001`, `ADR-002`, `ADR-004`, `ADR-005`, `ADR-006` |
 
 ---
@@ -96,8 +96,8 @@
 | `created_at` | `TEXT` | `NOT NULL` | 생성 시각 |
 | `updated_at` | `TEXT` | `NOT NULL` | 갱신 시각 |
 
-**테이블 수준 제약 (`REQ-006 R2, R7`):**
-- `CHECK ((kind != 'mission' AND max_turns IS NULL) OR (kind = 'mission' AND max_turns BETWEEN 3 AND 100))`
+**테이블 수준 제약 (`REQ-006 R2, R7`, `REQ-007 R6`):**
+- `CHECK ((kind != 'mission' AND max_turns IS NULL) OR (kind = 'mission' AND max_turns IS NOT NULL AND max_turns BETWEEN 3 AND 100))`
 - `CHECK ((approved_plan_version IS NULL AND approved_by_human_id IS NULL AND approved_at IS NULL) OR (approved_plan_version IS NOT NULL AND approved_by_human_id IS NOT NULL AND approved_at IS NOT NULL))`
 
 **복합 고유 제약·인덱스 및 소속 일치 트리거 (`R9`):**
@@ -129,7 +129,7 @@
 | `assignee_worker_id` | `TEXT` | `NULL FK -> workers(worker_id) ON DELETE SET NULL` | 담당 워커 |
 | `status` | `TEXT` | `NOT NULL DEFAULT 'todo' CHECK (status IN ('todo','in_progress','done','blocked','cancelled'))` | 진행 상태 |
 | `result_message_id` | `TEXT` | `NULL` | 완료 근거 메시지 ID |
-| `completed_run_id` | `TEXT` | `NULL FK -> worker_runs(run_id) ON DELETE RESTRICT` | 워커 완료 시 필수 검증 실행 ID (`worker_runs` 동일 방·스레드·`trigger_kind='mission'`·`mission_phase='executing'`·작업 일치[`mission_task_id = task_id` 또는 미지정 시 `worker_id = assignee_worker_id`]·`status='succeeded'` 또는 호출자 활성 연결 `status='running'` 검증; 후속 `failed`/`cancelled` 시 동일 트랜잭션에서 자동 `in_progress` 롤백 및 5개 완료 컬럼 `NULL` 초기화; Human 수동 완료 또는 워커 삭제 후 `NULL`, `REQ-005 R2`, `REQ-006 R1`) |
+| `completed_run_id` | `TEXT` | `NULL FK -> worker_runs(run_id) ON DELETE RESTRICT` | 워커 완료 시 필수 검증 실행 ID (`worker_runs` 동일 방·스레드·`trigger_kind='mission'`·`mission_phase='executing'`·**불변 `worker_runs.mission_task_id == task_id`**·**`worker_runs.status == 'succeeded'`**만 허용; `running` 미확정 실행은 `409 ERR_RUN_NOT_SUCCEEDED` 거부; 데몬 구조화 완료는 `run.completed` 단일 트랜잭션에서 `succeeded`와 `done` 원자 커밋; Human 수동 완료 또는 워커 삭제 후 `NULL`, `REQ-005 R2`, `REQ-007 R1, R2`) |
 | `completed_by_worker_id` | `TEXT` | `NULL` | 불변 완료 주체 워커 ID — **오직 검증된 `completed_run_id`의 `worker_runs.worker_id`에서만 파생** (Human 수동 완료 시 `NULL`) |
 | `completed_adapter_kind` | `TEXT` | `NULL` | 불변 완료 어댑터 스냅샷 — **오직 `worker_runs.adapter_kind`에서만 파생** (완료 시점 워커 폴백 금지, `REQ-005 R2`) |
 | `completed_model_id` | `TEXT` | `NULL` | 불변 완료 모델 스냅샷 — **오직 `worker_runs.model_id`에서만 파생** (`group_by=model` 귀속 키; Human 수동 완료 시 `NULL`로 집계 제외, `REQ-005 R2`) |
@@ -153,6 +153,7 @@
 | `kind` | `TEXT` | `NOT NULL DEFAULT 'text' CHECK (kind IN ('text','parallel_ask_root','debate_root','mission_root','conclusion','system_event'))` | 메시지 유형 |
 | `body_md` | `TEXT` | `NOT NULL` | 마크다운 본문 |
 | `mentions_json` | `TEXT` | `NOT NULL DEFAULT '[]'` | 파싱된 유효 `@worker-id` JSON 배열 |
+| `auto_fanout_used` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (auto_fanout_used BETWEEN 0 AND 4)` | 워커 발신 메시지 1건의 누적 자동 디스패치 수(직접 `@멘션` + 복수 워커 타이머의 상시 청취 예약 공용 상한 `4`명 직렬화 키, `REQ-007 R5`) |
 | `created_at` | `TEXT` | `NOT NULL` | 생성 시각 (UTC) |
 
 **인덱스 및 복합 고유 제약 (`R9`):**
@@ -219,7 +220,7 @@
 | `result_message_id` | `TEXT` | `NULL` | 결과 응답 메시지 ID (`suppressed_no_reply=1` 시 `NULL`) |
 | `trigger_kind` | `TEXT` | `NOT NULL CHECK (trigger_kind IN ('mention','parallel_ask','debate','mission','handoff','ambient'))` | 호출 종류 (`ambient` = 방별 상시 청취, `FR-020`) |
 | `mission_phase` | `TEXT` | `NULL CHECK (mission_phase IS NULL OR mission_phase IN ('planning','executing','summarizing'))` | `trigger_kind='mission'` 전용 단계 구분 — `completed_run_id` 검증 시 `'executing'`만 허용 (`REQ-006 R1`) |
-| `mission_task_id` | `TEXT` | `NULL FK -> mission_tasks(task_id) ON DELETE SET NULL` | `mission_phase='executing'`에서 배정 실행된 하위 작업 ID (`REQ-006 R1`) |
+| `mission_task_id` | `TEXT` | `NULL` | `mission_phase='executing'`에서 배정 실행된 하위 작업 ID (**불변 감사 키 — `ON DELETE SET NULL` 미사용**: 작업 삭제·재생성 후에도 원래 작업 ID를 영구 보존해 타 작업 완료 근거로 재해석 불가, `REQ-007 R1`) |
 | `origin_actor_type` | `TEXT` | `NOT NULL CHECK (origin_actor_type IN ('human','worker','orchestrator'))` | 발신 주체 (방 턴 예산/차단 판별 근거) |
 | `status` | `TEXT` | `NOT NULL CHECK (status IN ('queued','running','succeeded','failed','cancelled','blocked_budget'))` | 실행 상태 |
 | `suppressed_no_reply` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (suppressed_no_reply IN (0,1))` | `ambient` 실행이 `[[NO_REPLY]]` 침묵 마커로 메시지 미게시 종료된 여부 (리더보드 실행 성공률 분모 제외, `FR-020`) |

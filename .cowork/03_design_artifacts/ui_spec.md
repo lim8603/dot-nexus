@@ -9,7 +9,7 @@
 | 항목 | 내용 |
 |---|---|
 | 관련 Intent | `INT-001` |
-| 버전 | v1.5 (Review — `REQ-006` R2/R6/R7/R8 보완: 승인자 표시·평가 본인 수정/Admin 삭제·미션 최소 3턴·상시 청취 스트림 비노출) |
+| 버전 | v1.6 (Review — `REQ-007` R3 승인 3액션 분기·이전 승인 기록 보존 반영) |
 | 기술 스택 | Preact 10 + `@preact/signals` + TypeScript + Vite + CSS 변수 토큰 + `marked` + `DOMPurify` (`ADR-001`) |
 | 관련 요구사항 | `FR-001`~`FR-011`, `FR-014`~`FR-020`, `NFR-002`, `NFR-005` |
 
@@ -116,7 +116,7 @@
    - 하단: 라운드별 접기/펼치기 가능한 토론 발언 로그.
 3. **자율 미션 (`mission`):**
    - **일시정지 수동 보정 배너 (`Paused` & `paused_from_status='planning'`, `REQ-005 R1`):** `Human(Owner|Admin)`에게 **타이머 정지 배지**, 현재 `계획 버전 vN`, 체크리스트 인라인 편집기(작업 추가·삭제·제목/지시/담당자 수정 시마다 `plan_version += 1`), **`[보정 완료 → vN 승인 대기 전환]`**(`POST /api/v1/threads/:id/ready-for-approval { expected_plan_version: N }`) 및 **`[의장 재시도]`** 버튼 표시(버전 충돌 `409` 시 최신 계획 자동 리로드).
-   - **승인 대기 배너 (`AwaitingApproval`):** `Human(Owner|Admin)`에게 **검토 중인 `계획 버전 vN`, 타이머 일시정지 배지, (재승인 회귀 시 이전 승인자·버전 표시)**와 함께 **`[계획 vN 승인 및 실행 시작]` · `[수정 요청]` · `[미션 취소]`** 표시(`expected_plan_version` CAS 전송, 승인 완료 후 헤더에 **`승인: <display_name> · vN · <approved_at>`** 영속 표시, `R5`, `REQ-006 R2`).
+   - **승인 대기 배너 (`AwaitingApproval`):** `Human(Owner|Admin)`에게 **검토 중인 `계획 버전 vN`, 타이머 일시정지 배지, (재승인 회귀 시 이전 승인자·버전 표시)**와 함께 **`[계획 vN 승인 및 실행 시작]`(`action='approve'`) · `[수정 요청]`(`action='revise'`) · `[미션 취소]`(`action='cancel'`)** 표시(`expected_plan_version` CAS 전송; `approve`만 승인자·버전·시각을 갱신해 `Executing` 진입, `revise`는 이전 승인 기록 보존 후 `Planning` 복귀, `cancel`은 이전 승인 기록 보존 후 `Cancelled` 종결; 승인 완료 후 헤더에 **`승인: <display_name> · vN · <approved_at>`** 영속 표시, `R5`, `REQ-006 R2`, `REQ-007 R3`).
    - 중상단: **미션 체크리스트 보드 (`mission_tasks`)** — 순번, 제목, 담당 `@worker`, 상태 배지(`Todo`/`InProgress`/`Done`/`Blocked`), 완료 모델 스냅샷, 결과 메시지 점프.
    - 하단: 토론·실행 로그 및 최종 결과 보고 카드 + 참여 워커별 **미션 평가(1~5점 + 한 줄 평)** 패널.
 

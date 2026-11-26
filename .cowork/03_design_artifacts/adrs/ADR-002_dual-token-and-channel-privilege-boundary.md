@@ -51,8 +51,13 @@ Accepted *(2026-11-25 Human 확정 `D2`, `BR-007`, `NFR-005`; 2026-11-26 다중 
 1. **개별 Human 계정 토큰(`dnx_h_<human_id>_`) · 단일 권위 저장소(`humans`) · Worker 장기/연결 토큰(`dnx_w_`/`dnx_c_`) 및 권한 분리 (`R2`, `REQ-003 R5`, `FR-019`, `REQ-006 R3`):**
    - **단일 권위 저장소(Single Source of Truth) 및 최초 기동 vs 재기동 규칙 (`REQ-006 R3`):**
      - **SQLite `humans` 테이블이 모든 영속 Human 계정의 활성 상태(`is_active`), 역할(`role`), 토큰 해시(`token_hash`), 폐기 시각(`revoked_at`)의 유일한 권위 저장소**다. `.nexus/auth.json`에는 **클러스터 공용 `worker_token_hash`만** 저장하며 Human 토큰 해시를 중복 저장하지 않는다.
-     - **최초 기동 (`SELECT COUNT(*) FROM humans == 0`):** 빈 DB 최초 초기화 시에만 기본 관리자 계정 `admin`(`role='admin'`)을 시드한다. `up` 기본(무 `--save-tokens`)은 `humans.token_hash = NULL`로 시드하고 프로세스 메모리 전용 에페메럴 토큰(`dnx_h_admin_<secret>`)을 1회 출력한다. `hub`(또는 `up --save-tokens`)는 256-bit CSPRNG 토큰의 SHA-256 해시를 **오직 `humans.token_hash`에만** 저장하고 원문을 1회 출력한다.
-     - **재기동 (`COUNT(*) > 0`):** 허브는 이미 시드된 `humans` 테이블을 권위 원천으로 그대로 읽으며, 회전된 `token_hash`를 덮어쓰거나 폐기된(`is_active=0`) 원래 `admin` 계정을 재생성·재활성화하지 않는다. (`up` 무 `--save-tokens` 재기동 시에만 `admin`이 `is_active=1 AND token_hash IS NULL`인 경우에 한해 새 에페메럴 메모리 토큰을 발급한다.)
+     - **최초 기동 · 재기동 · 모드 전환 규칙 (`REQ-006 R3`, `REQ-007 R4`):**
+       - **Case A (빈 DB 최초 기동, `SELECT COUNT(*) FROM humans == 0`):** 기본 관리자 계정 `admin`(`role='admin'`, `is_active=1`)을 시드한다. `up` 기본(무 `--save-tokens`)은 `humans.token_hash = NULL`로 시드하고 프로세스 메모리 전용 에페메럴 토큰(`dnx_h_admin_<secret>`)을 1회 출력한다. `hub`(또는 `up --save-tokens`)는 256-bit CSPRNG 토큰의 SHA-256 해시를 **오직 `humans.token_hash`에만** 저장하고 원문을 1회 출력한다.
+       - **Case B (기존 DB `COUNT(*) > 0`를 `up` 무 `--save-tokens`로 재기동):** `admin`이 `is_active = 1 AND token_hash IS NULL`인 경우에 한해 새 에페메럴 메모리 토큰을 발급한다. 그 외(`token_hash IS NOT NULL`이거나 `is_active = 0`)에는 기존 `humans` 상태를 절대 덮어쓰거나 복원하지 않는다.
+       - **Case C (기존 DB `COUNT(*) > 0`를 영속 인증 모드 `hub` 또는 `up --save-tokens`로 기동, 무 `--no-auth`):**
+         1. 활성 영속 관리자(`role='admin' AND is_active=1 AND token_hash IS NOT NULL`)가 1명 이상이면 기존 `humans` 행을 그대로 사용한다(회전된 토큰 및 `revoked` 계정 불변 보존).
+         2. 활성 영속 관리자가 0명이면서 활성 메모리 전용 `admin`(`is_active=1 AND token_hash IS NULL`)이 존재하면(즉, 기본 `up`으로 만든 `.nexus/`를 영속 모드로 전환 기동한 경우), 단일 트랜잭션에서 해당 활성 `admin`에 한해 새 256-bit 영속 토큰의 SHA-256을 `humans.token_hash`에 자동 영속화하고 원문을 1회 출력해 기존 메시지·계정을 보존한 채 관리 접근을 확보한다.
+         3. 활성 영속 관리자와 활성 메모리 전용 `admin`이 모두 0명이면 즉시 기동을 거부(`ERR_NO_ACTIVE_ADMIN_CREDENTIAL`)하고 복구 절차를 안내한다.
      - `admin`은 Web UI 또는 `dot-nexus admin user create`로 추가 `member`/`admin` 계정의 개별 토큰(`dnx_h_<human_id>_<secret>`)을 발급·회전·폐기할 수 있으며, `rotate-token` 또는 `revoke` 시 해당 사용자의 모든 `human_sessions`와 활성 `WS /ws/ui`를 즉시 무효화한다(상수 시간 비교 `subtle::ConstantTimeEq`). 마지막 활성 `admin`의 폐기·강등은 `409 ERR_LAST_ADMIN_PROTECTED`로 거부한다.
    - **장기 Worker 등록 토큰과 연결 세션 토큰의 엄격한 분리 (`REQ-003 R5`):**
      - 허브는 256-bit 장기 Worker 등록 토큰(`dnx_w_<base64url>`)을 생성하며, `admin`은 `dot-nexus admin worker token <worker_id>`로 워커 전용 장기 토큰(`dnx_w_<worker_id>_<secret>`)을 발급·회전할 수 있다.

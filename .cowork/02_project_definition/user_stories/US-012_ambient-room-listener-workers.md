@@ -30,7 +30,7 @@ Then  디바운스 후 맥락을 전달받은 워커가 개입이 필요할 때�
 ```
 
 - [ ] AC-1: 상시 청취 워커가 배치된 방에서 멘션 없는 Human 메시지가 게시되면 `debounce_ms` 경과 후 `trigger_kind='ambient'`로 디스패치되며, 최종 판정 전까지 `WS /ws/ui`에 `message.stream_delta`를 발행하지 않는다. 개입 응답은 `message.created`로 원자 게시되고, 스트리밍 델타로 분할된 `[[NO_REPLY]]` 반환 시 UI 스트림·채팅 메시지 노출 없이 `worker_runs(suppressed_no_reply=1)`와 `worker_run.updated`만 기록된다(`REQ-006 R8`).
-- [ ] AC-2: `listen_worker_messages=false`(기본)일 때 워커 메시지에는 반응하지 않으며, `true`인 경우에도 직접 멘션 4명 + 상시 청취 3명 동시 후보, 잔여 예산 `0`/`1`, Human+Worker 혼합 디바운스 묶음에서 ① 직접 멘션 우선 예약, ② 워커 유발 공용 팬아웃 상한 `4`명 및 단일 원자 예산 차감(`NO_REPLY` 포함), ③ 디바운스 중 Human 도착 시 리셋·최신 비시스템 발신자 기준 분류, ④ 만료 시점 상태·Kill Switch·`cooldown_sec` 재검증이 결정론적으로 동작한다(`REQ-006 R4`).
+- [ ] AC-2: `listen_worker_messages=false`(기본)일 때 워커 메시지에는 반응하지 않으며, `true`인 경우에도 직접 멘션 3~4명 + 서로 다른 `debounce_ms`를 가진 상시 청취 워커들, 적격 후보 0·1명, 잔여 예산 `0`/`1`/`3`, Human+Worker 혼합 디바운스 묶음에서 ① 직접 멘션 우선 예약(`messages.auto_fanout_used` 기록), ② 워커 유발 공용 팬아웃 상한 `4`명(`messages.auto_fanout_used` 공유)과 **실제 선택 건수(`selected.len()`)만큼만** `auto_turn_count` 원자 차감(`NO_REPLY` 포함), ③ 디바운스 중 Human 도착 시 리셋·최신 비시스템 발신자 기준 분류, ④ 만료 시점 상태·Kill Switch·`cooldown_sec` 재검증이 결정론적으로 동작한다(`REQ-006 R4`, `REQ-007 R5`).
 - [ ] AC-3: `parallel_ask` 블라인드 및 모든 스레드 내부 메시지(`thread_id IS NOT NULL`)는 상시 청취 대상에서 원천 제외되며, `member`/`worker`의 상시 청취 설정 변경은 `403`으로 거부된다.
 
 ---

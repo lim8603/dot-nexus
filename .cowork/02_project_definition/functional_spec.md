@@ -9,8 +9,8 @@
 | 항목 | 내용 |
 | --- | --- |
 | 관련 Intent | `INT-001` |
-| 버전 | v0.7 |
-| 상태 | Approved *(2026-11-26 Gate 2 통과 + F1~F6 · `FR-019`~`020` 및 `REQ-002`~`006` 정합 반영)* |
+| 버전 | v0.8 |
+| 상태 | Approved *(2026-11-26 Gate 2 통과 + F1~F6 · `FR-019`~`020` 및 `REQ-002`~`007` 정합 반영)* |
 
 ---
 
@@ -527,8 +527,12 @@
 2. 허브 오케스트레이터는 라운드 단위로 참여 워커들의 발언을 수집·공유하고, 마지막 정규 라운드 완료 또는 의장의 종료 선언 시 **예약된 결론 슬롯(1회, 타임아웃 60초)**으로 의장에게 최종 **요약 · 합의/이견 · 결론** 작성을 지시해 `conclusion_message_id`로 고정하고 스레드를 `Completed`로 전환한다.
 3. **[자율 미션 (`mission`)]** Human(`admin`/`member`)이 목표(`goal`), 완료 기준(`done_criteria`), 리드(`moderator_id`), 참여 워커, 전용 상한(**모든 미션 `max_turns` `3..=100` 기본 `20`**, `3` 미만 시 `400 ERR_VALIDATION`; `time_limit_sec` 기본 `1800`초), 체크포인트 정책(기본 `require_plan_approval: true`, `완전 자율` 토글 가능)을 지정해 미션 스레드를 시작한다(`REQ-006 R7`).
 4. `Planning` 단계에서 허브는 **강제 가능한 읽기 전용 실행 경계(`supports_readonly_plan=true`)를 지원하는 어댑터만 디스패치**(`worker_runs.mission_phase='planning'`, `mission_task_id=NULL`)한다(미지원 범용 어댑터는 계획 디스패치 전 `400 ERR_READONLY_PLAN_UNSUPPORTED`로 거부). 워커는 `ReadOnlyPlan` 모드로 실행되며 미션 락 획득이 차단되고, 리드가 `mission_tasks`를 등록·수정할 때마다 `plan_version`이 증가한다. `Planning`과 `Executing`은 공유 일반 턴 상한 **`regular_turn_cap = max_turns - 1` (`>= 2`)**과 전용 타이머를 함께 차감하므로 `Planning`이 결론 예약 턴을 소모할 수 없다.
-5. `require_plan_approval: true`이면 상태가 `AwaitingApproval`로 전이되며 **계획 변경이 동결되고 전용 타이머(`remaining_time_sec`)가 일시 정지**된다. 단, `Planning` 종료 시점에 이미 `used_turns >= regular_turn_cap`이면 실행 가능한 일반 턴이 0이므로 `AwaitingApproval`로 보내지 않고 허브 중간 보고 후 즉시 `BudgetExhausted`로 마감한다. 미션 생성자 또는 `admin`이 Web UI/CLI에서 검토한 버전(`expected_plan_version`)을 지정해 `[계획 승인]`을 수행해 `approved_plan_version == plan_version`과 함께 **`approved_by_human_id`·`approved_at`**을 단일 트랜잭션으로 영속 기록·브로드캐스트한 뒤 `Executing`으로 진입한다(`REQ-006 R2`; 재승인 회귀 시 이전 승인 기록은 현행 승인 갱신 전까지 보존). (`완전 자율` 선택 시 바로 `Executing` 진입.)
-6. `Executing` 단계에서 워커들이 승인된 하위 작업을 분담 수행(`worker_runs.mission_phase='executing'`, 배정 작업 실행 시 `mission_task_id` 기록; 진행 상태 갱신만 자율 허용)하고 리드가 검증·재토론을 조율한다. **워커의 `status='done'` 전이는 동일 방·스레드·`trigger_kind='mission'`·`mission_phase='executing'`·작업 일치(`worker_runs.mission_task_id == task_id` 또는 미지정 시 `worker_runs.worker_id == assignee_worker_id`)를 만족하는 `completed_run_id`가 필수이며, `status='succeeded'` 또는 호출자 활성 연결의 `status='running'`만 허용한다(후속 `failed`/`cancelled` 전이 시 동일 DB 트랜잭션에서 연결된 작업을 `in_progress`로 자동 롤백하고 5개 완료 컬럼을 `NULL` 초기화, `REQ-006 R1`).** 일반 턴 종료 시 평가 순서는 **Kill Switch(`Cancelled`) > 절대 기한(`now >= deadline_at` → `TimedOut`) > 기한 내 완료 기준 충족(`used_turns == regular_turn_cap` 마지막 일반 턴 포함 → `Summarizing → Completed`) > 미완료 상태의 예산 소진(`used_turns >= regular_turn_cap` → 추가 호출 0회, 허브 중간 보고 후 `BudgetExhausted`)**으로 상호 배타 적용한다(`REQ-006 R7`).
+5. `require_plan_approval: true`이면 상태가 `AwaitingApproval`로 전이되며 **계획 변경이 동결되고 전용 타이머(`remaining_time_sec`)가 일시 정지**된다. 단, `Planning` 종료 시점에 이미 `used_turns >= regular_turn_cap`이면 실행 가능한 일반 턴이 0이므로 `AwaitingApproval`로 보내지 않고 허브 중간 보고 후 즉시 `BudgetExhausted`로 마감한다. 미션 생성자 또는 `admin`이 `POST /api/v1/threads/:id/approve`로 `expected_plan_version`과 `action`을 제출하면 액션별로 상호 배타 처리한다(`REQ-006 R2`, `REQ-007 R3`):
+   - `action = "approve"`: `approved_plan_version = plan_version`, `approved_by_human_id`, `approved_at`을 단일 트랜잭션으로 영속 기록·브로드캐스트하고 `Executing`으로 전이(타이머 재개).
+   - `action = "revise"`: 기존 `approved_plan_version`/`approved_by_human_id`/`approved_at`(재승인 대기 중 이전 승인 기록)을 변경하지 않고 `Planning`으로 전이(타이머 재개).
+   - `action = "cancel"`: 기존 승인 기록을 변경하지 않고 `Cancelled`로 종결(타이머 정지 유지).
+   (`완전 자율` 선택 시 바로 `Executing` 진입.)
+6. `Executing` 단계에서 워커들이 승인된 하위 작업을 분담 수행(`worker_runs.mission_phase='executing'`, 배정 작업 실행 시 **불변 감사 키 `mission_task_id` 기록 — 작업 삭제·재생성 후에도 불변 보존**, `REQ-007 R1`)하고 리드가 검증·재토론을 조율한다. **워커의 `status='done'` 전이는 동일 방·스레드·`trigger_kind='mission'`·`mission_phase='executing'`·`worker_runs.mission_task_id == task_id`·`worker_runs.status == 'succeeded'`가 모두 검증된 `completed_run_id`만 허용한다(`running` 실행의 조기 완료 요청은 `409 ERR_RUN_NOT_SUCCEEDED`로 거부해 실패·취소 전 리더보드 노출·조기 결론 판정을 원천 차단; 데몬 구조화 완료는 `run.completed` 단일 트랜잭션에서 `worker_runs.status='succeeded'`와 `mission_tasks.status='done'`을 원자 커밋, `REQ-007 R1, R2`).** 일반 턴 종료 시 평가 순서는 **Kill Switch(`Cancelled`) > 절대 기한(`now >= deadline_at` → `TimedOut`) > 기한 내 완료 기준 충족(`used_turns == regular_turn_cap` 마지막 일반 턴 포함 → `Summarizing → Completed`) > 미완료 상태의 예산 소진(`used_turns >= regular_turn_cap` → 추가 호출 0회, 허브 중간 보고 후 `BudgetExhausted`)**으로 상호 배타 적용한다(`REQ-006 R7`).
 
 #### 예외 흐름 (Exception Flow)
 
@@ -602,7 +606,7 @@
 4. 사용자가 `GET /api/v1/leaderboard?group_by=worker|model&room_id?&adapter_kind?&model_id?&days?&sort=bayesian|avg|total|success_rate`를 조회하면 허브는 **평가(`worker_evaluations`), 실행(`worker_runs`), 미션 작업(`mission_tasks`)을 각각 원본 단위에서 선집계(CTE)한 뒤 그룹 키로 결합**한다(1:N 중복 합산 원천 차단):
    - 평가 집계(`updated_at >= cutoff`): `eval_count`, `score_sum`, `avg_score`, **`bayesian_score = (3.0 * 3 + score_sum) / (3 + eval_count)`** (`eval_count == 0`이면 `null`, 무평가 항목은 점수 정렬 시 하위 배치).
    - 실행 집계(`created_at >= cutoff`, `trigger_kind != 'handoff'`, `suppressed_no_reply = 0`, `status IN ('succeeded','failed','cancelled')`만 분모): `terminal_runs`, `succeeded_runs`, **`success_rate = succeeded_runs / terminal_runs`**(`terminal_runs == 0`이면 `null`), `avg_duration_ms`(성공 실행 평균).
-   - 미션 작업 집계(`status = 'done'` AND **`completed_at >= cutoff`**, **`completed_by_worker_id IS NOT NULL`** — 워커 완료 전이 시 `mission_phase='executing'`·작업 일치·`succeeded`(또는 호출자 활성 `running`, 실패/취소 시 자동 롤백)가 검증된 `completed_run_id`의 `worker_runs` 불변 스냅샷 `(worker_id, adapter_kind, model_id)`에서만 파생; Human 수동 완료는 해당 스냅샷이 `NULL`이므로 워커/모델 집계에서 제외, 명시적 재오픈 시 완료 스냅샷 5개 컬럼 전체 `NULL` 초기화 후 재완료 시 새 검증 `completed_run_id` 스냅샷으로 재기록, `REQ-005 R2`, `REQ-006 R1`): `completed_mission_tasks = count(*)`.
+   - 미션 작업 집계(`status = 'done'` AND **`completed_at >= cutoff`**, **`completed_by_worker_id IS NOT NULL`** — 워커 완료 전이 시 `mission_phase='executing'`·불변 `worker_runs.mission_task_id == task_id`·**`worker_runs.status == 'succeeded'`**가 검증된 `completed_run_id`의 `worker_runs` 불변 스냅샷 `(worker_id, adapter_kind, model_id)`에서만 파생; `running` 미확정 실행은 거부되므로 실패·취소 전 리더보드 노출 불가; Human 수동 완료는 `NULL`로 제외; 명시적 재오픈 시 5개 완료 컬럼 전체 `NULL` 초기화, `REQ-005 R2`, `REQ-007 R1, R2`): `completed_mission_tasks = count(*)`.
    - **결정론적 동률 처리(`sort=bayesian` 기본):** `bayesian_score DESC NULLS LAST` → `eval_count DESC` → `success_rate DESC NULLS LAST` → `completed_mission_tasks DESC` → `group_key ASC`.
 
 #### 예외 흐름 (Exception Flow)
@@ -613,7 +617,7 @@
 #### 검증 기준 (Acceptance Criteria)
 
 - [ ] **정규 대상 & 다중 평가자 수렴:** `target_kind='run'`과 `target_kind='thread'` 각각의 본인 평가 등록·수정(`UPSERT`)·`DELETE /evaluations/:eval_id`(본인 또는 `admin`)가 동작하며, 동일 평가자 재평가는 단일 행 수렴·다른 Human 평가는 독립 합산되고, 타인 평가 삭제(`member` `403`)·진행 중 대상(`409`)·미참여 워커(`400`)·워커 채널 조작(`403`)이 100% 차단됨(`REQ-006 R6`)
-- [ ] **실행 귀속 불변 스냅샷 & CTE 리더보드:** 워커의 미션 `done` 전이는 `mission_phase='executing'`·작업 일치가 검증된 `completed_run_id`의 `worker_runs` 모델 스냅샷에 유일 귀속(`planning` 실행·타 작업 실행 거부 `400`, `running` 완료 후 실행 실패/취소 시 자동 `in_progress` 롤백, 재오픈 시 초기화, Human 수동 완료 집계 제외)되며, `group_by=worker|model` CTE 결합·동률 결정론적 정렬이 정확히 동작함(`REQ-005 R2`, `REQ-006 R1`)
+- [ ] **불변 작업-실행 귀속 & 확정 완료 CTE 리더보드:** 워커의 미션 `done` 전이는 `mission_phase='executing'`·불변 `worker_runs.mission_task_id == task_id`·`worker_runs.status == 'succeeded'`가 검증된 `completed_run_id`만 허용(`running` 실행 `409 ERR_RUN_NOT_SUCCEEDED` 거부, 삭제된 작업 X의 실행을 작업 Y에 재사용 불가, 데몬 구조화 완료는 `run.completed` 단일 트랜잭션 원자 커밋, 재오픈 시 5개 컬럼 초기화, Human 수동 완료 제외)되며 `group_by=worker|model` CTE 결합·동률 결정론적 정렬이 정확히 동작함(`REQ-005 R2`, `REQ-007 R1, R2`)
 
 ---
 
@@ -633,7 +637,9 @@
 
 #### 기본 흐름 (Main Flow)
 
-1. 허브는 **빈 DB 최초 기동(`SELECT COUNT(*) FROM humans == 0`) 시에만** 기본 관리자 계정 `admin`(`role='admin'`)을 시드한다(`up` 기본은 `token_hash = NULL` + 프로세스 메모리 전용 에페메럴 토큰 1회 출력, `hub`/`--save-tokens`는 SHA-256을 **오직 `humans.token_hash`에만** 저장하고 원문을 1회 출력; `.nexus/auth.json`은 클러스터 `worker_token_hash`만 보관, `REQ-006 R3`). 재기동(`COUNT(*) > 0`) 시에는 회전·폐기된 계정을 절대 덮어쓰거나 복원하지 않는다.
+1. 허브의 `admin` 초기화·재기동·모드 전환은 `ADR-002` Case A/B/C를 따른다(`REQ-006 R3`, `REQ-007 R4`):
+   - **빈 DB 최초 기동(`COUNT(*) == 0`):** 기본 `admin`(`role='admin'`, `is_active=1`)을 시드(`up` 무 `--save-tokens`는 `token_hash=NULL` + 메모리 에페메럴 토큰 1회 출력; `hub`/`up --save-tokens`는 SHA-256을 **오직 `humans.token_hash`에만** 저장 후 원문 1회 출력; `.nexus/auth.json`은 클러스터 `worker_token_hash`만 보관).
+   - **기존 DB 재기동(`COUNT(*) > 0`):** 회전된 `token_hash` 및 폐기된(`is_active=0`) 계정을 절대 덮어쓰거나 복원하지 않는다. 단, 기본 `up`으로 만든 `.nexus/`(활성 영속 관리자 0명, 활성 `token_hash IS NULL` `admin` 존재)를 영속 인증 모드(`hub` 또는 `up --save-tokens`)로 전환 기동하면 해당 활성 `admin`에 한해 새 영속 토큰을 1회 자동 생성·저장해 기존 대화·계정을 보존한 채 관리 접근을 확보한다(활성 관리자가 전혀 없으면 `ERR_NO_ACTIVE_ADMIN_CREDENTIAL`로 기동 거부).
 2. `admin`이 Web UI 또는 `dot-nexus admin user create <human_id> --name "<표시명>" --role member|admin`으로 추가 사용자 계정을 생성하면 허브가 256-bit 개별 토큰 `dnx_h_<human_id>_<secret>`을 1회 발급하고 `humans.token_hash`에 SHA-256 해시만 저장한다.
 3. 각 사용자는 자신의 `dnx_h_<human_id>_...` 토큰으로 `POST /api/v1/auth/login`을 호출해 `HttpOnly` 세션 쿠키(`human_sessions.human_id` 바인딩)를 발급받고 `WS /ws/ui`에 연결한다(`--no-auth` 모드에서는 `local-admin` 세션 + 선택적 표시명 설정).
 4. 메시지 게시(`messages.sender_id = human_id`), 지휘자 표시, 미션 생성(`created_by`)·**승인(`approved_by_human_id`, `approved_at`)**(`REQ-006 R2`), 평가 작성(`evaluator_human_id`), 실시간 접속자 목록(`human.presence_updated`)이 모두 각 사람의 `human_id`와 `display_name`으로 구분되어 브로드캐스트·영속화된다.
@@ -648,7 +654,7 @@
 
 - [ ] `admin`이 생성한 개별 `member` 토큰으로 두 명 이상의 사람이 동시 로그인해 같은 방에서 채팅하고, `member`가 생성한 미션을 `admin`이 대신 승인하면 각 메시지·접속자 목록·스레드 승인자(`approved_by_human_id`, `approved_at`)가 재접속·재기동 후에도 정확히 구분 표시됨(`REQ-006 R2`)
 - [ ] `member`는 방 생성·채팅·파일·스레드 생성·본인 미션 승인·본인 평가 등록/수정/삭제가 가능하고, `admin` 전용 관리 경로(`403 ERR_ADMIN_PRIVILEGE_REQUIRED`) 및 타인 미션/평가 제어(`403 ERR_FORBIDDEN_NOT_OWNER_OR_ADMIN`)는 100% 차단됨(`REQ-006 R6`)
-- [ ] 사용자 `revoke` 또는 `rotate-token` 시 기존 세션과 활성 `WS /ws/ui`가 즉시 무효화되며, 기본 `admin` 회전·폐기 후 허브 재기동 시에도 SQLite `humans` 권위 상태가 유지되어 구 자격이 거부됨(마지막 활성 `admin` 폐기·강등은 `409` 차단, `REQ-006 R3`)
+- [ ] 사용자 `revoke`·`rotate-token` 시 기존 세션·WS가 즉시 무효화되고 기본 `admin` 회전·폐기 후 재기동 시에도 SQLite `humans` 권위 상태가 유지되며, 기본 `up`(메모리 전용 `admin`) 데이터 디렉터리를 `hub`/`up --save-tokens`로 전환 기동 시 기존 대화·계정을 보존하며 영속 `admin` 토큰이 1회 자동 생성됨(`REQ-006 R3`, `REQ-007 R4`)
 
 ---
 
@@ -670,11 +676,11 @@
 
 1. `admin`이 `PUT /api/v1/admin/rooms/:room_id/ambient-workers` 또는 Web UI/CLI로 대상 워커, `enabled`, `listen_worker_messages`(기본 `false`), `debounce_ms`(기본 `1500`, `500..=10000`), `cooldown_sec`(기본 `15`, `5..=300`), `interjection_policy_md`(개입 기준 프롬프트)를 설정한다.
 2. 해당 방 메인 타임라인(`thread_id IS NULL`)에 새 메시지가 게시되면:
-   - 먼저 직접 `@멘션` 대상을 추출·예약한다(워커 발신 시 최대 `4`명, 방 `turn_budget` Per-Dispatch 차감).
-   - **혼합 디바운스 묶음 분류 (`REQ-006 R4`):** Human 메시지가 도착하면 방 `auto_turn_count = 0`으로 즉시 리셋하고 현재 대기 중인 방 디바운스 묶음의 `origin`을 `'human'`으로 갱신한다(해당 메시지가 직접 멘션한 워커만 중복 제외). 최신 Human 메시지 이후에 Worker 메시지가 도착하면 묶음 `origin`은 `'worker'`로 분류되며 해당 워커 메시지가 이미 사용한 직접 멘션 수(`mentions_dispatched`)를 함께 추적한다.
-3. **디바운스 만료 시점 원자적 재검증 및 예약 (`BEGIN IMMEDIATE`, `REQ-006 R4`):** `debounce_ms` 만료 시점에 허브가 단일 트랜잭션으로 현재 설정(`enabled=1`), 방/전역 Kill Switch, 워커 `idle` 상태, `now - last_triggered_at >= cooldown_sec`를 재검증한다:
-   - `origin == 'human'`: 조건을 충족한 활성 상시 청취 워커(방당 최대 `3`명, 직접 멘션 중복 제외)를 `auto_turn_count` 차감 없이 디스패치.
-   - `origin == 'worker'`: `listen_worker_messages = 1` 후보만 추린 뒤 **직접 멘션과 공용 팬아웃 상한(`4`명) 및 방 잔여 예산**을 적용해 `slots = min(3, max(0, 4 - mentions_dispatched), max(0, turn_budget - auto_turn_count))`만큼 결정론적 순서(`worker_id ASC`)로 선택하고, 디스패치 전에 `auto_turn_count += slots`를 원자 차감한다(`[[NO_REPLY]]` 반환 여부와 무관).
+   - 먼저 직접 `@멘션` 대상을 단일 `BEGIN IMMEDIATE` 트랜잭션에서 추출·예약한다(워커 발신 시 `k = min(mentions.len(), 4, remaining_budget)` → **`messages.auto_fanout_used = k`**, `rooms.auto_turn_count += k`, `REQ-007 R5`).
+   - **혼합 디바운스 묶음 분류 (`REQ-006 R4`):** Human 메시지가 도착하면 방 `auto_turn_count = 0`으로 즉시 리셋하고 현재 대기 중인 방 디바운스 묶음의 `origin`을 `'human'`으로 갱신한다(해당 메시지가 직접 멘션한 워커만 중복 제외). 최신 Human 메시지 이후에 Worker 메시지가 도착하면 묶음 `origin`은 `'worker'`와 해당 트리거 메시지 ID(`trigger_message_id`)로 분류한다.
+3. **디바운스 만료 시점 원자적 재검증 및 실선택 예약 (`BEGIN IMMEDIATE`, `REQ-006 R4`, `REQ-007 R5`):** 각 워커의 `debounce_ms` 타이머가 만료될 때마다 허브가 단일 트랜잭션으로 현재 설정(`enabled=1`), 방/전역 Kill Switch, 워커 `idle` 상태, `now - last_triggered_at >= cooldown_sec`를 재검증한다:
+   - `origin == 'human'`: 적격 활성 상시 청취 워커(방당 최대 `3`명, 직접 멘션 중복 제외)를 `auto_turn_count` 차감 없이 디스패치.
+   - `origin == 'worker'`: `listen_worker_messages = 1` 적격 후보 `eligible`을 추린 뒤 **동일 트리거 메시지의 `messages.auto_fanout_used`(직접 멘션 + 앞선 타이머의 청취 예약 누적)와 방 잔여 예산**을 적용해 `allowed = min(eligible.len(), max(0, 4 - messages.auto_fanout_used), max(0, rooms.turn_budget - rooms.auto_turn_count))`만큼 `worker_id ASC` 순으로 선택(`selected = eligible[..allowed]`)하고, 디스패치 전에 **`messages.auto_fanout_used += selected.len()`과 `rooms.auto_turn_count += selected.len()`(실제 선택 수만큼만 차감, 적격 0명이면 `0` 차감, `[[NO_REPLY]]` 여부와 무관)**을 원자 갱신한다.
 4. **실시간 스트림 보류 및 침묵 판정 (`REQ-006 R8`):** `trigger_kind == 'ambient'` 실행은 최종 판정 전까지 `WS /ws/ui`에 `message.stream_delta`를 일체 발행하지 않는다. `run.completed`의 `final_text.trim() == "[[NO_REPLY]]"`이면 채팅 메시지와 UI 스트림을 생성하지 않고 `worker_runs(trigger_kind='ambient', status='succeeded', suppressed_no_reply=1)` 및 `worker_run.updated`만 기록한다(리더보드 `terminal_runs`/`success_rate` 분모 제외). 그 외 응답은 `message.created`로 원자 게시하고 `last_triggered_at`을 갱신한다.
 
 #### 예외 흐름 (Exception Flow)
@@ -686,7 +692,7 @@
 #### 검증 기준 (Acceptance Criteria)
 
 - [ ] 방에 배치된 상시 청취 로컬 AI가 멘션 없는 Human 메시지에 디바운스 후 반응해 개입 시 `message.created`로 응답을 게시하고, 스트리밍 델타로 분할된 `[[NO_REPLY]]` 반환 시 UI 스트림·채팅 메시지 노출 0건으로 `worker_runs(suppressed_no_reply=1)`만 기록함(`REQ-006 R8`)
-- [ ] 직접 멘션 4명 + 상시 청취 3명 동시 후보, 예산 `0`/`1`, Human+Worker 혼합 디바운스 묶음에서 직접 멘션 우선·워커 유발 공용 팬아웃 상한 `4`명·만료 시점 원자 재검증/예산 차감·`cooldown_sec`·Kill Switch가 결정론적으로 동작함(`REQ-006 R4`)
+- [ ] 직접 멘션 3~4명 + 서로 다른 `debounce_ms`의 상시 청취 워커들, 적격 0·1명, 잔여 예산 `0`/`1`/`3`, Human+Worker 혼합 디바운스 묶음에서 `messages.auto_fanout_used` 공용 팬아웃 상한 `4`명 및 실제 선택 수(`selected.len()`)만큼의 원자 예산 차감·`cooldown_sec`·Kill Switch가 결정론적으로 동작함(`REQ-006 R4`, `REQ-007 R5`)
 - [ ] `parallel_ask` 블라인드 및 기타 스레드 내부 메시지는 상시 청취 대상에서 100% 제외되고, `member`/`worker`의 상시 청취 설정 변경은 `403`으로 거부됨
 - [ ] **모델 변경 이력 분리 & 집계 예시 검증:** 동일 워커가 `model-A`로 성공 2·실패 1(성공률 `66.7%`) 및 5점 평가 2건(`bayesian = (9+10)/5 = 3.80`), 이후 `model-B`로 모델 변경해 성공 1·취소 1(성공률 `50.0%`) 및 4점 평가 1건(`bayesian = (9+4)/4 = 3.25`)을 남겼을 때 `group_by=model` 필터·정렬 시 두 모델이 분리 집계되어 `model-A(3.80) > model-B(3.25) > 무평가(null)` 순으로 정확히 산출됨
 - [ ] **Tier 2 저장소 격리:** 분리된 OS 주체/호스트 환경에서 워커 프로세스의 평가 저장소(`nexus.db`) 직접 파일 접근이 OS 권한으로 거부됨(`NFR-005`)

@@ -10,7 +10,7 @@
 |---|---|
 | 관련 Intent | `INT-001` |
 | Bounded Context | Collaboration & Messaging · Thread Orchestration · Worker & Session Lifecycle · Shared Resource Coordination · Access Control & Safety |
-| 버전 | v1.5 (Review — `REQ-006` R1~R8 전수 보완: 작업-실행 귀속·승인자 기록·`humans` 단일 권위·상시 청취 공용 팬아웃·`HubStore` 경계·미션 최소 3턴) |
+| 버전 | v1.6 (Review — `REQ-007` R1~R6 전수 보완: 불변 `mission_task_id`·`succeeded` 완료 확정·승인 3액션 분기·모드 전환 영속화·`auto_fanout_used` 공용 예약·`max_turns NOT NULL`) |
 | 관련 ADR | `ADR-001`~`ADR-006` |
 
 ---
@@ -180,7 +180,9 @@ stateDiagram-v2
 | `Planning` | 기한 내 `used_turns >= regular_turn_cap` (계획 완료 여부 무관, 실행 가능 일반 턴 0) | `BudgetExhausted` | `Planning`이 예약 결론 턴을 소모할 수 없음; 추가 LLM 호출 0회, 허브 중간 보고 마감 |
 | `Planning` | 기한 내 계획 수립 완료 AND `used_turns < regular_turn_cap` (`require_plan_approval=1`) | `AwaitingApproval` | 전용 타이머 정지(`remaining_time_sec` 저장), 계획 동결(`409 ERR_PLAN_LOCKED`) |
 | `Planning` | 기한 내 계획 수립 완료 AND `used_turns < regular_turn_cap` (`require_plan_approval=0`) | `Executing` | 타이머 유지, 승인 생략 즉시 실행 진입 |
-| `AwaitingApproval` | `Human(Owner\|Admin)` `approve(expected_plan_version)` 일치 | `Executing` | `approved_plan_version = plan_version`, `approved_by_human_id`, `approved_at` 기록, `deadline_at = now + remaining_time_sec` 재개 |
+| `AwaitingApproval` | `Human(Owner\|Admin)` `approve(expected_plan_version, action='approve')` 일치 | `Executing` | `approved_plan_version = plan_version`, `approved_by_human_id`, `approved_at` 기록, `deadline_at = now + remaining_time_sec` 재개 (`REQ-007 R3`) |
+| `AwaitingApproval` | `Human(Owner\|Admin)` `approve(expected_plan_version, action='revise')` 일치 | `Planning` | 이전 `approved_plan_version`/`approved_by_human_id`/`approved_at` 보존, 선택 `note` 게시, `deadline_at = now + remaining_time_sec` 재개 (`REQ-007 R3`) |
+| `AwaitingApproval` | `Human(Owner\|Admin)` `approve(expected_plan_version, action='cancel')` 일치 | `Cancelled` | 이전 `approved_plan_version`/`approved_by_human_id`/`approved_at` 보존, 타이머 정지 유지(`deadline_at = NULL`) 종결 (`REQ-007 R3`) |
 | `Paused` | `Human(Owner\|Admin)` 수동 계획 보정 (`paused_from='planning'`, `POST/PATCH/DELETE /tasks`) | `Paused` (유지) | 허용 필드(`title`, `description`, `assignee_worker_id`, `seq`, 추가/삭제), 편집마다 `plan_version += 1`, 타이머 정지 유지, 워커 `409 ERR_PLAN_LOCKED` (`REQ-005 R1`) |
 | `Paused` | `Human(Owner\|Admin)` `ready-for-approval(expected_plan_version)` (`paused_from='planning'`) | `AwaitingApproval` | `expected_plan_version == plan_version` CAS 검증(`409 ERR_PLAN_VERSION_MISMATCH`), 타이머 정지 유지, 해당 버전 동결 후 표준 `approve` 경로 진입 (`REQ-005 R1`) |
 | `Paused` | `Human(Owner\|Admin)` 재개 / 의장 교체 (`paused_from='planning'`) | `Planning` | `Executing` 직행 금지; `deadline_at = now + remaining_time_sec` 재개 |
@@ -195,8 +197,8 @@ stateDiagram-v2
 
 **불변식 (Invariants):**
 - `FR-014` (`R8`): `parallel_ask` + `blind_mode = 1` + `status = 'open'`인 동안 `BlindGuard`가 프롬프트·REST·MCP·워커 WS 전 경로에서 타 워커의 동일 스레드 답변을 차단한다(Human UI에는 실시간 진행률·도착 답변 표시). 전원 종결 또는 `Human(Owner|Admin)` 조기 종료 시 블라인드 해제.
-- `BR-008` (`R5`, `R6`, `REQ-003 R1`, `REQ-005 R1, R2, R3`, `REQ-006 R1, R7`): 게이트 `Planning`은 `supports_readonly_plan == true` 어댑터만 허용하며 미션 락 획득을 차단한다. 워커의 `mission_tasks` `status='done'` 전이는 동일 `room_id`/`thread_id`·`mission_phase='executing'`·작업 일치가 검증된 `completed_run_id`(`succeeded`, 또는 호출자 활성 `running` — 후속 `failed`/`cancelled` 시 자동 `in_progress` 롤백 및 완료 컬럼 5개 초기화)가 필수이며 완료 스냅샷은 오직 해당 `worker_runs`에서만 파생한다(명시적 재오픈 시 5개 완료 컬럼 전체 `NULL` 초기화; Human 수동 완료는 워커/모델 집계 제외).
-- `BR-007` (`R7`, `R9`, `REQ-006 R2`): `AwaitingApproval → Executing` 전환·`Paused` 수동 보정·`ready-for-approval`은 `Human(Owner|Admin)`만 가능하며 승인 시 `approved_by_human_id`/`approved_at`을 기록한다. 모든 스레드·메시지·결론·실행 참조는 동일 `room_id` 소속을 강제한다.
+- `BR-008` (`R5`, `R6`, `REQ-003 R1`, `REQ-005 R1, R2, R3`, `REQ-006 R1, R7`, `REQ-007 R1, R2`): 게이트 `Planning`은 `supports_readonly_plan == true` 어댑터만 허용하며 미션 락 획득을 차단한다. 워커의 `mission_tasks` `status='done'` 전이는 동일 `room_id`/`thread_id`·`mission_phase='executing'`·**불변 `worker_runs.mission_task_id == task_id`**(작업 삭제·재생성 후에도 불변 유지)·**`worker_runs.status == 'succeeded'`**가 검증된 `completed_run_id`만 허용하며(`running` 실행 조기 완료는 `409 ERR_RUN_NOT_SUCCEEDED` 거부; 데몬 구조화 완료는 `run.completed` 단일 트랜잭션에서 `succeeded`와 `done` 원자 커밋) 완료 스냅샷은 오직 해당 `worker_runs`에서만 파생한다(명시적 재오픈 시 5개 완료 컬럼 전체 `NULL` 초기화; Human 수동 완료는 워커/모델 집계 제외).
+- `BR-007` (`R7`, `R9`, `REQ-006 R2`, `REQ-007 R3`): `AwaitingApproval` 3액션(`approve`/`revise`/`cancel`)·`Paused` 수동 보정·`ready-for-approval`은 `Human(Owner|Admin)`만 가능하며 `action='approve'`만 `approved_by_human_id`/`approved_at`을 갱신한다. 모든 스레드·메시지·결론·실행 참조는 동일 `room_id` 소속을 강제한다.
 
 **도메인 이벤트:**
 | 이벤트 | 트리거 조건 | 설명 |
