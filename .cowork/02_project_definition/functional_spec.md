@@ -10,7 +10,7 @@
 | --- | --- |
 | 관련 Intent | `INT-001` |
 | 버전 | v1.0 |
-| 상태 | Approved *(2026-11-26 Gate 2 통과 + F1~F6 · `FR-019`~`020` 및 `REQ-002`~`009` 정합 반영)* |
+| 상태 | Approved *(2026-11-26 Gate 2 통과 + F1~F6 · `FR-019`~`020` 및 `REQ-002`~`010` 정합 반영)* |
 
 ---
 
@@ -688,24 +688,25 @@
 3. **디바운스 만료 시점 `worker_runs(queued)` 동시 원자 예약 (`BEGIN IMMEDIATE`, `REQ-006 R4`, `REQ-007 R5`, `REQ-008 R4`):** 각 워커의 `debounce_ms` 타이머가 만료될 때마다 허브가 단일 트랜잭션으로 현재 설정(`enabled=1`), 방/전역 Kill Switch, 워커 `idle` 상태, `now - last_triggered_at >= cooldown_sec`, 중복 예약 방지(`uq_worker_runs_ambient_dedup` on `(trigger_message_id, worker_id)`)를 재검증하고, 선택된 워커별 `worker_runs(trigger_kind='ambient', trigger_message_id=M, status='queued')` 행을 생성한다:
    - `origin == 'human'`: 적격 활성 상시 청취 워커(방당 최대 `3`명, 직접 멘션 중복 제외)의 `worker_runs(queued)`를 `auto_turn_count` 차감 없이 생성 후 디스패치.
    - `origin == 'worker'`: `listen_worker_messages = 1` 적격 후보 `eligible`을 추린 뒤 `allowed = min(eligible.len(), max(0, 4 - messages.auto_fanout_used), max(0, rooms.turn_budget - rooms.auto_turn_count))`만큼 `worker_id ASC` 순으로 선택(`selected = eligible[..allowed]`)하고, **같은 트랜잭션에서 `worker_runs(queued)` 행 생성과 `messages.auto_fanout_used += selected.len()`, `rooms.auto_turn_count += selected.len()`을 원자 기록**한다(`[[NO_REPLY]]` 여부와 무관).
-4. **예약 후 전송·취소 순서 권위 및 실패·재기동 경계 (`REQ-008 R4`, `REQ-009 R2`):**
-   - **허브 워커 연결별 단일 직렬 아웃바운드 게이트(`WorkerOutboundGate` + 단일 FIFO WS 송신 큐):** 모든 활성 워커 연결은 `dispatch.request`와 `dispatch.cancel`을 직렬화하는 단일 아웃바운드 게이트와 단일 FIFO WS 송신 큐를 가진다.
-     - **경계 1 (CAS 전 Kill Switch):** Kill Switch가 `queued → cancelled`를 먼저 커밋하면 디스패처의 `queued → running` CAS가 0행 실패해 WS 프레임을 0건 송신한다.
-     - **경계 2 (CAS 성공 직후 · WS 송신 큐 적재 전 Kill Switch):** Kill Switch가 DB `running → cancelled`를 커밋한 뒤 해당 연결의 `WorkerOutboundGate`에 `cancelled_run_ids`를 등록한다. 디스패처가 WS 송신 큐 적재 직전 게이트에 진입하면 이미 취소 확정된 `run_id`를 즉시 감지해 `dispatch.request` 송신을 중단한다(워커 실행 0회, 예약·예산 각 1건 유지).
-     - **경계 3 (WS 송신 큐 적재 후 Kill Switch):** `dispatch.request`가 단일 FIFO 큐에 먼저 적재된 경우, `dispatch.cancel`이 동일 FIFO 큐에서 `dispatch.request` 뒤에 엄격 순서로 전송되어 데몬이 해당 실행을 취소(`CancellationToken` + 프로세스 그룹 종료)로 수렴시킨다.
+4. **예약 후 DB 전이·송신·취소 단일 직렬화 경계 및 실패·재기동 처리 (`REQ-008 R4`, `REQ-009 R2`, `REQ-010 R1`):**
+   - **허브 `DispatchFence (RwLock)` + 워커별 `WorkerOutboundGate`(단일 FIFO WS 송신 큐) 단일 직렬화 구간:**
+     - 단방향 락 계층(`DispatchFence → WorkerOutboundGate → HubStore`)을 강제하며 FIFO 적재는 메모리 내 논블로킹 채널 푸시로 수행한다(소켓 I/O는 락 외부 전용 송신 태스크 처리).
+     - **`dispatch_start` 임계 구역:** `DispatchFence.read()` + `WorkerOutboundGate(worker_id)` 보유 구간 안에서 `kill_switch == 0` 확인·DB `queued → running` CAS 커밋·`cancelled_run_ids` 미포함 확인·단일 FIFO WS 송신 큐 `dispatch.request` 적재를 일괄 완료한다(채널 닫힘 시 동일 구간에서 `running → failed(ERR_DISPATCH_SEND_FAILED)` 갱신, 자동 재시도 금지).
+     - **`kill_switch` 임계 구역:** `DispatchFence.write()` 보유 구간 안에서 DB `kill_switch = 1` 및 `queued/running → cancelled` 커밋·대상 `WorkerOutboundGate.cancelled_run_ids` 등록·`running` 대상 `dispatch.cancel` FIFO 적재를 일괄 완료한다(단일 워커 `timeout`/`thread_cancelled`도 `DispatchFence.read() + WorkerOutboundGate(worker_id)` 구간에서 동일 처리).
+     - **도달 가능한 선형화 2경계 (DB 취소 커밋과 게이트 등록 사이 틈 0건):** ① **경계 A (취소 선확정):** `kill_switch`가 `DispatchFence.write()`를 먼저 잡으면 DB 취소 커밋 직후·게이트 등록 직전에 멈추더라도 `dispatch_start` 진입·큐 적재가 차단되며, 등록·해제 후 `dispatch.request` 배제 → **워커 기동 0회, 예약·예산 각 1건 유지**. ② **경계 B (요청 선적재):** `dispatch_start`가 `CAS + dispatch.request FIFO 적재`를 먼저 완료하면 이어지는 `kill_switch`가 동일 FIFO 큐 뒤에 `dispatch.cancel`을 엄격 순서로 적재해 취소(`CancellationToken` + 프로세스 그룹 종료)로 수렴.
    - **데몬 측 이중 방어선 (`cancelled_run_ids` 툼스톤):** `dot-nexus agent`는 연결 단위 `cancelled_run_ids` 툼스톤(최근 1,024건 / 10분 TTL; 미시작 `dispatch.cancel` 및 `worker.registered.cancelled_run_ids` 적재)을 유지해 툼스톤에 등록된 `run_id`의 뒤늦은 `dispatch.request`를 자식 프로세스 기동 없이 즉시 폐기한다.
-   - **전송 실패 · 허브 재기동 · 보수적 단조 예산:** WS 전송 실패 시 `worker_runs`를 `failed`(`ERR_DISPATCH_SEND_FAILED`)로 마감하고 자동 재시도하지 않는다. 커밋 후 허브 중단·재기동 시 부팅 복구가 모든 미종결 `worker_runs(queued/running)`를 `cancelled`(`ERR_HUB_RESTARTED`)로 일괄 정리하며 `uq_worker_runs_ambient_dedup`로 중복 호출·중복 차감을 방지한다. 미전송 취소·실패·재기동 시 이미 차감된 예산은 보수적 단조 안전 정책에 따라 환불하지 않는다.
+   - **전송 실패 · 허브 재기동 · 보수적 단조 예산:** WS 채널 단절 시 `worker_runs`를 `failed`(`ERR_DISPATCH_SEND_FAILED`)로 마감하고 자동 재시도하지 않는다. 커밋 후 허브 중단·재기동 시 부팅 복구가 모든 미종결 `worker_runs(queued/running)`를 `cancelled`(`ERR_HUB_RESTARTED`)로 일괄 정리하며 `uq_worker_runs_ambient_dedup`로 중복 호출·중복 차감을 방지한다. 미전송 취소·실패·재기동 시 이미 차감된 예산은 보수적 단조 안전 정책에 따라 환불하지 않는다.
 5. **실시간 스트림 보류 및 침묵 판정 (`REQ-006 R8`):** `trigger_kind == 'ambient'` 실행은 최종 판정 전까지 `WS /ws/ui`에 `message.stream_delta`를 일체 발행하지 않는다. `run.completed`의 `final_text.trim() == "[[NO_REPLY]]"`이면 채팅 메시지와 UI 스트림을 생성하지 않고 `worker_runs(trigger_kind='ambient', status='succeeded', suppressed_no_reply=1)` 및 `worker_run.updated`만 기록한다(리더보드 `terminal_runs`/`success_rate` 분모 제외). 그 외 응답은 `message.created`로 원자 게시하고 `last_triggered_at`을 갱신한다.
 
 #### 예외 흐름 (Exception Flow)
 
-- 스레드 내부 메시지(`thread_id IS NULL` 외, 특히 `parallel_ask` 블라인드 스레드)는 상시 청취 트리거 및 컨텍스트 스냅샷에서 원천 제외한다(`BlindGuard`).
+- 스레드 내부 메시지(`thread_id IS NOT NULL`, 특히 `parallel_ask` 블라인드 스레드)는 상시 청취 트리거 및 컨텍스트 스냅샷에서 원천 제외한다(`BlindGuard`).
 - 방당 활성 상시 청취 워커가 `3`명을 초과하는 설정 요청은 `400 ERR_VALIDATION`으로 거부하고, `member`/`worker`의 상시 청취 설정 변경은 `403`으로 차단한다.
-- 방 또는 전체 Kill Switch 발동 시 대기 중인 디바운스 타이머를 즉시 폐기하고 `queued`/`running` 상태의 `ambient` 워커 실행을 `WorkerOutboundGate`·데몬 툼스톤 직렬화 하에 `Cancelled`로 중단(채팅 메시지 미게시, `worker_run.updated`만 반영)한다.
+- 방 또는 전체 Kill Switch 발동 시 대기 중인 디바운스 타이머를 즉시 폐기하고 `queued`/`running` 상태의 `ambient` 워커 실행을 `DispatchFence`·`WorkerOutboundGate`·데몬 툼스톤 직렬화 하에 `Cancelled`로 중단(채팅 메시지 미게시, `worker_run.updated`만 반영)한다.
 
 #### 검증 기준 (Acceptance Criteria)
 
 - [ ] 방에 배치된 상시 청취 로컬 AI가 멘션 없는 Human 메시지에 디바운스 후 반응해 개입 시 `message.created`로 응답을 게시하고, 스트리밍 델타로 분할된 `[[NO_REPLY]]` 반환 시 UI 스트림·채팅 메시지 노출 0건으로 `worker_runs(suppressed_no_reply=1)`만 기록함(`REQ-006 R8`)
 - [ ] 직접 멘션 3~4명 + 서로 다른 `debounce_ms`의 상시 청취 워커들, 적격 0·1명, 잔여 예산 `0`/`1`/`3`, 혼합 디바운스 묶음에서 `worker_runs(queued)` 동시 생성·`messages.auto_fanout_used` 상한 `4`명·실선택(`selected.len()`) 차감이 정확히 동작함(`REQ-006 R4`, `REQ-007 R5`, `REQ-008 R4`)
-- [ ] **Kill Switch 3경계 & 장애 정리:** ① CAS 전 Kill Switch, ② CAS 성공 직후·WS 송신 큐 적재 전 Kill Switch(디스패처 일시 정지 후 취소 확정 → 재개 시 워커 실행 0회, 예약·예산 각 1건 유지), ③ WS 송신 큐 적재 후 Kill Switch(동일 FIFO 순서로 취소 수렴), 및 전송 실패·허브 중단/재기동 시 정확히 1건으로 정리되고 워커 오기동·중복 차감이 0건임(`REQ-008 R4`, `REQ-009 R2`)
+- [ ] **Kill Switch 단일 직렬화 경계 & 장애 정리 (`REQ-008 R4`, `REQ-009 R2`, `REQ-010 R1`):** ① **취소 선확정(DB 취소 커밋 직후·게이트 등록 직전 중단점 포함):** `DispatchFence.write()` 보유 중 `dispatch_start`의 큐 적재가 차단되고 해제 후 `dispatch.request`가 배제되어 **워커 기동 0회**·예약/예산 각 1건 유지, ② **요청 선적재:** `CAS + dispatch.request FIFO 적재` 완료 직후 Kill Switch 시 동일 FIFO 순서로 `dispatch.cancel`이 전달되어 취소 수렴, ③ 전송 실패·허브 중단/재기동 시 정확히 1건으로 정리되고 워커 오기동·중복 차감이 0건임
 - [ ] `parallel_ask` 블라인드 및 기타 스레드 내부 메시지는 상시 청취 대상에서 100% 제외되고, `member`/`worker`의 상시 청취 설정 변경은 `403`으로 거부됨

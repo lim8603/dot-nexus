@@ -11,7 +11,7 @@
 | 인터페이스 이름 | `dot-nexus` Hub / Agent / MCP / Adapter / CLI 통합 프로토콜 v1 |
 | 관련 Intent | `INT-001` |
 | 프로토콜 | HTTP/1.1 & HTTPS(TLS 1.3 `rustls`) REST (JSON + Multipart + Range) · WS/WSS (JSON) · MCP (JSON-RPC 2.0 over stdio) · Rust Trait (`AgentAdapter`) |
-| 버전 | v1.8 (Review — `REQ-009` R1~R2 전수 보완: `worker_runs.mission_task_outcome` 완료 판정 3경로 단일화·`409 ERR_RUN_OUTCOME_NOT_DONE` · 허브 `WorkerOutboundGate`+데몬 `cancelled_run_ids` 툼스톤 전송/취소 순서 보장) |
+| 버전 | v1.9 (Review — `REQ-010` R1 해소: 허브 `DispatchFence (RwLock)` + `WorkerOutboundGate` 단일 직렬화 구간으로 DB 취소 커밋·게이트 등록·FIFO 적재 순서 완전 보장) |
 | 관련 ADR | `ADR-001`~`ADR-006` |
 
 ---
@@ -205,7 +205,11 @@
 
 - **인증:** `Authorization: Bearer dnx_w_...` (또는 워커 전용 `dnx_w_<id>_...`). 비루프백 LAN에서는 기본 WSS(`--tls-ca`/`--tls-pin`) 강제(`R11`). `--no-auth` 시 인증 생략하되 Admin 프레임은 동일하게 거부(`403`).
 - **단절 데드맨 타이머 & 선행 취소 툼스톤 (`R7`, `REQ-009 R2`):** `dot-nexus agent`가 `Busy` 실행 중 WS가 단절되면 `disconnect_grace_sec`(기본 `30s`) 내에 재연결되지 않을 경우 로컬에서 스스로 `CancellationToken`을 발동해 자식 프로세스 그룹을 종료한다. 또한 데몬은 연결 단위 **`cancelled_run_ids` 툼스톤 집합**(최근 1,024건 / 10분 TTL; 미시작 `dispatch.cancel` 및 `worker.registered.cancelled_run_ids` 적재)을 유지해 툼스톤에 등록된 `run_id`의 뒤늦은 `dispatch.request`가 도착하면 자식 프로세스를 기동하지 않고 즉시 폐기(`run.started` 미전송)한다.
-- **허브 워커 연결별 단일 직렬 아웃바운드 게이트 (`WorkerOutboundGate` + 단일 FIFO WS 송신 큐, `REQ-009 R2`):** 허브의 모든 활성 워커 연결은 `dispatch.request`와 `dispatch.cancel` 송신을 단일 게이트와 단일 FIFO 송신 큐로 직렬화한다. Kill Switch가 ① CAS 전에 `queued→cancelled`를 커밋하면 디스패처 `queued→running` CAS 실패로 0건 송신, ② CAS 성공 직후·송신 큐 적재 전에 `running→cancelled`를 커밋하고 해당 연결의 `WorkerOutboundGate.cancelled_run_ids`에 등록하면 디스패처가 게이트 진입 시 취소 확정 `run_id`를 감지해 `dispatch.request` 송신 자체를 중단(워커 기동 0회), ③ `dispatch.request`가 먼저 송신 큐에 적재된 경우에는 `dispatch.cancel`이 동일 FIFO 큐에서 뒤에 엄격 순서로 전송되어 취소로 수렴한다.
+- **허브 `DispatchFence (RwLock)` + 워커별 `WorkerOutboundGate`(단일 FIFO WS 송신 큐) 단일 직렬화 구간 (`REQ-009 R2`, `REQ-010 R1`):**
+  - 단방향 락 계층(`DispatchFence → WorkerOutboundGate → HubStore`, 비동기 WS 소켓 I/O는 락 외부 전용 송신 태스크 처리)으로 DB 전이와 메모리 내 논블로킹 FIFO 적재를 하나의 직렬화 구간으로 묶는다.
+  - **`dispatch_start`:** `DispatchFence.read()` + `WorkerOutboundGate(worker_id)` 구간 안에서 `kill_switch==0` 확인·DB `queued → running` CAS·`cancelled_run_ids` 미포함 확인·`dispatch.request` FIFO 적재를 일괄 완료한다(채널 단절 시 동일 구간에서 `running → failed(ERR_DISPATCH_SEND_FAILED)` 갱신, 자동 재시도 금지).
+  - **`kill_switch`:** `DispatchFence.write()` 구간 안에서 DB `kill_switch=1` 및 `queued/running → cancelled` 커밋·대상 `WorkerOutboundGate.cancelled_run_ids` 등록·`running` 대상 `dispatch.cancel` FIFO 적재를 일괄 완료한다(단일 워커 `timeout`/`thread_cancelled`도 `DispatchFence.read() + WorkerOutboundGate(worker_id)` 구간에서 동일 처리).
+  - **보장 경계:** ① **취소 선확정**(DB 취소 커밋 직후·게이트 등록 직전 중단점 포함): `DispatchFence.write()`가 해제될 때까지 `dispatch_start` 진입·큐 적재가 차단되며 해제 후 `dispatch.request` 배제 → **워커 기동 0회**, ② **요청 선적재**: `CAS + dispatch.request FIFO 적재`가 먼저 끝난 경우 동일 FIFO 큐에서 `dispatch.request` 뒤에 `dispatch.cancel`이 엄격 순서로 전송되어 취소로 수렴.
 - **Client → Server 프레임:**
   - `worker.register`: `{ "worker_id", "display_name", "mode": "daemon"|"mcp_only", "adapter_kind", "model_id", "supports_readonly_plan": bool, "host_name", "os_arch", "worktree_path", "instance_id", "takeover_ticket": string | null, "active_run_ids": [...] }`
     - **재연결 조정 프로토콜 (`REQ-003 R6`):** 동일 `instance_id`가 `disconnect_grace_sec` 내 재연결 시 데몬은 `worker.registered`를 받기 전까지 결과 보고·신규 실행을 보류한다. 허브는 단일 `BEGIN IMMEDIATE` 트랜잭션에서 `active_run_ids`를 분류해 `rebound_runs`의 `worker_runs.connection_id`를 새 `connection_id`로 원자 갱신하고 아래 응답을 반환한다.
@@ -215,8 +219,8 @@
   - `handoff.phase1_saved`: `{ "handoff_id", "conn_epoch", "from_generation", "summary_rel_path", "cowork_linked" }`
   - `handoff.commit`: `{ "handoff_id", "conn_epoch", "from_generation", "new_session_handle" }` → 허브가 단일 `BEGIN IMMEDIATE` 트랜잭션 커밋(`turn_count_in_gen = 0`, `handoff_requested = 0`, 완료 공지 포함) 후 `handoff.committed` 응답; 이미 `completed`인 `handoff_id` 재전송 시 멱등 재응답(`ADR-005`, `R4`).
 - **Server → Client 프레임:**
-  - `dispatch.request`: `{ "run_id", "generation", "execution_mode": "normal"|"read_only_plan", "room_id", "thread_id", "trigger_kind": "mention"|"parallel_ask"|"debate"|"mission"|"ambient", "mission_phase": "planning"|"executing"|"summarizing" | null, "mission_task_id": string | null, "mission_task_revision": number | null, "prompt_md", "ambient_policy_md": string | null, "recent_context": [...], "assigned_skills": [...], "session_handle", "blind_mode": bool }` (`BlindGuard` 적용 완료본 전달 `R8`; 허브 `WorkerOutboundGate` 단일 FIFO 송신 큐로 직렬 송신하며 취소 확정 `run_id`는 송신 중단 `REQ-009 R2`; `ambient` 시 `[[NO_REPLY]]` 침묵 지침, `mission` 배정 작업 시 `nexus-task-result` 지침 포함)
-  - `dispatch.cancel`: `{ "run_id", "reason": "kill_switch"|"timeout"|"thread_cancelled" }` — 허브 `WorkerOutboundGate` 단일 FIFO 송신 큐로 직렬 송신; 데몬이 `cancelled_run_ids` 툼스톤 등록 및 실행 중 어댑터의 `CancellationToken` 발동·자식 프로세스 그룹 강제 종료 (`REQ-009 R2`)
+  - `dispatch.request`: `{ "run_id", "generation", "execution_mode": "normal"|"read_only_plan", "room_id", "thread_id", "trigger_kind": "mention"|"parallel_ask"|"debate"|"mission"|"ambient", "mission_phase": "planning"|"executing"|"summarizing" | null, "mission_task_id": string | null, "mission_task_revision": number | null, "prompt_md", "ambient_policy_md": string | null, "recent_context": [...], "assigned_skills": [...], "session_handle", "blind_mode": bool }` (`BlindGuard` 적용 완료본 전달 `R8`; 허브 `DispatchFence.read() + WorkerOutboundGate` 단일 직렬화 구간에서 DB CAS와 함께 FIFO 적재하며 취소 확정 `run_id`는 배제 `REQ-009 R2`, `REQ-010 R1`; `ambient` 시 `[[NO_REPLY]]` 침묵 지침, `mission` 배정 작업 시 `nexus-task-result` 지침 포함)
+  - `dispatch.cancel`: `{ "run_id", "reason": "kill_switch"|"timeout"|"thread_cancelled" }` — 허브 `DispatchFence.write()`(또는 단일 실행 `DispatchFence.read() + WorkerOutboundGate`) 구간에서 DB 취소 커밋·게이트 등록과 함께 단일 FIFO 송신 큐 적재; 데몬이 `cancelled_run_ids` 툼스톤 등록 및 실행 중 어댑터의 `CancellationToken` 발동·자식 프로세스 그룹 강제 종료 (`REQ-009 R2`, `REQ-010 R1`)
   - `handoff.trigger`: `{ "handoff_id", "trigger_kind", "from_generation", "note" }`
   - `lock.promoted`: `{ "resource_name", "lock": { ..., "lease_id": 43 } }` — FIFO 선두 승격 + 새 `lease_id` 즉시 통지 (`R3`)
   - `skills.synced`: `{ "skills": [{ "slug", "name", "content_md", "sha256" }] }` (SQLite 해시 검증 통과분만 전송 `R1`)
