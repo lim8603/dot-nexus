@@ -426,9 +426,10 @@ SQLite의 복합 FK `ON DELETE SET NULL`은 복합 키 전체 컬럼(`NOT NULL`�
 | **방(`rooms`) 전체 삭제** (`REQ-004 R6`) | ① `INSERT OR IGNORE INTO pending_file_deletions(path_rel, created_at)`로 해당 방의 모든 `attachments.stored_rel_path`와 `.nexus/files/<room_id>` 등록 → ② `DELETE FROM worker_evaluations WHERE room_id = ?` → ③ `DELETE FROM attachments WHERE room_id = ?` → ④ `UPDATE threads SET root_message_id = NULL, conclusion_message_id = NULL WHERE room_id = ?` → ⑤ `DELETE FROM messages WHERE room_id = ?` → ⑥ `DELETE FROM mission_tasks WHERE thread_id IN (SELECT thread_id FROM threads WHERE room_id = ?)` (`completed_run_id` `RESTRICT` 참조 해소) → ⑦ `DELETE FROM worker_runs WHERE room_id = ?` (`(room_id, thread_id)` `RESTRICT` 참조 해소) → ⑧ `DELETE FROM threads WHERE room_id = ?` (`thread_participants` 연쇄 삭제) → ⑨ `DELETE FROM rooms WHERE room_id = ?` (`room_ambient_workers` 연쇄 삭제) → **`COMMIT`** → **커밋 이후** 멱등 워커가 `pending_file_deletions` 파일/디렉터리 삭제(`ENOENT` 성공 간주) 및 행 제거 | 커밋 전 장애·롤백 시 디스크 파일 100% 보존(`NFR-006`); 커밋 후 장애·파일 잠금 시 재기동 스윕이 멱등 재시도로 완전 정리 |
 | **워커(`workers`) 삭제** | ① `UPDATE mission_tasks SET completed_run_id = NULL WHERE completed_run_id IN (SELECT run_id FROM worker_runs WHERE worker_id = ?)` → ② `DELETE FROM worker_evaluations WHERE worker_id = ?` → ③ `DELETE FROM worker_runs WHERE worker_id = ?` → ④ `DELETE FROM workers WHERE worker_id = ?` (`room_ambient_workers`·`worker_skills` 연쇄 삭제) | 완료 스냅샷(`completed_by_worker_id`/`completed_adapter_kind`/`completed_model_id`/`completed_at`)은 보존하면서 워커 이력 무오류 정리 |
 
-- **파일/디렉터리 삭제 플랫폼 보장 경계 (`REQ-016 R1`, `REQ-017 R1~R3`):**
+- **파일/디렉터리 삭제 플랫폼 보장 경계 (`REQ-016 R1`, `REQ-017 R1~R3`, `REQ-018 R1~R2`):**
+  - **OS 수준 배타적 소유권 및 스윕 실행 경계:** `HubStore::open_file`은 SQLite 오픈·마이그레이션·부팅 복구(`recover_on_boot`) 이전에 `<canonical_root>/.nexus.lock`에 OS 배타적 락(`fs4::FileExt::try_lock`)과 프로세스 내 소유 레지스트리를 선점한다. 아웃박스 스윕은 Tokio 런타임과 분리된 전용 OS 스레드(`nexus-file-sweep`)에서 실행되며, OS 커널 `canonicalize`로 해석한 동일 정규 루트 키·열린 루트 `Dir` 핸들·`Arc<StoreInner>`(SQLite 쓰기 스레드 + `.nexus.lock` 유지)를 실제 디스크 I/O와 동기 `finish_claimed_deletions` 커밋 및 쓰기 스레드 종료(`join`)까지 유지한다. 따라서 호출 Future 취소, Tokio 런타임 종료, 심볼릭 링크·`..` 경로 별칭, 또는 두 번째 허브 프로세스의 동시 오픈·부팅 복구가 진행 중인 파일 삭제와 겹칠 수 없다.
   - **자식 파일 정리 (POSIX & Windows 공통):** `open_dir_nofollow`로 연 `files/`·`<room_id>` 디렉터리 핸들에 엄격히 결합해 심볼릭 링크·NTFS 정션/재분석 지점을 원자 차단하고 핸들 상대 삭제만 수행한다(`remove_dir_all` 금지).
-  - **최종 빈 방 디렉터리 제거 (`remove_open_dir`):** POSIX에서는 디렉터리 객체 식별을 검증해 언링크한다. Windows(`unsafe_code = "forbid"` 전제)에서는 `cap-primitives 3.4.6`이 핸들 경로 조회 후 핸들을 닫고 `std::fs::remove_dir(path)`를 호출하므로, `dot-nexus`는 최종 제거 완료(`finish_claimed_deletions` 커밋) 전까지 DB `BEFORE INSERT`/`BEFORE UPDATE` 재사용 차단 트리거(`ERR_ROOM_DELETION_PENDING`)와 호출자 Future 취소에 독립적인 데이터 디렉터리 단위 스윕 직렬화 락으로 이름 재사용과 마지막 제거를 조율한다. `NotFound` 이외의 실패는 성공으로 집계하지 않는다.
+  - **최종 빈 방 디렉터리 제거 (`remove_open_dir`):** POSIX에서는 디렉터리 객체 식별을 검증해 언링크한다. Windows(`unsafe_code = "forbid"` 전제)에서는 `cap-primitives 3.4.6`이 핸들 경로 조회 후 핸들을 닫고 `std::fs::remove_dir(path)`를 호출하므로, `dot-nexus`는 최종 제거 완료(`finish_claimed_deletions` 커밋) 전까지 DB `BEFORE INSERT`/`BEFORE UPDATE` 재사용 차단 트리거(`ERR_ROOM_DELETION_PENDING`), OS 배타적 소유권(`.nexus.lock`), OS 스레드 스윕 직렬화로 이름 재사용과 마지막 제거를 조율한다. `NotFound` 이외의 실패는 성공으로 집계하지 않는다.
 
 ---
 
@@ -475,6 +476,7 @@ erDiagram
 │   ├── cert.pem
 │   └── key.pem                          # Unix 0600 / Windows 소유자 전용 ACL
 ├── nexus.db                             # SQLite 메인 DB (WAL: nexus.db-wal, nexus.db-shm)
+├── .nexus.lock                          # 허브 단일 소유권 OS 배타적 락 파일 (fs4 LockFileEx/flock, 비정상 종료 시 OS 자동 해제, REQ-018 R2)
 ├── files/
 │   └── <room_id>/
 │       └── <attachment_uuid>            # 원본 파일명 미사용 -> Path Traversal 원천 차단
