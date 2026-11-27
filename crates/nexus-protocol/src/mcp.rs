@@ -29,13 +29,28 @@ pub enum JsonRpcId {
     String(String),
 }
 
+/// Deserializes a present JSON-RPC request `id`, rejecting explicit JSON `null` per MCP 2025-03-26.
+fn deserialize_non_null_request_id<'de, D>(deserializer: D) -> Result<Option<JsonRpcId>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    JsonRpcId::deserialize(deserializer).map(Some)
+}
+
 /// JSON-RPC 2.0 request or notification envelope.
+///
+/// Per MCP 2025-03-26, notifications MUST omit `id` (`None`), while requests MUST supply a
+/// non-null string or integer `id` (explicit `"id": null` is rejected during deserialization).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JsonRpcRequest {
     /// Always `"2.0"`.
     pub jsonrpc: String,
-    /// Optional request identifier (`None` indicates a JSON-RPC 2.0 notification).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Optional request identifier (`None` indicates a JSON-RPC 2.0 notification with omitted `id`).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_non_null_request_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub id: Option<JsonRpcId>,
     /// RPC method name (e.g., `initialize`, `notifications/initialized`, `tools/list`, `tools/call`).
     pub method: String,
@@ -212,7 +227,7 @@ impl<'de> Deserialize<'de> for JsonRpcResponse {
                         "unsupported jsonrpc version: {jsonrpc}"
                     )));
                 }
-                let id = id.unwrap_or(None);
+                let id = id.ok_or_else(|| de::Error::missing_field("id"))?;
 
                 let body = match (result, error) {
                     (Some(val), None) => JsonRpcResponseBody::Result(val),
@@ -358,9 +373,37 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        APPROVED_MCP_TOOL_CATALOG, JSONRPC_ERR_METHOD_NOT_FOUND, JsonRpcId, JsonRpcResponse,
-        JsonRpcResponseBody, McpMilestoneGate,
+        APPROVED_MCP_TOOL_CATALOG, JSONRPC_ERR_METHOD_NOT_FOUND, JSONRPC_ERR_PARSE, JsonRpcId,
+        JsonRpcRequest, JsonRpcResponse, JsonRpcResponseBody, McpMilestoneGate,
     };
+
+    #[test]
+    fn jsonrpc_request_distinguishes_omitted_id_from_explicit_null_id() {
+        let notification: JsonRpcRequest = serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }))
+        .expect("notification without id must deserialize");
+        assert!(notification.is_notification());
+        assert_eq!(notification.id, None);
+
+        let valid_req: JsonRpcRequest = serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "initialize"
+        }))
+        .expect("request with integer id must deserialize");
+        assert!(!valid_req.is_notification());
+        assert_eq!(valid_req.id, Some(JsonRpcId::Number(42)));
+
+        // Explicit `id: null` is forbidden for MCP requests and must not be treated as a notification.
+        let null_id = json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "method": "initialize"
+        });
+        assert!(serde_json::from_value::<JsonRpcRequest>(null_id).is_err());
+    }
 
     #[test]
     fn jsonrpc_response_preserves_explicit_result_null_and_rejects_invalid_shapes() {
@@ -378,6 +421,29 @@ mod tests {
             serde_json::from_value(encoded).expect("deserialize null result");
         assert_eq!(decoded, null_resp);
         assert_eq!(decoded.result(), Some(&Value::Null));
+
+        // Unidentifiable parse error response preserves explicit `id: null`.
+        let parse_err_resp = JsonRpcResponse::err(None, JSONRPC_ERR_PARSE, "Parse error", None);
+        let parse_err_encoded = serde_json::to_value(&parse_err_resp).expect("serialize parse err");
+        assert_eq!(
+            parse_err_encoded,
+            json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32700, "message": "Parse error" }
+            })
+        );
+        let parse_err_decoded: JsonRpcResponse =
+            serde_json::from_value(parse_err_encoded).expect("deserialize parse err");
+        assert_eq!(parse_err_decoded, parse_err_resp);
+        assert_eq!(parse_err_decoded.id, None);
+
+        // Missing `id` member entirely -> rejected per JSON-RPC 2.0 §5.
+        let missing_id = json!({
+            "jsonrpc": "2.0",
+            "result": {}
+        });
+        assert!(serde_json::from_value::<JsonRpcResponse>(missing_id).is_err());
 
         let err_resp = JsonRpcResponse::err(
             Some(JsonRpcId::String("req-1".to_owned())),
