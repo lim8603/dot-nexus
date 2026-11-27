@@ -20,7 +20,7 @@
 
 | Task ID | 제목 | 관련 Milestone | 상태 | 진행률 | 블로커 |
 |---|---|---|---|---|---|
-| `TASK-002` | SQLite WAL 저장소(`HubStore` 단일 쓰기 직렬화 · 20개 테이블 · 부팅 복구 · 안전 삭제) | `MS-1` | Review | 100% | `REQ-017` 대기 |
+| `TASK-002` | SQLite WAL 저장소(`HubStore` 단일 쓰기 직렬화 · 20개 테이블 · 부팅 복구 · 안전 삭제) | `MS-1` | Review | 100% | `REQ-018` 대기 |
 
 ---
 
@@ -39,12 +39,13 @@
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: **`REQ-017` 리뷰 반입** → `TASK-002` 최종 사인오프(`Done`) 확정 → **`TASK-003`**(다중 Human 개별 토큰 · 실용 협업형 RBAC · `dnx_c_` · `up` 메모리 토큰 · 로컬 `reset-admin-token` 복구 CLI · 자동 TLS) 착수.
+- 다음 순서: **`REQ-018` 리뷰 반입** → `TASK-002` 최종 사인오프(`Done`) 확정 → **`TASK-003`**(다중 Human 개별 토큰 · 실용 협업형 RBAC · `dnx_c_` · `up` 메모리 토큰 · 로컬 `reset-admin-token` 복구 CLI · 자동 TLS) 착수.
 
 ---
 
 ## 최근 결정/작업 메모
 
+- 2026-11-27 (#005 후속): `REQ-017` (`review_2026-11-27_006.md`, Critical 0 · Major 1 · Minor 2) 반입 및 R1~R3 전수 해소(취소 안전 소유 스윕 + 데이터 디렉터리 전역 직렬화 · `v4` `BEFORE UPDATE` 재사용 차단 트리거 · Windows `remove_open_dir` 플랫폼 경계 명시/실패 회귀 검증, `fmt`/`clippy --locked` MSRV 0건 · **42/42 테스트 통과**) → `REQ-018` 발행.
 - 2026-11-27 (#005): Human Design Gate 3 최종 승인(`DEC-019`) → `Build` (`MS-1`) 진입, 이월 트리거 `T2`(`embedded-ui` Cargo feature) 등록, `TASK-001` 완료(`REQ-012`~`013` 사인오프), `TASK-002` SQLite WAL 20개 테이블 `HubStore` 구현 및 `REQ-014`~`016` 전수 해소(`fmt`/`clippy --locked` MSRV 0건 · **38/38 테스트 통과**) → `REQ-017` 발행(`26210f5` 푸시 완료).
 
 - 2026-11-26 (#004): `REQ-005`~`011` 7라운드 전수 해소(`v1.9`) + Human 확정 3건(`FR-019`, `FR-020`, `ADR-001` 실용적 헥사고날 + `HubStore`) 반영(`DEC-013`~`018`) → `review_2026-11-26_007.md` **Gate 3 통과 권고(Critical 0 · Major 0 · Minor 0)** 달성.
