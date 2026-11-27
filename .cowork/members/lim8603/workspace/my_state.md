@@ -20,7 +20,7 @@
 
 | Task ID | 제목 | 관련 Milestone | 상태 | 진행률 | 블로커 |
 |---|---|---|---|---|---|
-| `TASK-002` | SQLite WAL 저장소(`HubStore` 단일 쓰기 직렬화 · 20개 테이블 · 부팅 복구 · 안전 삭제) | `MS-1` | Review | 100% | `REQ-019` 대기 |
+| `TASK-002` | SQLite WAL 저장소(`HubStore` 단일 쓰기 직렬화 · 20개 테이블 · 부팅 복구 · 안전 삭제) | `MS-1` | Review | 100% | `REQ-020` 대기 |
 
 ---
 
@@ -39,12 +39,13 @@
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: **`REQ-019` 리뷰 반입** → `TASK-002` 최종 사인오프(`Done`) 확정 → **`TASK-003`**(다중 Human 개별 토큰 · 실용 협업형 RBAC · `dnx_c_` · `up` 메모리 토큰 · 로컬 `reset-admin-token` 복구 CLI · 자동 TLS) 착수.
+- 다음 순서: **`REQ-020` 리뷰 반입** → `TASK-002` 최종 사인오프(`Done`) 확정 → **`TASK-003`**(다중 Human 개별 토큰 · 실용 협업형 RBAC · `dnx_c_` · `up` 메모리 토큰 · 로컬 `reset-admin-token` 복구 CLI · 자동 TLS) 착수.
 
 ---
 
 ## 최근 결정/작업 메모
 
+- 2026-11-27 (#005 후속 3): `REQ-019` (`review_2026-11-27_008.md`, Critical 0 · Major 2 · Minor 1) 반입 및 R1~R3 전수 해소(파일 백엔드 소유 루트 일치 검증·`SQLITE_OPEN_NOFOLLOW`+DB/사이드카/락 비링크 검증·쓰기 스레드 소유 락 수명 결합/자기 join 방지, `fmt`/`clippy --locked` MSRV 0건 · **47/47 테스트 통과**) → `REQ-020` 발행.
 - 2026-11-27 (#005 후속 2): `REQ-018` (`review_2026-11-27_007.md`, Critical 0 · Major 2 · Minor 0) 반입 및 R1~R2 전수 해소(OS `canonicalize`+열린 루트 핸들 결합 · `fs4` `.nexus.lock` OS 배타적 소유권 · Tokio 런타임 독립 OS 스레드 스윕 · `recover_on_boot` 직렬화, `fmt`/`clippy --locked` MSRV 0건 · **44/44 테스트 통과**) → `REQ-019` 발행.
 - 2026-11-27 (#005 후속): `REQ-017` (`review_2026-11-27_006.md`, Critical 0 · Major 1 · Minor 2) 반입 및 R1~R3 전수 해소(취소 안전 소유 스윕 + 데이터 디렉터리 전역 직렬화 · `v4` `BEFORE UPDATE` 재사용 차단 트리거 · Windows `remove_open_dir` 플랫폼 경계 명시/실패 회귀 검증, `fmt`/`clippy --locked` MSRV 0건 · **42/42 테스트 통과**) → `REQ-018` 발행.
 - 2026-11-27 (#005): Human Design Gate 3 최종 승인(`DEC-019`) → `Build` (`MS-1`) 진입, 이월 트리거 `T2`(`embedded-ui` Cargo feature) 등록, `TASK-001` 완료(`REQ-012`~`013` 사인오프), `TASK-002` SQLite WAL 20개 테이블 `HubStore` 구현 및 `REQ-014`~`016` 전수 해소(`fmt`/`clippy --locked` MSRV 0건 · **38/38 테스트 통과**) → `REQ-017` 발행(`26210f5` 푸시 완료).
