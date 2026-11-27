@@ -1,0 +1,9 @@
+# REQ-017 `TASK-002` 최종 재검증 (`REQ-016` R1~R4 전수 해소 사인오프 요청)
+
+| 항목 | 내용 |
+| --- | --- |
+| 요청자 | `Main (lim8603)` |
+| 범위 | `6469d5d..541b040` (`review_2026-11-27_005.md` `## 처리` 기록 + `R1`~`R4` 수정본: `Cargo.toml`, `Cargo.lock`, `crates/nexus-core/Cargo.toml`, `crates/nexus-core/src/infra/migrations/0001_initial_schema.sql`, `crates/nexus-core/src/infra/{fs,store}.rs`, `.cowork/03_design_artifacts/data_model.md`, `task_registry.md`, `project_state.md`, `my_state.md`) |
+| 렌즈 | `REQ-016` (`review_2026-11-27_005.md`) 지적 4건 해소 완결성 — ① `R1`(Major): `cap-primitives` `open_dir_nofollow` + `io-lifetimes` `AsFilelike` 기반 원자적 비추적 열기(`O_DIRECTORY \| O_NOFOLLOW` / `FollowSymlinks::No`, `ERROR_STOPPED_ON_SYMLINK` `681`·`ELOOP` 매핑) + 열린 핸들 자체 `dir_metadata()` 검증 + `room_handle.remove_open_dir()` 교체 및 동일 `files/` 내부 형제 방 정션·경로 교체 회귀 테스트, ② `R2`(Major): `HubStore` `sweep_mutex` 전 구간(`claim -> 디스크 I/O -> finish`) 직렬화 + 미종결(비격리) 아웃박스 존재 시 동일 `room_id`·`room_dir`/`stored_rel_path` 재사용 차단 트리거(`trg_rooms_block_pending_deletion_reuse`, `trg_attachments_block_pending_deletion_reuse` → `ERR_ROOM_DELETION_PENDING`) + `target_exists_in_live_db` `room_dir`/`attachment_file` 정밀 분리 및 동시 스윕 직렬화 테스트, ③ `R3`(Major): `0003_outbox_job_id_lease_and_reuse_guards`(`v3`) 후속 마이그레이션 분리로 구 `v1` 및 `REQ-015` 구 `v2` DB 모두 기존 격리 이력(`attempts`, `last_error`)·정상 작업을 보존해 `v3` 스키마·트리거로 업그레이드 검증, ④ `R4`(Major): `row.get_ref(idx)?`(`ValueRef`) + `std::str::from_utf8` 무패닉 `RawSqlCell`(`InvalidUtf8Text`) 디코더 전면 전환·손상 행 유효 UTF-8 재기록(`updated == 1`만 격리 카운트) 및 `CAST(X'FFFE' AS TEXT)` 구 `v1`/실운용 `v3` 회귀 테스트 — 및 `TASK-002` 최종 사인오프 가능 여부 |
+| 배경 | `review_2026-11-27_005.md`(Critical 0 · Major 4 · Minor 0)의 4건을 전수 반영하고 `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings -W clippy::incompatible_msrv`(0건), `cargo test --workspace --locked`(38/38 통과)를 확인했다. `TASK-002` 완료 확정 및 `TASK-003`(다중 Human RBAC/TLS) 착수를 위한 최종 재검증을 요청한다. |
+| 기준점 | `541b040` |
