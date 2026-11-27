@@ -1,0 +1,227 @@
+//! Core domain constants, configuration, actor context, and domain events.
+
+use std::path::PathBuf;
+
+use chrono::{DateTime, Utc};
+use nexus_protocol::{
+    ActorScope, DomainError, ErrorCode, HumanRole, KillSwitchStateDto, MessageDto, RoomSummary,
+    ThreadSummary, WorkerRunDto, WorkerSummary,
+};
+
+/// Default built-in room identifier (`#general`).
+pub const DEFAULT_ROOM_ID: &str = "general";
+
+/// Default room autonomous turn budget (`ADR-006`, `D6`).
+pub const DEFAULT_ROOM_TURN_BUDGET: u32 = 6;
+
+/// Maximum allowed room autonomous turn budget (`interface_contract.md` §2.6).
+pub const MAX_ROOM_TURN_BUDGET: u32 = 50;
+
+/// Shared autonomous fan-out limit per message (`BR-006`, `ADR-006`).
+pub const MAX_AUTO_FANOUT: u32 = 4;
+
+/// Maximum simultaneously enabled ambient listener workers per room (`FR-020`).
+pub const MAX_AMBIENT_WORKERS_PER_ROOM: u32 = 3;
+
+/// Minimum `max_turns` for any autonomous mission (`REQ-006 R7`).
+pub const MIN_MISSION_MAX_TURNS: u32 = 3;
+
+/// Maximum `max_turns` for threads (`ADR-006`).
+pub const MAX_THREAD_TURNS: u32 = 100;
+
+/// Maximum single skill markdown file size in bytes (`32 KiB`, `FR-017`).
+pub const MAX_SKILL_BYTES: usize = 32 * 1024;
+
+/// Maximum aggregate assigned skill size per worker in bytes (`64 KiB`, `FR-017`).
+pub const MAX_WORKER_SKILLS_BYTES: usize = 64 * 1024;
+
+/// Maximum markdown message payload size in bytes (`256 KiB`, `interface_contract.md` §7).
+pub const MAX_MESSAGE_BYTES: usize = 256 * 1024;
+
+/// Default lock TTL in seconds (`ADR-004`).
+pub const DEFAULT_LOCK_TTL_SEC: u64 = 300;
+
+/// Minimum allowed lock TTL in seconds.
+pub const MIN_LOCK_TTL_SEC: u64 = 10;
+
+/// Maximum allowed lock TTL in seconds.
+pub const MAX_LOCK_TTL_SEC: u64 = 3600;
+
+/// Default worker disconnect deadman grace period in seconds (`REQ-002 R7`).
+pub const DEFAULT_DISCONNECT_GRACE_SEC: u64 = 30;
+
+/// Runtime configuration passed to the hub composition root (`AppState`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubConfig {
+    /// Directory storing `.nexus/` state (`nexus.db`, `files/`, `handoffs/`, `skills/`, `tls/`).
+    pub data_dir: PathBuf,
+    /// Whether authentication is enabled (`false` only for explicit `--no-auth`).
+    pub auth_enabled: bool,
+    /// Whether HTTPS/WSS TLS is active on the listener.
+    pub tls_enabled: bool,
+    /// Whether running in Tier 1 all-in-one `up` mode (ephemeral in-memory admin token).
+    pub is_up_mode: bool,
+}
+
+impl Default for HubConfig {
+    fn default() -> Self {
+        Self {
+            data_dir: PathBuf::from(".nexus"),
+            auth_enabled: true,
+            tls_enabled: false,
+            is_up_mode: true,
+        }
+    }
+}
+
+/// Server-derived authenticated actor identity attached to service calls (`BR-007`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActorContext {
+    /// Authenticated Human (`Admin` or `Member`).
+    Human {
+        /// Stable human account identifier.
+        human_id: String,
+        /// Display name.
+        display_name: String,
+        /// Assigned Human role.
+        role: HumanRole,
+    },
+    /// Authenticated Worker bound to an active WebSocket connection (`dnx_c_`).
+    Worker {
+        /// Fixed worker identifier.
+        worker_id: String,
+        /// Active WebSocket connection identifier.
+        connection_id: String,
+        /// Active connection epoch.
+        conn_epoch: u64,
+    },
+}
+
+impl ActorContext {
+    /// Returns the 3-tier authorization scope for this actor.
+    #[must_use]
+    pub const fn scope(&self) -> ActorScope {
+        match self {
+            Self::Human {
+                role: HumanRole::Admin,
+                ..
+            } => ActorScope::Admin,
+            Self::Human {
+                role: HumanRole::Member,
+                ..
+            } => ActorScope::Member,
+            Self::Worker { .. } => ActorScope::Worker,
+        }
+    }
+
+    /// Enforces that the actor is a Human (`Admin` or `Member`), rejecting Workers with `403`.
+    pub fn require_human(&self) -> Result<(), DomainError> {
+        match self {
+            Self::Human { .. } => Ok(()),
+            Self::Worker { .. } => Err(DomainError::new(
+                ErrorCode::ErrHumanPrivilegeRequired,
+                "This endpoint requires Human privileges.",
+            )),
+        }
+    }
+
+    /// Enforces that the actor is a Human `Admin`, rejecting `Member` and `Worker` with distinct `403` codes.
+    pub fn require_admin(&self) -> Result<(), DomainError> {
+        match self {
+            Self::Human {
+                role: HumanRole::Admin,
+                ..
+            } => Ok(()),
+            Self::Human {
+                role: HumanRole::Member,
+                ..
+            } => Err(DomainError::new(
+                ErrorCode::ErrAdminPrivilegeRequired,
+                "This endpoint requires Admin privileges.",
+            )),
+            Self::Worker { .. } => Err(DomainError::new(
+                ErrorCode::ErrHumanPrivilegeRequired,
+                "This endpoint requires Human Admin privileges.",
+            )),
+        }
+    }
+}
+
+/// Domain events emitted by services through the `EventPublisher` port.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DomainEvent {
+    /// Room created or updated.
+    RoomUpdated(RoomSummary),
+    /// New message persisted to SQLite.
+    MessagePosted(MessageDto),
+    /// Thread created or transitioned.
+    ThreadStateChanged(ThreadSummary),
+    /// Worker connectivity or metrics updated.
+    WorkerPresenceChanged(WorkerSummary),
+    /// Worker run updated.
+    WorkerRunUpdated(WorkerRunDto),
+    /// Global or room Kill Switch state changed.
+    KillSwitchChanged {
+        /// Updated state snapshot.
+        state: KillSwitchStateDto,
+        /// Timestamp of the transition.
+        changed_at: DateTime<Utc>,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use nexus_protocol::{ActorScope, ErrorCode, HumanRole};
+
+    use super::ActorContext;
+
+    #[test]
+    fn three_tier_actor_rbac_checks_match_contract() {
+        let admin = ActorContext::Human {
+            human_id: "admin".to_owned(),
+            display_name: "Admin".to_owned(),
+            role: HumanRole::Admin,
+        };
+        let member = ActorContext::Human {
+            human_id: "alice".to_owned(),
+            display_name: "Alice".to_owned(),
+            role: HumanRole::Member,
+        };
+        let worker = ActorContext::Worker {
+            worker_id: "claude-desk".to_owned(),
+            connection_id: "conn-1".to_owned(),
+            conn_epoch: 1,
+        };
+
+        assert_eq!(admin.scope(), ActorScope::Admin);
+        assert_eq!(member.scope(), ActorScope::Member);
+        assert_eq!(worker.scope(), ActorScope::Worker);
+
+        assert!(admin.require_human().is_ok());
+        assert!(admin.require_admin().is_ok());
+
+        assert!(member.require_human().is_ok());
+        assert_eq!(
+            member
+                .require_admin()
+                .expect_err("member denied admin")
+                .code,
+            ErrorCode::ErrAdminPrivilegeRequired
+        );
+
+        assert_eq!(
+            worker
+                .require_human()
+                .expect_err("worker denied human")
+                .code,
+            ErrorCode::ErrHumanPrivilegeRequired
+        );
+        assert_eq!(
+            worker
+                .require_admin()
+                .expect_err("worker denied admin")
+                .code,
+            ErrorCode::ErrHumanPrivilegeRequired
+        );
+    }
+}

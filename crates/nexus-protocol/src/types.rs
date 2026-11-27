@@ -1,0 +1,617 @@
+//! Shared domain enums and HTTP/WS DTOs across `dot-nexus` crates.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// Role assigned to a Human account (`FR-019`, `ADR-002`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HumanRole {
+    /// Full hub administration and emergency control privileges.
+    Admin,
+    /// Standard collaborative participant with owner-scoped thread/evaluation controls.
+    Member,
+}
+
+/// Three-tier runtime authorization scope (`ADR-002`, `BR-007`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorScope {
+    /// Human administrator.
+    Admin,
+    /// Standard Human member.
+    Member,
+    /// Authenticated worker connection (`dnx_c_`).
+    Worker,
+}
+
+/// Message sender classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SenderType {
+    /// Message authored by a Human account.
+    Human,
+    /// Message authored by a registered Worker.
+    Worker,
+    /// Hub-generated system notification or deterministic fallback report.
+    System,
+}
+
+/// Dynamic room leader classification (`BR-003`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaderType {
+    /// No active room leader assigned.
+    None,
+    /// A Human account holds leadership.
+    Human,
+    /// A Worker holds leadership.
+    Worker,
+}
+
+/// Worker operational mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerMode {
+    /// Full `dot-nexus agent` daemon capable of receiving pushed dispatches.
+    Daemon,
+    /// `dot-nexus mcp` stdio bridge with background WS heartbeat only.
+    McpOnly,
+}
+
+/// Live connectivity and execution state of a worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerStatus {
+    /// Connected and ready for dispatch.
+    Idle,
+    /// Connected and actively executing a run.
+    Busy,
+    /// Disconnected from hub.
+    Offline,
+}
+
+/// Supported CLI/LLM backend adapter kinds (`ADR-003`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdapterKind {
+    /// Anthropic Claude Code CLI adapter.
+    ClaudeCode,
+    /// OpenAI Codex CLI adapter.
+    Codex,
+    /// Google Gemini CLI adapter.
+    Gemini,
+    /// Local/LAN OpenAI-compatible HTTP SSE adapter (Ollama, vLLM, etc.).
+    OpenAiCompatible,
+    /// Generic command-line wrapper adapter.
+    GenericCommand,
+}
+
+/// Whether context window usage percentage is exact or estimated (`ASM-003`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextMetricKind {
+    /// Measured directly from provider token accounting.
+    Exact,
+    /// Estimated from cumulative byte/turn heuristics.
+    Estimated,
+}
+
+/// Execution privilege boundary requested for an adapter invocation (`ADR-003`, `BR-008`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    /// Normal execution mode permitting workspace actions.
+    Normal,
+    /// Enforced read-only planning mode for gated mission `Planning`.
+    ReadOnlyPlan,
+}
+
+/// Collaboration thread archetype (`ADR-006`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadKind {
+    /// Standard reply thread.
+    Chat,
+    /// Parallel multi-worker question with optional blind isolation (`FR-014`).
+    ParallelAsk,
+    /// Moderator-led roundtable debate (`FR-015`).
+    Debate,
+    /// Autonomous multi-task mission with optional plan approval gate (`FR-015`, `BR-008`).
+    Mission,
+}
+
+/// Thread orchestration lifecycle state (`domain_model.md` §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadStatus {
+    /// Active `chat` or `parallel_ask` thread.
+    Open,
+    /// Debate initialization or mission plan drafting.
+    Planning,
+    /// Mission plan frozen pending `Human(Owner|Admin)` CAS approval.
+    AwaitingApproval,
+    /// Debate rounds or approved mission tasks actively executing.
+    Executing,
+    /// Execution or planning paused (timer frozen).
+    Paused,
+    /// Reserved conclusion turn in progress.
+    Summarizing,
+    /// Thread finished normally (or via deterministic conclusion fallback).
+    Completed,
+    /// Terminated because autonomous turn budget reached `regular_turn_cap`.
+    BudgetExhausted,
+    /// Terminated because absolute `deadline_at` was reached.
+    TimedOut,
+    /// Cancelled by Human owner or Admin Kill Switch.
+    Cancelled,
+}
+
+impl ThreadStatus {
+    /// Returns `true` if the thread is in a terminal state.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::BudgetExhausted | Self::TimedOut | Self::Cancelled
+        )
+    }
+}
+
+/// Mission orchestration phase attached immutably to a `WorkerRun` (`REQ-006 R1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionPhase {
+    /// Read-only plan drafting phase.
+    Planning,
+    /// Approved task execution phase.
+    Executing,
+    /// Final reserved summary phase.
+    Summarizing,
+}
+
+/// Mission checklist item status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionTaskStatus {
+    /// Pending execution.
+    Todo,
+    /// Actively being worked on.
+    InProgress,
+    /// Completed with verified evidence or Human override.
+    Done,
+    /// Blocked awaiting intervention or dependency.
+    Blocked,
+    /// Cancelled before completion.
+    Cancelled,
+}
+
+/// Structured outcome recorded on `worker_runs.mission_task_outcome` (`REQ-009 R1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionTaskOutcome {
+    /// Worker reported valid `nexus-task-result` with `outcome = "done"`.
+    Done,
+    /// Worker reported partial progress.
+    InProgress,
+    /// Worker reported a blocker.
+    Blocked,
+    /// Missing, malformed, or mismatched `nexus-task-result` block.
+    Invalid,
+}
+
+/// Event source that triggered a worker run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunTriggerKind {
+    /// Direct `@worker-id` mention.
+    Mention,
+    /// Parallel Ask thread dispatch.
+    ParallelAsk,
+    /// Roundtable debate turn.
+    Debate,
+    /// Autonomous mission turn.
+    Mission,
+    /// Room-scoped ambient listener interjection (`FR-020`).
+    Ambient,
+    /// Context handoff summary/bootstrap run (`ADR-005`).
+    Handoff,
+}
+
+/// Lifecycle state of an individual `WorkerRun`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerRunStatus {
+    /// Reserved atomically in SQLite awaiting outbound dispatch.
+    Queued,
+    /// Dispatched to worker connection and currently executing.
+    Running,
+    /// Completed successfully.
+    Succeeded,
+    /// Failed due to adapter, timeout, or transport error.
+    Failed,
+    /// Cancelled via Kill Switch, timeout, or thread cancellation.
+    Cancelled,
+}
+
+impl WorkerRunStatus {
+    /// Returns `true` if the run has reached a terminal state.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// Two-phase context handoff state (`ADR-005`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffStatus {
+    /// Phase 1 summary persisted; awaiting Phase 2 session commit.
+    Pending,
+    /// Atomically committed to `#N+1` generation.
+    Completed,
+    /// Handoff aborted or failed prior to commit.
+    Failed,
+}
+
+/// Reason a context handoff was initiated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffTriggerKind {
+    /// Explicit Human or Leader request.
+    Manual,
+    /// Task or thread boundary handoff.
+    Boundary,
+    /// Automatic context threshold handoff.
+    Auto,
+}
+
+/// Action submitted to `POST /api/v1/threads/:thread_id/approve` (`REQ-007 R3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalAction {
+    /// Approve the frozen plan and enter `Executing`.
+    Approve,
+    /// Return to `Planning` with optional revision note.
+    Revise,
+    /// Cancel the mission thread without executing.
+    Cancel,
+}
+
+/// Scope for Kill Switch and Resume operations (`BR-006`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KillSwitchScope {
+    /// Applies to a single room.
+    Room,
+    /// Applies across the entire hub.
+    Global,
+}
+
+/// Target granularity for a Human evaluation (`FR-018`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvalTargetKind {
+    /// Evaluates a single terminal `WorkerRun`.
+    Run,
+    /// Evaluates a participant worker in a terminal `Thread`.
+    Thread,
+}
+
+/// Token consumption accounting returned by an adapter invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TokenUsage {
+    /// Prompt / input tokens processed.
+    pub input_tokens: u64,
+    /// Generated / output tokens produced.
+    pub output_tokens: u64,
+    /// Prompt cache creation tokens, if reported.
+    pub cache_creation_input_tokens: u64,
+    /// Prompt cache read tokens, if reported.
+    pub cache_read_input_tokens: u64,
+}
+
+/// Context window utilization reported by an adapter (`ADR-005`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ContextMetric {
+    /// Exact percentage derived from provider token counters.
+    Exact {
+        /// Percentage of context window consumed (`0.0..=100.0`).
+        pct: f32,
+    },
+    /// Heuristic percentage derived from cumulative bytes and turn count.
+    Estimated {
+        /// Estimated percentage consumed (`0.0..=100.0`).
+        pct: f32,
+        /// Completed turns in the current generation.
+        turns: u32,
+    },
+}
+
+/// Response body for `GET /api/v1/health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthResponse {
+    /// Always `"ok"` when the hub HTTP server is responsive.
+    pub status: String,
+    /// Hub crate version.
+    pub version: String,
+    /// Numeric wire protocol version.
+    pub protocol_version: u32,
+    /// Whether TLS (HTTPS/WSS) is active on the listener.
+    pub tls_enabled: bool,
+    /// Current server timestamp in UTC.
+    pub timestamp_utc: DateTime<Utc>,
+}
+
+/// Response body for `GET /api/v1/auth/mode`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthModeResponse {
+    /// Whether token/session authentication is enforced (`false` only under `--no-auth`).
+    pub auth_enabled: bool,
+    /// Whether TLS (HTTPS/WSS) is enabled.
+    pub tls_enabled: bool,
+}
+
+/// Authenticated Human identity payload (`FR-019`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanIdentity {
+    /// Stable human account identifier (e.g., `admin`, `alice`).
+    pub human_id: String,
+    /// Human-readable display name.
+    pub display_name: String,
+    /// Role within the hub (`admin` or `member`).
+    pub role: HumanRole,
+}
+
+/// Online Human presence record broadcast over `WS /ws/ui` (`FR-019`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanPresenceDto {
+    /// Human account identifier.
+    pub human_id: String,
+    /// Display name.
+    pub display_name: String,
+    /// Role.
+    pub role: HumanRole,
+    /// Currently subscribed room identifier, if any.
+    pub active_room_id: Option<String>,
+    /// Connection establishment timestamp.
+    pub connected_at: DateTime<Utc>,
+}
+
+/// Room summary returned by `GET /api/v1/rooms` and `snapshot.init`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomSummary {
+    /// Unique room identifier (`general` or UUID v7).
+    pub room_id: String,
+    /// Lowercase room slug.
+    pub name: String,
+    /// Room description.
+    pub description: String,
+    /// Current dynamic leader type.
+    pub leader_type: LeaderType,
+    /// Current dynamic leader identifier, if assigned.
+    pub leader_id: Option<String>,
+    /// Room autonomous turn budget ceiling (`0..=50`).
+    pub turn_budget: u32,
+    /// Autonomous dispatches consumed since last Human message.
+    pub auto_turn_count: u32,
+    /// Whether room-level Kill Switch is active.
+    pub kill_switch: bool,
+    /// Number of enabled ambient listener workers in this room (`0..=3`).
+    pub ambient_worker_count: u32,
+}
+
+/// Message DTO shared across REST and WebSocket payloads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageDto {
+    /// Message identifier (UUID v7).
+    pub message_id: String,
+    /// Owning room identifier.
+    pub room_id: String,
+    /// Optional thread identifier (`None` for main timeline).
+    pub thread_id: Option<String>,
+    /// Monotonic per-room sequence number (`BR-001`).
+    pub seq_id: i64,
+    /// Sender classification.
+    pub sender_type: SenderType,
+    /// Sender identifier (`human_id`, `@worker-id`, or `system`).
+    pub sender_id: String,
+    /// Resolved sender display name.
+    pub sender_display_name: String,
+    /// Markdown body.
+    pub body_md: String,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Attachment metadata DTO.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentDto {
+    /// Attachment identifier (UUID v7).
+    pub attachment_id: String,
+    /// Owning room identifier.
+    pub room_id: String,
+    /// Original sanitized filename.
+    pub filename: String,
+    /// Detected MIME type.
+    pub mime_type: String,
+    /// File size in bytes.
+    pub byte_size: u64,
+    /// SHA-256 hex digest.
+    pub sha256: String,
+    /// Whether inline rendering is safe (`false` forces download + CSP sandbox).
+    pub is_inline_safe: bool,
+}
+
+/// Thread summary DTO.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSummary {
+    /// Thread identifier (UUID v7).
+    pub thread_id: String,
+    /// Owning room identifier.
+    pub room_id: String,
+    /// Thread archetype.
+    pub kind: ThreadKind,
+    /// Current orchestration state.
+    pub status: ThreadStatus,
+    /// Creator human identifier.
+    pub created_by: String,
+    /// Optional moderator worker identifier.
+    pub moderator_id: Option<String>,
+    /// Current plan version counter.
+    pub plan_version: u32,
+    /// Approved plan version counter, if approved.
+    pub approved_plan_version: Option<u32>,
+    /// Human identifier who approved the active plan (`REQ-006 R2`).
+    pub approved_by_human_id: Option<String>,
+    /// Display name of the approver.
+    pub approved_by_display_name: Option<String>,
+    /// Approval timestamp.
+    pub approved_at: Option<DateTime<Utc>>,
+    /// Configured maximum turns (`3..=100` for missions).
+    pub max_turns: u32,
+    /// Consumed turns so far.
+    pub used_turns: u32,
+}
+
+/// Autonomous mission checklist task DTO.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionTaskDto {
+    /// Task identifier (UUID v7).
+    pub task_id: String,
+    /// Owning thread identifier.
+    pub thread_id: String,
+    /// Display sequence order.
+    pub seq: u32,
+    /// Immutable scope revision incremented on reopen or scope edits (`REQ-008 R1`).
+    pub task_revision: u32,
+    /// Task title.
+    pub title: String,
+    /// Task description.
+    pub description: String,
+    /// Assigned worker identifier, if any.
+    pub assignee_worker_id: Option<String>,
+    /// Current status.
+    pub status: MissionTaskStatus,
+    /// Linked result message identifier, if any.
+    pub result_message_id: Option<String>,
+    /// Verified run identifier that completed this task, if any.
+    pub completed_run_id: Option<String>,
+}
+
+/// Worker summary DTO.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkerSummary {
+    /// Stable worker identifier (`@worker-id` without leading `@`).
+    pub worker_id: String,
+    /// Display name.
+    pub display_name: String,
+    /// Operational mode.
+    pub mode: WorkerMode,
+    /// Configured adapter kind.
+    pub adapter_kind: AdapterKind,
+    /// Current model identifier.
+    pub model_id: String,
+    /// Whether the adapter enforces read-only plan isolation (`REQ-003 R1`).
+    pub supports_readonly_plan: bool,
+    /// Current connectivity state.
+    pub status: WorkerStatus,
+    /// Authoritative session generation counter.
+    pub active_generation: u64,
+    /// Current context window percentage (`0.0..=100.0`).
+    pub context_pct: Option<f32>,
+    /// Context metric precision kind.
+    pub context_metric_kind: Option<ContextMetricKind>,
+    /// Hostname where the worker runs.
+    pub host_name: String,
+    /// Assigned skill slugs.
+    pub skills: Vec<String>,
+}
+
+/// Worker run history record DTO (`FR-016`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerRunDto {
+    /// Run identifier (UUID v7).
+    pub run_id: String,
+    /// Worker identifier.
+    pub worker_id: String,
+    /// Session generation bound to this run (`ADR-005`).
+    pub generation: u64,
+    /// Owning room identifier.
+    pub room_id: String,
+    /// Optional thread identifier.
+    pub thread_id: Option<String>,
+    /// Trigger kind.
+    pub trigger_kind: RunTriggerKind,
+    /// Immutable mission phase snapshot, if part of a mission.
+    pub mission_phase: Option<MissionPhase>,
+    /// Immutable assigned mission task ID, if applicable.
+    pub mission_task_id: Option<String>,
+    /// Immutable assigned mission task revision, if applicable.
+    pub mission_task_revision: Option<u32>,
+    /// Persisted structured outcome for mission task execution (`REQ-009 R1`).
+    pub mission_task_outcome: Option<MissionTaskOutcome>,
+    /// Whether an ambient run resolved to `[[NO_REPLY]]` and was suppressed (`FR-020`).
+    pub suppressed_no_reply: bool,
+    /// Current run status.
+    pub status: WorkerRunStatus,
+    /// Adapter kind snapshot at run start.
+    pub adapter_kind: AdapterKind,
+    /// Model identifier snapshot at run start.
+    pub model_id: String,
+}
+
+/// Active shared resource lock DTO (`ADR-004`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceLockDto {
+    /// Shared resource name (e.g., `docker`).
+    pub resource_name: String,
+    /// Current lock owner worker identifier.
+    pub owner_worker_id: String,
+    /// Monotonic Fencing Token (`lease_id`).
+    pub lease_id: u64,
+    /// Human-readable reason for holding the lock.
+    pub reason: String,
+    /// Acquisition timestamp.
+    pub acquired_at: DateTime<Utc>,
+    /// Expiration timestamp.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// FIFO lock waiter entry DTO (`ADR-004`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockWaiterDto {
+    /// Shared resource name.
+    pub resource_name: String,
+    /// Monotonic FIFO queue sequence number.
+    pub seq: i64,
+    /// Waiting worker identifier.
+    pub worker_id: String,
+    /// Queue entry expiration timestamp.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Pinned skill metadata DTO (`FR-017`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillMetadataDto {
+    /// Unique lowercase slug matching `.nexus/skills/<slug>/SKILL.md`.
+    pub slug: String,
+    /// Human-readable skill name.
+    pub name: String,
+    /// Brief description.
+    pub description: String,
+    /// File byte size (`<= 32 KiB`).
+    pub byte_size: u64,
+    /// Pinned SHA-256 hex digest in SQLite.
+    pub sha256: String,
+}
+
+/// Kill Switch state snapshot (`BR-006`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct KillSwitchStateDto {
+    /// Whether the global hub Kill Switch is active.
+    pub global: bool,
+    /// Room IDs currently under a room-scoped Kill Switch.
+    pub rooms: Vec<String>,
+}

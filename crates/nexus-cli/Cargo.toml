@@ -1,0 +1,25 @@
+[package]
+name = "nexus-cli"
+description = "Single binary CLI entrypoint (dot-nexus: up | hub | agent | mcp | admin | status)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "dot-nexus"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+nexus-agent.workspace = true
+nexus-core.workspace = true
+nexus-mcp.workspace = true
+nexus-protocol.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

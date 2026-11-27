@@ -1,0 +1,95 @@
+//! Top-level composition root (`AppState`) assembling `HubStore`, ports, and services (`ADR-001`).
+
+use std::sync::Arc;
+
+use crate::domain::model::HubConfig;
+use crate::infra::store::HubStore;
+use crate::ports::{BroadcastEventPublisher, Clock, EventPublisher, SystemClock};
+use crate::service::ambient::AmbientService;
+use crate::service::auth::AuthService;
+use crate::service::eval::EvalService;
+use crate::service::handoff::HandoffService;
+use crate::service::lock::LockService;
+use crate::service::orchestrator::OrchestratorService;
+use crate::service::room::RoomService;
+
+/// Top-level dependency injection container owned by the hub transport layer.
+#[derive(Clone)]
+pub struct AppState {
+    /// Hub runtime configuration.
+    pub config: HubConfig,
+    /// Concrete SQLite Unit-of-Work store.
+    pub store: Arc<HubStore>,
+    /// Injected clock port.
+    pub clock: Arc<dyn Clock>,
+    /// Injected event publisher port.
+    pub events: Arc<dyn EventPublisher>,
+    /// Authentication and RBAC service.
+    pub auth: AuthService,
+    /// Room and messaging service.
+    pub room: RoomService,
+    /// Thread orchestration service.
+    pub orchestrator: OrchestratorService,
+    /// Shared resource lock and FIFO service.
+    pub lock: LockService,
+    /// Ambient listener service.
+    pub ambient: AmbientService,
+    /// Two-phase context handoff service.
+    pub handoff: HandoffService,
+    /// Evaluation and leaderboard service.
+    pub eval: EvalService,
+}
+
+impl AppState {
+    /// Assembles `AppState` with explicit `HubStore`, `Clock`, and `EventPublisher` instances.
+    #[must_use]
+    pub fn new(
+        config: HubConfig,
+        store: Arc<HubStore>,
+        clock: Arc<dyn Clock>,
+        events: Arc<dyn EventPublisher>,
+    ) -> Self {
+        let auth = AuthService::new(
+            config.clone(),
+            Arc::clone(&store),
+            Arc::clone(&clock),
+            Arc::clone(&events),
+        );
+        let room = RoomService::new(Arc::clone(&store), Arc::clone(&clock), Arc::clone(&events));
+        let orchestrator =
+            OrchestratorService::new(Arc::clone(&store), Arc::clone(&clock), Arc::clone(&events));
+        let lock = LockService::new(Arc::clone(&store), Arc::clone(&clock), Arc::clone(&events));
+        let ambient =
+            AmbientService::new(Arc::clone(&store), Arc::clone(&clock), Arc::clone(&events));
+        let handoff =
+            HandoffService::new(Arc::clone(&store), Arc::clone(&clock), Arc::clone(&events));
+        let eval = EvalService::new(Arc::clone(&store), Arc::clone(&clock), Arc::clone(&events));
+
+        Self {
+            config,
+            store,
+            clock,
+            events,
+            auth,
+            room,
+            orchestrator,
+            lock,
+            ambient,
+            handoff,
+            eval,
+        }
+    }
+
+    /// Assembles `AppState` with production defaults (`SystemClock` and `BroadcastEventPublisher`).
+    #[must_use]
+    pub fn with_defaults(config: HubConfig, store: HubStore) -> (Self, BroadcastEventPublisher) {
+        let publisher = BroadcastEventPublisher::new(256);
+        let state = Self::new(
+            config,
+            Arc::new(store),
+            Arc::new(SystemClock),
+            Arc::new(publisher.clone()),
+        );
+        (state, publisher)
+    }
+}

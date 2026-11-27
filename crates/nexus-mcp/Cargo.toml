@@ -1,0 +1,16 @@
+[package]
+name = "nexus-mcp"
+description = "dot-nexus MCP stdio JSON-RPC 2.0 server and staged tool registry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+nexus-protocol.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

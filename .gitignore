@@ -4,3 +4,15 @@
 
 # Upgrade staging area
 .cowork/.upgrade/
+
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Local runtime state
+.nexus/
+
+# Embedded Web UI build artifacts
+web/node_modules/
+web/dist/
+

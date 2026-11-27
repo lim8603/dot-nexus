@@ -1,0 +1,22 @@
+[package]
+name = "nexus-core"
+description = "dot-nexus hub server: pragmatic hexagonal modular monolith (transport, service, domain, ports, infra)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+axum.workspace = true
+chrono.workspace = true
+nexus-protocol.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tower = { version = "0.5", features = ["util"] }
+
+[lints]
+workspace = true
