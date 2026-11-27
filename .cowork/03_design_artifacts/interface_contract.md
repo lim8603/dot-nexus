@@ -68,8 +68,11 @@
 | `409` | `ERR_HANDOFF_CONFLICT` | 이미 진행 중인 핸드오프 또는 MCP 단독 워커 핸드오프 요청 | 예약 안내 또는 수동 요약 힌트 |
 | `409` | `ERR_KILL_SWITCH_ACTIVE` | Kill Switch 활성 중 자율 디스패치/스레드 시작 시도 | `Admin` `Resume` 필요 안내 |
 | `429` | `ERR_TURN_BUDGET_EXHAUSTED` | 방 또는 스레드 자율 턴 예산 소진 | Human 개입/확인 대기 |
+| `500` | `ERR_INTERNAL` | 예기치 않은 허브 내부 오류 (DB/IO 예외 등, 민감 정보 미노출) | 서버 로그 확인 및 재시도 |
 | `501` / `-32601` | `ERR_FEATURE_NOT_ENABLED` | 해당 마일스톤 미활성 기능/MCP 툴 직접 호출 (`R10`) | 릴리즈 버전 확인 |
 | `507` | `ERR_INSUFFICIENT_STORAGE` | 로컬 디스크 여유 공간 부족(`ENOSPC`) | 임시 파일 정리 후 오류 반환 |
+
+> **내부 상태 전이·실행 실패 사유 코드 분리:** `ERR_PLAN_PARSE_FAILED`(§2.3 `Planning → Paused` 전이 사유)와 `ERR_DISPATCH_SEND_FAILED`(§3.2 `running → failed` 송신 실패 사유)는 DB/시스템 이벤트에 기록되는 내부 사유 코드(`InternalReasonCode`)로, 위 공개 HTTP `ErrorCode` 응답 표와는 타입 경계로 분리한다.
 
 ---
 

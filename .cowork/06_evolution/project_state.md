@@ -19,7 +19,7 @@
 | 현재 Phase | Build |
 | 활성 Intent | `INT-001` |
 | 활성 Milestone | `MS-1` |
-| 활성 Task | `TASK-001` (`Review` — `REQ-012` 대기) |
+| 활성 Task | `TASK-001` (`Review` — `REQ-013` 재리뷰 대기) |
 | 상태 | Green |
 | 대화 언어 | 한국어 |
 | 작업 문서 언어 | 한국어 |
@@ -41,7 +41,7 @@
 
 | Task ID | 제목 | 담당 | 상태 | 마지막 갱신일 | 다음 액션 |
 |---|---|---|---|---|---|
-| `TASK-001` | Cargo 워크스페이스(5개 크레이트 · 실용적 헥사고날 · `AppState`/`HubStore`/Port 3종) & `nexus-protocol` 초기화 | AI | Review | 2026-11-27 | `REQ-012` 독립 리뷰(Sage) 대기 → 사인오프 후 `TASK-002` 착수 |
+| `TASK-001` | Cargo 워크스페이스(5개 크레이트 · 실용적 헥사고날 · `AppState`/`HubStore`/Port 3종) & `nexus-protocol` 초기화 | AI | Review | 2026-11-27 | `REQ-012` R1~R6 전수 해소(18 tests) → `REQ-013` 최종 사인오프 대기 |
 
 ---
 
