@@ -149,7 +149,19 @@ impl NexusDataDir {
 
     /// Deletes a room's attachment directory (`files/<room_id>`) via `open_dir_nofollow`,
     /// handle-relative child file removal, and `Dir::remove_open_dir(self)` (never calling
-    /// `remove_dir_all`, `REQ-015 R1`, `REQ-016 R1`).
+    /// `remove_dir_all`, `REQ-015 R1`, `REQ-016 R1`, `REQ-017 R3`).
+    ///
+    /// # Platform guarantee boundary (`REQ-017 R3`)
+    /// - **Child file cleanup (POSIX & Windows):** Strictly handle-bound to the verified
+    ///   `open_dir_nofollow` directory handle (`room_handle`).
+    /// - **Final empty directory removal (`remove_open_dir`):** On POSIX, `cap-primitives`
+    ///   verifies directory identity before unlinking. On Windows (under workspace-wide
+    ///   `unsafe_code = "forbid"`), `cap-primitives 3.4.6` resolves the handle path, closes the
+    ///   handle, and calls `std::fs::remove_dir(path)` without handle-bound disposition; therefore
+    ///   `dot-nexus` coordinates directory-name reuse with final removal via DB `INSERT`/`UPDATE`
+    ///   reuse-blocking triggers (`ERR_ROOM_DELETION_PENDING`) and cancellation-safe per-data-dir
+    ///   sweep serialization until `finish_claimed_deletions` commits. Any non-`NotFound` error is
+    ///   returned as `Err` and never counted as a succeeded sweep.
     pub fn delete_room_dir(&self, room_id: &str) -> Result<(), DomainError> {
         Self::validate_single_segment(room_id, "room_id")?;
 
@@ -162,8 +174,8 @@ impl NexusDataDir {
 
         delete_children_from_room_handle(&room_handle)?;
 
-        // Remove the verified open directory handle itself (on POSIX matches (dev, ino); on Windows
-        // held without FILE_SHARE_DELETE until empty directory removal).
+        // Remove the emptied directory handle; any non-NotFound error (e.g. DirectoryNotEmpty if
+        // another object occupies the path or a concurrent file appeared) is surfaced as Err.
         match room_handle.remove_open_dir() {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
@@ -472,7 +484,7 @@ mod tests {
 
         // Removing the verified open room handle itself must remove only the original directory
         // (or moved original directory) and NEVER delete the swapped-in link or outside target.
-        let _ = room_handle.remove_open_dir();
+        let remove_res = room_handle.remove_open_dir();
         drop(files_handle);
 
         assert!(
@@ -481,16 +493,81 @@ mod tests {
         );
         if renamed {
             assert!(!moved_path.join("att-1").exists());
-            assert!(!moved_path.exists());
+            if remove_res.is_ok() {
+                assert!(!moved_path.exists());
+            }
+            assert!(
+                room_path.symlink_metadata().is_ok(),
+                "swapped-in link entry must not be removed when original handle was moved"
+            );
             #[cfg(windows)]
             let _ = std::fs::remove_dir(&room_path);
             #[cfg(unix)]
             let _ = std::fs::remove_file(&room_path);
         } else {
+            remove_res.expect("unrenamed empty room handle removal must succeed");
             assert!(!orig_att.exists());
             assert!(!room_path.exists());
         }
 
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn room_dir_removal_surfaces_error_when_non_empty_or_containing_subdir_and_preserves_siblings()
+    {
+        let base_tmp =
+            std::env::temp_dir().join(format!("dot-nexus-nonempty-dir-test-{}", new_uuid_v7()));
+        let nexus_root = base_tmp.join("nexus");
+        let data_dir = NexusDataDir::new(&nexus_root);
+
+        let room_sub = data_dir.files_dir().join("room-sub");
+        let nested = room_sub.join("nested-dir");
+        let sibling_room = data_dir.files_dir().join("room-sibling");
+        std::fs::create_dir_all(&nested).expect("create nested dir");
+        std::fs::create_dir_all(&sibling_room).expect("create sibling room");
+        let nested_file = nested.join("keep.txt");
+        let sibling_file = sibling_room.join("sibling.txt");
+        std::fs::write(&nested_file, b"keep-nested").expect("write nested file");
+        std::fs::write(&sibling_file, b"keep-sibling").expect("write sibling file");
+
+        // 1. delete_room_dir refuses nested directories instead of recursing or reporting Ok.
+        let err = data_dir
+            .delete_room_dir("room-sub")
+            .expect_err("room containing subdirectory must fail deletion");
+        assert_eq!(err.code, ErrorCode::ErrPathTraversal);
+        assert!(nested_file.exists(), "nested file must remain untouched");
+        assert!(
+            sibling_file.exists(),
+            "sibling room file must remain untouched"
+        );
+
+        // 2. Final remove_open_dir on a non-empty room directory must return Err (never Ok)
+        //    and map to ErrInternal rather than NotFound/success.
+        let room_busy = data_dir.files_dir().join("room-busy");
+        std::fs::create_dir_all(&room_busy).expect("create room-busy");
+        let busy_file = room_busy.join("late-file.txt");
+        std::fs::write(&busy_file, b"still-present").expect("write late file");
+
+        let files_handle = data_dir
+            .open_files_dir_handle()
+            .expect("open files handle")
+            .expect("files dir exists");
+        let busy_handle = open_child_dir_no_link(&files_handle, "room-busy")
+            .expect("open room-busy")
+            .expect("room-busy exists");
+        let raw_err = busy_handle
+            .remove_open_dir()
+            .expect_err("non-empty directory must fail remove_open_dir");
+        let mapped = super::map_cap_dir_error(raw_err);
+        assert_eq!(mapped.code, ErrorCode::ErrInternal);
+        assert!(
+            busy_file.exists(),
+            "non-empty room file must survive failed remove_open_dir"
+        );
+        assert!(sibling_file.exists(), "sibling room file must survive");
+
+        drop(files_handle);
         let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }

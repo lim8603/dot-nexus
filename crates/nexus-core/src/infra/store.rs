@@ -2,10 +2,10 @@
 //! serialization, embedded migrations, boot recovery, and composite-FK safe deletion transactions
 //! (`ADR-001`, `data_model.md` §0–§4, `TASK-002`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak, mpsc};
 use std::thread;
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
@@ -85,6 +85,42 @@ WHEN EXISTS (
           OR path_rel = NEW.stored_rel_path
       )
 )
+BEGIN
+    SELECT RAISE(ABORT, 'ERR_ROOM_DELETION_PENDING');
+END;
+";
+
+/// Reuse-blocking `BEFORE UPDATE` triggers preventing live rooms/attachments from renaming or
+/// moving their storage identifier/path onto an uncompleted non-quarantined outbox entry
+/// (`REQ-017 R2`, migration `v4`).
+const OUTBOX_UPDATE_REUSE_GUARD_TRIGGERS_SQL: &str = "
+CREATE TRIGGER IF NOT EXISTS trg_rooms_block_pending_deletion_reuse_update
+BEFORE UPDATE OF room_id ON rooms
+WHEN NEW.room_id != OLD.room_id
+  AND EXISTS (
+      SELECT 1 FROM pending_file_deletions
+      WHERE target_kind != 'quarantined'
+        AND room_id = NEW.room_id
+  )
+BEGIN
+    SELECT RAISE(ABORT, 'ERR_ROOM_DELETION_PENDING');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_attachments_block_pending_deletion_reuse_update
+BEFORE UPDATE OF attachment_id, room_id, stored_rel_path ON attachments
+WHEN (
+    NEW.attachment_id != OLD.attachment_id
+    OR NEW.room_id != OLD.room_id
+    OR NEW.stored_rel_path != OLD.stored_rel_path
+)
+  AND EXISTS (
+      SELECT 1 FROM pending_file_deletions
+      WHERE target_kind != 'quarantined'
+        AND (
+            (target_kind = 'room_dir' AND room_id = NEW.room_id)
+            OR path_rel = NEW.stored_rel_path
+        )
+  )
 BEGIN
     SELECT RAISE(ABORT, 'ERR_ROOM_DELETION_PENDING');
 END;
@@ -282,14 +318,82 @@ pub(crate) struct ClaimedSweepBatch {
     pub(crate) quarantined: usize,
 }
 
+/// Process-wide per-data-directory sweep serialization locks so multiple `HubStore` handles
+/// targeting the same `.nexus/` directory (or a retried sweep after caller Future cancellation)
+/// strictly serialize disk deletion I/O + DB outcome commit (`REQ-016 R2`, `REQ-017 R1`).
+static DATA_DIR_SWEEP_LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>> =
+    OnceLock::new();
+
+fn canonicalize_data_dir_key(root: &Path) -> PathBuf {
+    let abs = if root.is_absolute() {
+        root.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(root)
+    } else {
+        root.to_path_buf()
+    };
+
+    // Lexically normalize `.` and `..` before resolving the longest existing ancestor.
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut probe = normalized.as_path();
+    let resolved = loop {
+        if let Ok(canon) = std::fs::canonicalize(probe) {
+            let mut full = canon;
+            for seg in suffix.iter().rev() {
+                full.push(seg);
+            }
+            break full;
+        }
+        match (probe.file_name(), probe.parent()) {
+            (Some(name), Some(parent)) => {
+                suffix.push(name.to_os_string());
+                probe = parent;
+            }
+            _ => break normalized,
+        }
+    };
+
+    #[cfg(windows)]
+    {
+        PathBuf::from(resolved.to_string_lossy().to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
+
+fn sweep_lock_for_data_dir(data_dir: &NexusDataDir) -> Arc<AsyncMutex<()>> {
+    let key = canonicalize_data_dir_key(data_dir.root());
+    let registry = DATA_DIR_SWEEP_LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut map = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let lock = Arc::new(AsyncMutex::new(()));
+    map.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
 type WriterJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
 
 struct StoreInner {
     backend: StoreBackend,
     writer_tx: mpsc::Sender<WriterJob>,
-    /// In-process single-flight gate ensuring disk deletion I/O from one sweep finishes before
-    /// another sweep in the same hub process begins (`REQ-016 R2`).
-    sweep_mutex: AsyncMutex<()>,
 }
 
 /// RAII guard enforcing `PRAGMA query_only = ON` on the shared in-memory connection during `read`,
@@ -369,11 +473,7 @@ impl HubStore {
             })?;
 
         Ok(Self {
-            inner: Arc::new(StoreInner {
-                backend,
-                writer_tx,
-                sweep_mutex: AsyncMutex::new(()),
-            }),
+            inner: Arc::new(StoreInner { backend, writer_tx }),
         })
     }
 
@@ -997,16 +1097,57 @@ impl HubStore {
         .await
     }
 
-    /// Idempotently sweeps committed `pending_file_deletions` entries from disk at `now`, holding
-    /// the in-process `sweep_mutex` across claim -> disk I/O -> finish so overlapping sweeps never
-    /// race on filesystem operations (`NFR-006`, `REQ-015 R1~R4`, `REQ-016 R1~R4`).
+    /// Idempotently sweeps committed `pending_file_deletions` entries from disk at `now`.
+    ///
+    /// Runs inside an owned detached Tokio task holding the per-data-directory `OwnedMutexGuard`
+    /// across `claim -> spawn_blocking(disk I/O) -> finish_claimed_deletions` so cancelling or
+    /// dropping the caller Future NEVER releases the serialization lock before filesystem I/O and
+    /// DB outcome commit actually complete, even across multiple `HubStore` instances pointing at
+    /// the same data directory (`NFR-006`, `REQ-015 R1~R4`, `REQ-016 R1~R4`, `REQ-017 R1`).
     pub async fn sweep_pending_file_deletions_at(
         &self,
         data_dir: &NexusDataDir,
         now: DateTime<Utc>,
     ) -> Result<FileSweepReport, DomainError> {
-        let _sweep_guard = self.inner.sweep_mutex.lock().await;
+        self.sweep_pending_file_deletions_owned(data_dir, now, None)
+            .await
+    }
 
+    async fn sweep_pending_file_deletions_owned(
+        &self,
+        data_dir: &NexusDataDir,
+        now: DateTime<Utc>,
+        before_disk_io_hook: Option<Box<dyn FnOnce() + Send + 'static>>,
+    ) -> Result<FileSweepReport, DomainError> {
+        let sweep_lock = sweep_lock_for_data_dir(data_dir);
+        let store = self.clone();
+        let dir_clone = data_dir.clone();
+        let (result_tx, result_rx) = oneshot::channel();
+
+        // Spawn an owned task so caller Future cancellation only cancels awaiting `result_rx`
+        // while `_sweep_guard` stays held until disk deletion I/O and DB finish complete.
+        tokio::spawn(async move {
+            let _sweep_guard = sweep_lock.lock_owned().await;
+            let outcome = store
+                .run_sweep_under_lock(dir_clone, now, before_disk_io_hook)
+                .await;
+            let _ = result_tx.send(outcome);
+        });
+
+        result_rx.await.map_err(|_| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                "Pending file deletion sweep task terminated unexpectedly.",
+            )
+        })?
+    }
+
+    async fn run_sweep_under_lock(
+        &self,
+        data_dir: NexusDataDir,
+        now: DateTime<Utc>,
+        before_disk_io_hook: Option<Box<dyn FnOnce() + Send + 'static>>,
+    ) -> Result<FileSweepReport, DomainError> {
         let batch = self.claim_pending_file_deletions(now).await?;
         if batch.jobs.is_empty() {
             return Ok(FileSweepReport {
@@ -1016,14 +1157,17 @@ impl HubStore {
             });
         }
 
-        let dir_clone = data_dir.clone();
         let jobs = batch.jobs;
         let (succeeded_job_ids, failed_jobs) = tokio::task::spawn_blocking(move || {
+            if let Some(hook) = before_disk_io_hook {
+                hook();
+            }
+
             let mut succeeded = Vec::new();
             let mut failed: Vec<(String, String)> = Vec::new();
 
             for job in jobs {
-                match execute_scoped_deletion(&dir_clone, &job) {
+                match execute_scoped_deletion(&data_dir, &job) {
                     Ok(()) => succeeded.push(job.job_id),
                     Err(reason) => failed.push((job.job_id, reason)),
                 }
@@ -1243,6 +1387,19 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), DomainError> {
             tx.execute(
                 "INSERT INTO schema_migrations (version, name, applied_at)
                  VALUES (3, '0003_outbox_job_id_lease_and_reuse_guards', ?1)",
+                params![now_str],
+            )
+            .map_err(map_sqlite_error)?;
+        }
+
+        // v4: install BEFORE UPDATE reuse-blocking triggers on rooms(room_id) and
+        // attachments(attachment_id, room_id, stored_rel_path) for all existing v3 DBs (REQ-017 R2).
+        if !applied.contains(&4) {
+            tx.execute_batch(OUTBOX_UPDATE_REUSE_GUARD_TRIGGERS_SQL)
+                .map_err(map_sqlite_error)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at)
+                 VALUES (4, '0004_outbox_update_reuse_guards', ?1)",
                 params![now_str],
             )
             .map_err(map_sqlite_error)?;
@@ -1805,7 +1962,7 @@ mod tests {
 
             assert!(journal_mode.eq_ignore_ascii_case("wal"));
             assert_eq!(foreign_keys, 1);
-            assert_eq!(mig_count, 3);
+            assert_eq!(mig_count, 4);
 
             let writer_sync: i64 = store
                 .write(|tx| {
@@ -1826,7 +1983,7 @@ mod tests {
                 })
                 .await
                 .expect("read migration count after reopen");
-            assert_eq!(mig_count, 3);
+            assert_eq!(mig_count, 4);
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -2095,7 +2252,7 @@ mod tests {
                 })
                 .await
                 .expect("migration count");
-            assert_eq!(mig_count, 3);
+            assert_eq!(mig_count, 4);
 
             // Existing quarantined row metadata (attempts=3, last_error) must be preserved.
             let (q_attempts, q_err): (i64, String) = store
@@ -2140,9 +2297,9 @@ mod tests {
             assert_eq!(report2.quarantined, 1);
         }
 
-        // Re-opening again must be idempotent (still 3 migrations, no duplicate outbox rows).
+        // Re-opening again must be idempotent (still 4 migrations, no duplicate outbox rows).
         {
-            let reopened = HubStore::open_file(&db_path).expect("reopen upgraded v3 DB");
+            let reopened = HubStore::open_file(&db_path).expect("reopen upgraded v4 DB");
             let (mig_count, row_count): (i64, i64) = reopened
                 .read(|conn| {
                     let mc: i64 = conn
@@ -2157,7 +2314,7 @@ mod tests {
                 })
                 .await
                 .expect("verify idempotent reopen");
-            assert_eq!(mig_count, 3);
+            assert_eq!(mig_count, 4);
             assert_eq!(row_count, 1, "only preserved quarantined row remains");
         }
 
@@ -3220,6 +3377,375 @@ mod tests {
         assert!(
             new_file.exists(),
             "live sibling attachment must stay intact"
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[tokio::test]
+    async fn cancelled_sweep_keeps_data_dir_lock_across_stores_until_io_and_commit_finish() {
+        let base_tmp =
+            std::env::temp_dir().join(format!("dot-nexus-cancel-sweep-{}", new_uuid_v7()));
+        let data_dir = NexusDataDir::new(&base_tmp);
+        let store1 = HubStore::open_file(data_dir.db_path()).expect("open store1");
+        let store2 = HubStore::open_file(data_dir.db_path()).expect("open store2");
+        seed_base_fixtures(&store1).await;
+
+        let t0 = Utc.with_ymd_and_hms(2026, 11, 27, 14, 0, 0).unwrap();
+        let t_after_lease = t0 + chrono::Duration::seconds(120);
+
+        let room_dir = data_dir.files_dir().join("room-b");
+        std::fs::create_dir_all(&room_dir).expect("create room-b dir");
+        let old_att = room_dir.join("att-cancel");
+        std::fs::write(&old_att, b"old-payload").expect("write old attachment");
+
+        store1
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO attachments (attachment_id, message_id, room_id, original_filename, stored_rel_path, mime_type, byte_size, sha256, is_inline_safe, created_at)
+                     VALUES ('att-cancel', NULL, 'room-b', 'old.txt', 'files/room-b/att-cancel', 'text/plain', 11, 'aa', 1, ?1)",
+                    params![TS],
+                )
+                .map_err(super::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .expect("insert attachment");
+        assert!(
+            store1
+                .delete_room("room-b", t0)
+                .await
+                .expect("delete room-b")
+        );
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        // Start sweep #1 on store1 and pause deterministically inside spawn_blocking before disk I/O.
+        let s1 = store1.clone();
+        let dir1 = data_dir.clone();
+        let cancelled_caller = tokio::spawn(async move {
+            s1.sweep_pending_file_deletions_owned(
+                &dir1,
+                t0,
+                Some(Box::new(move || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                })),
+            )
+            .await
+        });
+
+        entered_rx
+            .await
+            .expect("sweep #1 must enter blocking disk I/O phase");
+
+        // Cancel/abort caller #1 while its blocking disk I/O is still in flight.
+        cancelled_caller.abort();
+        let join_err = cancelled_caller
+            .await
+            .expect_err("caller future must be cancelled");
+        assert!(join_err.is_cancelled());
+
+        // Start retry sweep #2 on a SEPARATE HubStore handle (`store2`) well past lease expiry.
+        let s2 = store2.clone();
+        let dir2 = data_dir.clone();
+        let mut retry_handle = tokio::spawn(async move {
+            s2.sweep_pending_file_deletions_at(&dir2, t_after_lease)
+                .await
+        });
+
+        // While sweep #1's disk I/O has not finished, sweep #2 must remain blocked on the
+        // data-dir lock and room reuse in DB must remain blocked.
+        let timed_out =
+            tokio::time::timeout(std::time::Duration::from_millis(80), &mut retry_handle).await;
+        assert!(
+            timed_out.is_err(),
+            "retry sweep on separate HubStore must stay blocked until cancelled sweep I/O finishes"
+        );
+
+        let reuse_err = store2
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO rooms (room_id, name, created_at, updated_at) VALUES ('room-b', 'Reused Too Early', ?1, ?1)",
+                    params![TS],
+                )
+                .map_err(super::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .expect_err("room reuse must stay blocked while cancelled sweep I/O is still active");
+        assert_eq!(reuse_err.code, ErrorCode::ErrValidation);
+
+        // Release sweep #1's disk I/O; it finishes deletion & DB commit, unblocking sweep #2.
+        release_tx.send(()).expect("release blocking disk I/O");
+
+        let retry_report = retry_handle
+            .await
+            .expect("retry task join")
+            .expect("retry sweep ok");
+        assert_eq!(
+            retry_report.removed, 0,
+            "sweep #1 owned task already committed and cleared outbox rows"
+        );
+        assert_eq!(retry_report.failed, 0);
+        assert!(!old_att.exists());
+        assert!(!room_dir.exists());
+
+        // Now recreating `room-b` and writing a brand-new file succeeds cleanly.
+        store2
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO rooms (room_id, name, created_at, updated_at) VALUES ('room-b', 'Fresh Room B', ?1, ?1)",
+                    params![TS],
+                )
+                .map_err(super::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .expect("recreating room-b after sweep completion must succeed");
+        std::fs::create_dir_all(&room_dir).expect("recreate room-b dir");
+        let fresh_file = room_dir.join("fresh.txt");
+        std::fs::write(&fresh_file, b"brand-new").expect("write fresh file");
+        assert!(fresh_file.exists());
+
+        drop(store1);
+        drop(store2);
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[tokio::test]
+    async fn update_reuse_guards_block_moving_live_room_or_attachment_into_pending_path_and_upgrade_v3_db()
+     {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("dot-nexus-v3-to-v4-test-{}", new_uuid_v7()));
+        std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+        let db_path = tmp_dir.join("nexus.db");
+
+        // Create a pre-v4 (v3) database without the BEFORE UPDATE reuse-guard triggers.
+        {
+            let store = HubStore::open_file(&db_path).expect("seed initial DB");
+            drop(store);
+
+            let conn = rusqlite::Connection::open(&db_path).expect("open raw v3 DB");
+            conn.execute_batch(
+                "DROP TRIGGER IF EXISTS trg_rooms_block_pending_deletion_reuse_update;
+                 DROP TRIGGER IF EXISTS trg_attachments_block_pending_deletion_reuse_update;
+                 DELETE FROM schema_migrations WHERE version >= 4;",
+            )
+            .expect("downgrade to authentic v3 state");
+        }
+
+        // Reopen applies v4 migration and installs the UPDATE reuse-guard triggers.
+        let store = HubStore::open_file(&db_path).expect("upgrade v3 DB to v4");
+        let mig_count: i64 = store
+            .read(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
+                    .map_err(super::map_sqlite_error)
+            })
+            .await
+            .expect("read migration count");
+        assert_eq!(mig_count, 4);
+
+        seed_base_fixtures(&store).await;
+        let t0 = Utc.with_ymd_and_hms(2026, 11, 27, 14, 30, 0).unwrap();
+
+        // Create `room-dead` and `room-live` (empty so FK does not interfere with room_id update test),
+        // plus an attachment in `#general` and a pending single-attachment deletion in `#general`.
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO rooms (room_id, name, created_at, updated_at) VALUES ('room-dead', 'Dead Room', ?1, ?1)",
+                    params![TS],
+                )
+                .map_err(super::map_sqlite_error)?;
+                tx.execute(
+                    "INSERT INTO rooms (room_id, name, created_at, updated_at) VALUES ('room-live', 'Live Room', ?1, ?1)",
+                    params![TS],
+                )
+                .map_err(super::map_sqlite_error)?;
+                tx.execute(
+                    "INSERT INTO messages (message_id, room_id, thread_id, sender_type, sender_id, kind, body_md, created_at)
+                     VALUES ('m-upd', 'general', NULL, 'human', 'admin', 'text', 'hi', ?1)",
+                    params![TS],
+                )
+                .map_err(super::map_sqlite_error)?;
+                tx.execute(
+                    "INSERT INTO attachments (attachment_id, message_id, room_id, original_filename, stored_rel_path, mime_type, byte_size, sha256, is_inline_safe, created_at)
+                     VALUES ('att-live', 'm-upd', 'general', 'live.txt', 'files/general/att-live', 'text/plain', 4, 'aa', 1, ?1)",
+                    params![TS],
+                )
+                .map_err(super::map_sqlite_error)?;
+                tx.execute(
+                    "INSERT INTO pending_file_deletions
+                        (path_rel, job_id, target_kind, room_id, attachment_id, created_at)
+                     VALUES ('files/general/att-old', ?1, 'attachment_file', 'general', 'att-old', ?2)",
+                    params![new_uuid_v7(), TS],
+                )
+                .map_err(super::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .expect("seed rooms and attachments");
+
+        assert!(
+            store
+                .delete_room("room-dead", t0)
+                .await
+                .expect("delete room-dead")
+        );
+
+        // 1. Moving `room-live`'s room_id onto pending `room-dead` must be blocked.
+        let room_upd_err = store
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE rooms SET room_id = 'room-dead' WHERE room_id = 'room-live'",
+                    [],
+                )
+                .map_err(super::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .expect_err("renaming live room_id into pending outbox room_id must fail");
+        assert_eq!(room_upd_err.code, ErrorCode::ErrValidation);
+
+        // Non-identifier metadata update on `room-live` and `general` (which has pending att-old) MUST succeed.
+        store
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE rooms SET name = 'Live Room Updated' WHERE room_id = 'room-live'",
+                    [],
+                )
+                .map_err(super::map_sqlite_error)?;
+                tx.execute(
+                    "UPDATE rooms SET name = 'General Updated' WHERE room_id = 'general'",
+                    [],
+                )
+                .map_err(super::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .expect("updating non-key room metadata must remain allowed");
+
+        // 2. Moving `att-live` onto pending `files/general/att-old` must be blocked.
+        let att_upd_err = store
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE attachments
+                     SET attachment_id = 'att-old', stored_rel_path = 'files/general/att-old'
+                     WHERE attachment_id = 'att-live'",
+                    [],
+                )
+                .map_err(super::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .expect_err("moving live attachment onto pending outbox path must fail");
+        assert_eq!(att_upd_err.code, ErrorCode::ErrValidation);
+
+        // Non-path metadata update on `att-live` (e.g. detaching message_id, updating original_filename) MUST succeed.
+        store
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE attachments
+                     SET message_id = NULL, original_filename = 'live-renamed.txt'
+                     WHERE attachment_id = 'att-live'",
+                    [],
+                )
+                .map_err(super::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .expect("updating non-path attachment metadata must remain allowed");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn failed_room_dir_removal_is_not_counted_as_removed_and_keeps_reuse_blocked() {
+        let base_tmp =
+            std::env::temp_dir().join(format!("dot-nexus-failed-dir-sweep-{}", new_uuid_v7()));
+        let data_dir = NexusDataDir::new(&base_tmp);
+        let store = HubStore::open_file(data_dir.db_path()).expect("open store");
+        seed_base_fixtures(&store).await;
+        let t0 = Utc.with_ymd_and_hms(2026, 11, 27, 15, 0, 0).unwrap();
+
+        let room_b_nested = data_dir
+            .files_dir()
+            .join("room-b")
+            .join("unexpected-subdir");
+        let sibling_dir = data_dir.files_dir().join("general");
+        std::fs::create_dir_all(&room_b_nested).expect("create nested subdir");
+        std::fs::create_dir_all(&sibling_dir).expect("create sibling dir");
+        let nested_file = room_b_nested.join("keep.txt");
+        let sibling_file = sibling_dir.join("safe.txt");
+        std::fs::write(&nested_file, b"keep-me").expect("write nested file");
+        std::fs::write(&sibling_file, b"safe-sibling").expect("write sibling file");
+
+        assert!(
+            store
+                .delete_room("room-b", t0)
+                .await
+                .expect("delete room-b")
+        );
+
+        let report = store
+            .sweep_pending_file_deletions_at(&data_dir, t0)
+            .await
+            .expect("sweep returns report with failure count");
+        assert_eq!(
+            report.removed, 0,
+            "failed dir removal must not be counted as removed"
+        );
+        assert_eq!(
+            report.failed, 1,
+            "failed dir removal must be recorded as failed"
+        );
+        assert_eq!(report.quarantined, 0);
+
+        let (attempts, claim_is_null, last_err): (i64, bool, Option<String>) = store
+            .read(|conn| {
+                conn.query_row(
+                    "SELECT attempts, claim_token IS NULL, last_error
+                     FROM pending_file_deletions
+                     WHERE path_rel = 'files/room-b'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(super::map_sqlite_error)
+            })
+            .await
+            .expect("read retained outbox row");
+        assert_eq!(attempts, 1);
+        assert!(
+            claim_is_null,
+            "failed job must release its claim_token for retry"
+        );
+        assert_eq!(last_err.as_deref(), Some("ERR_PATH_TRAVERSAL"));
+
+        // Reuse must stay blocked while the failed room_dir job remains pending.
+        let reuse_err = store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO rooms (room_id, name, created_at, updated_at) VALUES ('room-b', 'Retry', ?1, ?1)",
+                    params![TS],
+                )
+                .map_err(super::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .expect_err("room-b reuse must stay blocked until outbox deletion succeeds");
+        assert_eq!(reuse_err.code, ErrorCode::ErrValidation);
+
+        assert!(
+            nested_file.exists(),
+            "unexpected nested file must remain intact"
+        );
+        assert!(
+            sibling_file.exists(),
+            "sibling room file must remain intact"
         );
 
         drop(store);

@@ -684,6 +684,18 @@ BEGIN
     SELECT RAISE(ABORT, 'ERR_ROOM_DELETION_PENDING');
 END;
 
+CREATE TRIGGER IF NOT EXISTS trg_rooms_block_pending_deletion_reuse_update
+BEFORE UPDATE OF room_id ON rooms
+WHEN NEW.room_id != OLD.room_id
+  AND EXISTS (
+      SELECT 1 FROM pending_file_deletions
+      WHERE target_kind != 'quarantined'
+        AND room_id = NEW.room_id
+  )
+BEGIN
+    SELECT RAISE(ABORT, 'ERR_ROOM_DELETION_PENDING');
+END;
+
 CREATE TRIGGER IF NOT EXISTS trg_attachments_block_pending_deletion_reuse
 BEFORE INSERT ON attachments
 WHEN EXISTS (
@@ -694,6 +706,25 @@ WHEN EXISTS (
           OR path_rel = NEW.stored_rel_path
       )
 )
+BEGIN
+    SELECT RAISE(ABORT, 'ERR_ROOM_DELETION_PENDING');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_attachments_block_pending_deletion_reuse_update
+BEFORE UPDATE OF attachment_id, room_id, stored_rel_path ON attachments
+WHEN (
+    NEW.attachment_id != OLD.attachment_id
+    OR NEW.room_id != OLD.room_id
+    OR NEW.stored_rel_path != OLD.stored_rel_path
+)
+  AND EXISTS (
+      SELECT 1 FROM pending_file_deletions
+      WHERE target_kind != 'quarantined'
+        AND (
+            (target_kind = 'room_dir' AND room_id = NEW.room_id)
+            OR path_rel = NEW.stored_rel_path
+        )
+  )
 BEGIN
     SELECT RAISE(ABORT, 'ERR_ROOM_DELETION_PENDING');
 END;
