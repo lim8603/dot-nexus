@@ -32,20 +32,20 @@
 | #002 | 2026-11-25 | GitHub 초기 업로드, 독립 리뷰 체계 구축, `REQ-001` 반영·Define Gate 2 통과, `B1` 1차 스파이크 | 공통 | 프로젝트 공통 | 완료 |
 | #003 | 2026-11-25 | Design 핵심 결정(`D1`~`D7`), `F1`~`F6` 범위 확장, Design 5대 문서·ADR 6종·WBS 작성, `REQ-002`~`004` 27건 전수 보완 | 공통 | 프로젝트 공통 | 완료 |
 | #004 | 2026-11-26 | 다중 Human RBAC(`FR-019`)·상시 청취(`FR-020`)·실용적 헥사고날(`ADR-001`) 확정 및 `REQ-005`~`011` 전수 해소 → **Gate 3 사인오프(0/0/0) 달성** | 공통 | 프로젝트 공통 | 완료 |
-| #005 | 2026-11-27 | Design Gate 3 최종 승인(`DEC-019`) · `Build` (`MS-1`) 전환 및 `TASK-001` 워크스페이스 초기화 | `MS-1` | `TASK-001` | 완료 |
+| #005 | 2026-11-27 | Design Gate 3 최종 승인(`DEC-019`) · `Build` (`MS-1`) 전환 · `TASK-001` 사인오프(`Done`) · `TASK-002` 구현 및 `REQ-014`~`016` 전수 해소(`REQ-017` 발행) | `MS-1` | `TASK-001` (`Done`), `TASK-002` (`Review`) | 완료(인계) |
 
 ---
 
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: **`TASK-002`** (SQLite WAL `HubStore` 단일 쓰기 직렬화 & `0001_initial_schema.sql` 20개 테이블 구현 및 `:memory:` 통합 테스트).
+- 다음 순서: **`REQ-017` 리뷰 반입** → `TASK-002` 최종 사인오프(`Done`) 확정 → **`TASK-003`**(다중 Human 개별 토큰 · 실용 협업형 RBAC · `dnx_c_` · `up` 메모리 토큰 · 로컬 `reset-admin-token` 복구 CLI · 자동 TLS) 착수.
 
 ---
 
 ## 최근 결정/작업 메모
 
-- 2026-11-27 (#005): Human Design Gate 3 최종 승인(`DEC-019`) → Design 5대 기준 문서 `Approved` 전환, `Build` (`MS-1`) 진입 및 `TASK-001` 완료 (`Cargo.toml` 5개 크레이트 · 실용적 헥사고날 계층 · `AppState`/`HubStore`/Port 3종 · `nexus-protocol` 계약 · `fmt`/`clippy`/12 단위 테스트 통과).
+- 2026-11-27 (#005): Human Design Gate 3 최종 승인(`DEC-019`) → `Build` (`MS-1`) 진입, 이월 트리거 `T2`(`embedded-ui` Cargo feature) 등록, `TASK-001` 완료(`REQ-012`~`013` 사인오프), `TASK-002` SQLite WAL 20개 테이블 `HubStore` 구현 및 `REQ-014`~`016` 전수 해소(`fmt`/`clippy --locked` MSRV 0건 · **38/38 테스트 통과**) → `REQ-017` 발행(`26210f5` 푸시 완료).
 
 - 2026-11-26 (#004): `REQ-005`~`011` 7라운드 전수 해소(`v1.9`) + Human 확정 3건(`FR-019`, `FR-020`, `ADR-001` 실용적 헥사고날 + `HubStore`) 반영(`DEC-013`~`018`) → `review_2026-11-26_007.md` **Gate 3 통과 권고(Critical 0 · Major 0 · Minor 0)** 달성.
 
@@ -57,7 +57,7 @@
 
 ## 이월 항목
 
-- 공유 이월 참조: `T1`, `B1`(1차 완료), `B2` ([project_state.md](../../../06_evolution/project_state.md))
+- 공유 이월 참조: `T1`, `T2`, `B1`(1차 완료), `B2` ([project_state.md](../../../06_evolution/project_state.md))
 
 ---
 
@@ -69,4 +69,4 @@
 | #002 | 2026-11-25 | GitHub 초기 업로드, `Sage` 독립 리뷰 왕복 체계 구축, `REQ-001` 반입·R1~R7 반영, Define Gate 2 통과, `B1` 1차 CLI 스파이크 및 로컬 LLM 전략 정리 |
 | #003 | 2026-11-25 | `D1`~`D7`·`F1`~`F6` 확정, `ADR-001`~`006`·Design 5대 문서(`v1.3`)·WBS 초안 작성, `REQ-002`~`004` 27건 보완 및 `REQ-005` 발행 (`session_2026-11-25_002.md`) |
 | #004 | 2026-11-26 | `FR-019`·`FR-020`·실용적 헥사고날(`ADR-001`) 확정 및 `REQ-005`~`011` 전수 해소(`v1.9`), **Design Gate 3 독립 리뷰 0/0/0 사인오프 달성** (`session_2026-11-26_001.md`) |
-| #005 | 2026-11-27 | Human Design Gate 3 최종 승인(`DEC-019`), `Build` (`MS-1`) 전환 및 `TASK-001` 워크스페이스 5크레이트·실용적 헥사고날·`nexus-protocol` 초기화 완료 (`session_2026-11-27_001.md`) |
+| #005 | 2026-11-27 | Human Design Gate 3 최종 승인(`DEC-019`), `Build` (`MS-1`) 전환, `T2` 등록, `TASK-001` 완료(`Done`), `TASK-002` 구현 및 `REQ-014`~`016` 전수 해소 → `REQ-017` 발행 (`session_2026-11-27_001.md`) |

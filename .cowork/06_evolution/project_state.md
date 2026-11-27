@@ -47,8 +47,9 @@
 
 ## 다음 시작점
 
-1. **`TASK-002` 착수 (`MS-1`):** SQLite WAL 저장소(`rusqlite bundled`, 단일 쓰기 `BEGIN IMMEDIATE` 직렬화, `HubStore` Unit-of-Work, `0001_initial_schema.sql` 20개 테이블·복합 FK·트리거·`pending_file_deletions` 아웃박스·부팅 복구) 구현 및 인메모리 SQLite(`:memory:`) 통합 테스트 작성.
-2. **후속 순서:** `TASK-003`(다중 Human 개별 토큰/RBAC/TLS) → `TASK-004`(허브 HTTP/WS 방·메시지·스트리밍 파일·mDNS) → `TASK-005`(내장 Preact Web UI — 착수 전 Node/pnpm 설치 확인).
+1. **`REQ-017` 리뷰 반입 및 `TASK-002` 완료 확정 (`MS-1`):** 리뷰 클론에서 `REQ-017`([REQ-017_task002_final_reverification.md](file:///c:/Users/lim86/Sources/dot-nexus/.cowork/members/sage/requests/REQ-017_task002_final_reverification.md)) 결과 반입(`리뷰 반입` → `review.py pull`) 후 사인오프 시 `TASK-002`를 `Done`으로 전환한다.
+2. **`TASK-003` 착수 (`MS-1`):** 다중 Human 개별 토큰(`dnx_h_<id>_`, SQLite `humans` 단일 권위 저장소) · 실용 협업형 RBAC(`Admin`/`Member`/`Worker`) · 연결 전용 `dnx_c_` · `up` 메모리 토큰 · 호스트 로컬 `reset-admin-token` 복구 CLI · 자동 TLS(`rcgen`+`rustls`) 구현 및 테스트.
+3. **후속 순서:** `TASK-004`(허브 HTTP/WS 방·메시지·스트리밍 파일·mDNS) → `TASK-005`(내장 Preact Web UI — 착수 전 Node/pnpm 확인 및 이월 트리거 `T2` `embedded-ui` Cargo feature 적용).
 
 ### 이번 작업에서 다음에 읽을 문서
 
@@ -132,7 +133,7 @@
 
 | 파일 | 변경 요약 | 관련 작업 |
 |---|---|---|
-| `Cargo.toml`, `Cargo.lock`, `crates/nexus-core/src/infra/{migrations/0001_initial_schema.sql,store.rs,fs.rs}`, `data_model.md` | `TASK-002`: `rusqlite(bundled)` 단일 쓰기(`BEGIN IMMEDIATE`) `HubStore`, 20개 테이블·복합 FK/트리거·안전 삭제(방 삭제 `mission_tasks→worker_runs→threads` 순환 해소 반영)·`pending_file_deletions` 멱등 스윕·부팅 복구 및 28/28 테스트 통과 | `MS-1` · `TASK-002` |
+| `Cargo.toml`, `Cargo.lock`, `crates/nexus-core/src/infra/{migrations/0001_initial_schema.sql,store.rs,fs.rs}`, `data_model.md` | `TASK-002`: `rusqlite(bundled)` 단일 쓰기(`BEGIN IMMEDIATE`) `HubStore`, 20개 테이블·복합 FK/트리거·안전 삭제·`pending_file_deletions` `v3` 아웃박스(`job_id`/`claim_token`/`sweep_mutex`/재사용 차단 트리거/무패닉 `ValueRef`)·`cap-std`/`open_dir_nofollow` 핸들 삭제·부팅 복구 및 **38/38 테스트 통과** (`REQ-014`~`016` 전수 해소 → `REQ-017` 대기) | `MS-1` · `TASK-002` |
 | `Cargo.toml`, `Cargo.lock`, `.gitignore`, `crates/nexus-{protocol,core,agent,mcp,cli}/*` | `TASK-001`: Cargo 워크스페이스 5개 크레이트, 실용적 헥사고날 계층(`transport`/`service`/`domain`/`ports`/`infra::store`), `AppState`, Port 3종(`Clock`, `EventPublisher`, `AgentAdapter`), `nexus-protocol` 에러·DTO·WS·MCP 계약 초기화 및 12개 단위 테스트 통과 | `MS-1` · `TASK-001` |
 | `.cowork/03_design_artifacts/` (5대 문서 `Approved`), `deliverable_plan.md`, `milestone_registry.md`, `task_registry.md`, `project_state.md`, `my_state.md` | Human Design Gate 3 최종 승인(`DEC-019`) · `Build` (`MS-1`) 전환 및 `TASK-001` 완료 기록 | Gate 3 통과 · `MS-1` |
 | `.cowork/02_project_definition/` (`requirement_spec`, `domain_glossary`, `functional_spec`, `deliverable_plan`, `US-012`), `.cowork/03_design_artifacts/` (`ADR-006`, `domain_model`, `interface_contract`), `.cowork/04_implementation/task_registry.md`, `review_2026-11-26_006.md`, `project_state.md`, `my_state.md` | `REQ-010` R1 해소(`v1.9 Review`) 및 `REQ-011` 최종 사인오프 발행 | Design `v1.9` & `REQ-011` |
@@ -155,7 +156,7 @@
 | User Story | `US-001`~`US-012` | 1차 제품 범위 사용자 스토리 12종 (`user_story_registry.md` 참조) | Approved | `MS-1`~`MS-6` 매핑 (`v0.1`~`v0.3`) |
 | ADR | `ADR-001`~`ADR-006` | 핵심 아키텍처 결정 6종 (`adr_registry.md` 참조) | Accepted | 2026-11-26 Human 확정 (`D1`~`D7`, `F1`~`F6`, `FR-019`~`020`, Hexagonal + `HubStore`) |
 | Design Docs | `tech_stack`, `domain_model`, `data_model`, `interface_contract`, `ui_spec` | Design 5대 기준 본문(`v1.9 Approved`) + `coding_convention.md` + `MS-1`~`6` / `TASK-001`~`22` | Approved | 2026-11-27 Human Design Gate 3 최종 승인 (`DEC-019`) |
-| Workspace | `Cargo.toml`, `crates/nexus-*` | 5개 크레이트 워크스페이스 · 실용적 헥사고날 스캐폴드 · `nexus-protocol` 계약 | In Progress (`MS-1`) | `TASK-001` Done (`fmt`/`clippy`/12 tests pass) |
+| Workspace | `Cargo.toml`, `crates/nexus-*` | 5개 크레이트 워크스페이스 · 실용적 헥사고날 스캐폴드 · `nexus-protocol` 계약 · SQLite WAL `HubStore`(20개 테이블) | In Progress (`MS-1`) | `TASK-001` Done · `TASK-002` Review (`REQ-017` 대기, 38/38 tests pass) |
 
 ---
 
