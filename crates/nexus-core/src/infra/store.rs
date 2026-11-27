@@ -361,6 +361,7 @@ impl DataDirOwnerLock {
 
         let lock_path = canonical_root.join(".nexus.lock");
         let open_and_lock = (|| -> Result<std::fs::File, DomainError> {
+            ensure_regular_non_link_file(&lock_path)?;
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -368,6 +369,7 @@ impl DataDirOwnerLock {
                 .truncate(false)
                 .open(&lock_path)
                 .map_err(map_io_error)?;
+            ensure_regular_non_link_file(&lock_path)?;
             match fs4::FileExt::try_lock(&file) {
                 Ok(()) => Ok(file),
                 Err(fs4::TryLockError::WouldBlock) => Err(DomainError::new(
@@ -478,32 +480,91 @@ fn sweep_lock_for_key(key: &Path) -> Arc<StdMutex<()>> {
     lock
 }
 
+/// Rejects symlinks, Windows reparse points, non-regular entries (e.g. directories/junctions),
+/// and POSIX multi-hard-link aliases (`nlink > 1`) for SQLite DB files, WAL sidecars, and
+/// `.nexus.lock` (`REQ-019 R2`). Missing (`NotFound`) paths are permitted for fresh creation.
+fn ensure_regular_non_link_file(path: &Path) -> Result<(), DomainError> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(map_io_error(err)),
+    };
+
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(DomainError::new(
+            ErrorCode::ErrPathTraversal,
+            "Database or lock file path must be a regular non-link file.",
+        ));
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(DomainError::new(
+                ErrorCode::ErrPathTraversal,
+                "Database or lock file path must not be a Windows reparse point.",
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return Err(DomainError::new(
+                ErrorCode::ErrPathTraversal,
+                "Database or lock file must not have multiple hard links.",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn db_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn ensure_db_and_sidecars_non_link(db_path: &Path) -> Result<(), DomainError> {
+    ensure_regular_non_link_file(db_path)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        ensure_regular_non_link_file(&db_sidecar_path(db_path, suffix))?;
+    }
+    Ok(())
+}
+
 type WriterJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
 
 struct StoreInner {
     backend: StoreBackend,
     readonly_db_path: Option<PathBuf>,
+    /// Immutable `(lock_key, canonical_root)` for file-backed stores (`None` for `InMemory`),
+    /// binding sweeps and boot recovery strictly to this store's owned data root (`REQ-019 R1`).
+    owner_root: Option<(PathBuf, PathBuf)>,
     writer_tx: StdMutex<Option<mpsc::Sender<WriterJob>>>,
     writer_thread: StdMutex<Option<thread::JoinHandle<()>>>,
-    owner_lock: StdMutex<Option<DataDirOwnerLock>>,
 }
 
 impl Drop for StoreInner {
     fn drop(&mut self) {
-        // 1. Close writer channel so the SQLite writer thread drains its final tx and exits.
+        // 1. Close writer channel so the SQLite writer thread drains its current job and exits.
         if let Ok(mut tx_guard) = self.writer_tx.lock() {
             tx_guard.take();
         }
-        // 2. Join the writer thread BEFORE releasing the OS owner lock so the SQLite connection
-        //    is completely closed before another hub can open this data directory (`REQ-018 R2`).
+        // 2. Join the writer thread only when dropping outside the writer thread itself so a
+        //    `write` callback capturing the last `HubStore` clone never self-joins (`REQ-019 R3`).
+        //    Because `DataDirOwnerLock` lives on the writer thread stack and drops strictly AFTER
+        //    `Connection`, SQLite is always closed before OS ownership is released either way.
         if let Ok(mut th_guard) = self.writer_thread.lock() {
             if let Some(handle) = th_guard.take() {
-                let _ = handle.join();
+                if handle.thread().id() != thread::current().id() {
+                    let _ = handle.join();
+                }
             }
-        }
-        // 3. Release OS & in-process exclusive ownership lock last.
-        if let Ok(mut lock_guard) = self.owner_lock.lock() {
-            lock_guard.take();
         }
     }
 }
@@ -547,12 +608,13 @@ impl HubStore {
         let mut conn = Connection::open_in_memory().map_err(map_sqlite_error)?;
         configure_connection(&conn, false)?;
         apply_migrations(&mut conn)?;
-        Self::spawn_writer(StoreBackend::InMemory, None, conn, None)
+        Self::spawn_writer(StoreBackend::InMemory, None, None, conn, None)
     }
 
     /// Opens or creates a persistent file-backed SQLite WAL store under OS-level exclusive
-    /// data-directory ownership (`<canonical_root>/.nexus.lock`) and applies all embedded
-    /// migrations (`REQ-018 R2`).
+    /// data-directory ownership (`<canonical_root>/.nexus.lock`), rejecting symlink/reparse/hardlink
+    /// database aliases (`SQLITE_OPEN_NOFOLLOW`), and applies all embedded migrations
+    /// (`REQ-018 R2`, `REQ-019 R2`).
     pub fn open_file(db_path: impl Into<PathBuf>) -> Result<Self, DomainError> {
         let path = db_path.into();
         let parent_dir = match path.parent() {
@@ -561,11 +623,6 @@ impl HubStore {
         };
         std::fs::create_dir_all(parent_dir).map_err(map_io_error)?;
         let canonical_parent = std::fs::canonicalize(parent_dir).map_err(map_io_error)?;
-
-        // Acquire OS-level + in-process exclusive ownership BEFORE opening SQLite or running
-        // migrations/boot recovery so no second hub can overlap with an active store or an
-        // in-flight OS sweep thread (`REQ-018 R2`).
-        let owner_lock = DataDirOwnerLock::try_acquire(&canonical_parent)?;
 
         let canonical_db_path = match path.file_name() {
             Some(name) => canonical_parent.join(name),
@@ -577,16 +634,30 @@ impl HubStore {
             }
         };
 
+        // Acquire OS-level + in-process exclusive ownership BEFORE opening SQLite or running
+        // migrations/boot recovery so no second hub can overlap with an active store or an
+        // in-flight OS sweep thread (`REQ-018 R2`).
+        let owner_lock = DataDirOwnerLock::try_acquire(&canonical_parent)?;
+
+        // Reject symlink, Windows reparse point, directory/junction, or POSIX hard-link aliases on
+        // the DB file and WAL sidecars before opening SQLite (`REQ-019 R2`).
+        ensure_db_and_sidecars_non_link(&canonical_db_path)?;
+
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         let mut conn =
             Connection::open_with_flags(&canonical_db_path, flags).map_err(map_sqlite_error)?;
+        ensure_db_and_sidecars_non_link(&canonical_db_path)?;
         configure_connection(&conn, true)?;
         apply_migrations(&mut conn)?;
+
+        let owner_root = Some((owner_lock.root_key.clone(), canonical_parent));
         Self::spawn_writer(
             StoreBackend::File(path),
             Some(canonical_db_path),
+            owner_root,
             conn,
             Some(owner_lock),
         )
@@ -595,16 +666,24 @@ impl HubStore {
     fn spawn_writer(
         backend: StoreBackend,
         readonly_db_path: Option<PathBuf>,
-        mut conn: Connection,
+        owner_root: Option<(PathBuf, PathBuf)>,
+        conn: Connection,
         owner_lock: Option<DataDirOwnerLock>,
     ) -> Result<Self, DomainError> {
         let (writer_tx, writer_rx) = mpsc::channel::<WriterJob>();
         let writer_handle = thread::Builder::new()
             .name("nexus-sqlite-writer".to_owned())
             .spawn(move || {
+                // Keep `owner_lock` alive on the writer thread stack and explicitly drop `conn`
+                // BEFORE dropping `_owner_lock` so SQLite is closed before OS ownership transfers,
+                // even when the last `HubStore` clone is dropped inside a `write` callback (`REQ-019 R3`).
+                let _owner_lock = owner_lock;
+                let mut conn = conn;
                 while let Ok(job) = writer_rx.recv() {
                     job(&mut conn);
                 }
+                drop(conn);
+                drop(_owner_lock);
             })
             .map_err(|_| {
                 DomainError::new(
@@ -617,9 +696,9 @@ impl HubStore {
             inner: Arc::new(StoreInner {
                 backend,
                 readonly_db_path,
+                owner_root,
                 writer_tx: StdMutex::new(Some(writer_tx)),
                 writer_thread: StdMutex::new(Some(writer_handle)),
-                owner_lock: StdMutex::new(owner_lock),
             }),
         })
     }
@@ -759,20 +838,15 @@ impl HubStore {
         let store = self.clone();
         let owner_key = self
             .inner
-            .owner_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .owner_root
             .as_ref()
-            .map(|owner| owner.root_key.clone());
+            .map(|(root_key, _)| root_key.clone());
 
         tokio::task::spawn_blocking(move || {
-            let _sweep_guard = owner_key.as_deref().map(|key| {
-                let lock = sweep_lock_for_key(key);
-                (lock.clone(), lock)
-            });
-            let _locked = _sweep_guard
+            let sweep_lock = owner_key.as_deref().map(sweep_lock_for_key);
+            let _locked = sweep_lock
                 .as_ref()
-                .map(|(lock, _)| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+                .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
             store.recover_on_boot_blocking(now)
         })
         .await
@@ -1230,52 +1304,68 @@ impl HubStore {
         now: DateTime<Utc>,
         before_disk_io_hook: Option<Box<dyn FnOnce() + Send + 'static>>,
     ) -> Result<FileSweepReport, DomainError> {
-        let (mut lock_key, mut maybe_canon) = resolve_data_dir_for_sweep(data_dir.root())?;
-        let mut sweep_lock = sweep_lock_for_key(&lock_key);
-        let mut _sweep_guard = sweep_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        // If root did not exist prior to acquiring the lock, re-resolve once inside the lock
-        // in case it was created concurrently (switching lock key if its canonical root differs).
-        if maybe_canon.is_none() {
-            let (rechecked_key, rechecked_canon) = resolve_data_dir_for_sweep(data_dir.root())?;
-            if rechecked_key != lock_key {
-                drop(_sweep_guard);
-                lock_key = rechecked_key;
-                maybe_canon = rechecked_canon;
-                sweep_lock = sweep_lock_for_key(&lock_key);
-                _sweep_guard = sweep_lock
+        // Bind file-backed sweeps strictly to the store's owned canonical data root BEFORE
+        // claiming any outbox row or touching disk (`REQ-019 R1`). InMemory stores retain
+        // explicit caller-provided temp roots under a transient OS owner lock.
+        match &self.inner.owner_root {
+            Some((owner_key, owner_canon)) => {
+                let (passed_key, passed_canon) = resolve_data_dir_for_sweep(data_dir.root())?;
+                if passed_canon.is_none() || passed_key != *owner_key {
+                    return Err(DomainError::new(
+                        ErrorCode::ErrValidation,
+                        "Sweep data directory does not match the file-backed store's owned data root.",
+                    ));
+                }
+                let sweep_lock = sweep_lock_for_key(owner_key);
+                let _sweep_guard = sweep_lock
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-            } else {
-                maybe_canon = rechecked_canon;
+                // Ownership of `owner_canon/.nexus.lock` is already guaranteed by the writer
+                // thread's `DataDirOwnerLock` kept alive by `Arc<StoreInner>`.
+                self.execute_sweep_under_locks(
+                    Some(owner_canon.as_path()),
+                    now,
+                    before_disk_io_hook,
+                )
+            }
+            None => {
+                let (lock_key, mut maybe_canon) = resolve_data_dir_for_sweep(data_dir.root())?;
+                let mut sweep_lock = sweep_lock_for_key(&lock_key);
+                let mut _sweep_guard = sweep_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+                if maybe_canon.is_none() {
+                    let (rechecked_key, rechecked_canon) =
+                        resolve_data_dir_for_sweep(data_dir.root())?;
+                    if rechecked_key != lock_key {
+                        drop(_sweep_guard);
+                        sweep_lock = sweep_lock_for_key(&rechecked_key);
+                        _sweep_guard = sweep_lock
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
+                    maybe_canon = rechecked_canon;
+                }
+
+                let _transient_os_lock = match maybe_canon.as_deref() {
+                    Some(canon) => Some(DataDirOwnerLock::try_acquire(canon)?),
+                    None => None,
+                };
+                self.execute_sweep_under_locks(maybe_canon.as_deref(), now, before_disk_io_hook)
             }
         }
+    }
 
-        // Ensure OS-level exclusive ownership over the canonical data directory for the entire
-        // sweep (already held by `self.inner.owner_lock` when sweeping this store's own data_dir;
-        // otherwise acquired transiently for InMemory or external data_dir targets, `REQ-018 R2`).
-        let already_owned_by_store = self
-            .inner
-            .owner_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .is_some_and(|owner| owner.root_key == lock_key);
-        let _transient_os_lock = if !already_owned_by_store {
-            if let Some(ref canon) = maybe_canon {
-                Some(DataDirOwnerLock::try_acquire(canon)?)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
+    fn execute_sweep_under_locks(
+        &self,
+        maybe_canon: Option<&Path>,
+        now: DateTime<Utc>,
+        before_disk_io_hook: Option<Box<dyn FnOnce() + Send + 'static>>,
+    ) -> Result<FileSweepReport, DomainError> {
         // Open the verified root handle from the exact OS-resolved canonical root bound to the
         // lock key so lock identity and disk I/O target can never diverge (`REQ-018 R1`).
-        let root_handle = match maybe_canon.as_deref() {
+        let root_handle = match maybe_canon {
             Some(canon) => open_root_dir_handle(canon)?,
             None => None,
         };
@@ -1626,7 +1716,10 @@ fn configure_connection(conn: &Connection, file_backed: bool) -> Result<(), Doma
 }
 
 fn open_readonly_connection(path: &Path) -> Result<Connection, DomainError> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    ensure_db_and_sidecars_non_link(path)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let conn = Connection::open_with_flags(path, flags).map_err(map_sqlite_error)?;
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
@@ -4328,6 +4421,273 @@ mod tests {
         );
 
         drop(store);
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[tokio::test]
+    async fn file_store_sweep_rejects_mismatched_or_nonexistent_data_dir_without_claiming_or_deleting()
+     {
+        let base_tmp =
+            std::env::temp_dir().join(format!("dot-nexus-mismatch-sweep-{}", new_uuid_v7()));
+        let dir_a = NexusDataDir::new(base_tmp.join("hub-a"));
+        let dir_b = NexusDataDir::new(base_tmp.join("hub-b"));
+        let dir_missing = NexusDataDir::new(base_tmp.join("hub-nonexistent"));
+
+        std::fs::create_dir_all(dir_a.files_dir().join("room-b")).expect("create dir_a room-b");
+        std::fs::create_dir_all(dir_b.files_dir().join("room-b")).expect("create dir_b room-b");
+        let file_a = dir_a.files_dir().join("room-b").join("att-shared");
+        let file_b = dir_b.files_dir().join("room-b").join("att-shared");
+        std::fs::write(&file_a, b"hub-a-file").expect("write file_a");
+        std::fs::write(&file_b, b"hub-b-file").expect("write file_b");
+
+        let store = HubStore::open_file(dir_a.db_path()).expect("open hub-a store");
+        seed_base_fixtures(&store).await;
+        let t0 = Utc.with_ymd_and_hms(2026, 11, 27, 15, 30, 0).unwrap();
+
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO attachments (attachment_id, message_id, room_id, original_filename, stored_rel_path, mime_type, byte_size, sha256, is_inline_safe, created_at)
+                     VALUES ('att-shared', NULL, 'room-b', 's.txt', 'files/room-b/att-shared', 'text/plain', 10, 'aa', 1, ?1)",
+                    params![TS],
+                )
+                .map_err(super::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .expect("insert attachment");
+        assert!(
+            store
+                .delete_room("room-b", t0)
+                .await
+                .expect("delete room-b")
+        );
+
+        // 1. Passing a different existing data directory MUST fail before claiming or deleting.
+        let err_b = store
+            .sweep_pending_file_deletions_at(&dir_b, t0)
+            .await
+            .expect_err("mismatched existing data_dir must be rejected");
+        assert_eq!(err_b.code, ErrorCode::ErrValidation);
+
+        // 2. Passing a nonexistent data directory MUST fail instead of clearing outbox as NotFound.
+        let err_missing = store
+            .sweep_pending_file_deletions_at(&dir_missing, t0)
+            .await
+            .expect_err("nonexistent mismatched data_dir must be rejected");
+        assert_eq!(err_missing.code, ErrorCode::ErrValidation);
+
+        // Both files and all outbox rows (unclaimed, attempts = 0) must remain completely intact.
+        assert!(file_a.exists(), "hub-a file must remain intact");
+        assert!(file_b.exists(), "hub-b file must remain intact");
+        let (pending_count, claimed_count): (i64, i64) = store
+            .read(|conn| {
+                let pc: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM pending_file_deletions WHERE attempts = 0",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .expect("pc");
+                let cc: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM pending_file_deletions WHERE claim_token IS NOT NULL",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .expect("cc");
+                Ok((pc, cc))
+            })
+            .await
+            .expect("verify outbox untouched");
+        assert_eq!(pending_count, 2);
+        assert_eq!(claimed_count, 0);
+
+        // 3. Sweeping with the matching data root removes only hub-a's files and preserves hub-b.
+        let report = store
+            .sweep_pending_file_deletions_at(&dir_a, t0)
+            .await
+            .expect("matching data_dir sweep must succeed");
+        assert_eq!(report.removed, 2);
+        assert_eq!(report.failed, 0);
+        assert!(!file_a.exists());
+        assert!(file_b.exists(), "hub-b file must never be touched");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[tokio::test]
+    async fn open_file_rejects_symlink_reparse_or_hardlink_db_and_lock_aliases() {
+        let base_tmp =
+            std::env::temp_dir().join(format!("dot-nexus-db-alias-guard-{}", new_uuid_v7()));
+        let dir_real = base_tmp.join("real");
+        let dir_other = base_tmp.join("other");
+        let dir_lock_link = base_tmp.join("lock-link");
+        std::fs::create_dir_all(&dir_real).expect("create dir_real");
+        std::fs::create_dir_all(&dir_other).expect("create dir_other");
+        std::fs::create_dir_all(&dir_lock_link).expect("create dir_lock_link");
+
+        let real_db = dir_real.join("nexus.db");
+        let store = HubStore::open_file(&real_db).expect("fresh DB creation must succeed");
+
+        // 1. Cross-parent DB file alias tests:
+        #[cfg(unix)]
+        {
+            let sym_db = dir_other.join("nexus.db");
+            std::os::unix::fs::symlink(&real_db, &sym_db).expect("create db symlink");
+            let sym_err = HubStore::open_file(&sym_db)
+                .expect_err("opening DB via symlink in another parent must fail");
+            assert_eq!(sym_err.code, ErrorCode::ErrPathTraversal);
+            let _ = std::fs::remove_file(&sym_db);
+
+            let hard_db = dir_other.join("nexus-hard.db");
+            std::fs::hard_link(&real_db, &hard_db).expect("create db hard link");
+            let hard_err = HubStore::open_file(&hard_db)
+                .expect_err("opening DB via hard link in another parent must fail");
+            assert_eq!(hard_err.code, ErrorCode::ErrPathTraversal);
+            let _ = std::fs::remove_file(&hard_db);
+        }
+
+        #[cfg(windows)]
+        {
+            // Junction / directory reparse point placed at DB path or lock path must be rejected.
+            let junction_db = dir_other.join("nexus.db");
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junction_db.to_string_lossy(),
+                    &dir_real.to_string_lossy(),
+                ])
+                .status()
+                .expect("run mklink /J for db path");
+            assert!(status.success(), "mklink /J must succeed");
+            let j_err = HubStore::open_file(&junction_db)
+                .expect_err("reparse point / junction at DB path must be rejected");
+            assert_eq!(j_err.code, ErrorCode::ErrPathTraversal);
+            let _ = std::fs::remove_dir(&junction_db);
+
+            // If file symlink privilege is available on this Windows host, also verify symlink rejection.
+            let sym_db = dir_other.join("nexus-sym.db");
+            if std::os::windows::fs::symlink_file(&real_db, &sym_db).is_ok() {
+                let sym_err = HubStore::open_file(&sym_db)
+                    .expect_err("Windows file symlink at DB path must be rejected");
+                assert_eq!(sym_err.code, ErrorCode::ErrPathTraversal);
+                let _ = std::fs::remove_file(&sym_db);
+            }
+
+            // Junction at `.nexus.lock` must also be rejected.
+            let junction_lock = dir_lock_link.join(".nexus.lock");
+            let lock_status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junction_lock.to_string_lossy(),
+                    &dir_real.to_string_lossy(),
+                ])
+                .status()
+                .expect("run mklink /J for lock path");
+            assert!(lock_status.success(), "mklink /J for lock must succeed");
+            let lock_err = HubStore::open_file(dir_lock_link.join("nexus.db"))
+                .expect_err("reparse point at .nexus.lock must be rejected");
+            assert_eq!(lock_err.code, ErrorCode::ErrPathTraversal);
+            let _ = std::fs::remove_dir(&junction_lock);
+        }
+
+        // 2. Normal reopen of the legitimate DB after dropping `store` still works cleanly.
+        drop(store);
+        let reopened = HubStore::open_file(&real_db).expect("reopen legitimate DB must succeed");
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[tokio::test]
+    async fn dropping_last_store_clone_inside_write_callback_closes_sqlite_and_releases_lock_without_self_join()
+     {
+        let base_tmp =
+            std::env::temp_dir().join(format!("dot-nexus-self-drop-writer-{}", new_uuid_v7()));
+        let data_dir = NexusDataDir::new(&base_tmp);
+        let store = HubStore::open_file(data_dir.db_path()).expect("open store");
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        // Capture a `HubStore` clone inside the `write` callback, then drop all external clones
+        // while the callback is paused on the writer thread so the writer thread itself drops the
+        // very last `Arc<StoreInner>` when the callback finishes (`REQ-019 R3`).
+        let captured = store.clone();
+        let write_task = tokio::spawn(async move {
+            let store_for_call = store;
+            let res = store_for_call
+                .write(move |tx| {
+                    let _last_clone = captured;
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    tx.execute(
+                        "INSERT INTO rooms (room_id, name, created_at, updated_at)
+                         VALUES ('room-self-drop', 'Self Drop Room', ?1, ?1)",
+                        params![TS],
+                    )
+                    .map_err(super::map_sqlite_error)?;
+                    Ok(())
+                })
+                .await;
+            drop(store_for_call);
+            res
+        });
+
+        entered_rx
+            .await
+            .expect("write callback must run on SQLite writer thread");
+
+        // Abort the caller task so `store_for_call` is dropped externally; ONLY `_last_clone`
+        // inside the writer thread's callback remains alive!
+        write_task.abort();
+        let join_err = write_task.await.expect_err("caller task must be cancelled");
+        assert!(join_err.is_cancelled());
+
+        // While the write callback is still running, ownership lock must still be held.
+        let busy_err = HubStore::open_file(data_dir.db_path())
+            .expect_err("reopen must fail while writer callback still holds last store clone");
+        assert_eq!(busy_err.code, ErrorCode::ErrInternal);
+
+        // Release callback: commits tx, drops `_last_clone` ON the writer thread (no self-join
+        // panic/deadlock), closes SQLite `Connection`, and releases `.nexus.lock`.
+        release_tx.send(()).expect("release write callback");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let reopened = loop {
+            match HubStore::open_file(data_dir.db_path()) {
+                Ok(s) => break s,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => {
+                    panic!("reopen must succeed cleanly after writer thread exits: {err:?}")
+                }
+            }
+        };
+
+        let exists: bool = reopened
+            .read(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM rooms WHERE room_id = 'room-self-drop')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(super::map_sqlite_error)
+            })
+            .await
+            .expect("verify committed row");
+        assert!(
+            exists,
+            "write transaction must have committed cleanly before writer thread closed SQLite"
+        );
+
+        drop(reopened);
         let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }
