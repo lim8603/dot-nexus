@@ -1,16 +1,16 @@
 -- dot-nexus initial schema migration v1 (20 tables)
--- Source of truth: .cowork/03_design_artifacts/data_model.md (v1.8 Approved)
+-- Source of truth: .cowork/03_design_artifacts/data_model.md (v1.9 Approved)
 
 -- 1. schema_migrations
 CREATE TABLE IF NOT EXISTS schema_migrations (
-    version INTEGER PRIMARY KEY,
+    version INTEGER PRIMARY KEY NOT NULL,
     name TEXT NOT NULL,
     applied_at TEXT NOT NULL
 );
 
 -- 2. hub_state (singleton)
 CREATE TABLE IF NOT EXISTS hub_state (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
+    id INTEGER PRIMARY KEY NOT NULL CHECK (id = 1),
     global_kill_switch INTEGER NOT NULL DEFAULT 0 CHECK (global_kill_switch IN (0, 1)),
     kill_reason TEXT NULL,
     next_lease_id INTEGER NOT NULL DEFAULT 1 CHECK (next_lease_id >= 1),
@@ -22,7 +22,7 @@ VALUES (1, 0, NULL, 1, '1970-01-01T00:00:00Z');
 
 -- 3. humans (single authoritative store for multi-Human RBAC; default admin seeded only when COUNT(*) == 0 at bootstrap)
 CREATE TABLE IF NOT EXISTS humans (
-    human_id TEXT PRIMARY KEY,
+    human_id TEXT PRIMARY KEY NOT NULL,
     display_name TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin', 'member')),
     token_hash TEXT NULL UNIQUE,
@@ -35,7 +35,7 @@ CREATE TABLE IF NOT EXISTS humans (
 
 -- 4. human_sessions
 CREATE TABLE IF NOT EXISTS human_sessions (
-    session_id TEXT PRIMARY KEY,
+    session_id TEXT PRIMARY KEY NOT NULL,
     human_id TEXT NOT NULL REFERENCES humans(human_id) ON DELETE CASCADE,
     display_name_override TEXT NULL,
     is_no_auth INTEGER NOT NULL DEFAULT 0 CHECK (is_no_auth IN (0, 1)),
@@ -49,7 +49,7 @@ CREATE INDEX IF NOT EXISTS idx_human_sessions_human
 
 -- 5. rooms
 CREATE TABLE IF NOT EXISTS rooms (
-    room_id TEXT PRIMARY KEY,
+    room_id TEXT PRIMARY KEY NOT NULL,
     name TEXT NOT NULL UNIQUE,
     description TEXT NOT NULL DEFAULT '',
     leader_type TEXT NOT NULL DEFAULT 'none' CHECK (leader_type IN ('none', 'human', 'worker')),
@@ -88,7 +88,7 @@ VALUES (
 
 -- 6. workers
 CREATE TABLE IF NOT EXISTS workers (
-    worker_id TEXT PRIMARY KEY,
+    worker_id TEXT PRIMARY KEY NOT NULL,
     display_name TEXT NOT NULL,
     mode TEXT NOT NULL CHECK (mode IN ('daemon', 'mcp_only')),
     adapter_kind TEXT NOT NULL,
@@ -114,7 +114,7 @@ CREATE TABLE IF NOT EXISTS workers (
 
 -- 7. threads
 CREATE TABLE IF NOT EXISTS threads (
-    thread_id TEXT PRIMARY KEY,
+    thread_id TEXT PRIMARY KEY NOT NULL,
     room_id TEXT NOT NULL REFERENCES rooms(room_id) ON DELETE CASCADE,
     root_message_id TEXT NULL UNIQUE REFERENCES messages(message_id) ON DELETE SET NULL,
     kind TEXT NOT NULL CHECK (kind IN ('chat', 'parallel_ask', 'debate', 'mission')),
@@ -209,7 +209,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_thread_seq
     ON messages(thread_id, seq_id)
     WHERE thread_id IS NOT NULL;
 
--- Same-room / same-thread integrity triggers for threads.root_message_id and threads.conclusion_message_id
+-- Same-room / same-thread integrity triggers on threads AND reverse update guards on messages (REQ-014 R3)
 CREATE TRIGGER IF NOT EXISTS trg_threads_root_same_room_insert
 BEFORE INSERT ON threads
 WHEN NEW.root_message_id IS NOT NULL
@@ -272,9 +272,42 @@ BEGIN
     END;
 END;
 
+CREATE TRIGGER IF NOT EXISTS trg_messages_root_integrity_update
+BEFORE UPDATE OF message_id, room_id, thread_id ON messages
+WHEN EXISTS (SELECT 1 FROM threads WHERE root_message_id = OLD.message_id)
+BEGIN
+    SELECT CASE
+        WHEN NEW.message_id != OLD.message_id
+          OR NEW.thread_id IS NOT NULL
+          OR EXISTS (
+              SELECT 1 FROM threads
+              WHERE root_message_id = OLD.message_id
+                AND room_id != NEW.room_id
+          )
+        THEN RAISE(ABORT, 'ERR_CROSS_ROOM_REFERENCE')
+    END;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_messages_conclusion_integrity_update
+BEFORE UPDATE OF message_id, room_id, thread_id, kind ON messages
+WHEN EXISTS (SELECT 1 FROM threads WHERE conclusion_message_id = OLD.message_id)
+BEGIN
+    SELECT CASE
+        WHEN NEW.message_id != OLD.message_id
+          OR NEW.kind != 'conclusion'
+          OR NEW.thread_id IS NULL
+          OR EXISTS (
+              SELECT 1 FROM threads
+              WHERE conclusion_message_id = OLD.message_id
+                AND (room_id != NEW.room_id OR thread_id != NEW.thread_id)
+          )
+        THEN RAISE(ABORT, 'ERR_CROSS_ROOM_REFERENCE')
+    END;
+END;
+
 -- 9. attachments
 CREATE TABLE IF NOT EXISTS attachments (
-    attachment_id TEXT PRIMARY KEY,
+    attachment_id TEXT PRIMARY KEY NOT NULL,
     message_id TEXT NULL,
     room_id TEXT NOT NULL REFERENCES rooms(room_id) ON DELETE CASCADE,
     original_filename TEXT NOT NULL,
@@ -284,7 +317,8 @@ CREATE TABLE IF NOT EXISTS attachments (
     sha256 TEXT NOT NULL,
     is_inline_safe INTEGER NOT NULL CHECK (is_inline_safe IN (0, 1)),
     created_at TEXT NOT NULL,
-    FOREIGN KEY (room_id, message_id) REFERENCES messages(room_id, message_id) ON DELETE RESTRICT
+    FOREIGN KEY (room_id, message_id) REFERENCES messages(room_id, message_id) ON DELETE RESTRICT,
+    CHECK (stored_rel_path = 'files/' || room_id || '/' || attachment_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_attachments_message
@@ -307,7 +341,7 @@ CREATE TABLE IF NOT EXISTS thread_participants (
 
 -- 11. worker_runs
 CREATE TABLE IF NOT EXISTS worker_runs (
-    run_id TEXT PRIMARY KEY,
+    run_id TEXT PRIMARY KEY NOT NULL,
     worker_id TEXT NOT NULL REFERENCES workers(worker_id) ON DELETE CASCADE,
     generation INTEGER NOT NULL CHECK (generation >= 1),
     connection_id TEXT NULL,
@@ -395,7 +429,7 @@ CREATE INDEX IF NOT EXISTS idx_worker_runs_thread
 
 -- 12. mission_tasks
 CREATE TABLE IF NOT EXISTS mission_tasks (
-    task_id TEXT PRIMARY KEY,
+    task_id TEXT PRIMARY KEY NOT NULL,
     thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
     seq INTEGER NOT NULL,
     task_revision INTEGER NOT NULL DEFAULT 1 CHECK (task_revision >= 1),
@@ -455,7 +489,7 @@ CREATE INDEX IF NOT EXISTS idx_mission_tasks_completed
 
 -- 13. handoffs
 CREATE TABLE IF NOT EXISTS handoffs (
-    handoff_id TEXT PRIMARY KEY,
+    handoff_id TEXT PRIMARY KEY NOT NULL,
     worker_id TEXT NOT NULL REFERENCES workers(worker_id) ON DELETE CASCADE,
     from_generation INTEGER NOT NULL,
     to_generation INTEGER NOT NULL,
@@ -479,7 +513,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_handoffs_one_completed_gen
 
 -- 14. locks
 CREATE TABLE IF NOT EXISTS locks (
-    resource_name TEXT PRIMARY KEY,
+    resource_name TEXT PRIMARY KEY NOT NULL,
     lease_id INTEGER NOT NULL,
     owner_worker_id TEXT NOT NULL,
     owner_connection_id TEXT NULL,
@@ -516,7 +550,7 @@ CREATE INDEX IF NOT EXISTS idx_lock_waiters_conn
 
 -- 16. skills
 CREATE TABLE IF NOT EXISTS skills (
-    slug TEXT PRIMARY KEY,
+    slug TEXT PRIMARY KEY NOT NULL,
     name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
     file_rel_path TEXT NOT NULL UNIQUE,
@@ -536,7 +570,7 @@ CREATE TABLE IF NOT EXISTS worker_skills (
 
 -- 18. worker_evaluations
 CREATE TABLE IF NOT EXISTS worker_evaluations (
-    eval_id TEXT PRIMARY KEY,
+    eval_id TEXT PRIMARY KEY NOT NULL,
     target_kind TEXT NOT NULL CHECK (target_kind IN ('run', 'thread')),
     worker_id TEXT NOT NULL REFERENCES workers(worker_id) ON DELETE RESTRICT,
     room_id TEXT NOT NULL REFERENCES rooms(room_id) ON DELETE RESTRICT,
@@ -591,9 +625,29 @@ CREATE INDEX IF NOT EXISTS idx_room_ambient_enabled
     ON room_ambient_workers(room_id)
     WHERE enabled = 1;
 
--- 20. pending_file_deletions
+-- 20. pending_file_deletions (structured room/attachment deletion outbox + legacy quarantine, REQ-014 R1/R2)
 CREATE TABLE IF NOT EXISTS pending_file_deletions (
-    path_rel TEXT PRIMARY KEY,
+    path_rel TEXT PRIMARY KEY NOT NULL,
+    target_kind TEXT NOT NULL CHECK (target_kind IN ('attachment_file', 'room_dir', 'quarantined')),
+    room_id TEXT NOT NULL,
+    attachment_id TEXT NULL,
     created_at TEXT NOT NULL,
-    attempts INTEGER NOT NULL DEFAULT 0
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NULL,
+    CHECK (
+        (
+            target_kind = 'attachment_file'
+            AND attachment_id IS NOT NULL
+            AND path_rel = 'files/' || room_id || '/' || attachment_id
+        )
+        OR (
+            target_kind = 'room_dir'
+            AND attachment_id IS NULL
+            AND path_rel = 'files/' || room_id
+        )
+        OR (
+            target_kind = 'quarantined'
+            AND last_error IS NOT NULL
+        )
+    )
 );

@@ -190,7 +190,7 @@ impl ErrorCode {
 }
 
 /// Internal state-transition and run-failure reason codes that are persisted in DB/system events
-/// and are intentionally excluded from public HTTP `ErrorCode` responses (`interface_contract.md` §2.3, §3.2).
+/// and are intentionally excluded from public HTTP `ErrorCode` responses (`interface_contract.md` §2.3, §3.2, `ADR-006`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum InternalReasonCode {
@@ -198,6 +198,8 @@ pub enum InternalReasonCode {
     ErrPlanParseFailed,
     /// Worker outbound channel disconnected during `dispatch_start` (transitions run to `failed`).
     ErrDispatchSendFailed,
+    /// Unfinished `queued`/`running` run cancelled during hub boot recovery (`ADR-006`, `functional_spec.md`).
+    ErrHubRestarted,
 }
 
 impl InternalReasonCode {
@@ -207,6 +209,7 @@ impl InternalReasonCode {
         match self {
             Self::ErrPlanParseFailed => "ERR_PLAN_PARSE_FAILED",
             Self::ErrDispatchSendFailed => "ERR_DISPATCH_SEND_FAILED",
+            Self::ErrHubRestarted => "ERR_HUB_RESTARTED",
         }
     }
 }
@@ -487,7 +490,12 @@ mod tests {
             serde_json::to_value(InternalReasonCode::ErrDispatchSendFailed).expect("serialize"),
             json!("ERR_DISPATCH_SEND_FAILED")
         );
+        assert_eq!(
+            serde_json::to_value(InternalReasonCode::ErrHubRestarted).expect("serialize"),
+            json!("ERR_HUB_RESTARTED")
+        );
         assert!(serde_json::from_value::<ErrorCode>(json!("ERR_PLAN_PARSE_FAILED")).is_err());
         assert!(serde_json::from_value::<ErrorCode>(json!("ERR_DISPATCH_SEND_FAILED")).is_err());
+        assert!(serde_json::from_value::<ErrorCode>(json!("ERR_HUB_RESTARTED")).is_err());
     }
 }
