@@ -72,7 +72,7 @@
 | `501` / `-32601` | `ERR_FEATURE_NOT_ENABLED` | 해당 마일스톤 미활성 기능/MCP 툴 직접 호출 (`R10`) | 릴리즈 버전 확인 |
 | `507` | `ERR_INSUFFICIENT_STORAGE` | 로컬 디스크 여유 공간 부족(`ENOSPC`) | 임시 파일 정리 후 오류 반환 |
 
-> **내부 상태 전이·실행 실패 사유 코드 분리:** `ERR_PLAN_PARSE_FAILED`(§2.3 `Planning → Paused` 전이 사유)와 `ERR_DISPATCH_SEND_FAILED`(§3.2 `running → failed` 송신 실패 사유)는 DB/시스템 이벤트에 기록되는 내부 사유 코드(`InternalReasonCode`)로, 위 공개 HTTP `ErrorCode` 응답 표와는 타입 경계로 분리한다.
+> **내부 상태 전이·실행 실패 사유 코드 분리:** `ERR_PLAN_PARSE_FAILED`(§2.3 `Planning → Paused` 전이 사유), `ERR_DISPATCH_SEND_FAILED`(§3.2 `running → failed` 송신 실패 사유), `ERR_HUB_RESTARTED`(부팅 복구 `queued`/`running → cancelled` 사유, `ADR-006`)는 DB/시스템 이벤트에 기록되는 내부 사유 코드(`InternalReasonCode`)로, 위 공개 HTTP `ErrorCode` 응답 표와는 타입 경계로 분리한다.
 
 ---
 

@@ -108,6 +108,8 @@
 | `idx_threads_active_deadline` | `(deadline_at) WHERE status IN ('planning','executing','summarizing')` | Partial B-Tree |
 | `trg_threads_root_same_room` | `root_message_id IS NOT NULL`이면 해당 메시지가 `messages.room_id = NEW.room_id AND messages.thread_id IS NULL`임을 검증 (`RAISE(ABORT, 'ERR_CROSS_ROOM_REFERENCE')`) | SQLite `BEFORE INSERT/UPDATE` Trigger |
 | `trg_threads_conclusion_same_thread` | `conclusion_message_id IS NOT NULL`이면 해당 메시지가 `messages.room_id = NEW.room_id AND messages.thread_id = NEW.thread_id AND messages.kind = 'conclusion'`임을 검증 | SQLite `BEFORE INSERT/UPDATE` Trigger |
+| `trg_messages_root_integrity_update` | 이미 `threads.root_message_id`로 참조 중인 메시지의 `message_id`/`room_id`/`thread_id` 변경 시 동일 방·`thread_id IS NULL` 불변식 위반 차단 (`RAISE(ABORT, 'ERR_CROSS_ROOM_REFERENCE')`, `REQ-014 R3`) | SQLite `BEFORE UPDATE` Trigger |
+| `trg_messages_conclusion_integrity_update` | 이미 `threads.conclusion_message_id`로 참조 중인 메시지의 `message_id`/`room_id`/`thread_id`/`kind` 변경 시 동일 방·동일 스레드·`kind='conclusion'` 불변식 위반 차단 (`REQ-014 R3`) | SQLite `BEFORE UPDATE` Trigger |
 
 ### 1.5 `thread_participants`
 | 필드 | 타입 | 제약 | 설명 |
@@ -171,7 +173,7 @@
 | `message_id` | `TEXT` | `NULL, COMPOSITE FK (room_id, message_id) -> messages(room_id, message_id) ON DELETE RESTRICT` | 연결 메시지 (`R9` 타방 참조 차단; SQLite 복합 `SET NULL` 충돌 방지를 위해 `RESTRICT` 적용, §1.16 분리 삭제 트랜잭션 사용) |
 | `room_id` | `TEXT` | `NOT NULL FK -> rooms(room_id) ON DELETE CASCADE` | 소속 방 |
 | `original_filename` | `TEXT` | `NOT NULL` | 표시용 원본 파일명 (디스크 경로로 사용 금지) |
-| `stored_rel_path` | `TEXT` | `NOT NULL UNIQUE` | `.nexus/files/<room_id>/<attachment_id>` 상대 경로 |
+| `stored_rel_path` | `TEXT` | `NOT NULL UNIQUE CHECK (stored_rel_path = 'files/' \|\| room_id \|\| '/' \|\| attachment_id)` | `.nexus/files/<room_id>/<attachment_id>` 상대 경로 (방·첨부 ID 귀속 DB 강제, `REQ-014 R1`) |
 | `mime_type` | `TEXT` | `NOT NULL` | 감지/검증된 MIME 타입 |
 | `byte_size` | `INTEGER` | `NOT NULL CHECK (byte_size >= 0)` | 파일 바이트 크기 |
 | `sha256` | `TEXT` | `NOT NULL` | 무결성 SHA-256 hex |
@@ -394,12 +396,19 @@
 
 **인덱스:** `idx_room_ambient_enabled` on `(room_id) WHERE enabled = 1` (Partial B-Tree)
 
-### 1.18 `pending_file_deletions` (방 삭제 파일 정리 아웃박스, `REQ-004 R6`)
+### 1.18 `pending_file_deletions` (방 삭제 파일 정리 아웃박스, `REQ-004 R6`, `REQ-014 R1/R2`)
 | 필드 | 타입 | 제약 | 설명 |
 |---|---|---|---|
-| `path_rel` | `TEXT` | `PK` | `.nexus/files/...` 삭제 대기 상대 경로 |
+| `path_rel` | `TEXT` | `PK NOT NULL` | `.nexus/files/...` 삭제 대기 상대 경로 (격리 행은 `quarantined:...`) |
+| `target_kind` | `TEXT` | `NOT NULL CHECK (target_kind IN ('attachment_file','room_dir','quarantined'))` | 삭제 대상 종류 — 첨부 단일 파일 삭제와 방 디렉터리 삭제·손상 행 격리를 엄격 분리 |
+| `room_id` | `TEXT` | `NOT NULL` | 삭제 대상 소속 방 ID (스윕 경계 검증 키) |
+| `attachment_id` | `TEXT` | `NULL` | `target_kind='attachment_file'` 전용 첨부 ID |
 | `created_at` | `TEXT` | `NOT NULL` | 아웃박스 등록 시각 |
 | `attempts` | `INTEGER` | `NOT NULL DEFAULT 0` | 정리 재시도 횟수 |
+| `last_error` | `TEXT` | `NULL` | 격리 또는 일시 실패 사유 (운영자 확인용) |
+
+- **테이블 수준 제약:** `CHECK ((target_kind = 'attachment_file' AND attachment_id IS NOT NULL AND path_rel = 'files/' || room_id || '/' || attachment_id) OR (target_kind = 'room_dir' AND attachment_id IS NULL AND path_rel = 'files/' || room_id) OR (target_kind = 'quarantined' AND last_error IS NOT NULL))`
+- **참고 (SQLite `TEXT PRIMARY KEY NOT NULL`, `REQ-014 R2`):** 모든 비정수 `TEXT PRIMARY KEY` 컬럼 13종은 SQLite rowid 테이블의 `NULL` 허용 함정을 차단하기 위해 명시적 `NOT NULL`을 선언한다.
 
 ### 1.19 삭제 및 이력 보존 정책 (`REQ-003 R2`, `REQ-004 R1, R6`, `FR-019` — SQLite 복합 FK·디스크 복구 규약)
 
@@ -479,7 +488,8 @@ erDiagram
 
 | 버전 | 변경 내용 | 호환성 |
 |---|---|---|
-| `v1` (`0001_initial_schema.sql`) | `v0.1`~`v0.3` 전체 **20개 테이블**(`rooms`, `threads`, `thread_participants`, `mission_tasks`, `messages`, `attachments`, `workers`, `worker_runs`, `worker_evaluations`, `handoffs`, `locks`, `lock_waiters`, `skills`, `worker_skills`, `humans`, `human_sessions`, `room_ambient_workers`, `hub_state`, `pending_file_deletions`, `schema_migrations`), 소속 일치 복합 FK(`RESTRICT`)/트리거 및 기본 방 `#general` 시드 *(기본 `admin` 계정은 빈 DB 최초 기동 `SELECT COUNT(*) FROM humans == 0` 시에만 부트스트랩 시드 — 재기동 시 폐기·회전 계정 미복원, `REQ-006 R3`)* | Forward (초기 기준선) |
+| `v1` (`0001_initial_schema.sql`) | `v0.1`~`v0.3` 전체 **20개 테이블**(`rooms`, `threads`, `thread_participants`, `mission_tasks`, `messages`, `attachments`, `workers`, `worker_runs`, `worker_evaluations`, `handoffs`, `locks`, `lock_waiters`, `skills`, `worker_skills`, `humans`, `human_sessions`, `room_ambient_workers`, `hub_state`, `pending_file_deletions`, `schema_migrations`), 13종 `TEXT PRIMARY KEY NOT NULL`, 소속 일치 복합 FK(`RESTRICT`)/양방향 트리거 및 기본 방 `#general` 시드 *(기본 `admin` 계정은 빈 DB 최초 기동 `SELECT COUNT(*) FROM humans == 0` 시에만 부트스트랩 시드 — 재기동 시 폐기·회전 계정 미복원, `REQ-006 R3`)* | Forward (초기 기준선) |
+| `v2` (`0002_pk_outbox_and_message_hardening`) | 구 `v1` DB 업그레이드 경로: `pending_file_deletions` 구조화 재구성(손상/`NULL` 행 `target_kind='quarantined'` 격리), 구 `v1` 테이블 `TEXT PK NOT NULL` 가드 트리거 및 `messages` 루트·결론 역방향 불변 트리거 보강 (`REQ-014 R1~R3`) | Forward-compatible |
 | 향후 `v2+` | `nexus-core` 내장 SQL 파일(`include_str!`)을 부팅 시 트랜잭션 내 순차 적용, `schema_migrations`로 버전 추적. 파괴적 컬럼 삭제 없이 Additive 마이그레이션 원칙 준수 | Forward-compatible |
 
 ---
