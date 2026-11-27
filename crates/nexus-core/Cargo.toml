@@ -10,8 +10,10 @@ repository.workspace = true
 
 [dependencies]
 axum.workspace = true
+cap-primitives.workspace = true
 cap-std.workspace = true
 chrono.workspace = true
+io-lifetimes.workspace = true
 nexus-protocol.workspace = true
 rusqlite.workspace = true
 tokio.workspace = true

@@ -10,11 +10,12 @@ use std::thread;
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use nexus_protocol::{DomainError, ErrorCode, InternalReasonCode, new_uuid_v7};
-use rusqlite::types::Value as SqlValue;
+use rusqlite::types::ValueRef;
 use rusqlite::{
-    Connection, ErrorCode as SqliteErrorCode, OpenFlags, Transaction, TransactionBehavior, params,
+    Connection, ErrorCode as SqliteErrorCode, OpenFlags, Row, Transaction, TransactionBehavior,
+    params,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
 use crate::infra::fs::NexusDataDir;
 
@@ -60,6 +61,83 @@ BEGIN
 END;
 ";
 
+/// Reuse-blocking triggers preventing room/attachment creation on a storage path with an
+/// uncompleted non-quarantined outbox deletion job (`REQ-016 R2`).
+const OUTBOX_REUSE_GUARD_TRIGGERS_SQL: &str = "
+CREATE TRIGGER IF NOT EXISTS trg_rooms_block_pending_deletion_reuse
+BEFORE INSERT ON rooms
+WHEN EXISTS (
+    SELECT 1 FROM pending_file_deletions
+    WHERE target_kind != 'quarantined'
+      AND room_id = NEW.room_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'ERR_ROOM_DELETION_PENDING');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_attachments_block_pending_deletion_reuse
+BEFORE INSERT ON attachments
+WHEN EXISTS (
+    SELECT 1 FROM pending_file_deletions
+    WHERE target_kind != 'quarantined'
+      AND (
+          (target_kind = 'room_dir' AND room_id = NEW.room_id)
+          OR path_rel = NEW.stored_rel_path
+      )
+)
+BEGIN
+    SELECT RAISE(ABORT, 'ERR_ROOM_DELETION_PENDING');
+END;
+";
+
+/// Canonical v3 `pending_file_deletions` table DDL.
+const PENDING_FILE_DELETIONS_V3_DDL: &str = "
+CREATE TABLE pending_file_deletions (
+    path_rel TEXT PRIMARY KEY NOT NULL,
+    job_id TEXT NOT NULL UNIQUE,
+    target_kind TEXT NOT NULL CHECK (target_kind IN ('attachment_file', 'room_dir', 'quarantined')),
+    room_id TEXT NOT NULL,
+    attachment_id TEXT NULL,
+    created_at TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    claim_token TEXT NULL,
+    lease_expires_at TEXT NULL,
+    last_error TEXT NULL,
+    CHECK (
+        typeof(path_rel) = 'text'
+        AND typeof(job_id) = 'text'
+        AND typeof(target_kind) = 'text'
+        AND typeof(room_id) = 'text'
+        AND (attachment_id IS NULL OR typeof(attachment_id) = 'text')
+        AND typeof(created_at) = 'text'
+        AND typeof(attempts) = 'integer'
+        AND (claim_token IS NULL OR typeof(claim_token) = 'text')
+        AND (lease_expires_at IS NULL OR typeof(lease_expires_at) = 'text')
+        AND (last_error IS NULL OR typeof(last_error) = 'text')
+    ),
+    CHECK (
+        (claim_token IS NULL AND lease_expires_at IS NULL)
+        OR (claim_token IS NOT NULL AND lease_expires_at IS NOT NULL)
+    ),
+    CHECK (
+        (
+            target_kind = 'attachment_file'
+            AND attachment_id IS NOT NULL
+            AND path_rel = 'files/' || room_id || '/' || attachment_id
+        )
+        OR (
+            target_kind = 'room_dir'
+            AND attachment_id IS NULL
+            AND path_rel = 'files/' || room_id
+        )
+        OR (
+            target_kind = 'quarantined'
+            AND last_error IS NOT NULL
+        )
+    )
+);
+";
+
 /// All 13 tables whose primary key is a single `TEXT` column requiring explicit `NOT NULL` (`REQ-014 R2`).
 const TEXT_PK_TABLES: &[(&str, &str)] = &[
     ("humans", "human_id"),
@@ -76,6 +154,33 @@ const TEXT_PK_TABLES: &[(&str, &str)] = &[
     ("worker_evaluations", "eval_id"),
     ("pending_file_deletions", "path_rel"),
 ];
+
+/// Panic-free SQLite cell representation decoded directly from `ValueRef` bytes (`REQ-016 R4`).
+///
+/// Unlike `rusqlite::types::Value`, this NEVER calls `from_utf8(...).expect(...)` on SQLite `TEXT`
+/// cells containing invalid UTF-8 byte sequences (e.g., `CAST(X'FFFE' AS TEXT)`).
+#[derive(Debug, Clone)]
+enum RawSqlCell {
+    Null,
+    Integer(i64),
+    Real,
+    Text(String),
+    InvalidUtf8Text,
+    Blob,
+}
+
+fn read_raw_cell(row: &Row<'_>, idx: usize) -> Result<RawSqlCell, rusqlite::Error> {
+    match row.get_ref(idx)? {
+        ValueRef::Null => Ok(RawSqlCell::Null),
+        ValueRef::Integer(n) => Ok(RawSqlCell::Integer(n)),
+        ValueRef::Real(_) => Ok(RawSqlCell::Real),
+        ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
+            Ok(s) => Ok(RawSqlCell::Text(s.to_owned())),
+            Err(_) => Ok(RawSqlCell::InvalidUtf8Text),
+        },
+        ValueRef::Blob(_) => Ok(RawSqlCell::Blob),
+    }
+}
 
 /// Normalized RFC-3339 UTC timestamp string (`YYYY-MM-DDTHH:MM:SS.sssZ`) ensuring exact
 /// lexicographical ordering in SQLite `TEXT` columns.
@@ -96,7 +201,7 @@ pub enum StoreBackend {
 /// Summary of crash/restart cleanup performed by [`HubStore::recover_on_boot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BootRecoveryReport {
-    /// Non-terminal `queued`/`running` runs marked `cancelled` with `ERR_HUB_RESTARTED` (`REQ-008 R4`, `REQ-014 R5`).
+    /// Non-terminal `queued`/`running` runs marked `cancelled` with `ERR_HUB_RESTARTED`.
     pub cancelled_runs: usize,
     /// Workers reset from `idle`/`busy` to `offline` with `connection_id = NULL`.
     pub offlined_workers: usize,
@@ -117,19 +222,21 @@ pub struct FileSweepReport {
     pub removed: usize,
     /// Outbox rows whose deletion was refused or failed transiently (attempts incremented for retry).
     pub failed: usize,
-    /// Quarantined rows skipped safely without blocking valid rows (`REQ-014 R2`, `REQ-015 R2/R4`).
+    /// Quarantined rows verified as persisted in DB without blocking valid rows.
     pub quarantined: usize,
 }
 
 struct RawPendingRow {
     rowid: i64,
-    path_rel: SqlValue,
-    job_id: SqlValue,
-    target_kind: SqlValue,
-    room_id: SqlValue,
-    attachment_id: SqlValue,
-    claim_token: SqlValue,
-    lease_expires_at: SqlValue,
+    path_rel: RawSqlCell,
+    job_id: RawSqlCell,
+    target_kind: RawSqlCell,
+    room_id: RawSqlCell,
+    attachment_id: RawSqlCell,
+    created_at: RawSqlCell,
+    claim_token: RawSqlCell,
+    lease_expires_at: RawSqlCell,
+    last_error: RawSqlCell,
 }
 
 struct DecodedPendingRow {
@@ -144,14 +251,17 @@ struct DecodedPendingRow {
 
 impl RawPendingRow {
     fn decode(&self) -> Option<DecodedPendingRow> {
+        // Also validate created_at and last_error encoding so corrupted UTF-8 in any column is caught.
+        let _created = cell_text_required(&self.created_at)?;
+        let _last_err = cell_text_optional(&self.last_error)?;
         Some(DecodedPendingRow {
-            path_rel: sql_text_required(&self.path_rel)?,
-            job_id: sql_text_required(&self.job_id)?,
-            target_kind: sql_text_required(&self.target_kind)?,
-            room_id: sql_text_required(&self.room_id)?,
-            attachment_id: sql_text_optional(&self.attachment_id)?,
-            existing_claim: sql_text_optional(&self.claim_token)?,
-            existing_lease: sql_text_optional(&self.lease_expires_at)?,
+            path_rel: cell_text_required(&self.path_rel)?,
+            job_id: cell_text_required(&self.job_id)?,
+            target_kind: cell_text_required(&self.target_kind)?,
+            room_id: cell_text_required(&self.room_id)?,
+            attachment_id: cell_text_optional(&self.attachment_id)?,
+            existing_claim: cell_text_optional(&self.claim_token)?,
+            existing_lease: cell_text_optional(&self.lease_expires_at)?,
         })
     }
 }
@@ -177,6 +287,9 @@ type WriterJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
 struct StoreInner {
     backend: StoreBackend,
     writer_tx: mpsc::Sender<WriterJob>,
+    /// In-process single-flight gate ensuring disk deletion I/O from one sweep finishes before
+    /// another sweep in the same hub process begins (`REQ-016 R2`).
+    sweep_mutex: AsyncMutex<()>,
 }
 
 /// RAII guard enforcing `PRAGMA query_only = ON` on the shared in-memory connection during `read`,
@@ -199,11 +312,6 @@ impl Drop for QueryOnlyGuard<'_> {
 
 /// Concrete Unit-of-Work SQLite persistence boundary directly injected into `service` modules
 /// (`ADR-001`, `REQ-006 R5`).
-///
-/// All write operations are strictly serialized on a dedicated writer OS thread inside
-/// `BEGIN IMMEDIATE` transactions, preventing `SQLITE_BUSY` races and avoiding blocking Tokio
-/// async worker threads. File-backed reads execute on dedicated read-only WAL connections via
-/// `spawn_blocking`, and in-memory reads enforce `PRAGMA query_only = ON`.
 #[derive(Clone)]
 pub struct HubStore {
     inner: Arc<StoreInner>,
@@ -261,7 +369,11 @@ impl HubStore {
             })?;
 
         Ok(Self {
-            inner: Arc::new(StoreInner { backend, writer_tx }),
+            inner: Arc::new(StoreInner {
+                backend,
+                writer_tx,
+                sweep_mutex: AsyncMutex::new(()),
+            }),
         })
     }
 
@@ -296,9 +408,6 @@ impl HubStore {
     }
 
     /// Executes a strictly read-only query without blocking Tokio async worker threads.
-    ///
-    /// Both `File` (separate read-only WAL connection) and `InMemory` (RAII `PRAGMA query_only = ON`)
-    /// reject any write statements inside `op` (`REQ-014 R4`).
     pub async fn read<T, F>(&self, op: F) -> Result<T, DomainError>
     where
         T: Send + 'static,
@@ -351,7 +460,6 @@ impl HubStore {
         let restart_reason = InternalReasonCode::ErrHubRestarted.as_str();
 
         self.write(move |tx| {
-            // Exact binary literal comparison via substr() avoids LIKE `_` wildcard and case folding (REQ-015 R5).
             let cancelled_runs = tx
                 .execute(
                     "UPDATE worker_runs
@@ -388,7 +496,6 @@ impl HubStore {
                 .execute("DELETE FROM locks WHERE expires_at <= ?1", params![now_str])
                 .map_err(map_sqlite_error)?;
 
-            // Release any interrupted sweep leases left over from a prior process crash (REQ-015 R3).
             tx.execute(
                 "UPDATE pending_file_deletions
                  SET claim_token = NULL, lease_expires_at = NULL
@@ -511,9 +618,6 @@ impl HubStore {
     /// Deletes an entire room in the canonical 9-step `BEGIN IMMEDIATE` transaction and enqueues
     /// strictly scoped (`job_id`, `target_kind`, `room_id`, `attachment_id`) outbox records into
     /// `pending_file_deletions` before commit (`data_model.md` §1.19, `REQ-004 R6`, `REQ-014 R1`, `REQ-015 R3`).
-    ///
-    /// Disk deletion is NEVER performed before DB commit; callers invoke
-    /// [`HubStore::sweep_pending_file_deletions`] after this method returns `Ok(true)`.
     pub async fn delete_room(
         &self,
         room_id: impl Into<String>,
@@ -538,8 +642,6 @@ impl HubStore {
                 return Ok(false);
             }
 
-            // Step 1: Enqueue attachment file entries verified against (room_id, attachment_id)
-            // with fresh non-reusable UUID v7 `job_id`, quarantining any corrupted metadata.
             let attachments: Vec<(String, String)> = {
                 let mut stmt = tx
                     .prepare(
@@ -612,21 +714,18 @@ impl HubStore {
             )
             .map_err(map_sqlite_error)?;
 
-            // Step 2: Evaluations referencing room / threads / runs.
             tx.execute(
                 "DELETE FROM worker_evaluations WHERE room_id = ?1",
                 params![room_id],
             )
             .map_err(map_sqlite_error)?;
 
-            // Step 3: Attachments referencing messages.
             tx.execute(
                 "DELETE FROM attachments WHERE room_id = ?1",
                 params![room_id],
             )
             .map_err(map_sqlite_error)?;
 
-            // Step 4: Detach thread root/conclusion pointers.
             tx.execute(
                 "UPDATE threads
                  SET root_message_id = NULL, conclusion_message_id = NULL
@@ -635,11 +734,9 @@ impl HubStore {
             )
             .map_err(map_sqlite_error)?;
 
-            // Step 5: Delete messages.
             tx.execute("DELETE FROM messages WHERE room_id = ?1", params![room_id])
                 .map_err(map_sqlite_error)?;
 
-            // Step 6: Delete mission_tasks first to release completed_run_id RESTRICT references.
             tx.execute(
                 "DELETE FROM mission_tasks
                  WHERE thread_id IN (SELECT thread_id FROM threads WHERE room_id = ?1)",
@@ -647,18 +744,15 @@ impl HubStore {
             )
             .map_err(map_sqlite_error)?;
 
-            // Step 7: Delete worker_runs to release (room_id, thread_id) RESTRICT references to threads.
             tx.execute(
                 "DELETE FROM worker_runs WHERE room_id = ?1",
                 params![room_id],
             )
             .map_err(map_sqlite_error)?;
 
-            // Step 8: Delete threads (cascades thread_participants).
             tx.execute("DELETE FROM threads WHERE room_id = ?1", params![room_id])
                 .map_err(map_sqlite_error)?;
 
-            // Step 9: Delete room (cascades room_ambient_workers).
             let deleted = tx
                 .execute("DELETE FROM rooms WHERE room_id = ?1", params![room_id])
                 .map_err(map_sqlite_error)?;
@@ -707,8 +801,8 @@ impl HubStore {
     }
 
     /// Atomically claims unclaimed (or lease-expired) actionable `pending_file_deletions` rows
-    /// for a single sweep execution, while quarantining any row that references a live room or
-    /// live attachment (`REQ-015 R2/R3/R4`).
+    /// for a single sweep execution, decoding every cell via panic-free `ValueRef` (`REQ-016 R4`)
+    /// and quarantining any row that references a live room/attachment or has corrupt encoding.
     pub(crate) async fn claim_pending_file_deletions(
         &self,
         now: DateTime<Utc>,
@@ -721,7 +815,7 @@ impl HubStore {
             let raw_rows: Vec<RawPendingRow> = {
                 let mut stmt = tx
                     .prepare(
-                        "SELECT rowid, path_rel, job_id, target_kind, room_id, attachment_id, claim_token, lease_expires_at
+                        "SELECT rowid, path_rel, job_id, target_kind, room_id, attachment_id, created_at, claim_token, lease_expires_at, last_error
                          FROM pending_file_deletions
                          ORDER BY rowid ASC",
                     )
@@ -730,13 +824,15 @@ impl HubStore {
                     .query_map([], |row| {
                         Ok(RawPendingRow {
                             rowid: row.get::<_, i64>(0)?,
-                            path_rel: row.get::<_, SqlValue>(1)?,
-                            job_id: row.get::<_, SqlValue>(2)?,
-                            target_kind: row.get::<_, SqlValue>(3)?,
-                            room_id: row.get::<_, SqlValue>(4)?,
-                            attachment_id: row.get::<_, SqlValue>(5)?,
-                            claim_token: row.get::<_, SqlValue>(6)?,
-                            lease_expires_at: row.get::<_, SqlValue>(7)?,
+                            path_rel: read_raw_cell(row, 1)?,
+                            job_id: read_raw_cell(row, 2)?,
+                            target_kind: read_raw_cell(row, 3)?,
+                            room_id: read_raw_cell(row, 4)?,
+                            attachment_id: read_raw_cell(row, 5)?,
+                            created_at: read_raw_cell(row, 6)?,
+                            claim_token: read_raw_cell(row, 7)?,
+                            lease_expires_at: read_raw_cell(row, 8)?,
+                            last_error: read_raw_cell(row, 9)?,
                         })
                     })
                     .map_err(map_sqlite_error)?;
@@ -751,25 +847,40 @@ impl HubStore {
             let mut quarantined = 0usize;
 
             for raw in raw_rows {
-                if matches!(&raw.target_kind, SqlValue::Text(k) if k == "quarantined") {
+                // If already cleanly quarantined with valid UTF-8 metadata, count it directly.
+                if matches!(&raw.target_kind, RawSqlCell::Text(k) if k == "quarantined")
+                    && raw.decode().is_some()
+                {
                     quarantined += 1;
                     continue;
                 }
 
-                // Decode strictly from raw SQLite storage values; never silently drop corrupt types (REQ-015 R4).
+                // Decode strictly from panic-free RawSqlCell; rewrite all columns to valid UTF-8
+                // quarantined record if any column has corrupt type or invalid UTF-8 (REQ-016 R4).
                 let Some(decoded) = raw.decode() else {
-                    // Quarantine corrupt storage-type row by rowid so it is accounted for and never blocks valid rows.
-                    let _ = tx.execute(
-                        "UPDATE pending_file_deletions
-                         SET target_kind = 'quarantined',
-                             claim_token = NULL,
-                             lease_expires_at = NULL,
-                             attempts = attempts + 1,
-                             last_error = 'corrupt_storage_type'
-                         WHERE rowid = ?1",
-                        params![raw.rowid],
-                    );
-                    quarantined += 1;
+                    let fresh_job_id = new_uuid_v7();
+                    let quarantine_path =
+                        format!("quarantined:corrupt_rowid_{}_{}", raw.rowid, fresh_job_id);
+                    let updated = tx
+                        .execute(
+                            "UPDATE pending_file_deletions
+                             SET path_rel = ?2,
+                                 job_id = ?3,
+                                 target_kind = 'quarantined',
+                                 room_id = '',
+                                 attachment_id = NULL,
+                                 created_at = ?4,
+                                 attempts = CASE WHEN typeof(attempts) = 'integer' THEN attempts + 1 ELSE 1 END,
+                                 claim_token = NULL,
+                                 lease_expires_at = NULL,
+                                 last_error = 'corrupt_storage_type_or_encoding'
+                             WHERE rowid = ?1",
+                            params![raw.rowid, quarantine_path, fresh_job_id, now_str],
+                        )
+                        .map_err(map_sqlite_error)?;
+                    if updated == 1 {
+                        quarantined += 1;
+                    }
                     continue;
                 };
 
@@ -783,24 +894,27 @@ impl HubStore {
                     continue;
                 }
 
-                // Guard against stale outbox jobs colliding with live/re-created rooms or attachments (REQ-015 R2).
+                // Guard against stale outbox jobs colliding with live rooms or attachments (REQ-015 R2).
                 if target_exists_in_live_db(
                     tx,
                     &decoded.room_id,
                     decoded.attachment_id.as_deref(),
                     &decoded.path_rel,
                 )? {
-                    tx.execute(
-                        "UPDATE pending_file_deletions
-                         SET target_kind = 'quarantined',
-                             claim_token = NULL,
-                             lease_expires_at = NULL,
-                             last_error = 'target_exists_in_live_db'
-                         WHERE job_id = ?1",
-                        params![decoded.job_id],
-                    )
-                    .map_err(map_sqlite_error)?;
-                    quarantined += 1;
+                    let updated = tx
+                        .execute(
+                            "UPDATE pending_file_deletions
+                             SET target_kind = 'quarantined',
+                                 claim_token = NULL,
+                                 lease_expires_at = NULL,
+                                 last_error = 'target_exists_in_live_db'
+                             WHERE job_id = ?1",
+                            params![decoded.job_id],
+                        )
+                        .map_err(map_sqlite_error)?;
+                    if updated == 1 {
+                        quarantined += 1;
+                    }
                     continue;
                 }
 
@@ -883,13 +997,16 @@ impl HubStore {
         .await
     }
 
-    /// Idempotently sweeps committed `pending_file_deletions` entries from disk at `now`
-    /// (`NFR-006`, `REQ-014 R1/R2`, `REQ-015 R1~R4`).
+    /// Idempotently sweeps committed `pending_file_deletions` entries from disk at `now`, holding
+    /// the in-process `sweep_mutex` across claim -> disk I/O -> finish so overlapping sweeps never
+    /// race on filesystem operations (`NFR-006`, `REQ-015 R1~R4`, `REQ-016 R1~R4`).
     pub async fn sweep_pending_file_deletions_at(
         &self,
         data_dir: &NexusDataDir,
         now: DateTime<Utc>,
     ) -> Result<FileSweepReport, DomainError> {
+        let _sweep_guard = self.inner.sweep_mutex.lock().await;
+
         let batch = self.claim_pending_file_deletions(now).await?;
         if batch.jobs.is_empty() {
             return Ok(FileSweepReport {
@@ -982,6 +1099,23 @@ fn target_exists_in_live_db(
     attachment_id: Option<&str>,
     path_rel: &str,
 ) -> Result<bool, DomainError> {
+    if let Some(att_id) = attachment_id {
+        // An individual attachment deletion is valid while its parent room remains alive;
+        // only block if that exact attachment_id or stored_rel_path is still live in DB.
+        let att_alive: bool = tx
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM attachments
+                     WHERE attachment_id = ?1 OR stored_rel_path = ?2
+                 )",
+                params![att_id, path_rel],
+                |row| row.get(0),
+            )
+            .map_err(map_sqlite_error)?;
+        return Ok(att_alive);
+    }
+
+    // Room directory deletion must never touch a room_id that is still alive or still has live attachments.
     let room_alive: bool = tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM rooms WHERE room_id = ?1)",
@@ -993,44 +1127,27 @@ fn target_exists_in_live_db(
         return Ok(true);
     }
 
-    let attachment_path_alive: bool = tx
+    let attachment_under_room_alive: bool = tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM attachments WHERE room_id = ?1 OR stored_rel_path = ?2)",
             params![room_id, path_rel],
             |row| row.get(0),
         )
         .map_err(map_sqlite_error)?;
-    if attachment_path_alive {
-        return Ok(true);
-    }
-
-    if let Some(att_id) = attachment_id {
-        let att_id_alive: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM attachments WHERE attachment_id = ?1)",
-                params![att_id],
-                |row| row.get(0),
-            )
-            .map_err(map_sqlite_error)?;
-        if att_id_alive {
-            return Ok(true);
-        }
-    }
-
-    Ok(false)
+    Ok(attachment_under_room_alive)
 }
 
-fn sql_text_required(val: &SqlValue) -> Option<String> {
+fn cell_text_required(val: &RawSqlCell) -> Option<String> {
     match val {
-        SqlValue::Text(s) => Some(s.clone()),
+        RawSqlCell::Text(s) => Some(s.clone()),
         _ => None,
     }
 }
 
-fn sql_text_optional(val: &SqlValue) -> Option<Option<String>> {
+fn cell_text_optional(val: &RawSqlCell) -> Option<Option<String>> {
     match val {
-        SqlValue::Null => Some(None),
-        SqlValue::Text(s) => Some(Some(s.clone())),
+        RawSqlCell::Null => Some(None),
+        RawSqlCell::Text(s) => Some(Some(s.clone())),
         _ => None,
     }
 }
@@ -1107,14 +1224,25 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), DomainError> {
             .map_err(map_sqlite_error)?;
         }
 
-        // v2: upgrade any legacy v1 DB with structured pending_file_deletions (job_id + lease + typeof CHECK),
-        // raw Value decoding to quarantine NULL/BLOB/malformed or live-owned rows, NOT NULL TEXT PK guards,
-        // and reverse message integrity triggers (REQ-014 R1~R3, REQ-015 R2~R4).
+        // v2: NOT NULL TEXT PK guards & reverse message integrity triggers for legacy v1 DBs.
         if !applied.contains(&2) {
-            apply_v2_hardening(tx, &now_str)?;
+            apply_v2_pk_and_message_hardening(tx)?;
             tx.execute(
                 "INSERT INTO schema_migrations (version, name, applied_at)
                  VALUES (2, '0002_pk_outbox_and_message_hardening', ?1)",
+                params![now_str],
+            )
+            .map_err(map_sqlite_error)?;
+        }
+
+        // v3: upgrade ANY legacy v1 OR previous v2 pending_file_deletions table to the strict v3
+        // schema (job_id + claim_token + lease_expires_at + typeof CHECK) via panic-free ValueRef,
+        // preserving existing quarantined rows and installing reuse-blocking triggers (REQ-016 R2/R3/R4).
+        if !applied.contains(&3) {
+            apply_v3_outbox_and_reuse_hardening(tx, &now_str)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at)
+                 VALUES (3, '0003_outbox_job_id_lease_and_reuse_guards', ?1)",
                 params![now_str],
             )
             .map_err(map_sqlite_error)?;
@@ -1137,154 +1265,7 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), DomainError> {
     })
 }
 
-fn apply_v2_hardening(tx: &Transaction<'_>, now_str: &str) -> Result<(), DomainError> {
-    // 1. Rebuild legacy pending_file_deletions if it lacks `job_id` or `target_kind`.
-    let has_job_id = table_has_column(tx, "pending_file_deletions", "job_id")?;
-    let has_target_kind = table_has_column(tx, "pending_file_deletions", "target_kind")?;
-    if !has_job_id || !has_target_kind {
-        // Read raw SQLite Values so BLOB/INTEGER/REAL/NULL storage classes NEVER abort migration (REQ-015 R4).
-        let legacy_rows: Vec<(i64, SqlValue, SqlValue, SqlValue)> = {
-            let mut stmt = tx
-                .prepare("SELECT rowid, path_rel, created_at, attempts FROM pending_file_deletions ORDER BY rowid ASC")
-                .map_err(map_sqlite_error)?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, SqlValue>(1)?,
-                        row.get::<_, SqlValue>(2)?,
-                        row.get::<_, SqlValue>(3)?,
-                    ))
-                })
-                .map_err(map_sqlite_error)?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(map_sqlite_error)?);
-            }
-            out
-        };
-
-        tx.execute_batch(
-            "DROP TABLE pending_file_deletions;
-             CREATE TABLE pending_file_deletions (
-                 path_rel TEXT PRIMARY KEY NOT NULL,
-                 job_id TEXT NOT NULL UNIQUE,
-                 target_kind TEXT NOT NULL CHECK (target_kind IN ('attachment_file', 'room_dir', 'quarantined')),
-                 room_id TEXT NOT NULL,
-                 attachment_id TEXT NULL,
-                 created_at TEXT NOT NULL,
-                 attempts INTEGER NOT NULL DEFAULT 0,
-                 claim_token TEXT NULL,
-                 lease_expires_at TEXT NULL,
-                 last_error TEXT NULL,
-                 CHECK (
-                     typeof(path_rel) = 'text'
-                     AND typeof(job_id) = 'text'
-                     AND typeof(target_kind) = 'text'
-                     AND typeof(room_id) = 'text'
-                     AND (attachment_id IS NULL OR typeof(attachment_id) = 'text')
-                     AND typeof(created_at) = 'text'
-                     AND typeof(attempts) = 'integer'
-                     AND (claim_token IS NULL OR typeof(claim_token) = 'text')
-                     AND (lease_expires_at IS NULL OR typeof(lease_expires_at) = 'text')
-                     AND (last_error IS NULL OR typeof(last_error) = 'text')
-                 ),
-                 CHECK (
-                     (claim_token IS NULL AND lease_expires_at IS NULL)
-                     OR (claim_token IS NOT NULL AND lease_expires_at IS NOT NULL)
-                 ),
-                 CHECK (
-                     (
-                         target_kind = 'attachment_file'
-                         AND attachment_id IS NOT NULL
-                         AND path_rel = 'files/' || room_id || '/' || attachment_id
-                     )
-                     OR (
-                         target_kind = 'room_dir'
-                         AND attachment_id IS NULL
-                         AND path_rel = 'files/' || room_id
-                     )
-                     OR (
-                         target_kind = 'quarantined'
-                         AND last_error IS NOT NULL
-                     )
-                 )
-             );",
-        )
-        .map_err(map_sqlite_error)?;
-
-        for (rowid, path_val, created_val, attempts_val) in legacy_rows {
-            let created_at = match created_val {
-                SqlValue::Text(s) if !s.trim().is_empty() => s,
-                _ => now_str.to_owned(),
-            };
-            let attempts = match attempts_val {
-                SqlValue::Integer(n) if n >= 0 => n,
-                _ => 0,
-            };
-            let job_id = new_uuid_v7();
-
-            match classify_legacy_outbox_value(&path_val) {
-                LegacyOutboxClassification::AttachmentFile {
-                    path_rel,
-                    room_id,
-                    attachment_id,
-                } => {
-                    // Quarantine if room or attachment is still live in DB (REQ-015 R2).
-                    if target_exists_in_live_db(tx, &room_id, Some(&attachment_id), &path_rel)? {
-                        let quarantine_key = format!("quarantined:legacy_live_rowid_{rowid}");
-                        tx.execute(
-                            "INSERT OR IGNORE INTO pending_file_deletions
-                                (path_rel, job_id, target_kind, room_id, attachment_id, created_at, attempts, last_error)
-                             VALUES (?1, ?2, 'quarantined', ?3, ?4, ?5, ?6, 'legacy_path_references_live_room_or_attachment')",
-                            params![quarantine_key, job_id, room_id, attachment_id, created_at, attempts],
-                        )
-                        .map_err(map_sqlite_error)?;
-                    } else {
-                        tx.execute(
-                            "INSERT OR IGNORE INTO pending_file_deletions
-                                (path_rel, job_id, target_kind, room_id, attachment_id, created_at, attempts)
-                             VALUES (?1, ?2, 'attachment_file', ?3, ?4, ?5, ?6)",
-                            params![path_rel, job_id, room_id, attachment_id, created_at, attempts],
-                        )
-                        .map_err(map_sqlite_error)?;
-                    }
-                }
-                LegacyOutboxClassification::RoomDir { path_rel, room_id } => {
-                    if target_exists_in_live_db(tx, &room_id, None, &path_rel)? {
-                        let quarantine_key = format!("quarantined:legacy_live_rowid_{rowid}");
-                        tx.execute(
-                            "INSERT OR IGNORE INTO pending_file_deletions
-                                (path_rel, job_id, target_kind, room_id, attachment_id, created_at, attempts, last_error)
-                             VALUES (?1, ?2, 'quarantined', ?3, NULL, ?4, ?5, 'legacy_path_references_live_room_or_attachment')",
-                            params![quarantine_key, job_id, room_id, created_at, attempts],
-                        )
-                        .map_err(map_sqlite_error)?;
-                    } else {
-                        tx.execute(
-                            "INSERT OR IGNORE INTO pending_file_deletions
-                                (path_rel, job_id, target_kind, room_id, attachment_id, created_at, attempts)
-                             VALUES (?1, ?2, 'room_dir', ?3, NULL, ?4, ?5)",
-                            params![path_rel, job_id, room_id, created_at, attempts],
-                        )
-                        .map_err(map_sqlite_error)?;
-                    }
-                }
-                LegacyOutboxClassification::Quarantine(reason) => {
-                    let quarantine_key = format!("quarantined:legacy_rowid_{rowid}");
-                    tx.execute(
-                        "INSERT OR IGNORE INTO pending_file_deletions
-                            (path_rel, job_id, target_kind, room_id, attachment_id, created_at, attempts, last_error)
-                         VALUES (?1, ?2, 'quarantined', '', NULL, ?3, ?4, ?5)",
-                        params![quarantine_key, job_id, created_at, attempts, reason],
-                    )
-                    .map_err(map_sqlite_error)?;
-                }
-            }
-        }
-    }
-
-    // 2. For any legacy v1 table whose TEXT PK column lacks NOT NULL, install strict BEFORE INSERT/UPDATE guards.
+fn apply_v2_pk_and_message_hardening(tx: &Transaction<'_>) -> Result<(), DomainError> {
     for &(table, pk_col) in TEXT_PK_TABLES {
         if !column_is_not_null(tx, table, pk_col)? {
             let sql = format!(
@@ -1305,8 +1286,231 @@ fn apply_v2_hardening(tx: &Transaction<'_>, now_str: &str) -> Result<(), DomainE
         }
     }
 
-    // 3. Ensure reverse message update integrity triggers exist on upgraded v1 DBs (REQ-014 R3).
     tx.execute_batch(MESSAGE_INTEGRITY_TRIGGERS_SQL)
+        .map_err(map_sqlite_error)?;
+
+    Ok(())
+}
+
+struct LegacyOutboxRow {
+    rowid: i64,
+    path_rel: RawSqlCell,
+    target_kind: Option<RawSqlCell>,
+    room_id: Option<RawSqlCell>,
+    attachment_id: Option<RawSqlCell>,
+    created_at: RawSqlCell,
+    attempts: RawSqlCell,
+    last_error: Option<RawSqlCell>,
+}
+
+fn apply_v3_outbox_and_reuse_hardening(
+    tx: &Transaction<'_>,
+    now_str: &str,
+) -> Result<(), DomainError> {
+    let has_job_id = table_has_column(tx, "pending_file_deletions", "job_id")?;
+    let has_claim_token = table_has_column(tx, "pending_file_deletions", "claim_token")?;
+    let has_lease_expires = table_has_column(tx, "pending_file_deletions", "lease_expires_at")?;
+
+    if !has_job_id || !has_claim_token || !has_lease_expires {
+        let has_target_kind = table_has_column(tx, "pending_file_deletions", "target_kind")?;
+        let has_room_id = table_has_column(tx, "pending_file_deletions", "room_id")?;
+        let has_attachment_id = table_has_column(tx, "pending_file_deletions", "attachment_id")?;
+        let has_last_error = table_has_column(tx, "pending_file_deletions", "last_error")?;
+
+        let legacy_rows: Vec<LegacyOutboxRow> = if has_target_kind
+            && has_room_id
+            && has_attachment_id
+            && has_last_error
+        {
+            // Previous v2 schema (REQ-015): read all structured columns via panic-free ValueRef.
+            let mut stmt = tx
+                .prepare(
+                    "SELECT rowid, path_rel, target_kind, room_id, attachment_id, created_at, attempts, last_error
+                     FROM pending_file_deletions
+                     ORDER BY rowid ASC",
+                )
+                .map_err(map_sqlite_error)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(LegacyOutboxRow {
+                        rowid: row.get::<_, i64>(0)?,
+                        path_rel: read_raw_cell(row, 1)?,
+                        target_kind: Some(read_raw_cell(row, 2)?),
+                        room_id: Some(read_raw_cell(row, 3)?),
+                        attachment_id: Some(read_raw_cell(row, 4)?),
+                        created_at: read_raw_cell(row, 5)?,
+                        attempts: read_raw_cell(row, 6)?,
+                        last_error: Some(read_raw_cell(row, 7)?),
+                    })
+                })
+                .map_err(map_sqlite_error)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(map_sqlite_error)?);
+            }
+            out
+        } else {
+            // Legacy v1 schema: only (path_rel, created_at, attempts).
+            let mut stmt = tx
+                .prepare(
+                    "SELECT rowid, path_rel, created_at, attempts
+                     FROM pending_file_deletions
+                     ORDER BY rowid ASC",
+                )
+                .map_err(map_sqlite_error)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(LegacyOutboxRow {
+                        rowid: row.get::<_, i64>(0)?,
+                        path_rel: read_raw_cell(row, 1)?,
+                        target_kind: None,
+                        room_id: None,
+                        attachment_id: None,
+                        created_at: read_raw_cell(row, 2)?,
+                        attempts: read_raw_cell(row, 3)?,
+                        last_error: None,
+                    })
+                })
+                .map_err(map_sqlite_error)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(map_sqlite_error)?);
+            }
+            out
+        };
+
+        tx.execute_batch(&format!(
+            "DROP TABLE pending_file_deletions; {PENDING_FILE_DELETIONS_V3_DDL}"
+        ))
+        .map_err(map_sqlite_error)?;
+
+        for legacy in legacy_rows {
+            let created_at = match legacy.created_at {
+                RawSqlCell::Text(s) if !s.trim().is_empty() => s,
+                _ => now_str.to_owned(),
+            };
+            let attempts = match legacy.attempts {
+                RawSqlCell::Integer(n) if n >= 0 => n,
+                _ => 0,
+            };
+            let job_id = new_uuid_v7();
+
+            // Preserve already-quarantined rows from previous v2 schema verbatim (REQ-016 R3).
+            if let Some(RawSqlCell::Text(ref kind)) = legacy.target_kind {
+                if kind == "quarantined" {
+                    let q_path = match &legacy.path_rel {
+                        RawSqlCell::Text(s) if !s.is_empty() => s.clone(),
+                        _ => format!("quarantined:v2_rowid_{}", legacy.rowid),
+                    };
+                    let q_room = legacy
+                        .room_id
+                        .as_ref()
+                        .and_then(cell_text_required)
+                        .unwrap_or_default();
+                    let q_att = legacy
+                        .attachment_id
+                        .as_ref()
+                        .and_then(cell_text_optional)
+                        .flatten();
+                    let q_err = legacy
+                        .last_error
+                        .as_ref()
+                        .and_then(cell_text_required)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "migrated_quarantined_row".to_owned());
+
+                    tx.execute(
+                        "INSERT OR IGNORE INTO pending_file_deletions
+                            (path_rel, job_id, target_kind, room_id, attachment_id, created_at, attempts, last_error)
+                         VALUES (?1, ?2, 'quarantined', ?3, ?4, ?5, ?6, ?7)",
+                        params![q_path, job_id, q_room, q_att, created_at, attempts, q_err],
+                    )
+                    .map_err(map_sqlite_error)?;
+                    continue;
+                }
+            }
+
+            match classify_legacy_outbox_cell(&legacy.path_rel) {
+                LegacyOutboxClassification::AttachmentFile {
+                    path_rel,
+                    room_id,
+                    attachment_id,
+                } => {
+                    if target_exists_in_live_db(tx, &room_id, Some(&attachment_id), &path_rel)? {
+                        let quarantine_key =
+                            format!("quarantined:legacy_live_rowid_{}", legacy.rowid);
+                        tx.execute(
+                            "INSERT OR IGNORE INTO pending_file_deletions
+                                (path_rel, job_id, target_kind, room_id, attachment_id, created_at, attempts, last_error)
+                             VALUES (?1, ?2, 'quarantined', ?3, ?4, ?5, ?6, 'legacy_path_references_live_room_or_attachment')",
+                            params![quarantine_key, job_id, room_id, attachment_id, created_at, attempts],
+                        )
+                        .map_err(map_sqlite_error)?;
+                    } else {
+                        let existing_err = legacy
+                            .last_error
+                            .as_ref()
+                            .and_then(cell_text_optional)
+                            .flatten();
+                        tx.execute(
+                            "INSERT OR IGNORE INTO pending_file_deletions
+                                (path_rel, job_id, target_kind, room_id, attachment_id, created_at, attempts, last_error)
+                             VALUES (?1, ?2, 'attachment_file', ?3, ?4, ?5, ?6, ?7)",
+                            params![
+                                path_rel,
+                                job_id,
+                                room_id,
+                                attachment_id,
+                                created_at,
+                                attempts,
+                                existing_err
+                            ],
+                        )
+                        .map_err(map_sqlite_error)?;
+                    }
+                }
+                LegacyOutboxClassification::RoomDir { path_rel, room_id } => {
+                    if target_exists_in_live_db(tx, &room_id, None, &path_rel)? {
+                        let quarantine_key =
+                            format!("quarantined:legacy_live_rowid_{}", legacy.rowid);
+                        tx.execute(
+                            "INSERT OR IGNORE INTO pending_file_deletions
+                                (path_rel, job_id, target_kind, room_id, attachment_id, created_at, attempts, last_error)
+                             VALUES (?1, ?2, 'quarantined', ?3, NULL, ?4, ?5, 'legacy_path_references_live_room_or_attachment')",
+                            params![quarantine_key, job_id, room_id, created_at, attempts],
+                        )
+                        .map_err(map_sqlite_error)?;
+                    } else {
+                        let existing_err = legacy
+                            .last_error
+                            .as_ref()
+                            .and_then(cell_text_optional)
+                            .flatten();
+                        tx.execute(
+                            "INSERT OR IGNORE INTO pending_file_deletions
+                                (path_rel, job_id, target_kind, room_id, attachment_id, created_at, attempts, last_error)
+                             VALUES (?1, ?2, 'room_dir', ?3, NULL, ?4, ?5, ?6)",
+                            params![path_rel, job_id, room_id, created_at, attempts, existing_err],
+                        )
+                        .map_err(map_sqlite_error)?;
+                    }
+                }
+                LegacyOutboxClassification::Quarantine(reason) => {
+                    let quarantine_key = format!("quarantined:legacy_rowid_{}", legacy.rowid);
+                    tx.execute(
+                        "INSERT OR IGNORE INTO pending_file_deletions
+                            (path_rel, job_id, target_kind, room_id, attachment_id, created_at, attempts, last_error)
+                         VALUES (?1, ?2, 'quarantined', '', NULL, ?3, ?4, ?5)",
+                        params![quarantine_key, job_id, created_at, attempts, reason],
+                    )
+                    .map_err(map_sqlite_error)?;
+                }
+            }
+        }
+    }
+
+    // Install reuse-blocking triggers on all upgraded DBs (REQ-016 R2).
+    tx.execute_batch(OUTBOX_REUSE_GUARD_TRIGGERS_SQL)
         .map_err(map_sqlite_error)?;
 
     Ok(())
@@ -1325,18 +1529,23 @@ enum LegacyOutboxClassification {
     Quarantine(String),
 }
 
-fn classify_legacy_outbox_value(val: &SqlValue) -> LegacyOutboxClassification {
+fn classify_legacy_outbox_cell(val: &RawSqlCell) -> LegacyOutboxClassification {
     let path = match val {
-        SqlValue::Null => {
+        RawSqlCell::Null => {
             return LegacyOutboxClassification::Quarantine("legacy_null_path_rel".to_owned());
         }
-        SqlValue::Blob(_) => {
+        RawSqlCell::Blob => {
             return LegacyOutboxClassification::Quarantine("legacy_blob_path_rel".to_owned());
         }
-        SqlValue::Integer(_) | SqlValue::Real(_) => {
+        RawSqlCell::InvalidUtf8Text => {
+            return LegacyOutboxClassification::Quarantine(
+                "legacy_invalid_utf8_text_path_rel".to_owned(),
+            );
+        }
+        RawSqlCell::Integer(_) | RawSqlCell::Real => {
             return LegacyOutboxClassification::Quarantine("legacy_numeric_path_rel".to_owned());
         }
-        SqlValue::Text(s) => s.as_str(),
+        RawSqlCell::Text(s) => s.as_str(),
     };
 
     if path.is_empty() || path.contains('\\') || path.contains(':') || path.contains('\0') {
@@ -1425,6 +1634,11 @@ pub fn map_sqlite_error(err: rusqlite::Error) -> DomainError {
                 return DomainError::new(
                     ErrorCode::ErrCrossRoomReference,
                     "Cross-room or cross-thread reference rejected by database integrity guard.",
+                );
+            }
+            if text.contains("ERR_ROOM_DELETION_PENDING") {
+                return DomainError::validation(
+                    "Room or attachment storage path is still pending file deletion cleanup.",
                 );
             }
         }
@@ -1591,7 +1805,7 @@ mod tests {
 
             assert!(journal_mode.eq_ignore_ascii_case("wal"));
             assert_eq!(foreign_keys, 1);
-            assert_eq!(mig_count, 2);
+            assert_eq!(mig_count, 3);
 
             let writer_sync: i64 = store
                 .write(|tx| {
@@ -1612,7 +1826,7 @@ mod tests {
                 })
                 .await
                 .expect("read migration count after reopen");
-            assert_eq!(mig_count, 2);
+            assert_eq!(mig_count, 3);
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -1678,7 +1892,6 @@ mod tests {
             .await;
         assert!(null_outbox.is_err());
 
-        // REQ-015 R4: BLOB storage type is rejected at the v2 write boundary by typeof(...) CHECK.
         let blob_outbox = store
             .write(|tx| {
                 tx.execute(
@@ -1693,8 +1906,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_v1_upgrade_isolates_null_blob_and_live_owned_rows_while_sweeping_deleted_room()
-    {
+    async fn legacy_v1_upgrade_isolates_null_blob_invalid_utf8_text_and_live_owned_rows() {
         let tmp_dir =
             std::env::temp_dir().join(format!("dot-nexus-legacy-v1-test-{}", new_uuid_v7()));
         let data_dir = NexusDataDir::new(&tmp_dir);
@@ -1703,9 +1915,10 @@ mod tests {
 
         // Authentic legacy v1 fixture containing:
         //  1) NULL path_rel
-        //  2) non-UTF8 BLOB path_rel AND BLOB created_at (REQ-015 R4)
-        //  3) path pointing to a LIVE room + LIVE attachment (REQ-015 R2 -> MUST be quarantined!)
-        //  4) valid path pointing to an already-DELETED room (MUST be swept cleanly!)
+        //  2) BLOB path_rel & BLOB created_at
+        //  3) SQLite TEXT storage class with INVALID UTF-8 bytes via CAST(X'FFFE' AS TEXT) (REQ-016 R4!)
+        //  4) path pointing to LIVE room + LIVE attachment (REQ-015 R2)
+        //  5) valid path pointing to already-DELETED room
         {
             let conn = Connection::open(&db_path).expect("open legacy sqlite");
             conn.execute_batch(
@@ -1730,6 +1943,7 @@ mod tests {
                      VALUES ('att-live', NULL, 'live-room', 'keep.txt', 'files/live-room/att-live', 'text/plain', 4, 'aa', 1, '2026-11-27T00:00:00Z');
                  INSERT INTO pending_file_deletions (path_rel, created_at, attempts) VALUES (NULL, '2026-11-27T00:00:00Z', 0);
                  INSERT INTO pending_file_deletions (path_rel, created_at, attempts) VALUES (X'FFFE', X'DEAD', 0);
+                 INSERT INTO pending_file_deletions (path_rel, created_at, attempts) VALUES (CAST(X'FFFE' AS TEXT), CAST(X'C0AF' AS TEXT), 0);
                  INSERT INTO pending_file_deletions (path_rel, created_at, attempts) VALUES ('files/live-room/att-live', '2026-11-27T00:00:00Z', 0);
                  INSERT INTO pending_file_deletions (path_rel, created_at, attempts) VALUES ('files/live-room', '2026-11-27T00:00:00Z', 0);
                  INSERT INTO pending_file_deletions (path_rel, created_at, attempts) VALUES ('files/deleted-room/att-valid', '2026-11-27T00:00:00Z', 0);
@@ -1745,6 +1959,7 @@ mod tests {
         std::fs::write(&live_file, b"must-survive").expect("write live file");
         std::fs::write(&deleted_file, b"can-delete").expect("write deleted file");
 
+        // Must open and upgrade cleanly with ZERO panic on CAST(X'FFFE' AS TEXT).
         let store = HubStore::open_file(&db_path).expect("upgrade legacy v1 store");
 
         let sweep = store
@@ -1754,8 +1969,8 @@ mod tests {
         assert_eq!(sweep.removed, 2, "deleted-room file + dir swept");
         assert_eq!(sweep.failed, 0);
         assert_eq!(
-            sweep.quarantined, 4,
-            "NULL + BLOB + live-room file + live-room dir all quarantined"
+            sweep.quarantined, 5,
+            "NULL + BLOB + invalid-UTF8 TEXT + live-room file + live-room dir all quarantined"
         );
         assert!(
             live_file.exists(),
@@ -1764,18 +1979,271 @@ mod tests {
         assert!(!deleted_file.exists());
         assert!(!data_dir.files_dir().join("deleted-room").exists());
 
-        // Upgraded legacy tables reject NULL PK inserts via v2 NOT NULL triggers.
-        let null_room = store
+        // Also inject an invalid-UTF8 TEXT cell directly into live v3 pending_file_deletions and prove
+        // sweep quarantines it without panicking and keeps the writer thread healthy (REQ-016 R4).
+        let valid_file_2 = data_dir.files_dir().join("deleted-room-2").join("att-2");
+        std::fs::create_dir_all(valid_file_2.parent().expect("parent")).expect("mkdir deleted 2");
+        std::fs::write(&valid_file_2, b"clean-me").expect("write deleted 2");
+
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO pending_file_deletions (path_rel, job_id, target_kind, room_id, attachment_id, created_at)
+                     VALUES ('files/bad-utf8-room', 'job-bad-utf8', 'room_dir', 'bad-utf8-room', NULL, CAST(X'FFFE' AS TEXT)),
+                            ('files/deleted-room-2/att-2', 'job-good-2f', 'attachment_file', 'deleted-room-2', 'att-2', ?1),
+                            ('files/deleted-room-2', 'job-good-2d', 'room_dir', 'deleted-room-2', NULL, ?1)",
+                    params![TS],
+                )
+                .map_err(super::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .expect("insert invalid-utf8 created_at row");
+
+        let sweep2 = store
+            .sweep_pending_file_deletions(&data_dir)
+            .await
+            .expect("sweep with invalid-utf8 TEXT row must not panic");
+        assert_eq!(sweep2.removed, 2);
+        assert_eq!(sweep2.failed, 0);
+        assert_eq!(sweep2.quarantined, 6);
+        assert!(!valid_file_2.exists());
+
+        // Verify persisted quarantined count in DB matches report exactly, and follow-up writes succeed.
+        let db_quarantined: i64 = store
+            .read(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM pending_file_deletions WHERE target_kind = 'quarantined'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(super::map_sqlite_error)
+            })
+            .await
+            .expect("count quarantined");
+        assert_eq!(db_quarantined, 6);
+
+        store
             .write(|tx| {
                 tx.execute(
                     "INSERT INTO rooms (room_id, name, created_at, updated_at)
-                     VALUES (NULL, 'bad-legacy-null', ?1, ?1)",
+                     VALUES ('post-sweep-room', 'post-sweep-room', ?1, ?1)",
+                    params![TS],
+                )
+                .map_err(super::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .expect("writer thread remains healthy after invalid-utf8 quarantine");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn previous_v2_fixture_upgrades_via_v3_preserving_quarantined_rows_and_sweeping_valid_jobs()
+     {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("dot-nexus-prev-v2-test-{}", new_uuid_v7()));
+        let data_dir = NexusDataDir::new(&tmp_dir);
+        let db_path = data_dir.db_path();
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+        // Build an authentic REQ-015 v2 DB: schema_migrations has (1, 2), and pending_file_deletions
+        // has (path_rel, target_kind, room_id, attachment_id, created_at, attempts, last_error)
+        // WITHOUT job_id / claim_token / lease_expires_at (REQ-016 R3).
+        {
+            let conn = Connection::open(&db_path).expect("open prev v2 db");
+            conn.execute_batch(super::MIGRATION_V1_SQL)
+                .expect("create base tables");
+            conn.execute_batch(
+                "DROP TRIGGER IF EXISTS trg_rooms_block_pending_deletion_reuse;
+                 DROP TRIGGER IF EXISTS trg_attachments_block_pending_deletion_reuse;
+                 DROP TABLE pending_file_deletions;
+                 CREATE TABLE pending_file_deletions (
+                     path_rel TEXT PRIMARY KEY NOT NULL,
+                     target_kind TEXT NOT NULL CHECK (target_kind IN ('attachment_file', 'room_dir', 'quarantined')),
+                     room_id TEXT NOT NULL,
+                     attachment_id TEXT NULL,
+                     created_at TEXT NOT NULL,
+                     attempts INTEGER NOT NULL DEFAULT 0,
+                     last_error TEXT NULL
+                 );
+                 INSERT INTO schema_migrations VALUES (1, '0001_initial_schema', '2026-11-27T00:00:00Z');
+                 INSERT INTO schema_migrations VALUES (2, '0002_pk_outbox_and_message_hardening', '2026-11-27T00:00:01Z');
+                 INSERT INTO pending_file_deletions VALUES
+                     ('quarantined:legacy_rowid_1', 'quarantined', '', NULL, '2026-11-27T00:00:00Z', 3, 'legacy_null_path_rel'),
+                     ('files/v2-deleted-room/att-9', 'attachment_file', 'v2-deleted-room', 'att-9', '2026-11-27T00:00:00Z', 1, NULL),
+                     ('files/v2-deleted-room', 'room_dir', 'v2-deleted-room', NULL, '2026-11-27T00:00:00Z', 0, NULL);
+                 INSERT INTO rooms (room_id, name, created_at, updated_at)
+                     VALUES ('v2-room-to-delete', 'v2-room-to-delete', '2026-11-27T00:00:00Z', '2026-11-27T00:00:00Z');",
+            )
+            .expect("configure previous v2 schema");
+        }
+
+        let v2_file = data_dir.files_dir().join("v2-deleted-room").join("att-9");
+        std::fs::create_dir_all(v2_file.parent().expect("parent")).expect("mkdir v2 room");
+        std::fs::write(&v2_file, b"v2-payload").expect("write v2 file");
+
+        // Reopen upgrades via v3 migration.
+        {
+            let store = HubStore::open_file(&db_path).expect("upgrade previous v2 DB via v3");
+
+            let mig_count: i64 = store
+                .read(|conn| {
+                    conn.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
+                        .map_err(super::map_sqlite_error)
+                })
+                .await
+                .expect("migration count");
+            assert_eq!(mig_count, 3);
+
+            // Existing quarantined row metadata (attempts=3, last_error) must be preserved.
+            let (q_attempts, q_err): (i64, String) = store
+                .read(|conn| {
+                    conn.query_row(
+                        "SELECT attempts, last_error FROM pending_file_deletions
+                         WHERE path_rel = 'quarantined:legacy_rowid_1'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(super::map_sqlite_error)
+                })
+                .await
+                .expect("read preserved quarantined row");
+            assert_eq!(q_attempts, 3);
+            assert_eq!(q_err, "legacy_null_path_rel");
+
+            // Sweep removes the valid v2 jobs while preserving the quarantined row.
+            let report = store
+                .sweep_pending_file_deletions(&data_dir)
+                .await
+                .expect("sweep upgraded v2 outbox");
+            assert_eq!(report.removed, 2);
+            assert_eq!(report.failed, 0);
+            assert_eq!(report.quarantined, 1);
+            assert!(!v2_file.exists());
+            assert!(!data_dir.files_dir().join("v2-deleted-room").exists());
+
+            // Room deletion works cleanly against the upgraded v3 outbox columns.
+            let now = Utc.with_ymd_and_hms(2026, 11, 27, 13, 0, 0).unwrap();
+            assert!(
+                store
+                    .delete_room("v2-room-to-delete", now)
+                    .await
+                    .expect("delete_room on upgraded v2 DB")
+            );
+            let report2 = store
+                .sweep_pending_file_deletions(&data_dir)
+                .await
+                .expect("sweep deleted room");
+            assert_eq!(report2.removed, 1);
+            assert_eq!(report2.quarantined, 1);
+        }
+
+        // Re-opening again must be idempotent (still 3 migrations, no duplicate outbox rows).
+        {
+            let reopened = HubStore::open_file(&db_path).expect("reopen upgraded v3 DB");
+            let (mig_count, row_count): (i64, i64) = reopened
+                .read(|conn| {
+                    let mc: i64 = conn
+                        .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
+                        .expect("mc");
+                    let rc: i64 = conn
+                        .query_row("SELECT COUNT(*) FROM pending_file_deletions", [], |r| {
+                            r.get(0)
+                        })
+                        .expect("rc");
+                    Ok((mc, rc))
+                })
+                .await
+                .expect("verify idempotent reopen");
+            assert_eq!(mig_count, 3);
+            assert_eq!(row_count, 1, "only preserved quarantined row remains");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn pending_deletion_triggers_block_room_and_attachment_reuse_until_sweep_completes() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("dot-nexus-reuse-guard-test-{}", new_uuid_v7()));
+        let data_dir = NexusDataDir::new(&tmp_dir);
+        let store = HubStore::in_memory().expect("open store");
+        seed_base_fixtures(&store).await;
+
+        let t0 = Utc.with_ymd_and_hms(2026, 11, 27, 11, 0, 0).unwrap();
+        let file_path = data_dir.files_dir().join("room-b").join("att-r2");
+        std::fs::create_dir_all(file_path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&file_path, b"old-room-b-data").expect("write old file");
+
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO attachments (attachment_id, message_id, room_id, original_filename, stored_rel_path, mime_type, byte_size, sha256, is_inline_safe, created_at)
+                     VALUES ('att-r2', NULL, 'room-b', 'old.txt', 'files/room-b/att-r2', 'text/plain', 15, 'aa', 1, ?1)",
+                    params![TS],
+                )
+                .map_err(super::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .expect("seed attachment");
+
+        // Delete room-b (enqueues actionable pending_file_deletions) and claim it (simulating paused I/O).
+        assert!(
+            store
+                .delete_room("room-b", t0)
+                .await
+                .expect("delete room-b")
+        );
+        let claimed = store
+            .claim_pending_file_deletions(t0)
+            .await
+            .expect("claim deletion");
+        assert_eq!(claimed.jobs.len(), 2);
+
+        // While deletion is pending/in-flight (even if lease later expires!), re-creating room-b is BLOCKED (REQ-016 R2).
+        let recreate_err = store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO rooms (room_id, name, created_at, updated_at)
+                     VALUES ('room-b', 'room-b', ?1, ?1)",
                     params![TS],
                 )
                 .map_err(super::map_sqlite_error)
             })
-            .await;
-        assert!(null_room.is_err());
+            .await
+            .expect_err("re-creating room-b while deletion outbox is active must fail");
+        assert_eq!(recreate_err.code, ErrorCode::ErrValidation);
+
+        // Once the sweep finishes (after lease expiry or normal completion) and removes the outbox rows...
+        let sweep = store
+            .sweep_pending_file_deletions_at(&data_dir, t0 + Duration::seconds(120))
+            .await
+            .expect("sweep after lease expiry");
+        assert_eq!(sweep.removed, 2);
+        assert!(!file_path.exists());
+
+        // ...re-creating room-b and uploading a new attachment succeeds cleanly without any race!
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO rooms (room_id, name, created_at, updated_at)
+                     VALUES ('room-b', 'room-b', ?1, ?1)",
+                    params![TS],
+                )
+                .map_err(super::map_sqlite_error)?;
+                tx.execute(
+                    "INSERT INTO attachments (attachment_id, message_id, room_id, original_filename, stored_rel_path, mime_type, byte_size, sha256, is_inline_safe, created_at)
+                     VALUES ('att-new', NULL, 'room-b', 'new.txt', 'files/room-b/att-new', 'text/plain', 5, 'bb', 1, ?1)",
+                    params![TS],
+                )
+                .map_err(super::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .expect("re-creating room-b after sweep completes must succeed");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -1785,7 +2253,6 @@ mod tests {
         let store = HubStore::in_memory().expect("open store");
         let t0 = Utc.with_ymd_and_hms(2026, 11, 27, 11, 0, 0).unwrap();
 
-        // Enqueue job 1 (likely rowid = 1) for an already-deleted room.
         store
             .write(|tx| {
                 tx.execute(
@@ -1799,7 +2266,6 @@ mod tests {
             .await
             .expect("insert job 1");
 
-        // Sweep A claims job 1 exclusively.
         let batch_a = store
             .claim_pending_file_deletions(t0)
             .await
@@ -1807,14 +2273,12 @@ mod tests {
         assert_eq!(batch_a.jobs.len(), 1);
         assert_eq!(batch_a.jobs[0].job_id, "job-1");
 
-        // Concurrent Sweep B before lease expiry sees 0 claimable jobs.
         let batch_b = store
             .claim_pending_file_deletions(t0 + Duration::seconds(10))
             .await
             .expect("claim B");
         assert_eq!(batch_b.jobs.len(), 0);
 
-        // Sweep A completes job 1 (row deleted).
         let (removed, failed) = store
             .finish_claimed_deletions(
                 batch_a.claim_token.clone(),
@@ -1825,7 +2289,6 @@ mod tests {
             .expect("finish A");
         assert_eq!((removed, failed), (1, 0));
 
-        // A brand-new job 2 is inserted (SQLite reuses rowid = 1!).
         store
             .write(|tx| {
                 tx.execute(
@@ -1839,7 +2302,6 @@ mod tests {
             .await
             .expect("insert job 2");
 
-        // Stale delayed completion/failure from Sweep A targeting job-1/token-A MUST affect 0 rows and leave job-2 intact.
         let (stale_removed, stale_failed) = store
             .finish_claimed_deletions(
                 batch_a.claim_token,
@@ -1864,28 +2326,6 @@ mod tests {
             .expect("verify job-2 untouched");
         assert!(still_present);
         assert_eq!(attempts, 0);
-
-        // Also verify that if a room with the same room_id is re-created before a stale outbox job sweeps,
-        // claim quarantines the stale job instead of deleting the newly created room's directory (REQ-015 R2).
-        store
-            .write(|tx| {
-                tx.execute(
-                    "INSERT INTO rooms (room_id, name, created_at, updated_at)
-                     VALUES ('new-room', 'new-room', ?1, ?1)",
-                    params![TS],
-                )
-                .map_err(super::map_sqlite_error)?;
-                Ok(())
-            })
-            .await
-            .expect("re-create new-room");
-
-        let batch_after_recreate = store
-            .claim_pending_file_deletions(t0 + Duration::seconds(20))
-            .await
-            .expect("claim after recreate");
-        assert_eq!(batch_after_recreate.jobs.len(), 0);
-        assert_eq!(batch_after_recreate.quarantined, 1);
     }
 
     #[tokio::test]
@@ -2700,5 +3140,89 @@ mod tests {
         }
         allocated.sort_unstable();
         assert_eq!(allocated, (1..=16).collect::<Vec<i64>>());
+    }
+
+    #[tokio::test]
+    async fn single_attachment_outbox_sweeps_inside_live_room_and_serializes_concurrent_sweeps() {
+        let base_tmp =
+            std::env::temp_dir().join(format!("dot-nexus-live-att-sweep-{}", new_uuid_v7()));
+        let data_dir = NexusDataDir::new(&base_tmp);
+        let store = HubStore::open_file(data_dir.db_path()).expect("open file-backed store");
+        seed_base_fixtures(&store).await;
+        let t0 = Utc.with_ymd_and_hms(2026, 11, 27, 13, 0, 0).unwrap();
+
+        let general_dir = data_dir.files_dir().join("general");
+        std::fs::create_dir_all(&general_dir).expect("create general dir");
+        let old_file = general_dir.join("att-old");
+        let new_file = general_dir.join("att-new");
+        std::fs::write(&old_file, b"old-attachment").expect("write old file");
+        std::fs::write(&new_file, b"new-attachment").expect("write new file");
+
+        // Enqueue a single attachment deletion inside live room `#general`.
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO pending_file_deletions
+                        (path_rel, job_id, target_kind, room_id, attachment_id, created_at)
+                     VALUES ('files/general/att-old', ?1, 'attachment_file', 'general', 'att-old', ?2)",
+                    params![new_uuid_v7(), TS],
+                )
+                .map_err(super::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .expect("enqueue single attachment deletion");
+
+        // Reusing the exact pending attachment path must be blocked by the trigger.
+        let reuse_err = store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO attachments (attachment_id, message_id, room_id, original_filename, stored_rel_path, mime_type, byte_size, sha256, is_inline_safe, created_at)
+                     VALUES ('att-old', NULL, 'general', 'old.txt', 'files/general/att-old', 'text/plain', 3, 'aa', 1, ?1)",
+                    params![TS],
+                )
+                .map_err(super::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .expect_err("reusing pending attachment path must fail");
+        assert_eq!(reuse_err.code, ErrorCode::ErrValidation);
+
+        // Uploading a distinct new attachment in the same live room MUST succeed.
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO attachments (attachment_id, message_id, room_id, original_filename, stored_rel_path, mime_type, byte_size, sha256, is_inline_safe, created_at)
+                     VALUES ('att-new', NULL, 'general', 'new.txt', 'files/general/att-new', 'text/plain', 3, 'bb', 1, ?1)",
+                    params![TS],
+                )
+                .map_err(super::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .expect("distinct attachment in live room must be allowed");
+
+        // Concurrent sweeps serialize via `sweep_mutex` and delete only `att-old` while keeping `#general` and `att-new`.
+        let (r1, r2) = tokio::join!(
+            store.sweep_pending_file_deletions_at(&data_dir, t0),
+            store.sweep_pending_file_deletions_at(&data_dir, t0),
+        );
+        let r1 = r1.expect("sweep 1");
+        let r2 = r2.expect("sweep 2");
+        assert_eq!(r1.removed + r2.removed, 1);
+        assert_eq!(r1.failed + r2.failed, 0);
+        assert_eq!(r1.quarantined, 0);
+        assert_eq!(r2.quarantined, 0);
+        assert!(
+            !old_file.exists(),
+            "deleted attachment file must be removed"
+        );
+        assert!(
+            new_file.exists(),
+            "live sibling attachment must stay intact"
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }

@@ -656,8 +656,10 @@ name = "nexus-core"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "cap-primitives",
  "cap-std",
  "chrono",
+ "io-lifetimes",
  "nexus-protocol",
  "rusqlite",
  "serde_json",

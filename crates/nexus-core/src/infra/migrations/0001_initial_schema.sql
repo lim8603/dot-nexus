@@ -670,3 +670,30 @@ CREATE TABLE IF NOT EXISTS pending_file_deletions (
         )
     )
 );
+
+-- Prevent reusing a room_id or attachment storage path while non-quarantined outbox deletion jobs
+-- are still pending/in-flight on disk (REQ-016 R2).
+CREATE TRIGGER IF NOT EXISTS trg_rooms_block_pending_deletion_reuse
+BEFORE INSERT ON rooms
+WHEN EXISTS (
+    SELECT 1 FROM pending_file_deletions
+    WHERE target_kind != 'quarantined'
+      AND room_id = NEW.room_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'ERR_ROOM_DELETION_PENDING');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_attachments_block_pending_deletion_reuse
+BEFORE INSERT ON attachments
+WHEN EXISTS (
+    SELECT 1 FROM pending_file_deletions
+    WHERE target_kind != 'quarantined'
+      AND (
+          (target_kind = 'room_dir' AND room_id = NEW.room_id)
+          OR path_rel = NEW.stored_rel_path
+      )
+)
+BEGIN
+    SELECT RAISE(ABORT, 'ERR_ROOM_DELETION_PENDING');
+END;
