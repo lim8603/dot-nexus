@@ -492,7 +492,8 @@ erDiagram
 | 버전 | 변경 내용 | 호환성 |
 |---|---|---|
 | `v1` (`0001_initial_schema.sql`) | `v0.1`~`v0.3` 전체 **20개 테이블**(`rooms`, `threads`, `thread_participants`, `mission_tasks`, `messages`, `attachments`, `workers`, `worker_runs`, `worker_evaluations`, `handoffs`, `locks`, `lock_waiters`, `skills`, `worker_skills`, `humans`, `human_sessions`, `room_ambient_workers`, `hub_state`, `pending_file_deletions`, `schema_migrations`), 13종 `TEXT PRIMARY KEY NOT NULL`, 소속 일치 복합 FK(`RESTRICT`)/양방향 트리거 및 기본 방 `#general` 시드 *(기본 `admin` 계정은 빈 DB 최초 기동 `SELECT COUNT(*) FROM humans == 0` 시에만 부트스트랩 시드 — 재기동 시 폐기·회전 계정 미복원, `REQ-006 R3`)* | Forward (초기 기준선) |
-| `v2` (`0002_pk_outbox_and_message_hardening`) | 구 `v1` DB 업그레이드 경로: `pending_file_deletions` 구조화(`job_id`/`claim_token`/`lease_expires_at`/`typeof` 제약) 재구성(원시 `Value` 디코딩으로 `NULL`/`BLOB`/손상 행 및 활성 `rooms`·`attachments` 참조 행 `target_kind='quarantined'` 격리), 구 `v1` 테이블 `TEXT PK NOT NULL` 가드 트리거 및 `messages` 루트·결론 역방향 불변 트리거 보강 (`REQ-014 R1~R3`, `REQ-015 R2~R4`) | Forward-compatible |
+| `v2` (`0002_pk_outbox_and_message_hardening`) | 구 `v1` DB 업그레이드 경로: `pending_file_deletions` 구조화 재구성(손상/`NULL` 행 `target_kind='quarantined'` 격리), 구 `v1` 테이블 `TEXT PK NOT NULL` 가드 트리거 및 `messages` 루트·결론 역방향 불변 트리거 보강 (`REQ-014 R1~R3`) | Forward-compatible |
+| `v3` (`0003_outbox_job_id_lease_and_reuse_guards`) | 구 `v1`/`v2` DB 업그레이드 경로: `pending_file_deletions`에 `job_id`/`claim_token`/`lease_expires_at`/`typeof` 제약 보강(`ValueRef` 무패닉 바이트 디코딩으로 비유효 UTF-8 `TEXT`·`BLOB`·활성 `rooms`/`attachments` 참조 행 격리 및 기존 격리 이력 보존) + 미종결 아웃박스 존재 중 동일 `room_id`/저장 경로 재사용 차단 트리거(`trg_rooms_block_pending_deletion_reuse`, `trg_attachments_block_pending_deletion_reuse`) 설치 (`REQ-015 R2~R4`, `REQ-016 R2~R4`) | Forward-compatible |
 | 향후 `v2+` | `nexus-core` 내장 SQL 파일(`include_str!`)을 부팅 시 트랜잭션 내 순차 적용, `schema_migrations`로 버전 추적. 파괴적 컬럼 삭제 없이 Additive 마이그레이션 원칙 준수 | Forward-compatible |
 
 ---
