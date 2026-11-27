@@ -11,7 +11,7 @@
 | 관련 Intent | `INT-001` |
 | 저장소 유형 | RDBMS (Embedded SQLite WAL) + 로컬 파일시스템 (`.nexus/`) |
 | 기술 스택 | `rusqlite` (`bundled`), SQLite 3.x |
-| 버전 | v1.8 (Review — `REQ-009` R1~R2 보완: `worker_runs.mission_task_outcome` 컬럼·CHECK 추가 및 완료 판정 3경로 단일화) |
+| 버전 | v1.8 (Approved — 2026-11-27 Human Design Gate 3 승인; `REQ-009` R1~R2 보완: `worker_runs.mission_task_outcome` 컬럼·CHECK 추가 및 완료 판정 3경로 단일화) |
 | 관련 ADR | `ADR-001`, `ADR-002`, `ADR-004`, `ADR-005`, `ADR-006` |
 
 ---

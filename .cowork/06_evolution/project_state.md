@@ -16,24 +16,24 @@
 | 팀 규모 | 1인 |
 | 협업 모드 | Inactive(준비 중) |
 | 협업 실행 모드 | solo |
-| 현재 Phase | Design |
+| 현재 Phase | Build |
 | 활성 Intent | `INT-001` |
-| 활성 Milestone | 없음 |
-| 활성 Task | 없음 |
+| 활성 Milestone | `MS-1` |
+| 활성 Task | `TASK-001` (`Review` — `REQ-012` 대기) |
 | 상태 | Green |
 | 대화 언어 | 한국어 |
 | 작업 문서 언어 | 한국어 |
 | 공식 산출물 문서 언어 | 영어 (소스코드·주석 영어) |
-| 마지막 갱신일 | 2026-11-26 |
+| 마지막 갱신일 | 2026-11-27 |
 | 마지막 갱신자 | AI |
-| 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-11-26_001.md` |
+| 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-11-27_001.md` |
 
 ### 한 줄 상태
-- **Design 5대 기준 문서(`v1.9 Review`) · `ADR-001`~`006` · `US-001`~`012` · `MS-1`~`6`/`TASK-001`~`22` 독립 리뷰 최종 사인오프 완료 (`2026-11-26`, `REQ-011` Critical 0 · Major 0 · Minor 0)** — **Human Design Gate 3 최종 승인 후 즉시 `Build` (`MS-1` · `TASK-001`) 착수**.
+- **Human Design Gate 3 최종 승인(`DEC-019`) · `Build` (`MS-1`) 전환 및 `TASK-001` 완료 (`2026-11-27`)** — Cargo 워크스페이스 5개 크레이트·실용적 헥사고날 계층(`AppState`/`HubStore`/Port 3종)·`nexus-protocol` 공통 계약 초기화 및 `fmt`/`clippy`/12 단위 테스트 통과. 다음은 **`TASK-002`(SQLite WAL 20개 테이블)**.
 
 ### 현재 작업 스트림
-- **Design `v1.9` 독립 리뷰 최종 사인오프 완료 (`REQ-011`):** `review_2026-11-26_007.md`(`Sage (GPT-6)`)에서 **Gate 3 통과 권고 · Critical 0 · Major 0 · Minor 0** 획득 및 `## 처리` 기록 완료.
-- **운영 방식:** 1인(`lim8603`, `solo`) + `dot-probe`(`PROP-006`) 준용 메인 작업 AI 세션 및 독립 리뷰 AI 세션(`../dot-nexus-review`, `review.py` 왕복 검증 완료).
+- **`MS-1` (`v0.1` 기반) 구현 진행 중:** `TASK-001` 완료 → `TASK-002`(SQLite WAL 20개 테이블 `HubStore`) → `TASK-003`(다중 Human RBAC/TLS) → `TASK-004`(HTTP/WS 방·메시지·파일) → `TASK-005`(내장 Web UI).
+- **운영 방식:** 1인(`lim8603`, `solo`) + `dot-probe`(`PROP-006`) 준용 메인 작업 AI 세션 및 독립 리뷰 AI 세션(`../dot-nexus-review`, `review.py`). **Task 단위 완료 시마다 분리 커밋·푸시 → `REQ-NNN` 발행 → 리뷰 반영 → 재검증 사이클 적용.**
 
 ---
 
@@ -41,14 +41,14 @@
 
 | Task ID | 제목 | 담당 | 상태 | 마지막 갱신일 | 다음 액션 |
 |---|---|---|---|---|---|
-| 없음 | - | - | - | - | Human Design Gate 3 최종 승인 선언 → `Build` 전환 및 `MS-1` (`TASK-001`) 착수 |
+| `TASK-001` | Cargo 워크스페이스(5개 크레이트 · 실용적 헥사고날 · `AppState`/`HubStore`/Port 3종) & `nexus-protocol` 초기화 | AI | Review | 2026-11-27 | `REQ-012` 독립 리뷰(Sage) 대기 → 사인오프 후 `TASK-002` 착수 |
 
 ---
 
 ## 다음 시작점
 
-1. **Human Design Gate 3 최종 승인:** `REQ-011` (`review_2026-11-26_007.md`, **Critical 0 · Major 0 · Minor 0**) 통과 권고를 근거로 Gate 3 최종 승인 및 `Build` 단계 전환.
-2. **Build 착수 (`MS-1`):** Gate 3 승인 직후 `TASK-001`(Cargo 워크스페이스 5크레이트 · 실용적 헥사고날 계층 + `HubStore` 스캐폴드) → `TASK-002`(SQLite WAL 20개 테이블) → `TASK-003`(다중 Human RBAC/TLS) 순차 구현. *(UI 번들 빌드용 Node/pnpm은 `TASK-005` 전까지 설치 확인.)*
+1. **`TASK-002` 착수 (`MS-1`):** SQLite WAL 저장소(`rusqlite bundled`, 단일 쓰기 `BEGIN IMMEDIATE` 직렬화, `HubStore` Unit-of-Work, `0001_initial_schema.sql` 20개 테이블·복합 FK·트리거·`pending_file_deletions` 아웃박스·부팅 복구) 구현 및 인메모리 SQLite(`:memory:`) 통합 테스트 작성.
+2. **후속 순서:** `TASK-003`(다중 Human 개별 토큰/RBAC/TLS) → `TASK-004`(허브 HTTP/WS 방·메시지·스트리밍 파일·mDNS) → `TASK-005`(내장 Preact Web UI — 착수 전 Node/pnpm 설치 확인).
 
 ### 이번 작업에서 다음에 읽을 문서
 
@@ -58,13 +58,14 @@
 
 ## 이월 백로그 (Carryover Backlog)
 
-**채번:** 다음 `T` = `T2` · 다음 `B` = `B3`
+**채번:** 다음 `T` = `T3` · 다음 `B` = `B3`
 
 **트리거 대기 (T) — 무엇이 풀려야 착수할 수 있는 일**
 
 | ID | 항목 | 트리거 | 관련 | 출처 |
 |---|---|---|---|---|
 | T1 | 미설치 CLI(`codex`, `gemini`, `agy`) 및 로컬 LLM 실기기 실측 | 대상 CLI 설치 머신 또는 로컬 LLM(Ollama/vLLM) 테스트 환경 확보 시 | `RSK-001`, `DEP-001` | `session_2026-11-25_001.md` |
+| T2 | `nexus-core` 내장 UI 분리용 `embedded-ui` Cargo feature 적용 (`default = ["embedded-ui"]`, `--no-default-features` 시 `web/dist` 없이 순수 API 서버/라이브러리 독립 빌드 검증) | `TASK-005`(내장 Web UI `rust-embed` 통합) 착수 시 | `TASK-005`, `ADR-001`, `FR-013`, `B2` | `session_2026-11-27_001.md` |
 
 **백로그 (B) — 지금 당장 처리하지 못했거나 새로 떠올라 쌓아둔 일**
 
@@ -123,6 +124,7 @@
 | DEC-016 | `REQ-008` R1~R4 전수 해소(`mission_tasks.task_revision`·`worker_runs.mission_task_revision` 불변 개정 귀속·`409 ERR_STALE_TASK_REVISION`, 데몬 `nexus-task-result` 구조화 결과 규약, 호스트 로컬 `reset-admin-token` 복구 CLI, 상시 청취 `worker_runs(queued)` 동시 원자 예약·`uq_worker_runs_ambient_dedup`·전송 전 Kill Switch/실패/재기동 정리) — Design `v1.7` 및 `REQ-009` 발행 | `.cowork/members/sage/reviews/review_2026-11-26_004.md` | 2026-11-26 |
 | DEC-017 | `REQ-009` R1~R2 전수 해소(`worker_runs.mission_task_outcome` 영속화 및 데몬·REST·MCP 3경로 완료 판정 단일화 `409 ERR_RUN_OUTCOME_NOT_DONE`, 허브 워커 연결별 `WorkerOutboundGate` 단일 FIFO 송신/취소 직렬화 + 데몬 `cancelled_run_ids` 툼스톤) — Design `v1.8` 및 `REQ-010` 최종 사인오프 발행 | `.cowork/members/sage/reviews/review_2026-11-26_005.md` | 2026-11-26 |
 | DEC-018 | `REQ-010` 마지막 지적 1건(R1) 해소: 허브 `DispatchFence (RwLock)` + `WorkerOutboundGate` 단일 직렬화 구간(`DispatchFence → WorkerOutboundGate → HubStore`)으로 DB 취소 커밋·게이트 등록·`dispatch.request`/`dispatch.cancel` FIFO 적재 순서 완전 보장 — Design `v1.9` 및 `REQ-011` 최종 사인오프 발행 | `.cowork/members/sage/reviews/review_2026-11-26_006.md` | 2026-11-26 |
+| DEC-019 | Human Design Gate 3 최종 승인 (`REQ-011` 0/0/0 사인오프 근거): Design 5대 기준 문서 `Approved` 전환, `Build` (`MS-1`) 진입 및 `TASK-001` 완료 | `04_implementation/task_registry.md` | 2026-11-27 |
 
 ---
 
@@ -130,6 +132,8 @@
 
 | 파일 | 변경 요약 | 관련 작업 |
 |---|---|---|
+| `Cargo.toml`, `Cargo.lock`, `.gitignore`, `crates/nexus-{protocol,core,agent,mcp,cli}/*` | `TASK-001`: Cargo 워크스페이스 5개 크레이트, 실용적 헥사고날 계층(`transport`/`service`/`domain`/`ports`/`infra::store`), `AppState`, Port 3종(`Clock`, `EventPublisher`, `AgentAdapter`), `nexus-protocol` 에러·DTO·WS·MCP 계약 초기화 및 12개 단위 테스트 통과 | `MS-1` · `TASK-001` |
+| `.cowork/03_design_artifacts/` (5대 문서 `Approved`), `deliverable_plan.md`, `milestone_registry.md`, `task_registry.md`, `project_state.md`, `my_state.md` | Human Design Gate 3 최종 승인(`DEC-019`) · `Build` (`MS-1`) 전환 및 `TASK-001` 완료 기록 | Gate 3 통과 · `MS-1` |
 | `.cowork/02_project_definition/` (`requirement_spec`, `domain_glossary`, `functional_spec`, `deliverable_plan`, `US-012`), `.cowork/03_design_artifacts/` (`ADR-006`, `domain_model`, `interface_contract`), `.cowork/04_implementation/task_registry.md`, `review_2026-11-26_006.md`, `project_state.md`, `my_state.md` | `REQ-010` R1 해소(`v1.9 Review`) 및 `REQ-011` 최종 사인오프 발행 | Design `v1.9` & `REQ-011` |
 | `.cowork/02_project_definition/` (`requirement_spec`, `domain_glossary`, `functional_spec`, `deliverable_plan`, `US-008/010/012`), `.cowork/03_design_artifacts/` (`ADR-006`, `domain_model`, `data_model`, `interface_contract`), `.cowork/04_implementation/task_registry.md`, `review_2026-11-26_005.md`, `project_state.md`, `my_state.md` | `REQ-009` R1~R2 전수 해소(`v1.8 Review`) 및 `REQ-010` 최종 사인오프 발행 | Design `v1.8` & `REQ-010` |
 | `.cowork/02_project_definition/` (`requirement_spec`, `domain_glossary`, `functional_spec`, `deliverable_plan`, `US-008/010/011/012`), `.cowork/03_design_artifacts/` (`ADR-002/006`, `domain_model`, `data_model`, `interface_contract`), `.cowork/04_implementation/task_registry.md`, `review_2026-11-26_004.md`, `project_state.md`, `my_state.md` | `REQ-008` R1~R4 전수 해소(`v1.7 Review`) 및 `REQ-009` 최종 사인오프 발행 | Design `v1.7` & `REQ-009` |
@@ -149,7 +153,8 @@
 | Intent | `INT-001` | 폐쇄망·로컬 퍼스트 병렬 멀티-에이전트 협업 허브(`dot-nexus`) 구축 | Approved | Gate 1·2 충족 |
 | User Story | `US-001`~`US-012` | 1차 제품 범위 사용자 스토리 12종 (`user_story_registry.md` 참조) | Approved | `MS-1`~`MS-6` 매핑 (`v0.1`~`v0.3`) |
 | ADR | `ADR-001`~`ADR-006` | 핵심 아키텍처 결정 6종 (`adr_registry.md` 참조) | Accepted | 2026-11-26 Human 확정 (`D1`~`D7`, `F1`~`F6`, `FR-019`~`020`, Hexagonal + `HubStore`) |
-| Design Docs | `tech_stack`, `domain_model`, `data_model`, `interface_contract`, `ui_spec` | Design 5대 기준 본문(`v1.9 Review`) + `coding_convention.md` + `MS-1`~`6` / `TASK-001`~`22` | Review | `REQ-011` 독립 리뷰 사인오프 완료(0/0/0) · Human Gate 3 최종 승인 대기 |
+| Design Docs | `tech_stack`, `domain_model`, `data_model`, `interface_contract`, `ui_spec` | Design 5대 기준 본문(`v1.9 Approved`) + `coding_convention.md` + `MS-1`~`6` / `TASK-001`~`22` | Approved | 2026-11-27 Human Design Gate 3 최종 승인 (`DEC-019`) |
+| Workspace | `Cargo.toml`, `crates/nexus-*` | 5개 크레이트 워크스페이스 · 실용적 헥사고날 스캐폴드 · `nexus-protocol` 계약 | In Progress (`MS-1`) | `TASK-001` Done (`fmt`/`clippy`/12 tests pass) |
 
 ---
 

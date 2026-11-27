@@ -10,7 +10,7 @@
 |---|---|
 | 관련 Intent | `INT-001` |
 | Bounded Context | Collaboration & Messaging · Thread Orchestration · Worker & Session Lifecycle · Shared Resource Coordination · Access Control & Safety |
-| 버전 | v1.9 (Review — `REQ-010` R1 해소: 허브 `DispatchFence (RwLock)` + `WorkerOutboundGate` 단일 직렬화 구간으로 DB 취소 커밋·게이트 등록·요청 FIFO 적재 순서 보장) |
+| 버전 | v1.9 (Approved — 2026-11-27 Human Design Gate 3 승인; `REQ-010` R1 해소: 허브 `DispatchFence (RwLock)` + `WorkerOutboundGate` 단일 직렬화 구간으로 DB 취소 커밋·게이트 등록·요청 FIFO 적재 순서 보장) |
 | 관련 ADR | `ADR-001`~`ADR-006` |
 
 ---

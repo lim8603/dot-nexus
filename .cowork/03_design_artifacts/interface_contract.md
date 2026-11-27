@@ -11,7 +11,7 @@
 | 인터페이스 이름 | `dot-nexus` Hub / Agent / MCP / Adapter / CLI 통합 프로토콜 v1 |
 | 관련 Intent | `INT-001` |
 | 프로토콜 | HTTP/1.1 & HTTPS(TLS 1.3 `rustls`) REST (JSON + Multipart + Range) · WS/WSS (JSON) · MCP (JSON-RPC 2.0 over stdio) · Rust Trait (`AgentAdapter`) |
-| 버전 | v1.9 (Review — `REQ-010` R1 해소: 허브 `DispatchFence (RwLock)` + `WorkerOutboundGate` 단일 직렬화 구간으로 DB 취소 커밋·게이트 등록·FIFO 적재 순서 완전 보장) |
+| 버전 | v1.9 (Approved — 2026-11-27 Human Design Gate 3 승인; `REQ-010` R1 해소: 허브 `DispatchFence (RwLock)` + `WorkerOutboundGate` 단일 직렬화 구간으로 DB 취소 커밋·게이트 등록·FIFO 적재 순서 완전 보장) |
 | 관련 ADR | `ADR-001`~`ADR-006` |
 
 ---
