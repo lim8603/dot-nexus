@@ -24,6 +24,7 @@ nexus-mcp = { path = "crates/nexus-mcp" }
 
 async-trait = "0.1"
 axum = "0.8"
+cap-fs-ext = "3"
 cap-primitives = "3"
 cap-std = "3"
 chrono = { version = "0.4", features = ["serde"] }

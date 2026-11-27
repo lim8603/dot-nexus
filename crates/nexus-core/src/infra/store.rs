@@ -481,46 +481,85 @@ fn sweep_lock_for_key(key: &Path) -> Arc<StdMutex<()>> {
 }
 
 /// Rejects symlinks, Windows reparse points, non-regular entries (e.g. directories/junctions),
-/// and POSIX multi-hard-link aliases (`nlink > 1`) for SQLite DB files, WAL sidecars, and
-/// `.nexus.lock` (`REQ-019 R2`). Missing (`NotFound`) paths are permitted for fresh creation.
+/// and multi-hard-link aliases (`nlink > 1` on POSIX AND `cap_fs_ext::MetadataExt::nlink > 1`
+/// on Windows NTFS via `GetFileInformationByHandle`) for SQLite DB files, WAL sidecars, and
+/// `.nexus.lock` (`REQ-019 R2`, `REQ-020 R1`).
+/// Missing (`NotFound`) paths are permitted for fresh creation.
 fn ensure_regular_non_link_file(path: &Path) -> Result<(), DomainError> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(map_io_error(err)),
-    };
-
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(DomainError::new(
-            ErrorCode::ErrPathTraversal,
-            "Database or lock file path must be a regular non-link file.",
-        ));
-    }
-
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
+        use cap_fs_ext::MetadataExt as CapExtMetadataExt;
+        use cap_std::fs::MetadataExt as CapMetadataExt;
+        use std::os::windows::fs::OpenOptionsExt;
+
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+        // Open the entry itself with metadata-only access (access_mode = 0) and without following
+        // symlinks or reparse points (`FILE_FLAG_OPEN_REPARSE_POINT`). `FILE_FLAG_BACKUP_SEMANTICS`
+        // lets directories/junctions open cleanly so we can inspect & reject them atomically.
+        let file = match std::fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(map_io_error(err)),
+        };
+
+        let cap_meta = cap_std::fs::File::from_std(file)
+            .metadata()
+            .map_err(map_io_error)?;
+        if cap_meta.file_type().is_symlink()
+            || (cap_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || !cap_meta.file_type().is_file()
+        {
             return Err(DomainError::new(
                 ErrorCode::ErrPathTraversal,
-                "Database or lock file path must not be a Windows reparse point.",
+                "Database or lock file path must be a regular non-link file.",
             ));
         }
+
+        if cap_meta.nlink() != 1 {
+            return Err(DomainError::new(
+                ErrorCode::ErrPathTraversal,
+                "Database or lock file must not have multiple NTFS hard links.",
+            ));
+        }
+
+        Ok(())
     }
 
-    #[cfg(unix)]
+    #[cfg(not(windows))]
     {
-        use std::os::unix::fs::MetadataExt;
-        if meta.nlink() > 1 {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(map_io_error(err)),
+        };
+
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             return Err(DomainError::new(
                 ErrorCode::ErrPathTraversal,
-                "Database or lock file must not have multiple hard links.",
+                "Database or lock file path must be a regular non-link file.",
             ));
         }
-    }
 
-    Ok(())
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 {
+                return Err(DomainError::new(
+                    ErrorCode::ErrPathTraversal,
+                    "Database or lock file must not have multiple hard links.",
+                ));
+            }
+        }
+
+        Ok(())
+    }
 }
 
 fn db_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
@@ -4531,7 +4570,36 @@ mod tests {
         let real_db = dir_real.join("nexus.db");
         let store = HubStore::open_file(&real_db).expect("fresh DB creation must succeed");
 
-        // 1. Cross-parent DB file alias tests:
+        // 1. Cross-parent hard-link DB alias MUST be rejected on BOTH Unix and Windows NTFS
+        //    before SQLite opens or migrates (including read-only connections and sidecars, REQ-020 R1).
+        {
+            let hard_db = dir_other.join("nexus-hard.db");
+            std::fs::hard_link(&real_db, &hard_db).expect("create cross-parent DB hard link");
+
+            let hard_open_err = HubStore::open_file(&hard_db)
+                .expect_err("opening DB via cross-parent hard link must fail");
+            assert_eq!(hard_open_err.code, ErrorCode::ErrPathTraversal);
+
+            let hard_ro_err = super::open_readonly_connection(&hard_db)
+                .expect_err("readonly open via hard link must fail");
+            assert_eq!(hard_ro_err.code, ErrorCode::ErrPathTraversal);
+
+            // Hard-linked WAL sidecar on a separate DB directory must also be rejected.
+            let dir_sidecar = base_tmp.join("sidecar-hard");
+            std::fs::create_dir_all(&dir_sidecar).expect("create dir_sidecar");
+            let sidecar_db = dir_sidecar.join("nexus.db");
+            let sidecar_wal = super::db_sidecar_path(&sidecar_db, "-wal");
+            std::fs::hard_link(&real_db, &sidecar_wal).expect("create hard-linked -wal sidecar");
+            let sidecar_err = HubStore::open_file(&sidecar_db)
+                .expect_err("opening DB with hard-linked -wal sidecar must fail");
+            assert_eq!(sidecar_err.code, ErrorCode::ErrPathTraversal);
+            let _ = std::fs::remove_file(&sidecar_wal);
+
+            // Clean up DB hard link so `real_db` returns to nlink == 1 for subsequent checks.
+            let _ = std::fs::remove_file(&hard_db);
+        }
+
+        // 2. Cross-parent symlink / junction / reparse-point tests:
         #[cfg(unix)]
         {
             let sym_db = dir_other.join("nexus.db");
@@ -4540,13 +4608,6 @@ mod tests {
                 .expect_err("opening DB via symlink in another parent must fail");
             assert_eq!(sym_err.code, ErrorCode::ErrPathTraversal);
             let _ = std::fs::remove_file(&sym_db);
-
-            let hard_db = dir_other.join("nexus-hard.db");
-            std::fs::hard_link(&real_db, &hard_db).expect("create db hard link");
-            let hard_err = HubStore::open_file(&hard_db)
-                .expect_err("opening DB via hard link in another parent must fail");
-            assert_eq!(hard_err.code, ErrorCode::ErrPathTraversal);
-            let _ = std::fs::remove_file(&hard_db);
         }
 
         #[cfg(windows)]
