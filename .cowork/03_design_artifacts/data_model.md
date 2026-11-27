@@ -396,18 +396,21 @@
 
 **인덱스:** `idx_room_ambient_enabled` on `(room_id) WHERE enabled = 1` (Partial B-Tree)
 
-### 1.18 `pending_file_deletions` (방 삭제 파일 정리 아웃박스, `REQ-004 R6`, `REQ-014 R1/R2`)
+### 1.18 `pending_file_deletions` (방 삭제 파일 정리 아웃박스, `REQ-004 R6`, `REQ-014 R1/R2`, `REQ-015 R1~R4`)
 | 필드 | 타입 | 제약 | 설명 |
 |---|---|---|---|
 | `path_rel` | `TEXT` | `PK NOT NULL` | `.nexus/files/...` 삭제 대기 상대 경로 (격리 행은 `quarantined:...`) |
+| `job_id` | `TEXT` | `NOT NULL UNIQUE` | 재사용되지 않는 UUID v7 작업 식별자 — 동시 스윕의 `rowid` 재사용 충돌 방지 (`REQ-015 R3`) |
 | `target_kind` | `TEXT` | `NOT NULL CHECK (target_kind IN ('attachment_file','room_dir','quarantined'))` | 삭제 대상 종류 — 첨부 단일 파일 삭제와 방 디렉터리 삭제·손상 행 격리를 엄격 분리 |
-| `room_id` | `TEXT` | `NOT NULL` | 삭제 대상 소속 방 ID (스윕 경계 검증 키) |
+| `room_id` | `TEXT` | `NOT NULL` | 삭제 대상 소속 방 ID (스윕 경계 및 활성 방 생존 대조 키) |
 | `attachment_id` | `TEXT` | `NULL` | `target_kind='attachment_file'` 전용 첨부 ID |
 | `created_at` | `TEXT` | `NOT NULL` | 아웃박스 등록 시각 |
 | `attempts` | `INTEGER` | `NOT NULL DEFAULT 0` | 정리 재시도 횟수 |
+| `claim_token` | `TEXT` | `NULL` | 현재 스윕 실행의 배타 선점 토큰 (`job_id + claim_token` 조건부 결과 반영, `REQ-015 R3`) |
+| `lease_expires_at` | `TEXT` | `NULL` | 선점 만료 시각 (파일 I/O 중 크래시 시 자동 재시도 경계, `REQ-015 R3`) |
 | `last_error` | `TEXT` | `NULL` | 격리 또는 일시 실패 사유 (운영자 확인용) |
 
-- **테이블 수준 제약:** `CHECK ((target_kind = 'attachment_file' AND attachment_id IS NOT NULL AND path_rel = 'files/' || room_id || '/' || attachment_id) OR (target_kind = 'room_dir' AND attachment_id IS NULL AND path_rel = 'files/' || room_id) OR (target_kind = 'quarantined' AND last_error IS NOT NULL))`
+- **테이블 수준 제약:** 모든 필수 텍스트·정수 열에 `typeof(...)` 저장 타입 제약(`REQ-015 R4`), `(claim_token, lease_expires_at)` 쌍 일치 제약, `CHECK ((target_kind = 'attachment_file' AND attachment_id IS NOT NULL AND path_rel = 'files/' || room_id || '/' || attachment_id) OR (target_kind = 'room_dir' AND attachment_id IS NULL AND path_rel = 'files/' || room_id) OR (target_kind = 'quarantined' AND last_error IS NOT NULL))`
 - **참고 (SQLite `TEXT PRIMARY KEY NOT NULL`, `REQ-014 R2`):** 모든 비정수 `TEXT PRIMARY KEY` 컬럼 13종은 SQLite rowid 테이블의 `NULL` 허용 함정을 차단하기 위해 명시적 `NOT NULL`을 선언한다.
 
 ### 1.19 삭제 및 이력 보존 정책 (`REQ-003 R2`, `REQ-004 R1, R6`, `FR-019` — SQLite 복합 FK·디스크 복구 규약)
@@ -489,7 +492,7 @@ erDiagram
 | 버전 | 변경 내용 | 호환성 |
 |---|---|---|
 | `v1` (`0001_initial_schema.sql`) | `v0.1`~`v0.3` 전체 **20개 테이블**(`rooms`, `threads`, `thread_participants`, `mission_tasks`, `messages`, `attachments`, `workers`, `worker_runs`, `worker_evaluations`, `handoffs`, `locks`, `lock_waiters`, `skills`, `worker_skills`, `humans`, `human_sessions`, `room_ambient_workers`, `hub_state`, `pending_file_deletions`, `schema_migrations`), 13종 `TEXT PRIMARY KEY NOT NULL`, 소속 일치 복합 FK(`RESTRICT`)/양방향 트리거 및 기본 방 `#general` 시드 *(기본 `admin` 계정은 빈 DB 최초 기동 `SELECT COUNT(*) FROM humans == 0` 시에만 부트스트랩 시드 — 재기동 시 폐기·회전 계정 미복원, `REQ-006 R3`)* | Forward (초기 기준선) |
-| `v2` (`0002_pk_outbox_and_message_hardening`) | 구 `v1` DB 업그레이드 경로: `pending_file_deletions` 구조화 재구성(손상/`NULL` 행 `target_kind='quarantined'` 격리), 구 `v1` 테이블 `TEXT PK NOT NULL` 가드 트리거 및 `messages` 루트·결론 역방향 불변 트리거 보강 (`REQ-014 R1~R3`) | Forward-compatible |
+| `v2` (`0002_pk_outbox_and_message_hardening`) | 구 `v1` DB 업그레이드 경로: `pending_file_deletions` 구조화(`job_id`/`claim_token`/`lease_expires_at`/`typeof` 제약) 재구성(원시 `Value` 디코딩으로 `NULL`/`BLOB`/손상 행 및 활성 `rooms`·`attachments` 참조 행 `target_kind='quarantined'` 격리), 구 `v1` 테이블 `TEXT PK NOT NULL` 가드 트리거 및 `messages` 루트·결론 역방향 불변 트리거 보강 (`REQ-014 R1~R3`, `REQ-015 R2~R4`) | Forward-compatible |
 | 향후 `v2+` | `nexus-core` 내장 SQL 파일(`include_str!`)을 부팅 시 트랜잭션 내 순차 적용, `schema_migrations`로 버전 추적. 파괴적 컬럼 삭제 없이 Additive 마이그레이션 원칙 준수 | Forward-compatible |
 
 ---

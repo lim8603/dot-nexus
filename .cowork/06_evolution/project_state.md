@@ -19,7 +19,7 @@
 | 현재 Phase | Build |
 | 활성 Intent | `INT-001` |
 | 활성 Milestone | `MS-1` |
-| 활성 Task | `TASK-002` (`Review` — `REQ-015` 재리뷰 대기) |
+| 활성 Task | `TASK-002` (`Review` — `REQ-016` 재리뷰 대기) |
 | 상태 | Green |
 | 대화 언어 | 한국어 |
 | 작업 문서 언어 | 한국어 |
@@ -29,7 +29,7 @@
 | 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-11-27_001.md` |
 
 ### 한 줄 상태
-- **`MS-1` `TASK-001` 독립 리뷰 사인오프(`Done`) 완료 · `TASK-002` `REQ-014` R1~R5 전수 해소 및 `REQ-015` 재리뷰 대기 (`2026-11-27`, 32/32 테스트 통과)**.
+- **`MS-1` `TASK-001` 독립 리뷰 사인오프(`Done`) 완료 · `TASK-002` `REQ-015` R1~R5 전수 해소 및 `REQ-016` 재리뷰 대기 (`2026-11-27`, 34/34 테스트 통과)**.
 
 ### 현재 작업 스트림
 - **`MS-1` (`v0.1` 기반) 구현 진행 중:** `TASK-001` 완료 → `TASK-002`(SQLite WAL 20개 테이블 `HubStore`) → `TASK-003`(다중 Human RBAC/TLS) → `TASK-004`(HTTP/WS 방·메시지·파일) → `TASK-005`(내장 Web UI).
@@ -41,7 +41,7 @@
 
 | Task ID | 제목 | 담당 | 상태 | 마지막 갱신일 | 다음 액션 |
 |---|---|---|---|---|---|
-| `TASK-002` | SQLite WAL 저장소(`HubStore`, 단일 쓰기 직렬화, 20개 테이블·복합 FK·트리거·아웃박스·부팅 복구) | AI | Review | 2026-11-27 | `REQ-014` R1~R5 전수 해소(32/32 tests pass) → `REQ-015` 최종 사인오프 대기 |
+| `TASK-002` | SQLite WAL 저장소(`HubStore`, 단일 쓰기 직렬화, 20개 테이블·복합 FK·트리거·아웃박스·부팅 복구) | AI | Review | 2026-11-27 | `REQ-015` R1~R5 전수 해소(34/34 tests pass) → `REQ-016` 최종 사인오프 대기 |
 
 ---
 

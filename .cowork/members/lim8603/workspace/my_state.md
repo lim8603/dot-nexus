@@ -20,7 +20,7 @@
 
 | Task ID | 제목 | 관련 Milestone | 상태 | 진행률 | 블로커 |
 |---|---|---|---|---|---|
-| `TASK-002` | SQLite WAL 저장소(`HubStore` 단일 쓰기 직렬화 · 20개 테이블 · 부팅 복구 · 안전 삭제) | `MS-1` | Review | 100% | `REQ-015` 대기 |
+| `TASK-002` | SQLite WAL 저장소(`HubStore` 단일 쓰기 직렬화 · 20개 테이블 · 부팅 복구 · 안전 삭제) | `MS-1` | Review | 100% | `REQ-016` 대기 |
 
 ---
 
