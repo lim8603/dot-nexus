@@ -1,10 +1,10 @@
-//! Canonical error codes, JSON error envelopes, and structured `DomainError`.
+//! Canonical error codes, JSON error envelopes, internal reason codes, and structured `DomainError`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-/// Machine-readable error codes defined in `interface_contract.md` §1.
+/// Public HTTP machine-readable error codes matching `interface_contract.md` §1 1:1 (32 codes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCode {
@@ -66,20 +66,52 @@ pub enum ErrorCode {
     ErrKillSwitchActive,
     /// Room or thread autonomous turn budget exhausted (`429`).
     ErrTurnBudgetExhausted,
+    /// Unexpected internal hub error (`500`).
+    ErrInternal,
     /// Feature or MCP tool not enabled in the current milestone build (`501` / JSON-RPC `-32601`).
     ErrFeatureNotEnabled,
     /// Local disk space exhausted (`507`).
     ErrInsufficientStorage,
-    /// Structured `nexus-plan` block failed to parse during mission planning (`422`).
-    ErrPlanParseFailed,
-    /// Dispatch frame failed to enqueue to worker outbound channel (`503`).
-    ErrDispatchSendFailed,
-    /// Unexpected internal error (`500`).
-    ErrInternal,
 }
 
 impl ErrorCode {
-    /// Returns the 1:1 HTTP status code for this error code.
+    /// Exhaustive slice of all 32 public HTTP error codes defined in `interface_contract.md` §1.
+    pub const ALL: &'static [Self] = &[
+        Self::ErrValidation,
+        Self::ErrPathTraversal,
+        Self::ErrCrossRoomReference,
+        Self::ErrReadonlyPlanUnsupported,
+        Self::ErrWorkerNotParticipant,
+        Self::ErrSkillSizeLimit,
+        Self::ErrUnauthorized,
+        Self::ErrConnectionTokenRequired,
+        Self::ErrHumanPrivilegeRequired,
+        Self::ErrAdminPrivilegeRequired,
+        Self::ErrForbiddenNotOwnerOrAdmin,
+        Self::ErrNotLeader,
+        Self::ErrNotLockOwner,
+        Self::ErrNotFound,
+        Self::ErrWorkerIdConflict,
+        Self::ErrLastAdminProtected,
+        Self::ErrStaleConnection,
+        Self::ErrStaleLease,
+        Self::ErrPlanLocked,
+        Self::ErrPlanVersionMismatch,
+        Self::ErrEvalTargetNotTerminal,
+        Self::ErrRunNotSucceeded,
+        Self::ErrRunOutcomeNotDone,
+        Self::ErrStaleTaskRevision,
+        Self::ErrRunCancelled,
+        Self::ErrSkillIntegrityMismatch,
+        Self::ErrHandoffConflict,
+        Self::ErrKillSwitchActive,
+        Self::ErrTurnBudgetExhausted,
+        Self::ErrInternal,
+        Self::ErrFeatureNotEnabled,
+        Self::ErrInsufficientStorage,
+    ];
+
+    /// Returns the 1:1 HTTP status code for this public error code.
     #[must_use]
     pub const fn http_status_code(self) -> u16 {
         match self {
@@ -110,11 +142,9 @@ impl ErrorCode {
             | Self::ErrSkillIntegrityMismatch
             | Self::ErrHandoffConflict
             | Self::ErrKillSwitchActive => 409,
-            Self::ErrPlanParseFailed => 422,
             Self::ErrTurnBudgetExhausted => 429,
             Self::ErrInternal => 500,
             Self::ErrFeatureNotEnabled => 501,
-            Self::ErrDispatchSendFailed => 503,
             Self::ErrInsufficientStorage => 507,
         }
     }
@@ -152,11 +182,31 @@ impl ErrorCode {
             Self::ErrHandoffConflict => "ERR_HANDOFF_CONFLICT",
             Self::ErrKillSwitchActive => "ERR_KILL_SWITCH_ACTIVE",
             Self::ErrTurnBudgetExhausted => "ERR_TURN_BUDGET_EXHAUSTED",
+            Self::ErrInternal => "ERR_INTERNAL",
             Self::ErrFeatureNotEnabled => "ERR_FEATURE_NOT_ENABLED",
             Self::ErrInsufficientStorage => "ERR_INSUFFICIENT_STORAGE",
+        }
+    }
+}
+
+/// Internal state-transition and run-failure reason codes that are persisted in DB/system events
+/// and are intentionally excluded from public HTTP `ErrorCode` responses (`interface_contract.md` §2.3, §3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum InternalReasonCode {
+    /// Structured `nexus-plan` block failed to parse during mission `Planning` (transitions to `Paused`).
+    ErrPlanParseFailed,
+    /// Worker outbound channel disconnected during `dispatch_start` (transitions run to `failed`).
+    ErrDispatchSendFailed,
+}
+
+impl InternalReasonCode {
+    /// Returns the canonical `SCREAMING_SNAKE_CASE` internal reason code string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
             Self::ErrPlanParseFailed => "ERR_PLAN_PARSE_FAILED",
             Self::ErrDispatchSendFailed => "ERR_DISPATCH_SEND_FAILED",
-            Self::ErrInternal => "ERR_INTERNAL",
         }
     }
 }
@@ -164,7 +214,7 @@ impl ErrorCode {
 /// Inner payload of the canonical HTTP error JSON envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ErrorBody {
-    /// Machine-readable error code.
+    /// Machine-readable public HTTP error code.
     pub code: ErrorCode,
     /// Human-readable error explanation (never contains raw credentials).
     pub message: String,
@@ -210,7 +260,7 @@ impl ErrorEnvelope {
 #[derive(Debug, Clone, Error)]
 #[error("{code:?}: {message}")]
 pub struct DomainError {
-    /// Canonical error code.
+    /// Canonical public HTTP error code.
     pub code: ErrorCode,
     /// Safe human-readable error message.
     pub message: String,
@@ -280,7 +330,7 @@ impl DomainError {
 mod tests {
     use serde_json::json;
 
-    use super::{DomainError, ErrorCode, ErrorEnvelope};
+    use super::{DomainError, ErrorCode, ErrorEnvelope, InternalReasonCode};
 
     #[test]
     fn error_code_serializes_to_canonical_wire_format() {
@@ -308,18 +358,136 @@ mod tests {
     }
 
     #[test]
-    fn error_code_http_status_mapping_matches_contract() {
-        assert_eq!(ErrorCode::ErrValidation.http_status_code(), 400);
+    fn all_public_http_error_codes_match_contract_table() {
+        let expected: &[(ErrorCode, &str, u16)] = &[
+            (ErrorCode::ErrValidation, "ERR_VALIDATION", 400),
+            (ErrorCode::ErrPathTraversal, "ERR_PATH_TRAVERSAL", 400),
+            (
+                ErrorCode::ErrCrossRoomReference,
+                "ERR_CROSS_ROOM_REFERENCE",
+                400,
+            ),
+            (
+                ErrorCode::ErrReadonlyPlanUnsupported,
+                "ERR_READONLY_PLAN_UNSUPPORTED",
+                400,
+            ),
+            (
+                ErrorCode::ErrWorkerNotParticipant,
+                "ERR_WORKER_NOT_PARTICIPANT",
+                400,
+            ),
+            (ErrorCode::ErrSkillSizeLimit, "ERR_SKILL_SIZE_LIMIT", 400),
+            (ErrorCode::ErrUnauthorized, "ERR_UNAUTHORIZED", 401),
+            (
+                ErrorCode::ErrConnectionTokenRequired,
+                "ERR_CONNECTION_TOKEN_REQUIRED",
+                401,
+            ),
+            (
+                ErrorCode::ErrHumanPrivilegeRequired,
+                "ERR_HUMAN_PRIVILEGE_REQUIRED",
+                403,
+            ),
+            (
+                ErrorCode::ErrAdminPrivilegeRequired,
+                "ERR_ADMIN_PRIVILEGE_REQUIRED",
+                403,
+            ),
+            (
+                ErrorCode::ErrForbiddenNotOwnerOrAdmin,
+                "ERR_FORBIDDEN_NOT_OWNER_OR_ADMIN",
+                403,
+            ),
+            (ErrorCode::ErrNotLeader, "ERR_NOT_LEADER", 403),
+            (ErrorCode::ErrNotLockOwner, "ERR_NOT_LOCK_OWNER", 403),
+            (ErrorCode::ErrNotFound, "ERR_NOT_FOUND", 404),
+            (
+                ErrorCode::ErrWorkerIdConflict,
+                "ERR_WORKER_ID_CONFLICT",
+                409,
+            ),
+            (
+                ErrorCode::ErrLastAdminProtected,
+                "ERR_LAST_ADMIN_PROTECTED",
+                409,
+            ),
+            (ErrorCode::ErrStaleConnection, "ERR_STALE_CONNECTION", 409),
+            (ErrorCode::ErrStaleLease, "ERR_STALE_LEASE", 409),
+            (ErrorCode::ErrPlanLocked, "ERR_PLAN_LOCKED", 409),
+            (
+                ErrorCode::ErrPlanVersionMismatch,
+                "ERR_PLAN_VERSION_MISMATCH",
+                409,
+            ),
+            (
+                ErrorCode::ErrEvalTargetNotTerminal,
+                "ERR_EVAL_TARGET_NOT_TERMINAL",
+                409,
+            ),
+            (ErrorCode::ErrRunNotSucceeded, "ERR_RUN_NOT_SUCCEEDED", 409),
+            (
+                ErrorCode::ErrRunOutcomeNotDone,
+                "ERR_RUN_OUTCOME_NOT_DONE",
+                409,
+            ),
+            (
+                ErrorCode::ErrStaleTaskRevision,
+                "ERR_STALE_TASK_REVISION",
+                409,
+            ),
+            (ErrorCode::ErrRunCancelled, "ERR_RUN_CANCELLED", 409),
+            (
+                ErrorCode::ErrSkillIntegrityMismatch,
+                "ERR_SKILL_INTEGRITY_MISMATCH",
+                409,
+            ),
+            (ErrorCode::ErrHandoffConflict, "ERR_HANDOFF_CONFLICT", 409),
+            (
+                ErrorCode::ErrKillSwitchActive,
+                "ERR_KILL_SWITCH_ACTIVE",
+                409,
+            ),
+            (
+                ErrorCode::ErrTurnBudgetExhausted,
+                "ERR_TURN_BUDGET_EXHAUSTED",
+                429,
+            ),
+            (ErrorCode::ErrInternal, "ERR_INTERNAL", 500),
+            (
+                ErrorCode::ErrFeatureNotEnabled,
+                "ERR_FEATURE_NOT_ENABLED",
+                501,
+            ),
+            (
+                ErrorCode::ErrInsufficientStorage,
+                "ERR_INSUFFICIENT_STORAGE",
+                507,
+            ),
+        ];
+
+        assert_eq!(ErrorCode::ALL.len(), expected.len());
+        for &(code, wire, status) in expected {
+            assert_eq!(code.as_str(), wire);
+            assert_eq!(code.http_status_code(), status);
+            let encoded = serde_json::to_value(code).expect("serialize error code");
+            assert_eq!(encoded, json!(wire));
+            let decoded: ErrorCode = serde_json::from_value(encoded).expect("decode error code");
+            assert_eq!(decoded, code);
+        }
+    }
+
+    #[test]
+    fn internal_reason_codes_serialize_separately_from_http_error_codes() {
         assert_eq!(
-            ErrorCode::ErrConnectionTokenRequired.http_status_code(),
-            401
+            serde_json::to_value(InternalReasonCode::ErrPlanParseFailed).expect("serialize"),
+            json!("ERR_PLAN_PARSE_FAILED")
         );
-        assert_eq!(ErrorCode::ErrAdminPrivilegeRequired.http_status_code(), 403);
-        assert_eq!(ErrorCode::ErrNotFound.http_status_code(), 404);
-        assert_eq!(ErrorCode::ErrRunOutcomeNotDone.http_status_code(), 409);
-        assert_eq!(ErrorCode::ErrStaleTaskRevision.http_status_code(), 409);
-        assert_eq!(ErrorCode::ErrTurnBudgetExhausted.http_status_code(), 429);
-        assert_eq!(ErrorCode::ErrFeatureNotEnabled.http_status_code(), 501);
-        assert_eq!(ErrorCode::ErrInsufficientStorage.http_status_code(), 507);
+        assert_eq!(
+            serde_json::to_value(InternalReasonCode::ErrDispatchSendFailed).expect("serialize"),
+            json!("ERR_DISPATCH_SEND_FAILED")
+        );
+        assert!(serde_json::from_value::<ErrorCode>(json!("ERR_PLAN_PARSE_FAILED")).is_err());
+        assert!(serde_json::from_value::<ErrorCode>(json!("ERR_DISPATCH_SEND_FAILED")).is_err());
     }
 }

@@ -93,9 +93,9 @@ enum Command {
         /// Hub base URL.
         #[arg(long)]
         hub: String,
-        /// Worker token (`dnx_w_...`).
+        /// Worker token (`dnx_w_...`), parsed directly into a redacted `SecretToken`.
         #[arg(long)]
-        token: Option<String>,
+        token: Option<SecretToken>,
         /// Custom CA PEM path for hub TLS verification.
         #[arg(long)]
         tls_ca: Option<PathBuf>,
@@ -114,9 +114,9 @@ enum Command {
         /// Isolated worktree directory outside `.nexus/`.
         #[arg(long)]
         worktree: PathBuf,
-        /// Optional one-time Admin takeover ticket (`dnx_t_...`).
+        /// Optional one-time Admin takeover ticket (`dnx_t_...`), redacted in `Debug`.
         #[arg(long)]
-        takeover_ticket: Option<String>,
+        takeover_ticket: Option<SecretToken>,
         /// Local deadman cancellation grace period on WS disconnect (seconds).
         #[arg(long, default_value_t = DEFAULT_DISCONNECT_GRACE_SEC)]
         disconnect_grace_sec: u64,
@@ -132,9 +132,9 @@ enum Command {
         /// Hub base URL.
         #[arg(long)]
         hub: String,
-        /// Worker token (`dnx_w_...`).
+        /// Worker token (`dnx_w_...`), parsed directly into a redacted `SecretToken`.
         #[arg(long)]
-        token: Option<String>,
+        token: Option<SecretToken>,
         /// Custom CA PEM path.
         #[arg(long)]
         tls_ca: Option<PathBuf>,
@@ -159,9 +159,9 @@ enum Command {
         /// Hub base URL.
         #[arg(long, default_value = "http://127.0.0.1:7700")]
         hub: String,
-        /// Optional Human or Worker token.
+        /// Optional Human or Worker token, parsed directly into a redacted `SecretToken`.
         #[arg(long)]
-        token: Option<String>,
+        token: Option<SecretToken>,
         /// Custom CA PEM path.
         #[arg(long)]
         tls_ca: Option<PathBuf>,
@@ -264,8 +264,8 @@ async fn execute(command: Command) -> Result<(), DomainError> {
             let daemon = AgentDaemon::new(AgentDaemonConfig {
                 hub_url: hub,
                 worker_id,
-                worker_token: token.map(SecretToken::new),
-                takeover_ticket: takeover_ticket.map(SecretToken::new),
+                worker_token: token,
+                takeover_ticket,
                 adapter_kind: adapter.into(),
                 worktree_path: worktree,
                 disconnect_grace: Duration::from_secs(disconnect_grace_sec),
@@ -281,7 +281,7 @@ async fn execute(command: Command) -> Result<(), DomainError> {
             let cfg = McpServerConfig {
                 hub_url: hub,
                 worker_id,
-                worker_token: token.map(SecretToken::new),
+                worker_token: token,
                 active_gate: McpMilestoneGate::V0_1Base,
             };
             let registry = McpToolRegistry::new(cfg.active_gate);
@@ -331,5 +331,52 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn cli_debug_output_redacts_tokens_and_takeover_tickets() {
+        let agent = Cli::try_parse_from([
+            "dot-nexus",
+            "agent",
+            "--hub",
+            "http://127.0.0.1:7700",
+            "--token",
+            "dnx_w_super_secret_worker",
+            "--takeover-ticket",
+            "dnx_t_super_secret_ticket",
+            "--worker-id",
+            "claude-desk",
+            "--adapter",
+            "claude-code",
+            "--worktree",
+            ".",
+        ])
+        .expect("parse agent");
+        let agent_dbg = format!("{agent:?}");
+        assert!(!agent_dbg.contains("dnx_w_super_secret_worker"));
+        assert!(!agent_dbg.contains("dnx_t_super_secret_ticket"));
+        assert!(agent_dbg.contains("[REDACTED]"));
+
+        let mcp = Cli::try_parse_from([
+            "dot-nexus",
+            "mcp",
+            "--hub",
+            "http://127.0.0.1:7700",
+            "--token",
+            "dnx_w_super_secret_mcp",
+            "--worker-id",
+            "mcp-ide",
+        ])
+        .expect("parse mcp");
+        let mcp_dbg = format!("{mcp:?}");
+        assert!(!mcp_dbg.contains("dnx_w_super_secret_mcp"));
+        assert!(mcp_dbg.contains("[REDACTED]"));
+
+        let status =
+            Cli::try_parse_from(["dot-nexus", "status", "--token", "dnx_h_admin_super_secret"])
+                .expect("parse status");
+        let status_dbg = format!("{status:?}");
+        assert!(!status_dbg.contains("dnx_h_admin_super_secret"));
+        assert!(status_dbg.contains("[REDACTED]"));
     }
 }

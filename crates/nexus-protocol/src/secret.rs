@@ -1,6 +1,8 @@
 //! Redacted secret wrapper preventing accidental logging of credentials.
 
+use std::convert::Infallible;
 use std::fmt;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +40,14 @@ impl From<String> for SecretToken {
 impl From<&str> for SecretToken {
     fn from(value: &str) -> Self {
         Self(value.to_owned())
+    }
+}
+
+impl FromStr for SecretToken {
+    type Err = Infallible;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Self(s.to_owned()))
     }
 }
 

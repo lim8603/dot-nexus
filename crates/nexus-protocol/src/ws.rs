@@ -84,7 +84,7 @@ pub enum UiServerFrame {
     KillSwitchUpdated(KillSwitchStateDto),
     /// Skills catalog or assignment changed.
     #[serde(rename = "skills.updated")]
-    SkillsUpdated,
+    SkillsUpdated {},
     /// Two-phase handoff progressed or completed.
     #[serde(rename = "handoff.updated")]
     HandoffUpdated {
@@ -445,7 +445,9 @@ pub struct DispatchCancelPayload {
 mod tests {
     use serde_json::json;
 
-    use super::{CancelReason, DispatchCancelPayload, UiClientFrame, WorkerServerFrame};
+    use super::{
+        CancelReason, DispatchCancelPayload, UiClientFrame, UiServerFrame, WorkerServerFrame,
+    };
 
     #[test]
     fn ws_frames_use_type_and_payload_envelope() {
@@ -460,6 +462,19 @@ mod tests {
                 "payload": { "room_id": "general" }
             })
         );
+
+        let skills_frame = UiServerFrame::SkillsUpdated {};
+        let encoded_skills = serde_json::to_value(&skills_frame).expect("encode skills frame");
+        assert_eq!(
+            encoded_skills,
+            json!({
+                "type": "skills.updated",
+                "payload": {}
+            })
+        );
+        let decoded_skills: UiServerFrame =
+            serde_json::from_value(encoded_skills).expect("decode skills frame");
+        assert_eq!(decoded_skills, UiServerFrame::SkillsUpdated {});
 
         let worker_frame = WorkerServerFrame::DispatchCancel(DispatchCancelPayload {
             run_id: "run-123".to_owned(),

@@ -1,25 +1,11 @@
 //! `nexus-mcp`: JSON-RPC 2.0 over stdio MCP server scaffold (`ADR-004`, `TASK-011`).
 
 use nexus_protocol::mcp::{
-    JSONRPC_ERR_METHOD_NOT_FOUND, JsonRpcRequest, JsonRpcResponse, McpMilestoneGate,
-    McpToolDefinition,
+    APPROVED_MCP_TOOL_CATALOG, JSONRPC_ERR_METHOD_NOT_FOUND, JsonRpcRequest, JsonRpcResponse,
+    McpMilestoneGate, McpToolDefinition, lookup_approved_mcp_tool,
 };
-use nexus_protocol::{ErrorCode, MCP_PROTOCOL_VERSION, SecretToken};
+use nexus_protocol::{DomainError, ErrorCode, MCP_PROTOCOL_VERSION, SecretToken};
 use serde_json::json;
-
-/// Security-forbidden Admin/Human-only names that MUST NEVER be registered on MCP (`BR-007`).
-pub const FORBIDDEN_MCP_ADMIN_TOOLS: &[&str] = &[
-    "force_release_lock",
-    "kill_switch",
-    "resume",
-    "set_leader",
-    "approve_mission",
-    "manage_skills",
-    "manage_humans",
-    "manage_ambient",
-    "rate_worker",
-    "kick_worker",
-];
 
 /// Configuration for `dot-nexus mcp`.
 #[derive(Debug, Clone)]
@@ -34,7 +20,9 @@ pub struct McpServerConfig {
     pub active_gate: McpMilestoneGate,
 }
 
-/// Staged MCP tool registry enforcing `R10` (milestone gating) and `BR-007` (no admin tools).
+/// Staged MCP tool registry enforcing the authoritative server-owned allowlist
+/// (`interface_contract.md` §4), `R10` milestone gating, and `BR-007` prohibition of
+/// Human/Admin tools.
 #[derive(Debug, Clone)]
 pub struct McpToolRegistry {
     active_gate: McpMilestoneGate,
@@ -51,20 +39,55 @@ impl McpToolRegistry {
         }
     }
 
-    /// Registers a tool if it is permitted by `BR-007` and within the active milestone gate.
-    ///
-    /// Returns `false` if the tool is forbidden by `BR-007` or gated behind a future milestone.
-    pub fn register(&mut self, tool: McpToolDefinition) -> bool {
-        if FORBIDDEN_MCP_ADMIN_TOOLS.contains(&tool.name.as_str()) {
-            return false;
+    /// Returns the active milestone feature gate for this registry.
+    #[must_use]
+    pub const fn active_gate(&self) -> McpMilestoneGate {
+        self.active_gate
+    }
+
+    /// Returns the authoritative list of allowed tool names for the active milestone gate.
+    #[must_use]
+    pub fn allowed_tool_names(&self) -> Vec<&'static str> {
+        APPROVED_MCP_TOOL_CATALOG
+            .iter()
+            .filter(|entry| entry.min_gate <= self.active_gate)
+            .map(|entry| entry.name)
+            .collect()
+    }
+
+    /// Registers an MCP tool if and only if it belongs to the authoritative server-owned
+    /// `APPROVED_MCP_TOOL_CATALOG`, its minimum milestone gate is satisfied, and it has not
+    /// already been registered.
+    pub fn register(&mut self, tool: McpToolDefinition) -> Result<(), DomainError> {
+        let entry = match lookup_approved_mcp_tool(&tool.name) {
+            Some(entry) => entry,
+            None => {
+                return Err(DomainError::new(
+                    ErrorCode::ErrHumanPrivilegeRequired,
+                    format!(
+                        "MCP tool '{}' is not in the approved worker tool catalog (BR-007).",
+                        tool.name
+                    ),
+                ));
+            }
+        };
+
+        if entry.min_gate > self.active_gate {
+            return Err(DomainError::feature_not_enabled(format!(
+                "MCP tool '{}' requires milestone gate {:?} (active: {:?}).",
+                tool.name, entry.min_gate, self.active_gate
+            )));
         }
-        if let Some(gate) = tool.gate
-            && gate > self.active_gate
-        {
-            return false;
+
+        if self.tools.iter().any(|existing| existing.name == tool.name) {
+            return Err(DomainError::validation(format!(
+                "MCP tool '{}' is already registered.",
+                tool.name
+            )));
         }
+
         self.tools.push(tool);
-        true
+        Ok(())
     }
 
     /// Lists all active tools exposed by `tools/list`.
@@ -73,10 +96,27 @@ impl McpToolRegistry {
         &self.tools
     }
 
-    /// Dispatches a JSON-RPC 2.0 request against the scaffolded MCP server.
+    /// Returns `true` if `tool_name` is both permitted by the authoritative catalog at
+    /// `active_gate` and currently registered in this registry.
     #[must_use]
-    pub fn handle_request(&self, req: &JsonRpcRequest) -> JsonRpcResponse {
-        match req.method.as_str() {
+    pub fn is_tool_enabled(&self, tool_name: &str) -> bool {
+        let catalog_ok = match lookup_approved_mcp_tool(tool_name) {
+            Some(entry) => entry.min_gate <= self.active_gate,
+            None => false,
+        };
+        catalog_ok && self.tools.iter().any(|tool| tool.name == tool_name)
+    }
+
+    /// Dispatches a JSON-RPC 2.0 request against the scaffolded MCP server.
+    ///
+    /// Returns `None` for JSON-RPC 2.0 notifications (`id: None`, e.g., `notifications/initialized`).
+    #[must_use]
+    pub fn handle_request(&self, req: &JsonRpcRequest) -> Option<JsonRpcResponse> {
+        if req.is_notification() {
+            return None;
+        }
+
+        let response = match req.method.as_str() {
             "initialize" => JsonRpcResponse::ok(
                 req.id.clone(),
                 json!({
@@ -96,64 +136,151 @@ impl McpToolRegistry {
                     "tools": self.tools
                 }),
             ),
+            "tools/call" => {
+                let tool_name = req
+                    .params
+                    .as_ref()
+                    .and_then(|params| params.get("name"))
+                    .and_then(|name| name.as_str())
+                    .unwrap_or("");
+                JsonRpcResponse::err(
+                    req.id.clone(),
+                    JSONRPC_ERR_METHOD_NOT_FOUND,
+                    ErrorCode::ErrFeatureNotEnabled.as_str(),
+                    Some(json!({
+                        "method": req.method,
+                        "tool": tool_name,
+                        "enabled": self.is_tool_enabled(tool_name),
+                    })),
+                )
+            }
             _ => JsonRpcResponse::err(
                 req.id.clone(),
                 JSONRPC_ERR_METHOD_NOT_FOUND,
                 ErrorCode::ErrFeatureNotEnabled.as_str(),
                 Some(json!({ "method": req.method })),
             ),
-        }
+        };
+
+        Some(response)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use nexus_protocol::ErrorCode;
     use nexus_protocol::mcp::{
-        JSONRPC_ERR_METHOD_NOT_FOUND, JSONRPC_VERSION, JsonRpcId, JsonRpcRequest, McpMilestoneGate,
-        McpToolDefinition,
+        APPROVED_MCP_TOOL_CATALOG, JSONRPC_ERR_METHOD_NOT_FOUND, JSONRPC_VERSION, JsonRpcId,
+        JsonRpcRequest, McpMilestoneGate, McpToolDefinition,
     };
     use serde_json::json;
 
     use super::McpToolRegistry;
 
+    fn make_tool(name: &str) -> McpToolDefinition {
+        McpToolDefinition {
+            name: name.to_owned(),
+            description: format!("Tool {name}"),
+            input_schema: json!({ "type": "object" }),
+        }
+    }
+
     #[test]
-    fn mcp_registry_blocks_admin_tools_and_future_milestone_tools() {
+    fn mcp_registry_enforces_authoritative_catalog_and_milestone_gates() {
+        let gates_and_expected = [
+            (McpMilestoneGate::V0_1Base, 10usize),
+            (McpMilestoneGate::V0_1Threads, 12usize),
+            (McpMilestoneGate::V0_2Orchestration, 14usize),
+            (McpMilestoneGate::V0_3Skills, 15usize),
+        ];
+
+        for (gate, expected_count) in gates_and_expected {
+            let mut registry = McpToolRegistry::new(gate);
+
+            for entry in APPROVED_MCP_TOOL_CATALOG {
+                let res = registry.register(make_tool(entry.name));
+                if entry.min_gate <= gate {
+                    assert!(
+                        res.is_ok(),
+                        "expected {} to register at {:?}",
+                        entry.name,
+                        gate
+                    );
+                } else {
+                    let err = res.expect_err("future milestone tool must be rejected");
+                    assert_eq!(err.code, ErrorCode::ErrFeatureNotEnabled);
+                }
+            }
+
+            assert_eq!(registry.list().len(), expected_count);
+            assert_eq!(registry.allowed_tool_names().len(), expected_count);
+
+            // Admin tools and arbitrary unapproved names are always rejected at every gate.
+            for forbidden in [
+                "kill_switch",
+                "force_release_lock",
+                "approve_mission",
+                "manage_humans",
+                "arbitrary_unapproved_tool",
+            ] {
+                let err = registry
+                    .register(make_tool(forbidden))
+                    .expect_err("unapproved tool must be rejected");
+                assert_eq!(err.code, ErrorCode::ErrHumanPrivilegeRequired);
+                assert!(!registry.is_tool_enabled(forbidden));
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_registry_rejects_duplicate_registration_and_gates_tools_call() {
         let mut registry = McpToolRegistry::new(McpMilestoneGate::V0_1Base);
+        assert!(registry.register(make_tool("post")).is_ok());
+        assert_eq!(
+            registry
+                .register(make_tool("post"))
+                .expect_err("duplicate tool must fail")
+                .code,
+            ErrorCode::ErrValidation
+        );
 
-        let forbidden = McpToolDefinition {
-            name: "kill_switch".to_owned(),
-            description: "Must never be exposed on MCP".to_owned(),
-            input_schema: json!({ "type": "object" }),
-            gate: Some(McpMilestoneGate::V0_1Base),
-        };
-        assert!(!registry.register(forbidden));
-
-        let future_tool = McpToolDefinition {
-            name: "list_skills".to_owned(),
-            description: "v0.3 skill listing".to_owned(),
-            input_schema: json!({ "type": "object" }),
-            gate: Some(McpMilestoneGate::V0_3Skills),
-        };
-        assert!(!registry.register(future_tool));
-
-        let base_tool = McpToolDefinition {
-            name: "post".to_owned(),
-            description: "Post a room or thread message".to_owned(),
-            input_schema: json!({ "type": "object" }),
-            gate: Some(McpMilestoneGate::V0_1Base),
-        };
-        assert!(registry.register(base_tool));
-        assert_eq!(registry.list().len(), 1);
-
-        let unknown_req = JsonRpcRequest {
+        let future_call = JsonRpcRequest {
             jsonrpc: JSONRPC_VERSION.to_owned(),
             id: Some(JsonRpcId::Number(1)),
             method: "tools/call".to_owned(),
             params: Some(json!({ "name": "list_skills" })),
         };
-        let resp = registry.handle_request(&unknown_req);
-        let err = resp.error.expect("must return JSON-RPC error");
+        let resp = registry
+            .handle_request(&future_call)
+            .expect("request with id must produce response");
+        let err = resp.error().expect("future tool call must return error");
         assert_eq!(err.code, JSONRPC_ERR_METHOD_NOT_FOUND);
         assert_eq!(err.message, "ERR_FEATURE_NOT_ENABLED");
+    }
+
+    #[test]
+    fn mcp_handler_omits_response_for_notifications_and_matches_id_for_initialize() {
+        let registry = McpToolRegistry::new(McpMilestoneGate::V0_1Base);
+
+        let init_req = JsonRpcRequest {
+            jsonrpc: JSONRPC_VERSION.to_owned(),
+            id: Some(JsonRpcId::Number(42)),
+            method: "initialize".to_owned(),
+            params: Some(json!({})),
+        };
+        let init_resp = registry
+            .handle_request(&init_req)
+            .expect("initialize with id must produce a response");
+        assert_eq!(init_resp.id, Some(JsonRpcId::Number(42)));
+        assert!(init_resp.result().is_some());
+
+        let notification = JsonRpcRequest {
+            jsonrpc: JSONRPC_VERSION.to_owned(),
+            id: None,
+            method: "notifications/initialized".to_owned(),
+            params: None,
+        };
+        assert!(notification.is_notification());
+        assert!(registry.handle_request(&notification).is_none());
     }
 }

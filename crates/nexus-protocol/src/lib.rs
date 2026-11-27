@@ -21,6 +21,6 @@ pub fn new_uuid_v7() -> String {
     uuid::Uuid::now_v7().to_string()
 }
 
-pub use error::{DomainError, ErrorBody, ErrorCode, ErrorEnvelope};
+pub use error::{DomainError, ErrorBody, ErrorCode, ErrorEnvelope, InternalReasonCode};
 pub use secret::SecretToken;
 pub use types::*;
