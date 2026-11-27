@@ -12,6 +12,7 @@ repository.workspace = true
 axum.workspace = true
 chrono.workspace = true
 nexus-protocol.workspace = true
+rusqlite.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

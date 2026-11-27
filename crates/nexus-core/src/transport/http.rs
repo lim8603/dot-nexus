@@ -73,7 +73,7 @@ mod tests {
         };
         let state = Arc::new(AppState::new(
             config,
-            Arc::new(HubStore::in_memory()),
+            Arc::new(HubStore::in_memory().expect("open in-memory store")),
             Arc::new(FixedClock::new(fixed_time)),
             Arc::new(RecordingEventPublisher::new()),
         ));
