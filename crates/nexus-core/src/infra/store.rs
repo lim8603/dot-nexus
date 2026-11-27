@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak, mpsc};
 use std::thread;
 
+use cap_std::fs::Dir;
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use nexus_protocol::{DomainError, ErrorCode, InternalReasonCode, new_uuid_v7};
 use rusqlite::types::ValueRef;
@@ -15,9 +16,11 @@ use rusqlite::{
     Connection, ErrorCode as SqliteErrorCode, OpenFlags, Row, Transaction, TransactionBehavior,
     params,
 };
-use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio::sync::oneshot;
 
-use crate::infra::fs::NexusDataDir;
+use crate::infra::fs::{
+    NexusDataDir, delete_attachment_file_from_root, delete_room_dir_from_root, open_root_dir_handle,
+};
 
 /// Embedded forward-only SQL schema baseline migration v1 (`data_model.md` §4).
 const MIGRATION_V1_SQL: &str = include_str!("migrations/0001_initial_schema.sql");
@@ -318,74 +321,160 @@ pub(crate) struct ClaimedSweepBatch {
     pub(crate) quarantined: usize,
 }
 
-/// Process-wide per-data-directory sweep serialization locks so multiple `HubStore` handles
-/// targeting the same `.nexus/` directory (or a retried sweep after caller Future cancellation)
-/// strictly serialize disk deletion I/O + DB outcome commit (`REQ-016 R2`, `REQ-017 R1`).
-static DATA_DIR_SWEEP_LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>> =
+/// Process-wide per-canonical-data-directory blocking serialization locks held directly on the
+/// dedicated OS sweep thread (NEVER on a cancellable Tokio async task) so caller cancellation,
+/// Tokio runtime shutdown, and aliased symlink/`..` paths all serialize strictly until disk I/O
+/// and DB commit finish (`REQ-016 R2`, `REQ-017 R1`, `REQ-018 R1/R2`).
+static DATA_DIR_SWEEP_LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Weak<StdMutex<()>>>>> =
     OnceLock::new();
 
-fn canonicalize_data_dir_key(root: &Path) -> PathBuf {
-    let abs = if root.is_absolute() {
-        root.to_path_buf()
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(root)
-    } else {
-        root.to_path_buf()
-    };
+/// Process-wide set of currently owned canonical data directory keys so in-process duplicate opens
+/// are deterministically rejected on every OS/filesystem, complementing the OS-level
+/// `fs4::FileExt::try_lock` cross-process exclusive lock on `<canonical_root>/.nexus.lock`
+/// (`REQ-018 R2`).
+static ACTIVE_OWNER_LOCKS: OnceLock<StdMutex<HashSet<PathBuf>>> = OnceLock::new();
 
-    // Lexically normalize `.` and `..` before resolving the longest existing ancestor.
-    let mut normalized = PathBuf::new();
-    for comp in abs.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
+/// RAII handle owning both an OS-level exclusive lock (`<canonical_root>/.nexus.lock`) and the
+/// in-process owner registry entry for a single canonical data directory root (`REQ-018 R2`).
+struct DataDirOwnerLock {
+    root_key: PathBuf,
+    file: std::fs::File,
+}
 
-    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
-    let mut probe = normalized.as_path();
-    let resolved = loop {
-        if let Ok(canon) = std::fs::canonicalize(probe) {
-            let mut full = canon;
-            for seg in suffix.iter().rev() {
-                full.push(seg);
-            }
-            break full;
-        }
-        match (probe.file_name(), probe.parent()) {
-            (Some(name), Some(parent)) => {
-                suffix.push(name.to_os_string());
-                probe = parent;
-            }
-            _ => break normalized,
-        }
-    };
+impl DataDirOwnerLock {
+    fn try_acquire(canonical_root: &Path) -> Result<Self, DomainError> {
+        let root_key = platform_lock_key(canonical_root);
+        let registry = ACTIVE_OWNER_LOCKS.get_or_init(|| StdMutex::new(HashSet::new()));
 
-    #[cfg(windows)]
-    {
-        PathBuf::from(resolved.to_string_lossy().to_lowercase())
-    }
-    #[cfg(not(windows))]
-    {
-        resolved
+        {
+            let mut active = registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if active.contains(&root_key) {
+                return Err(DomainError::new(
+                    ErrorCode::ErrInternal,
+                    "Data directory is already exclusively owned by an active hub store or in-flight sweep.",
+                ));
+            }
+            active.insert(root_key.clone());
+        }
+
+        let lock_path = canonical_root.join(".nexus.lock");
+        let open_and_lock = (|| -> Result<std::fs::File, DomainError> {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .map_err(map_io_error)?;
+            match fs4::FileExt::try_lock(&file) {
+                Ok(()) => Ok(file),
+                Err(fs4::TryLockError::WouldBlock) => Err(DomainError::new(
+                    ErrorCode::ErrInternal,
+                    "Data directory is already exclusively owned by another hub process.",
+                )),
+                Err(fs4::TryLockError::Error(io_err)) => Err(map_io_error(io_err)),
+            }
+        })();
+
+        match open_and_lock {
+            Ok(file) => Ok(Self { root_key, file }),
+            Err(err) => {
+                let mut active = registry
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                active.remove(&root_key);
+                Err(err)
+            }
+        }
     }
 }
 
-fn sweep_lock_for_data_dir(data_dir: &NexusDataDir) -> Arc<AsyncMutex<()>> {
-    let key = canonicalize_data_dir_key(data_dir.root());
+impl Drop for DataDirOwnerLock {
+    fn drop(&mut self) {
+        let _ = fs4::FileExt::unlock(&self.file);
+        if let Some(registry) = ACTIVE_OWNER_LOCKS.get() {
+            let mut active = registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            active.remove(&self.root_key);
+        }
+    }
+}
+
+fn platform_lock_key(canonical: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(canonical.to_string_lossy().to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        canonical.to_path_buf()
+    }
+}
+
+/// Resolves `root` using OS kernel path resolution (`std::fs::canonicalize`) without EVER
+/// lexically folding `..` across unresolved components (`REQ-018 R1`).
+///
+/// - When `root` exists on disk, returns `(platform_lock_key(canon), Some(canon))` so both the
+///   serialization lock key and the opened filesystem root handle refer to the exact same object.
+/// - When `root` does not exist (`NotFound`), walks backward stripping only trailing
+///   `Component::Normal` segments (never collapsing `..`) to canonicalize the nearest existing
+///   ancestor and returns `(key, None)`.
+fn resolve_data_dir_for_sweep(root: &Path) -> Result<(PathBuf, Option<PathBuf>), DomainError> {
+    match std::fs::canonicalize(root) {
+        Ok(canon) => Ok((platform_lock_key(&canon), Some(canon))),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let abs = if root.is_absolute() {
+                root.to_path_buf()
+            } else if let Ok(cwd) = std::env::current_dir() {
+                cwd.join(root)
+            } else {
+                root.to_path_buf()
+            };
+
+            let mut trailing_normals: Vec<std::ffi::OsString> = Vec::new();
+            let mut probe = abs.as_path();
+            let key_path = loop {
+                match std::fs::canonicalize(probe) {
+                    Ok(mut canon) => {
+                        for seg in trailing_normals.iter().rev() {
+                            canon.push(seg);
+                        }
+                        break canon;
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        let last_comp = probe.components().next_back();
+                        match (last_comp, probe.parent()) {
+                            (Some(Component::Normal(seg)), Some(parent)) => {
+                                trailing_normals.push(seg.to_os_string());
+                                probe = parent;
+                            }
+                            _ => break abs,
+                        }
+                    }
+                    Err(e) => return Err(map_io_error(e)),
+                }
+            };
+
+            Ok((platform_lock_key(&key_path), None))
+        }
+        Err(err) => Err(map_io_error(err)),
+    }
+}
+
+fn sweep_lock_for_key(key: &Path) -> Arc<StdMutex<()>> {
     let registry = DATA_DIR_SWEEP_LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
     let mut map = registry
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     map.retain(|_, weak| weak.strong_count() > 0);
-    if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+    if let Some(existing) = map.get(key).and_then(Weak::upgrade) {
         return existing;
     }
-    let lock = Arc::new(AsyncMutex::new(()));
-    map.insert(key, Arc::downgrade(&lock));
+    let lock = Arc::new(StdMutex::new(()));
+    map.insert(key.to_path_buf(), Arc::downgrade(&lock));
     lock
 }
 
@@ -393,7 +482,30 @@ type WriterJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
 
 struct StoreInner {
     backend: StoreBackend,
-    writer_tx: mpsc::Sender<WriterJob>,
+    readonly_db_path: Option<PathBuf>,
+    writer_tx: StdMutex<Option<mpsc::Sender<WriterJob>>>,
+    writer_thread: StdMutex<Option<thread::JoinHandle<()>>>,
+    owner_lock: StdMutex<Option<DataDirOwnerLock>>,
+}
+
+impl Drop for StoreInner {
+    fn drop(&mut self) {
+        // 1. Close writer channel so the SQLite writer thread drains its final tx and exits.
+        if let Ok(mut tx_guard) = self.writer_tx.lock() {
+            tx_guard.take();
+        }
+        // 2. Join the writer thread BEFORE releasing the OS owner lock so the SQLite connection
+        //    is completely closed before another hub can open this data directory (`REQ-018 R2`).
+        if let Ok(mut th_guard) = self.writer_thread.lock() {
+            if let Some(handle) = th_guard.take() {
+                let _ = handle.join();
+            }
+        }
+        // 3. Release OS & in-process exclusive ownership lock last.
+        if let Ok(mut lock_guard) = self.owner_lock.lock() {
+            lock_guard.take();
+        }
+    }
 }
 
 /// RAII guard enforcing `PRAGMA query_only = ON` on the shared in-memory connection during `read`,
@@ -435,30 +547,59 @@ impl HubStore {
         let mut conn = Connection::open_in_memory().map_err(map_sqlite_error)?;
         configure_connection(&conn, false)?;
         apply_migrations(&mut conn)?;
-        Self::spawn_writer(StoreBackend::InMemory, conn)
+        Self::spawn_writer(StoreBackend::InMemory, None, conn, None)
     }
 
-    /// Opens or creates a persistent file-backed SQLite WAL store and applies all embedded migrations.
+    /// Opens or creates a persistent file-backed SQLite WAL store under OS-level exclusive
+    /// data-directory ownership (`<canonical_root>/.nexus.lock`) and applies all embedded
+    /// migrations (`REQ-018 R2`).
     pub fn open_file(db_path: impl Into<PathBuf>) -> Result<Self, DomainError> {
         let path = db_path.into();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(map_io_error)?;
+        let parent_dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        std::fs::create_dir_all(parent_dir).map_err(map_io_error)?;
+        let canonical_parent = std::fs::canonicalize(parent_dir).map_err(map_io_error)?;
+
+        // Acquire OS-level + in-process exclusive ownership BEFORE opening SQLite or running
+        // migrations/boot recovery so no second hub can overlap with an active store or an
+        // in-flight OS sweep thread (`REQ-018 R2`).
+        let owner_lock = DataDirOwnerLock::try_acquire(&canonical_parent)?;
+
+        let canonical_db_path = match path.file_name() {
+            Some(name) => canonical_parent.join(name),
+            None => {
+                return Err(DomainError::new(
+                    ErrorCode::ErrValidation,
+                    "SQLite database path must include a file name.",
+                ));
             }
-        }
+        };
 
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let mut conn = Connection::open_with_flags(&path, flags).map_err(map_sqlite_error)?;
+        let mut conn =
+            Connection::open_with_flags(&canonical_db_path, flags).map_err(map_sqlite_error)?;
         configure_connection(&conn, true)?;
         apply_migrations(&mut conn)?;
-        Self::spawn_writer(StoreBackend::File(path), conn)
+        Self::spawn_writer(
+            StoreBackend::File(path),
+            Some(canonical_db_path),
+            conn,
+            Some(owner_lock),
+        )
     }
 
-    fn spawn_writer(backend: StoreBackend, mut conn: Connection) -> Result<Self, DomainError> {
+    fn spawn_writer(
+        backend: StoreBackend,
+        readonly_db_path: Option<PathBuf>,
+        mut conn: Connection,
+        owner_lock: Option<DataDirOwnerLock>,
+    ) -> Result<Self, DomainError> {
         let (writer_tx, writer_rx) = mpsc::channel::<WriterJob>();
-        thread::Builder::new()
+        let writer_handle = thread::Builder::new()
             .name("nexus-sqlite-writer".to_owned())
             .spawn(move || {
                 while let Ok(job) = writer_rx.recv() {
@@ -473,7 +614,13 @@ impl HubStore {
             })?;
 
         Ok(Self {
-            inner: Arc::new(StoreInner { backend, writer_tx }),
+            inner: Arc::new(StoreInner {
+                backend,
+                readonly_db_path,
+                writer_tx: StdMutex::new(Some(writer_tx)),
+                writer_thread: StdMutex::new(Some(writer_handle)),
+                owner_lock: StdMutex::new(owner_lock),
+            }),
         })
     }
 
@@ -481,6 +628,45 @@ impl HubStore {
     #[must_use]
     pub fn backend(&self) -> &StoreBackend {
         &self.inner.backend
+    }
+
+    fn send_writer_job(&self, job: WriterJob) -> Result<(), DomainError> {
+        let tx_guard = self
+            .inner
+            .writer_tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(tx) = tx_guard.as_ref() else {
+            return Err(DomainError::new(
+                ErrorCode::ErrInternal,
+                "SQLite writer channel closed.",
+            ));
+        };
+        tx.send(job)
+            .map_err(|_| DomainError::new(ErrorCode::ErrInternal, "SQLite writer channel closed."))
+    }
+
+    /// Synchronously executes an atomic `BEGIN IMMEDIATE` write transaction on the dedicated
+    /// SQLite writer thread without requiring an active Tokio runtime (`REQ-018 R2`).
+    fn write_blocking<T, F>(&self, op: F) -> Result<T, DomainError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>) -> Result<T, DomainError> + Send + 'static,
+    {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let job: WriterJob = Box::new(move |conn: &mut Connection| {
+            let outcome = run_immediate_tx(conn, op);
+            let _ = reply_tx.send(outcome);
+        });
+
+        self.send_writer_job(job)?;
+
+        reply_rx.recv().map_err(|_| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                "SQLite writer thread terminated before replying.",
+            )
+        })?
     }
 
     /// Executes an atomic `BEGIN IMMEDIATE` write transaction on the dedicated writer thread.
@@ -495,9 +681,7 @@ impl HubStore {
             let _ = reply_tx.send(outcome);
         });
 
-        self.inner.writer_tx.send(job).map_err(|_| {
-            DomainError::new(ErrorCode::ErrInternal, "SQLite writer channel closed.")
-        })?;
+        self.send_writer_job(job)?;
 
         reply_rx.await.map_err(|_| {
             DomainError::new(
@@ -513,8 +697,22 @@ impl HubStore {
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T, DomainError> + Send + 'static,
     {
-        match &self.inner.backend {
-            StoreBackend::File(path) => {
+        match (&self.inner.backend, &self.inner.readonly_db_path) {
+            (StoreBackend::File(_), Some(canonical_path)) => {
+                let db_path = canonical_path.clone();
+                tokio::task::spawn_blocking(move || {
+                    let conn = open_readonly_connection(&db_path)?;
+                    op(&conn)
+                })
+                .await
+                .map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::ErrInternal,
+                        "SQLite read task failed unexpectedly.",
+                    )
+                })?
+            }
+            (StoreBackend::File(path), None) => {
                 let db_path = path.clone();
                 tokio::task::spawn_blocking(move || {
                     let conn = open_readonly_connection(&db_path)?;
@@ -528,7 +726,7 @@ impl HubStore {
                     )
                 })?
             }
-            StoreBackend::InMemory => {
+            (StoreBackend::InMemory, _) => {
                 let (reply_tx, reply_rx) = oneshot::channel();
                 let job: WriterJob = Box::new(move |conn: &mut Connection| {
                     let outcome = match QueryOnlyGuard::enter(conn) {
@@ -537,9 +735,7 @@ impl HubStore {
                     };
                     let _ = reply_tx.send(outcome);
                 });
-                self.inner.writer_tx.send(job).map_err(|_| {
-                    DomainError::new(ErrorCode::ErrInternal, "SQLite writer channel closed.")
-                })?;
+                self.send_writer_job(job)?;
                 reply_rx.await.map_err(|_| {
                     DomainError::new(
                         ErrorCode::ErrInternal,
@@ -550,16 +746,52 @@ impl HubStore {
         }
     }
 
-    /// Runs idempotent hub boot recovery in a single `BEGIN IMMEDIATE` transaction
-    /// (`data_model.md` §1.10, §1.12, §1.18, `ADR-006`, `REQ-008 R4`, `REQ-014 R5`, `REQ-015 R3/R5`, `NFR-006`).
+    /// Runs idempotent hub boot recovery in a single `BEGIN IMMEDIATE` transaction.
+    ///
+    /// For file-backed stores, serializes against the canonical data-directory sweep lock so
+    /// `claim_token` leases are never cleared while an in-flight sweep thread on this store is
+    /// performing disk I/O (cross-process/second-store callers are excluded at `open_file` by
+    /// `.nexus.lock`, `data_model.md` §1.10, §1.12, §1.18, `REQ-018 R2`, `NFR-006`).
     pub async fn recover_on_boot(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<BootRecoveryReport, DomainError> {
+        let store = self.clone();
+        let owner_key = self
+            .inner
+            .owner_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(|owner| owner.root_key.clone());
+
+        tokio::task::spawn_blocking(move || {
+            let _sweep_guard = owner_key.as_deref().map(|key| {
+                let lock = sweep_lock_for_key(key);
+                (lock.clone(), lock)
+            });
+            let _locked = _sweep_guard
+                .as_ref()
+                .map(|(lock, _)| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+            store.recover_on_boot_blocking(now)
+        })
+        .await
+        .map_err(|_| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                "Boot recovery task failed unexpectedly.",
+            )
+        })?
+    }
+
+    fn recover_on_boot_blocking(
         &self,
         now: DateTime<Utc>,
     ) -> Result<BootRecoveryReport, DomainError> {
         let now_str = format_utc_ts(now);
         let restart_reason = InternalReasonCode::ErrHubRestarted.as_str();
 
-        self.write(move |tx| {
+        self.write_blocking(move |tx| {
             let cancelled_runs = tx
                 .execute(
                     "UPDATE worker_runs
@@ -630,7 +862,6 @@ impl HubStore {
                     .unwrap_or(0),
             })
         })
-        .await
     }
 
     /// Deletes a single message while safely detaching composite-FK `attachments` and thread
@@ -903,162 +1134,25 @@ impl HubStore {
     /// Atomically claims unclaimed (or lease-expired) actionable `pending_file_deletions` rows
     /// for a single sweep execution, decoding every cell via panic-free `ValueRef` (`REQ-016 R4`)
     /// and quarantining any row that references a live room/attachment or has corrupt encoding.
+    #[cfg(test)]
     pub(crate) async fn claim_pending_file_deletions(
         &self,
         now: DateTime<Utc>,
     ) -> Result<ClaimedSweepBatch, DomainError> {
-        let now_str = format_utc_ts(now);
-        let lease_expires_str = format_utc_ts(now + Duration::seconds(SWEEP_LEASE_SEC));
-        let claim_token = new_uuid_v7();
+        self.write(move |tx| claim_pending_file_deletions_tx(tx, now))
+            .await
+    }
 
-        self.write(move |tx| {
-            let raw_rows: Vec<RawPendingRow> = {
-                let mut stmt = tx
-                    .prepare(
-                        "SELECT rowid, path_rel, job_id, target_kind, room_id, attachment_id, created_at, claim_token, lease_expires_at, last_error
-                         FROM pending_file_deletions
-                         ORDER BY rowid ASC",
-                    )
-                    .map_err(map_sqlite_error)?;
-                let rows = stmt
-                    .query_map([], |row| {
-                        Ok(RawPendingRow {
-                            rowid: row.get::<_, i64>(0)?,
-                            path_rel: read_raw_cell(row, 1)?,
-                            job_id: read_raw_cell(row, 2)?,
-                            target_kind: read_raw_cell(row, 3)?,
-                            room_id: read_raw_cell(row, 4)?,
-                            attachment_id: read_raw_cell(row, 5)?,
-                            created_at: read_raw_cell(row, 6)?,
-                            claim_token: read_raw_cell(row, 7)?,
-                            lease_expires_at: read_raw_cell(row, 8)?,
-                            last_error: read_raw_cell(row, 9)?,
-                        })
-                    })
-                    .map_err(map_sqlite_error)?;
-                let mut out = Vec::new();
-                for row in rows {
-                    out.push(row.map_err(map_sqlite_error)?);
-                }
-                out
-            };
-
-            let mut jobs = Vec::new();
-            let mut quarantined = 0usize;
-
-            for raw in raw_rows {
-                // If already cleanly quarantined with valid UTF-8 metadata, count it directly.
-                if matches!(&raw.target_kind, RawSqlCell::Text(k) if k == "quarantined")
-                    && raw.decode().is_some()
-                {
-                    quarantined += 1;
-                    continue;
-                }
-
-                // Decode strictly from panic-free RawSqlCell; rewrite all columns to valid UTF-8
-                // quarantined record if any column has corrupt type or invalid UTF-8 (REQ-016 R4).
-                let Some(decoded) = raw.decode() else {
-                    let fresh_job_id = new_uuid_v7();
-                    let quarantine_path =
-                        format!("quarantined:corrupt_rowid_{}_{}", raw.rowid, fresh_job_id);
-                    let updated = tx
-                        .execute(
-                            "UPDATE pending_file_deletions
-                             SET path_rel = ?2,
-                                 job_id = ?3,
-                                 target_kind = 'quarantined',
-                                 room_id = '',
-                                 attachment_id = NULL,
-                                 created_at = ?4,
-                                 attempts = CASE WHEN typeof(attempts) = 'integer' THEN attempts + 1 ELSE 1 END,
-                                 claim_token = NULL,
-                                 lease_expires_at = NULL,
-                                 last_error = 'corrupt_storage_type_or_encoding'
-                             WHERE rowid = ?1",
-                            params![raw.rowid, quarantine_path, fresh_job_id, now_str],
-                        )
-                        .map_err(map_sqlite_error)?;
-                    if updated == 1 {
-                        quarantined += 1;
-                    }
-                    continue;
-                };
-
-                // Skip rows currently leased by another active sweep execution.
-                if decoded.existing_claim.is_some()
-                    && decoded
-                        .existing_lease
-                        .as_deref()
-                        .is_some_and(|exp| exp > now_str.as_str())
-                {
-                    continue;
-                }
-
-                // Guard against stale outbox jobs colliding with live rooms or attachments (REQ-015 R2).
-                if target_exists_in_live_db(
-                    tx,
-                    &decoded.room_id,
-                    decoded.attachment_id.as_deref(),
-                    &decoded.path_rel,
-                )? {
-                    let updated = tx
-                        .execute(
-                            "UPDATE pending_file_deletions
-                             SET target_kind = 'quarantined',
-                                 claim_token = NULL,
-                                 lease_expires_at = NULL,
-                                 last_error = 'target_exists_in_live_db'
-                             WHERE job_id = ?1",
-                            params![decoded.job_id],
-                        )
-                        .map_err(map_sqlite_error)?;
-                    if updated == 1 {
-                        quarantined += 1;
-                    }
-                    continue;
-                }
-
-                let updated = tx
-                    .execute(
-                        "UPDATE pending_file_deletions
-                         SET claim_token = ?2,
-                             lease_expires_at = ?3
-                         WHERE job_id = ?1
-                           AND target_kind != 'quarantined'
-                           AND (claim_token IS NULL OR lease_expires_at <= ?4)",
-                        params![decoded.job_id, claim_token, lease_expires_str, now_str],
-                    )
-                    .map_err(map_sqlite_error)?;
-
-                if updated == 1 {
-                    jobs.push(ClaimedDeletionJob {
-                        job_id: decoded.job_id,
-                        path_rel: decoded.path_rel,
-                        target_kind: decoded.target_kind,
-                        room_id: decoded.room_id,
-                        attachment_id: decoded.attachment_id,
-                    });
-                }
-            }
-
-            // Process `attachment_file` entries strictly before `room_dir` entries.
-            jobs.sort_by_key(|job| match job.target_kind.as_str() {
-                "attachment_file" => 0u8,
-                "room_dir" => 1u8,
-                _ => 2u8,
-            });
-
-            Ok(ClaimedSweepBatch {
-                claim_token,
-                jobs,
-                quarantined,
-            })
-        })
-        .await
+    fn claim_pending_file_deletions_blocking(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<ClaimedSweepBatch, DomainError> {
+        self.write_blocking(move |tx| claim_pending_file_deletions_tx(tx, now))
     }
 
     /// Conditionally commits sweep outcomes bound strictly by `(job_id, claim_token)` so a delayed
     /// or overlapping sweep can never delete or modify a newly inserted job (`REQ-015 R3`).
+    #[cfg(test)]
     pub(crate) async fn finish_claimed_deletions(
         &self,
         claim_token: String,
@@ -1066,44 +1160,30 @@ impl HubStore {
         failed_jobs: Vec<(String, String)>,
     ) -> Result<(usize, usize), DomainError> {
         self.write(move |tx| {
-            let mut removed = 0usize;
-            for job_id in succeeded_job_ids {
-                removed += tx
-                    .execute(
-                        "DELETE FROM pending_file_deletions
-                         WHERE job_id = ?1 AND claim_token = ?2",
-                        params![job_id, claim_token],
-                    )
-                    .map_err(map_sqlite_error)?;
-            }
-
-            let mut failed = 0usize;
-            for (job_id, reason) in failed_jobs {
-                failed += tx
-                    .execute(
-                        "UPDATE pending_file_deletions
-                         SET attempts = attempts + 1,
-                             last_error = ?3,
-                             claim_token = NULL,
-                             lease_expires_at = NULL
-                         WHERE job_id = ?1 AND claim_token = ?2",
-                        params![job_id, claim_token, reason],
-                    )
-                    .map_err(map_sqlite_error)?;
-            }
-
-            Ok((removed, failed))
+            finish_claimed_deletions_tx(tx, &claim_token, &succeeded_job_ids, &failed_jobs)
         })
         .await
     }
 
+    fn finish_claimed_deletions_blocking(
+        &self,
+        claim_token: String,
+        succeeded_job_ids: Vec<String>,
+        failed_jobs: Vec<(String, String)>,
+    ) -> Result<(usize, usize), DomainError> {
+        self.write_blocking(move |tx| {
+            finish_claimed_deletions_tx(tx, &claim_token, &succeeded_job_ids, &failed_jobs)
+        })
+    }
+
     /// Idempotently sweeps committed `pending_file_deletions` entries from disk at `now`.
     ///
-    /// Runs inside an owned detached Tokio task holding the per-data-directory `OwnedMutexGuard`
-    /// across `claim -> spawn_blocking(disk I/O) -> finish_claimed_deletions` so cancelling or
-    /// dropping the caller Future NEVER releases the serialization lock before filesystem I/O and
-    /// DB outcome commit actually complete, even across multiple `HubStore` instances pointing at
-    /// the same data directory (`NFR-006`, `REQ-015 R1~R4`, `REQ-016 R1~R4`, `REQ-017 R1`).
+    /// Runs on a dedicated OS thread (`std::thread`) independent of the Tokio runtime, holding
+    /// the canonical data-directory serialization lock, OS-level `.nexus.lock` ownership (via
+    /// `Arc<StoreInner>` or a transient `DataDirOwnerLock`), and the opened root `Dir` handle
+    /// across `claim -> disk I/O -> finish_claimed_deletions`. Neither caller Future cancellation
+    /// nor Tokio runtime shutdown can drop those guards before disk I/O and DB commit finish
+    /// (`NFR-006`, `REQ-015`~`REQ-018`).
     pub async fn sweep_pending_file_deletions_at(
         &self,
         data_dir: &NexusDataDir,
@@ -1119,36 +1199,88 @@ impl HubStore {
         now: DateTime<Utc>,
         before_disk_io_hook: Option<Box<dyn FnOnce() + Send + 'static>>,
     ) -> Result<FileSweepReport, DomainError> {
-        let sweep_lock = sweep_lock_for_data_dir(data_dir);
         let store = self.clone();
         let dir_clone = data_dir.clone();
         let (result_tx, result_rx) = oneshot::channel();
 
-        // Spawn an owned task so caller Future cancellation only cancels awaiting `result_rx`
-        // while `_sweep_guard` stays held until disk deletion I/O and DB finish complete.
-        tokio::spawn(async move {
-            let _sweep_guard = sweep_lock.lock_owned().await;
-            let outcome = store
-                .run_sweep_under_lock(dir_clone, now, before_disk_io_hook)
-                .await;
-            let _ = result_tx.send(outcome);
-        });
+        thread::Builder::new()
+            .name("nexus-file-sweep".to_owned())
+            .spawn(move || {
+                let outcome = store.run_sweep_blocking(&dir_clone, now, before_disk_io_hook);
+                let _ = result_tx.send(outcome);
+            })
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::ErrInternal,
+                    "Failed to spawn dedicated file deletion sweep thread.",
+                )
+            })?;
 
         result_rx.await.map_err(|_| {
             DomainError::new(
                 ErrorCode::ErrInternal,
-                "Pending file deletion sweep task terminated unexpectedly.",
+                "Pending file deletion sweep thread terminated unexpectedly.",
             )
         })?
     }
 
-    async fn run_sweep_under_lock(
+    fn run_sweep_blocking(
         &self,
-        data_dir: NexusDataDir,
+        data_dir: &NexusDataDir,
         now: DateTime<Utc>,
         before_disk_io_hook: Option<Box<dyn FnOnce() + Send + 'static>>,
     ) -> Result<FileSweepReport, DomainError> {
-        let batch = self.claim_pending_file_deletions(now).await?;
+        let (mut lock_key, mut maybe_canon) = resolve_data_dir_for_sweep(data_dir.root())?;
+        let mut sweep_lock = sweep_lock_for_key(&lock_key);
+        let mut _sweep_guard = sweep_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // If root did not exist prior to acquiring the lock, re-resolve once inside the lock
+        // in case it was created concurrently (switching lock key if its canonical root differs).
+        if maybe_canon.is_none() {
+            let (rechecked_key, rechecked_canon) = resolve_data_dir_for_sweep(data_dir.root())?;
+            if rechecked_key != lock_key {
+                drop(_sweep_guard);
+                lock_key = rechecked_key;
+                maybe_canon = rechecked_canon;
+                sweep_lock = sweep_lock_for_key(&lock_key);
+                _sweep_guard = sweep_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            } else {
+                maybe_canon = rechecked_canon;
+            }
+        }
+
+        // Ensure OS-level exclusive ownership over the canonical data directory for the entire
+        // sweep (already held by `self.inner.owner_lock` when sweeping this store's own data_dir;
+        // otherwise acquired transiently for InMemory or external data_dir targets, `REQ-018 R2`).
+        let already_owned_by_store = self
+            .inner
+            .owner_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|owner| owner.root_key == lock_key);
+        let _transient_os_lock = if !already_owned_by_store {
+            if let Some(ref canon) = maybe_canon {
+                Some(DataDirOwnerLock::try_acquire(canon)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Open the verified root handle from the exact OS-resolved canonical root bound to the
+        // lock key so lock identity and disk I/O target can never diverge (`REQ-018 R1`).
+        let root_handle = match maybe_canon.as_deref() {
+            Some(canon) => open_root_dir_handle(canon)?,
+            None => None,
+        };
+
+        let batch = self.claim_pending_file_deletions_blocking(now)?;
         if batch.jobs.is_empty() {
             return Ok(FileSweepReport {
                 removed: 0,
@@ -1157,34 +1289,24 @@ impl HubStore {
             });
         }
 
-        let jobs = batch.jobs;
-        let (succeeded_job_ids, failed_jobs) = tokio::task::spawn_blocking(move || {
-            if let Some(hook) = before_disk_io_hook {
-                hook();
+        if let Some(hook) = before_disk_io_hook {
+            hook();
+        }
+
+        let mut succeeded_job_ids = Vec::new();
+        let mut failed_jobs: Vec<(String, String)> = Vec::new();
+        for job in &batch.jobs {
+            match execute_scoped_deletion_with_root(root_handle.as_ref(), job) {
+                Ok(()) => succeeded_job_ids.push(job.job_id.clone()),
+                Err(reason) => failed_jobs.push((job.job_id.clone(), reason)),
             }
+        }
 
-            let mut succeeded = Vec::new();
-            let mut failed: Vec<(String, String)> = Vec::new();
-
-            for job in jobs {
-                match execute_scoped_deletion(&data_dir, &job) {
-                    Ok(()) => succeeded.push(job.job_id),
-                    Err(reason) => failed.push((job.job_id, reason)),
-                }
-            }
-            (succeeded, failed)
-        })
-        .await
-        .map_err(|_| {
-            DomainError::new(
-                ErrorCode::ErrInternal,
-                "Pending file deletion sweep task failed unexpectedly.",
-            )
-        })?;
-
-        let (removed, failed) = self
-            .finish_claimed_deletions(batch.claim_token, succeeded_job_ids, failed_jobs)
-            .await?;
+        let (removed, failed) = self.finish_claimed_deletions_blocking(
+            batch.claim_token,
+            succeeded_job_ids,
+            failed_jobs,
+        )?;
 
         Ok(FileSweepReport {
             removed,
@@ -1203,8 +1325,188 @@ impl HubStore {
     }
 }
 
-fn execute_scoped_deletion(
-    data_dir: &NexusDataDir,
+fn claim_pending_file_deletions_tx(
+    tx: &Transaction<'_>,
+    now: DateTime<Utc>,
+) -> Result<ClaimedSweepBatch, DomainError> {
+    let now_str = format_utc_ts(now);
+    let lease_expires_str = format_utc_ts(now + Duration::seconds(SWEEP_LEASE_SEC));
+    let claim_token = new_uuid_v7();
+
+    let raw_rows: Vec<RawPendingRow> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT rowid, path_rel, job_id, target_kind, room_id, attachment_id, created_at, claim_token, lease_expires_at, last_error
+                 FROM pending_file_deletions
+                 ORDER BY rowid ASC",
+            )
+            .map_err(map_sqlite_error)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(RawPendingRow {
+                    rowid: row.get::<_, i64>(0)?,
+                    path_rel: read_raw_cell(row, 1)?,
+                    job_id: read_raw_cell(row, 2)?,
+                    target_kind: read_raw_cell(row, 3)?,
+                    room_id: read_raw_cell(row, 4)?,
+                    attachment_id: read_raw_cell(row, 5)?,
+                    created_at: read_raw_cell(row, 6)?,
+                    claim_token: read_raw_cell(row, 7)?,
+                    lease_expires_at: read_raw_cell(row, 8)?,
+                    last_error: read_raw_cell(row, 9)?,
+                })
+            })
+            .map_err(map_sqlite_error)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(map_sqlite_error)?);
+        }
+        out
+    };
+
+    let mut jobs = Vec::new();
+    let mut quarantined = 0usize;
+
+    for raw in raw_rows {
+        if matches!(&raw.target_kind, RawSqlCell::Text(k) if k == "quarantined")
+            && raw.decode().is_some()
+        {
+            quarantined += 1;
+            continue;
+        }
+
+        let Some(decoded) = raw.decode() else {
+            let fresh_job_id = new_uuid_v7();
+            let quarantine_path =
+                format!("quarantined:corrupt_rowid_{}_{}", raw.rowid, fresh_job_id);
+            let updated = tx
+                .execute(
+                    "UPDATE pending_file_deletions
+                     SET path_rel = ?2,
+                         job_id = ?3,
+                         target_kind = 'quarantined',
+                         room_id = '',
+                         attachment_id = NULL,
+                         created_at = ?4,
+                         attempts = CASE WHEN typeof(attempts) = 'integer' THEN attempts + 1 ELSE 1 END,
+                         claim_token = NULL,
+                         lease_expires_at = NULL,
+                         last_error = 'corrupt_storage_type_or_encoding'
+                     WHERE rowid = ?1",
+                    params![raw.rowid, quarantine_path, fresh_job_id, now_str],
+                )
+                .map_err(map_sqlite_error)?;
+            if updated == 1 {
+                quarantined += 1;
+            }
+            continue;
+        };
+
+        if decoded.existing_claim.is_some()
+            && decoded
+                .existing_lease
+                .as_deref()
+                .is_some_and(|exp| exp > now_str.as_str())
+        {
+            continue;
+        }
+
+        if target_exists_in_live_db(
+            tx,
+            &decoded.room_id,
+            decoded.attachment_id.as_deref(),
+            &decoded.path_rel,
+        )? {
+            let updated = tx
+                .execute(
+                    "UPDATE pending_file_deletions
+                     SET target_kind = 'quarantined',
+                         claim_token = NULL,
+                         lease_expires_at = NULL,
+                         last_error = 'target_exists_in_live_db'
+                     WHERE job_id = ?1",
+                    params![decoded.job_id],
+                )
+                .map_err(map_sqlite_error)?;
+            if updated == 1 {
+                quarantined += 1;
+            }
+            continue;
+        }
+
+        let updated = tx
+            .execute(
+                "UPDATE pending_file_deletions
+                 SET claim_token = ?2,
+                     lease_expires_at = ?3
+                 WHERE job_id = ?1
+                   AND target_kind != 'quarantined'
+                   AND (claim_token IS NULL OR lease_expires_at <= ?4)",
+                params![decoded.job_id, claim_token, lease_expires_str, now_str],
+            )
+            .map_err(map_sqlite_error)?;
+
+        if updated == 1 {
+            jobs.push(ClaimedDeletionJob {
+                job_id: decoded.job_id,
+                path_rel: decoded.path_rel,
+                target_kind: decoded.target_kind,
+                room_id: decoded.room_id,
+                attachment_id: decoded.attachment_id,
+            });
+        }
+    }
+
+    jobs.sort_by_key(|job| match job.target_kind.as_str() {
+        "attachment_file" => 0u8,
+        "room_dir" => 1u8,
+        _ => 2u8,
+    });
+
+    Ok(ClaimedSweepBatch {
+        claim_token,
+        jobs,
+        quarantined,
+    })
+}
+
+fn finish_claimed_deletions_tx(
+    tx: &Transaction<'_>,
+    claim_token: &str,
+    succeeded_job_ids: &[String],
+    failed_jobs: &[(String, String)],
+) -> Result<(usize, usize), DomainError> {
+    let mut removed = 0usize;
+    for job_id in succeeded_job_ids {
+        removed += tx
+            .execute(
+                "DELETE FROM pending_file_deletions
+                 WHERE job_id = ?1 AND claim_token = ?2",
+                params![job_id, claim_token],
+            )
+            .map_err(map_sqlite_error)?;
+    }
+
+    let mut failed = 0usize;
+    for (job_id, reason) in failed_jobs {
+        failed += tx
+            .execute(
+                "UPDATE pending_file_deletions
+                 SET attempts = attempts + 1,
+                     last_error = ?3,
+                     claim_token = NULL,
+                     lease_expires_at = NULL
+                 WHERE job_id = ?1 AND claim_token = ?2",
+                params![job_id, claim_token, reason],
+            )
+            .map_err(map_sqlite_error)?;
+    }
+
+    Ok((removed, failed))
+}
+
+fn execute_scoped_deletion_with_root(
+    root_handle: Option<&Dir>,
     job: &ClaimedDeletionJob,
 ) -> Result<(), String> {
     match job.target_kind.as_str() {
@@ -1217,8 +1519,10 @@ fn execute_scoped_deletion(
             if job.path_rel != expected {
                 return Err("outbox_path_room_attachment_mismatch".to_owned());
             }
-            data_dir
-                .delete_attachment_file(&job.room_id, attachment_id)
+            let Some(root) = root_handle else {
+                return Ok(());
+            };
+            delete_attachment_file_from_root(root, &job.room_id, attachment_id)
                 .map_err(|err| err.code.as_str().to_owned())
         }
         "room_dir" => {
@@ -1229,8 +1533,10 @@ fn execute_scoped_deletion(
             if job.path_rel != expected {
                 return Err("outbox_path_room_dir_mismatch".to_owned());
             }
-            data_dir
-                .delete_room_dir(&job.room_id)
+            let Some(root) = root_handle else {
+                return Ok(());
+            };
+            delete_room_dir_from_root(root, &job.room_id)
                 .map_err(|err| err.code.as_str().to_owned())
         }
         _ => Err("unsupported_target_kind".to_owned()),
@@ -3384,12 +3690,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_sweep_keeps_data_dir_lock_across_stores_until_io_and_commit_finish() {
+    async fn cancelled_sweep_and_aliased_path_serialize_until_io_and_commit_finish() {
         let base_tmp =
             std::env::temp_dir().join(format!("dot-nexus-cancel-sweep-{}", new_uuid_v7()));
-        let data_dir = NexusDataDir::new(&base_tmp);
+        let real_nexus = base_tmp.join("real").join("nexus");
+        let real_sub = real_nexus.join("sub");
+        let alias_parent = base_tmp.join("alias");
+        std::fs::create_dir_all(&real_sub).expect("create real/nexus/sub");
+        std::fs::create_dir_all(&alias_parent).expect("create alias parent");
+
+        // Build an OS-level aliased path that resolves to `real_nexus`:
+        // - POSIX: symlink to `real_nexus/sub` followed by `..` (must NOT be lexically folded!).
+        // - Windows: NTFS junction to `real_nexus`.
+        #[cfg(unix)]
+        let alias_root = {
+            let link_to_sub = alias_parent.join("link_to_sub");
+            std::os::unix::fs::symlink(&real_sub, &link_to_sub).expect("create symlink to sub");
+            link_to_sub.join("..")
+        };
+        #[cfg(windows)]
+        let alias_root = {
+            let link_root = alias_parent.join("link_root");
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link_root.to_string_lossy(),
+                    &real_nexus.to_string_lossy(),
+                ])
+                .status()
+                .expect("run mklink /J");
+            assert!(status.success(), "mklink /J must succeed");
+            link_root
+        };
+
+        let (real_key, real_canon) =
+            super::resolve_data_dir_for_sweep(&real_nexus).expect("resolve real_nexus");
+        let (alias_key, alias_canon) =
+            super::resolve_data_dir_for_sweep(&alias_root).expect("resolve alias_root");
+        assert_eq!(
+            real_key, alias_key,
+            "aliased path and canonical path must resolve to the exact same sweep lock key"
+        );
+        assert_eq!(real_canon, alias_canon);
+
+        let data_dir = NexusDataDir::new(&real_nexus);
+        let alias_data_dir = NexusDataDir::new(&alias_root);
         let store1 = HubStore::open_file(data_dir.db_path()).expect("open store1");
-        let store2 = HubStore::open_file(data_dir.db_path()).expect("open store2");
+
+        // Second open on the same data directory (direct or aliased) must be excluded by OS lock.
+        let dup_err = HubStore::open_file(data_dir.db_path())
+            .expect_err("duplicate HubStore::open_file on same dir must fail");
+        assert_eq!(dup_err.code, ErrorCode::ErrInternal);
+        let dup_alias_err = HubStore::open_file(alias_data_dir.db_path())
+            .expect_err("duplicate HubStore::open_file via aliased path must fail");
+        assert_eq!(dup_alias_err.code, ErrorCode::ErrInternal);
+
         seed_base_fixtures(&store1).await;
 
         let t0 = Utc.with_ymd_and_hms(2026, 11, 27, 14, 0, 0).unwrap();
@@ -3422,7 +3779,7 @@ mod tests {
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
 
-        // Start sweep #1 on store1 and pause deterministically inside spawn_blocking before disk I/O.
+        // Start sweep #1 using `data_dir` and pause deterministically on the OS sweep thread.
         let s1 = store1.clone();
         let dir1 = data_dir.clone();
         let cancelled_caller = tokio::spawn(async move {
@@ -3441,31 +3798,31 @@ mod tests {
             .await
             .expect("sweep #1 must enter blocking disk I/O phase");
 
-        // Cancel/abort caller #1 while its blocking disk I/O is still in flight.
+        // Cancel/abort caller #1 while its OS sweep thread is still in flight.
         cancelled_caller.abort();
         let join_err = cancelled_caller
             .await
             .expect_err("caller future must be cancelled");
         assert!(join_err.is_cancelled());
 
-        // Start retry sweep #2 on a SEPARATE HubStore handle (`store2`) well past lease expiry.
-        let s2 = store2.clone();
-        let dir2 = data_dir.clone();
+        // Start retry sweep #2 via the ALIASED path well past lease expiry.
+        let s2 = store1.clone();
+        let dir2 = alias_data_dir.clone();
         let mut retry_handle = tokio::spawn(async move {
             s2.sweep_pending_file_deletions_at(&dir2, t_after_lease)
                 .await
         });
 
-        // While sweep #1's disk I/O has not finished, sweep #2 must remain blocked on the
-        // data-dir lock and room reuse in DB must remain blocked.
+        // While sweep #1's OS thread has not finished disk I/O, sweep #2 via alias path must stay
+        // blocked on the shared canonical lock and room reuse in DB must remain blocked.
         let timed_out =
             tokio::time::timeout(std::time::Duration::from_millis(80), &mut retry_handle).await;
         assert!(
             timed_out.is_err(),
-            "retry sweep on separate HubStore must stay blocked until cancelled sweep I/O finishes"
+            "retry sweep via aliased path must stay blocked until cancelled sweep I/O finishes"
         );
 
-        let reuse_err = store2
+        let reuse_err = store1
             .write(|tx| {
                 tx.execute(
                     "INSERT INTO rooms (room_id, name, created_at, updated_at) VALUES ('room-b', 'Reused Too Early', ?1, ?1)",
@@ -3487,14 +3844,14 @@ mod tests {
             .expect("retry sweep ok");
         assert_eq!(
             retry_report.removed, 0,
-            "sweep #1 owned task already committed and cleared outbox rows"
+            "sweep #1 OS thread already committed and cleared outbox rows"
         );
         assert_eq!(retry_report.failed, 0);
         assert!(!old_att.exists());
         assert!(!room_dir.exists());
 
         // Now recreating `room-b` and writing a brand-new file succeeds cleanly.
-        store2
+        store1
             .write(|tx| {
                 tx.execute(
                     "INSERT INTO rooms (room_id, name, created_at, updated_at) VALUES ('room-b', 'Fresh Room B', ?1, ?1)",
@@ -3511,7 +3868,229 @@ mod tests {
         assert!(fresh_file.exists());
 
         drop(store1);
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(alias_parent.join("link_root"));
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(alias_parent.join("link_to_sub"));
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn tokio_runtime_shutdown_keeps_os_owner_lock_until_inflight_sweep_finishes() {
+        let base_tmp =
+            std::env::temp_dir().join(format!("dot-nexus-rt-shutdown-sweep-{}", new_uuid_v7()));
+        let data_dir = NexusDataDir::new(&base_tmp);
+        let t0 = Utc.with_ymd_and_hms(2026, 11, 27, 14, 15, 0).unwrap();
+        let t_after_lease = t0 + chrono::Duration::seconds(120);
+
+        let room_dir = data_dir.files_dir().join("room-b");
+        std::fs::create_dir_all(&room_dir).expect("create room-b dir");
+        let old_att = room_dir.join("att-rt");
+        std::fs::write(&old_att, b"rt-shutdown-payload").expect("write old file");
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        // Start hub store and paused sweep inside dedicated Tokio runtime `rt1`.
+        let rt1 = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build rt1");
+        rt1.block_on(async {
+            let store1 = HubStore::open_file(data_dir.db_path()).expect("open store1");
+            seed_base_fixtures(&store1).await;
+            store1
+                .write(|tx| {
+                    tx.execute(
+                        "INSERT INTO attachments (attachment_id, message_id, room_id, original_filename, stored_rel_path, mime_type, byte_size, sha256, is_inline_safe, created_at)
+                         VALUES ('att-rt', NULL, 'room-b', 'rt.txt', 'files/room-b/att-rt', 'text/plain', 19, 'aa', 1, ?1)",
+                        params![TS],
+                    )
+                    .map_err(super::map_sqlite_error)?;
+                    Ok(())
+                })
+                .await
+                .expect("insert attachment");
+            assert!(
+                store1
+                    .delete_room("room-b", t0)
+                    .await
+                    .expect("delete room-b")
+            );
+
+            let s1 = store1.clone();
+            let dir1 = data_dir.clone();
+            tokio::spawn(async move {
+                let _ = s1
+                    .sweep_pending_file_deletions_owned(
+                        &dir1,
+                        t0,
+                        Some(Box::new(move || {
+                            let _ = entered_tx.send(());
+                            let _ = release_rx.recv();
+                        })),
+                    )
+                    .await;
+            });
+
+            // Wait until the OS sweep thread has claimed the job and entered disk I/O, then drop store1.
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("sweep thread must enter disk I/O");
+            drop(store1);
+        });
+
+        // Shut down `rt1` completely while the OS sweep thread is STILL paused inside disk I/O.
+        rt1.shutdown_timeout(std::time::Duration::from_millis(20));
+
+        // 1. A second hub opening the DB / attempting boot recovery MUST be rejected while I/O runs.
+        let reopen_err = HubStore::open_file(data_dir.db_path())
+            .expect_err("new hub open must fail while prior runtime's sweep OS thread holds lock");
+        assert_eq!(reopen_err.code, ErrorCode::ErrInternal);
+
+        // 2. OS-level `try_lock()` on `.nexus.lock` from an independent file handle MUST also fail.
+        let probe_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(data_dir.lock_file_path())
+            .expect("open lock file probe");
+        assert!(
+            matches!(
+                fs4::FileExt::try_lock(&probe_file),
+                Err(fs4::TryLockError::WouldBlock)
+            ),
+            "OS exclusive lock must remain held across Tokio runtime shutdown until sweep I/O finishes"
+        );
+        drop(probe_file);
+
+        // Release the OS sweep thread so it deletes files, commits DB removal without Tokio, and
+        // releases the OS owner lock after joining the writer thread.
+        release_tx.send(()).expect("release OS sweep thread");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let store2 = loop {
+            match HubStore::open_file(data_dir.db_path()) {
+                Ok(s) => break s,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => panic!("hub reopen must succeed once sweep thread finishes: {err:?}"),
+            }
+        };
+
+        let rt2 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build rt2");
+        rt2.block_on(async {
+            let boot = store2
+                .recover_on_boot(t_after_lease)
+                .await
+                .expect("recover on boot after clean handoff");
+            assert_eq!(
+                boot.pending_file_deletions, 0,
+                "in-flight sweep must have completed and committed removal before releasing ownership"
+            );
+            assert!(!old_att.exists());
+            assert!(!room_dir.exists());
+
+            // Recreating `room-b` after ownership handoff succeeds cleanly.
+            store2
+                .write(|tx| {
+                    tx.execute(
+                        "INSERT INTO rooms (room_id, name, created_at, updated_at) VALUES ('room-b', 'Restarted Room B', ?1, ?1)",
+                        params![TS],
+                    )
+                    .map_err(super::map_sqlite_error)?;
+                    Ok(())
+                })
+                .await
+                .expect("recreating room-b after restart must succeed");
+        });
+
         drop(store2);
+        drop(rt2);
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[tokio::test]
+    async fn same_store_boot_recovery_waits_for_inflight_sweep_and_reopen_succeeds_after_drop() {
+        let base_tmp =
+            std::env::temp_dir().join(format!("dot-nexus-boot-sweep-sync-{}", new_uuid_v7()));
+        let data_dir = NexusDataDir::new(&base_tmp);
+        let store = HubStore::open_file(data_dir.db_path()).expect("open store");
+        seed_base_fixtures(&store).await;
+
+        let t0 = Utc.with_ymd_and_hms(2026, 11, 27, 14, 20, 0).unwrap();
+        let t_after_lease = t0 + chrono::Duration::seconds(120);
+
+        let room_dir = data_dir.files_dir().join("room-b");
+        std::fs::create_dir_all(&room_dir).expect("create room-b dir");
+        std::fs::write(room_dir.join("att-boot"), b"payload").expect("write file");
+
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO attachments (attachment_id, message_id, room_id, original_filename, stored_rel_path, mime_type, byte_size, sha256, is_inline_safe, created_at)
+                     VALUES ('att-boot', NULL, 'room-b', 'b.txt', 'files/room-b/att-boot', 'text/plain', 7, 'aa', 1, ?1)",
+                    params![TS],
+                )
+                .map_err(super::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .expect("insert attachment");
+        assert!(
+            store
+                .delete_room("room-b", t0)
+                .await
+                .expect("delete room-b")
+        );
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let s_sweep = store.clone();
+        let d_sweep = data_dir.clone();
+        let sweep_handle = tokio::spawn(async move {
+            s_sweep
+                .sweep_pending_file_deletions_owned(
+                    &d_sweep,
+                    t0,
+                    Some(Box::new(move || {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv();
+                    })),
+                )
+                .await
+        });
+
+        entered_rx.await.expect("sweep entered disk I/O");
+
+        // Concurrent recover_on_boot on the same store must wait rather than clear claim_token mid-I/O.
+        let s_boot = store.clone();
+        let mut boot_handle =
+            tokio::spawn(async move { s_boot.recover_on_boot(t_after_lease).await });
+        let timed_out =
+            tokio::time::timeout(std::time::Duration::from_millis(80), &mut boot_handle).await;
+        assert!(
+            timed_out.is_err(),
+            "recover_on_boot must wait for in-flight sweep before clearing leases"
+        );
+
+        release_tx.send(()).expect("release sweep");
+        let sweep_report = sweep_handle.await.expect("sweep join").expect("sweep ok");
+        assert_eq!(sweep_report.removed, 2);
+        assert_eq!(sweep_report.failed, 0);
+
+        let boot_report = boot_handle.await.expect("boot join").expect("boot ok");
+        assert_eq!(boot_report.pending_file_deletions, 0);
+
+        drop(store);
+        let reopened = HubStore::open_file(data_dir.db_path())
+            .expect("reopen must succeed immediately after store drop");
+        drop(reopened);
         let _ = std::fs::remove_dir_all(&base_tmp);
     }
 

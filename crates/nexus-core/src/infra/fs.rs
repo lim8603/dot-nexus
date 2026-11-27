@@ -36,6 +36,12 @@ impl NexusDataDir {
         self.root.join("nexus.db")
     }
 
+    /// Path to the OS-level exclusive hub ownership lock file (`.nexus/.nexus.lock`).
+    #[must_use]
+    pub fn lock_file_path(&self) -> PathBuf {
+        self.root.join(".nexus.lock")
+    }
+
     /// Path to worker auth token hash config (`.nexus/auth.json`).
     #[must_use]
     pub fn auth_json_path(&self) -> PathBuf {
@@ -128,28 +134,21 @@ impl NexusDataDir {
 
     /// Deletes a single room attachment file (`files/<room_id>/<attachment_id>`) using
     /// `open_dir_nofollow` at every directory step (`root -> files -> <room_id>`) and
-    /// handle-relative file deletion (`REQ-015 R1`, `REQ-016 R1`).
+    /// handle-relative file deletion (`REQ-015 R1`, `REQ-016 R1`, `REQ-018 R1`).
     pub fn delete_attachment_file(
         &self,
         room_id: &str,
         attachment_id: &str,
     ) -> Result<(), DomainError> {
-        Self::validate_single_segment(room_id, "room_id")?;
-        Self::validate_single_segment(attachment_id, "attachment_id")?;
-
-        let Some(files_handle) = self.open_files_dir_handle()? else {
+        let Some(root_handle) = open_root_dir_handle(&self.root)? else {
             return Ok(());
         };
-        let Some(room_handle) = open_child_dir_no_link(&files_handle, room_id)? else {
-            return Ok(());
-        };
-
-        delete_attachment_from_room_handle(&room_handle, attachment_id)
+        delete_attachment_file_from_root(&root_handle, room_id, attachment_id)
     }
 
     /// Deletes a room's attachment directory (`files/<room_id>`) via `open_dir_nofollow`,
     /// handle-relative child file removal, and `Dir::remove_open_dir(self)` (never calling
-    /// `remove_dir_all`, `REQ-015 R1`, `REQ-016 R1`, `REQ-017 R3`).
+    /// `remove_dir_all`, `REQ-015 R1`, `REQ-016 R1`, `REQ-017 R3`, `REQ-018 R1`).
     ///
     /// # Platform guarantee boundary (`REQ-017 R3`)
     /// - **Child file cleanup (POSIX & Windows):** Strictly handle-bound to the verified
@@ -159,40 +158,80 @@ impl NexusDataDir {
     ///   `unsafe_code = "forbid"`), `cap-primitives 3.4.6` resolves the handle path, closes the
     ///   handle, and calls `std::fs::remove_dir(path)` without handle-bound disposition; therefore
     ///   `dot-nexus` coordinates directory-name reuse with final removal via DB `INSERT`/`UPDATE`
-    ///   reuse-blocking triggers (`ERR_ROOM_DELETION_PENDING`) and cancellation-safe per-data-dir
-    ///   sweep serialization until `finish_claimed_deletions` commits. Any non-`NotFound` error is
-    ///   returned as `Err` and never counted as a succeeded sweep.
+    ///   reuse-blocking triggers (`ERR_ROOM_DELETION_PENDING`), OS-level exclusive data-directory
+    ///   ownership (`.nexus.lock`), and OS-thread sweep serialization until
+    ///   `finish_claimed_deletions` commits. Any non-`NotFound` error is returned as `Err` and
+    ///   never counted as a succeeded sweep.
     pub fn delete_room_dir(&self, room_id: &str) -> Result<(), DomainError> {
-        Self::validate_single_segment(room_id, "room_id")?;
-
-        let Some(files_handle) = self.open_files_dir_handle()? else {
+        let Some(root_handle) = open_root_dir_handle(&self.root)? else {
             return Ok(());
         };
-        let Some(room_handle) = open_child_dir_no_link(&files_handle, room_id)? else {
-            return Ok(());
-        };
-
-        delete_children_from_room_handle(&room_handle)?;
-
-        // Remove the emptied directory handle; any non-NotFound error (e.g. DirectoryNotEmpty if
-        // another object occupies the path or a concurrent file appeared) is surfaced as Err.
-        match room_handle.remove_open_dir() {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(map_cap_dir_error(err)),
-        }
+        delete_room_dir_from_root(&root_handle, room_id)
     }
 
     /// Opens `<root>` as a capability handle and then opens `files` using `open_dir_nofollow`
     /// so symlinks or Windows NTFS junctions/reparse points are rejected atomically during open.
+    #[cfg(test)]
     fn open_files_dir_handle(&self) -> Result<Option<Dir>, DomainError> {
-        let root_handle = match Dir::open_ambient_dir(&self.root, ambient_authority()) {
-            Ok(dir) => dir,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(map_cap_dir_error(err)),
+        let Some(root_handle) = open_root_dir_handle(&self.root)? else {
+            return Ok(None);
         };
-
         open_child_dir_no_link(&root_handle, "files")
+    }
+}
+
+/// Opens a data directory root as a capability handle, returning `Ok(None)` if it does not exist.
+pub(crate) fn open_root_dir_handle(root: &Path) -> Result<Option<Dir>, DomainError> {
+    match Dir::open_ambient_dir(root, ambient_authority()) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(map_cap_dir_error(err)),
+    }
+}
+
+/// Deletes a single room attachment file (`files/<room_id>/<attachment_id>`) strictly relative to
+/// an already-opened data directory `root_handle` (`REQ-018 R1`).
+pub(crate) fn delete_attachment_file_from_root(
+    root_handle: &Dir,
+    room_id: &str,
+    attachment_id: &str,
+) -> Result<(), DomainError> {
+    NexusDataDir::validate_single_segment(room_id, "room_id")?;
+    NexusDataDir::validate_single_segment(attachment_id, "attachment_id")?;
+
+    let Some(files_handle) = open_child_dir_no_link(root_handle, "files")? else {
+        return Ok(());
+    };
+    let Some(room_handle) = open_child_dir_no_link(&files_handle, room_id)? else {
+        return Ok(());
+    };
+
+    delete_attachment_from_room_handle(&room_handle, attachment_id)
+}
+
+/// Deletes a room's attachment directory (`files/<room_id>`) strictly relative to an
+/// already-opened data directory `root_handle` (`REQ-018 R1`).
+pub(crate) fn delete_room_dir_from_root(
+    root_handle: &Dir,
+    room_id: &str,
+) -> Result<(), DomainError> {
+    NexusDataDir::validate_single_segment(room_id, "room_id")?;
+
+    let Some(files_handle) = open_child_dir_no_link(root_handle, "files")? else {
+        return Ok(());
+    };
+    let Some(room_handle) = open_child_dir_no_link(&files_handle, room_id)? else {
+        return Ok(());
+    };
+
+    delete_children_from_room_handle(&room_handle)?;
+
+    // Remove the emptied directory handle; any non-NotFound error (e.g. DirectoryNotEmpty if
+    // another object occupies the path or a concurrent file appeared) is surfaced as Err.
+    match room_handle.remove_open_dir() {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(map_cap_dir_error(err)),
     }
 }
 
