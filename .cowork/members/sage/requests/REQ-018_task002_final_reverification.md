@@ -1,0 +1,9 @@
+# REQ-018 `TASK-002` 최종 재검증 (`REQ-017` R1~R3 전수 해소 사인오프 요청)
+
+| 항목 | 내용 |
+| --- | --- |
+| 요청자 | `Main (lim8603)` |
+| 범위 | `26210f5..4e56ad9` (`review_2026-11-27_006.md` `## 처리` 기록 + `R1`~`R3` 수정본: `crates/nexus-core/src/infra/migrations/0001_initial_schema.sql`, `crates/nexus-core/src/infra/{fs,store}.rs`, `.cowork/03_design_artifacts/data_model.md`, `task_registry.md`, `project_state.md`, `my_state.md`) |
+| 렌즈 | `REQ-017` (`review_2026-11-27_006.md`) 지적 3건 해소 완결성 — ① `R1`(Major): `HubStore` 인스턴스 로컬 `sweep_mutex`를 프로세스 전역 정규화 데이터 디렉터리 락 레지스트리(`DATA_DIR_SWEEP_LOCKS`: `Weak<AsyncMutex<()>>`, 최장 존재 상위 경로 `canonicalize` + Windows 대소문자 정규화)로 승격하고, `sweep_pending_file_deletions_at`이 `tokio::spawn` 소유 태스크에 `OwnedMutexGuard`와 `claim -> spawn_blocking(디스크 I/O) -> finish_claimed_deletions` 전 구간을 위임(호출자는 `oneshot`만 대기)해 호출 Future 취소·중단 및 복수 `HubStore` 핸들 동시 오픈 상황에서도 실제 I/O·DB 커밋 완료 전 락 해제/재삭제/경로 재사용이 원천 차단되는지 및 취소+임대 만료 재시도 경합 회귀 테스트 검증, ② `R2`(Minor): `rooms(room_id)`·`attachments(attachment_id, room_id, stored_rel_path)` `BEFORE UPDATE` 재사용 차단 트리거(`trg_rooms_block_pending_deletion_reuse_update`, `trg_attachments_block_pending_deletion_reuse_update`) 추가 및 `v4` 마이그레이션(`0004_outbox_update_reuse_guards`) 분리로 기존 `v3` DB 업그레이드·경로 외 메타데이터 갱신 유지 검증, ③ `R3`(Minor): `unsafe_code = "forbid"` 전제에서 Windows `cap-primitives 3.4.6` `remove_open_dir`의 플랫폼 보장 경계 및 DB 재사용 차단·스윕 직렬화 조율 문서화(`fs.rs`, `data_model.md` §1.19), 테스트 반환값 무시 제거 및 비어 있지 않은/하위 디렉터리 포함 방 제거 실패가 성공 집계되지 않고 재사용 차단·형제 방 보존을 유지하는 회귀 테스트 검증 — 및 `TASK-002` 최종 사인오프 가능 여부 |
+| 배경 | `review_2026-11-27_006.md`(Critical 0 · Major 1 · Minor 2)의 3건을 전수 반영하고 `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings -W clippy::incompatible_msrv`(0건), `cargo test --workspace --locked`(42/42 통과)를 확인했다. `TASK-002` 완료 확정 및 `TASK-003`(다중 Human RBAC/TLS) 착수를 위한 최종 재검증을 요청한다. |
+| 기준점 | `4e56ad9` |
