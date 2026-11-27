@@ -625,15 +625,34 @@ CREATE INDEX IF NOT EXISTS idx_room_ambient_enabled
     ON room_ambient_workers(room_id)
     WHERE enabled = 1;
 
--- 20. pending_file_deletions (structured room/attachment deletion outbox + legacy quarantine, REQ-014 R1/R2)
+-- 20. pending_file_deletions (structured room/attachment deletion outbox + job_id lease + quarantine, REQ-014/015)
 CREATE TABLE IF NOT EXISTS pending_file_deletions (
     path_rel TEXT PRIMARY KEY NOT NULL,
+    job_id TEXT NOT NULL UNIQUE,
     target_kind TEXT NOT NULL CHECK (target_kind IN ('attachment_file', 'room_dir', 'quarantined')),
     room_id TEXT NOT NULL,
     attachment_id TEXT NULL,
     created_at TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
+    claim_token TEXT NULL,
+    lease_expires_at TEXT NULL,
     last_error TEXT NULL,
+    CHECK (
+        typeof(path_rel) = 'text'
+        AND typeof(job_id) = 'text'
+        AND typeof(target_kind) = 'text'
+        AND typeof(room_id) = 'text'
+        AND (attachment_id IS NULL OR typeof(attachment_id) = 'text')
+        AND typeof(created_at) = 'text'
+        AND typeof(attempts) = 'integer'
+        AND (claim_token IS NULL OR typeof(claim_token) = 'text')
+        AND (lease_expires_at IS NULL OR typeof(lease_expires_at) = 'text')
+        AND (last_error IS NULL OR typeof(last_error) = 'text')
+    ),
+    CHECK (
+        (claim_token IS NULL AND lease_expires_at IS NULL)
+        OR (claim_token IS NOT NULL AND lease_expires_at IS NOT NULL)
+    ),
     CHECK (
         (
             target_kind = 'attachment_file'
