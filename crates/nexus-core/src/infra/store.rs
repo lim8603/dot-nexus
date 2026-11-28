@@ -586,6 +586,8 @@ struct StoreInner {
     owner_root: Option<(PathBuf, PathBuf)>,
     writer_tx: StdMutex<Option<mpsc::Sender<WriterJob>>>,
     writer_thread: StdMutex<Option<thread::JoinHandle<()>>>,
+    #[cfg(test)]
+    before_cancellable_send_hook: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Drop for StoreInner {
@@ -738,6 +740,8 @@ impl HubStore {
                 owner_root,
                 writer_tx: StdMutex::new(Some(writer_tx)),
                 writer_thread: StdMutex::new(Some(writer_handle)),
+                #[cfg(test)]
+                before_cancellable_send_hook: StdMutex::new(None),
             }),
         })
     }
@@ -825,6 +829,137 @@ impl HubStore {
         self.send_writer_job(job)?;
 
         reply_rx.await.map_err(|_| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                "SQLite writer thread terminated before replying.",
+            )
+        })?
+    }
+
+    /// Test-only deterministic synchronization hook invoked on the SQLite writer thread right
+    /// after `post_commit` and right before `reply_tx.send` inside `write_cancellable_delivery`,
+    /// enabling non-flaky cancellation race tests (`REQ-023 R1`).
+    #[cfg(test)]
+    pub(crate) fn set_before_cancellable_send_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        let mut guard = self
+            .inner
+            .before_cancellable_send_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(Box::new(hook));
+    }
+
+    /// Executes an atomic `BEGIN IMMEDIATE` registration write transaction whose ownership MUST be
+    /// delivered to a live caller (`REQ-023 R1`):
+    /// - If the caller already dropped `reply_rx` before the writer starts the job, skips execution
+    ///   completely (zero DB mutation, zero side effects).
+    /// - If the caller drops `reply_rx` right while SQLite is committing, runs `on_undelivered`
+    ///   synchronously on the writer thread before the next write job can begin so the undelivered
+    ///   connection/registration is immediately cleaned up without affecting other connections.
+    /// - If the caller future is cancelled after `reply_tx.send(Ok(..))` succeeded but before
+    ///   `reply_rx.await` resumed, `DeliveryGuard::drop` closes/drains `reply_rx` and immediately
+    ///   enqueues `on_undelivered` onto the writer FIFO channel so cleanup STILL runs exactly once.
+    pub async fn write_cancellable_delivery<T, F, P, C>(
+        &self,
+        op: F,
+        post_commit: P,
+        on_undelivered: C,
+    ) -> Result<T, DomainError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>) -> Result<T, DomainError> + Send + 'static,
+        P: FnOnce(&T) + Send + 'static,
+        C: FnOnce(&mut Connection, T) + Send + 'static,
+    {
+        struct DeliveryGuard<T, C>
+        where
+            T: Send + 'static,
+            C: FnOnce(&mut Connection, T) + Send + 'static,
+        {
+            store: HubStore,
+            reply_rx: Option<oneshot::Receiver<Result<T, DomainError>>>,
+            on_undelivered: Arc<StdMutex<Option<C>>>,
+        }
+
+        impl<T, C> Drop for DeliveryGuard<T, C>
+        where
+            T: Send + 'static,
+            C: FnOnce(&mut Connection, T) + Send + 'static,
+        {
+            fn drop(&mut self) {
+                if let Some(mut rx) = self.reply_rx.take() {
+                    rx.close();
+                    if let Ok(Ok(undelivered)) = rx.try_recv() {
+                        let cleanup = self
+                            .on_undelivered
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .take();
+                        if let Some(cleanup) = cleanup {
+                            let _ = self.store.send_writer_job(Box::new(move |conn| {
+                                cleanup(conn, undelivered);
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let cleanup_slot: Arc<StdMutex<Option<C>>> = Arc::new(StdMutex::new(Some(on_undelivered)));
+        let cleanup_writer = Arc::clone(&cleanup_slot);
+        #[cfg(test)]
+        let hook_inner = Arc::clone(&self.inner);
+
+        let job: WriterJob = Box::new(move |conn: &mut Connection| {
+            if reply_tx.is_closed() {
+                return;
+            }
+            let outcome = run_immediate_tx(conn, op);
+            if let Ok(ref value) = outcome {
+                post_commit(value);
+            }
+            #[cfg(test)]
+            if let Some(hook) = hook_inner
+                .before_cancellable_send_hook
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+            {
+                hook();
+            }
+            if let Err(Ok(undelivered)) = reply_tx.send(outcome) {
+                let cleanup = cleanup_writer
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                if let Some(cleanup) = cleanup {
+                    cleanup(conn, undelivered);
+                }
+            }
+        });
+
+        self.send_writer_job(job)?;
+
+        let mut guard = DeliveryGuard {
+            store: self.clone(),
+            reply_rx: Some(reply_rx),
+            on_undelivered: cleanup_slot,
+        };
+
+        let received = match guard.reply_rx.as_mut() {
+            Some(rx) => rx.await,
+            None => {
+                return Err(DomainError::new(
+                    ErrorCode::ErrInternal,
+                    "SQLite writer delivery guard missing receiver.",
+                ));
+            }
+        };
+        // Caller received delivery; disarm the drop guard immediately before returning.
+        guard.reply_rx = None;
+
+        received.map_err(|_| {
             DomainError::new(
                 ErrorCode::ErrInternal,
                 "SQLite writer thread terminated before replying.",

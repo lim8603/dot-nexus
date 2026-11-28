@@ -206,6 +206,25 @@ pub fn prepare_tls_runtime_with_lan_ips(
     bind_host: &str,
     discovered_lan_ips: &[IpAddr],
 ) -> Result<Option<TlsRuntimeBundle>, DomainError> {
+    prepare_tls_runtime_inner(
+        data_dir,
+        config,
+        bind_host,
+        discovered_lan_ips,
+        |path, bytes| write_file_atomic_safe(path, bytes, false),
+    )
+}
+
+fn prepare_tls_runtime_inner<F>(
+    data_dir: &NexusDataDir,
+    config: &TlsConfig,
+    bind_host: &str,
+    discovered_lan_ips: &[IpAddr],
+    publish_renewed_cert: F,
+) -> Result<Option<TlsRuntimeBundle>, DomainError>
+where
+    F: FnOnce(&Path, &[u8]) -> Result<(), DomainError>,
+{
     if !config.enabled {
         return Ok(None);
     }
@@ -315,19 +334,43 @@ pub fn prepare_tls_runtime_with_lan_ips(
                     ".nexus/tls/ca-key.pem is not valid UTF-8 PEM.",
                 )
             })?;
+            let existing_server_key_pem = String::from_utf8(key_bytes.clone()).map_err(|_| {
+                DomainError::new(
+                    ErrorCode::ErrInternal,
+                    ".nexus/tls/key.pem is not valid UTF-8 PEM.",
+                )
+            })?;
 
             // Keep previously covered SANs as well as all newly required SANs so existing clients stay valid.
             let mut merged_sans = existing_sans;
-            merged_sans.extend(required_sans);
+            merged_sans.extend(required_sans.clone());
 
-            let resigned =
-                resign_server_cert_under_existing_ca(&ca_pem, &ca_key_pem, &merged_sans)?;
-            write_file_atomic_safe(&cert_path, resigned.cert_pem.as_bytes(), false)?;
-            write_file_atomic_safe(&key_path, resigned.key_pem.as_bytes(), true)?;
+            // Re-sign ONLY the leaf certificate under the existing CA + existing `key.pem` after
+            // verifying `ca-key.pem` matches `ca.pem`'s SubjectPublicKeyInfo (`REQ-023 R4`).
+            let resigned_cert_pem = resign_server_cert_with_existing_key(
+                &ca_certs[0],
+                &ca_pem,
+                &ca_key_pem,
+                &existing_server_key_pem,
+                &merged_sans,
+            )?;
 
-            let new_server_certs = parse_pem_certs(resigned.cert_pem.as_bytes())?;
-            let new_server_key = parse_pem_private_key(resigned.key_pem.as_bytes())?;
-            let server_config = build_server_config(new_server_certs, new_server_key)?;
+            // Validate the newly signed certificate + existing server private key in memory BEFORE
+            // touching disk so a bad cert or mismatch can never corrupt `.nexus/tls/` (`REQ-023 R4`).
+            let new_server_certs = parse_pem_certs(resigned_cert_pem.as_bytes())?;
+            let renewed_sans = extract_cert_sans(&new_server_certs[0])?;
+            if required_sans.iter().any(|san| !renewed_sans.contains(san)) {
+                return Err(DomainError::new(
+                    ErrorCode::ErrInternal,
+                    "Renewed TLS certificate failed SAN coverage verification before publish.",
+                ));
+            }
+            let existing_server_key = parse_pem_private_key(&key_bytes)?;
+            let server_config = build_server_config(new_server_certs, existing_server_key)?;
+
+            // Single-file atomic publish of `cert.pem` ONLY; `key.pem` is never rewritten so an
+            // I/O failure or crash mid-renewal can never leave a mismatched `(cert.pem, key.pem)`.
+            publish_renewed_cert(&cert_path, resigned_cert_pem.as_bytes())?;
 
             Ok(Some(TlsRuntimeBundle {
                 server_config,
@@ -481,11 +524,6 @@ struct GeneratedTlsPems {
     key_pem: String,
 }
 
-struct ResignedServerPems {
-    cert_pem: String,
-    key_pem: String,
-}
-
 fn generate_local_ca_and_server_cert(
     required_sans: &BTreeSet<NormalizedSan>,
 ) -> Result<GeneratedTlsPems, DomainError> {
@@ -515,27 +553,68 @@ fn generate_local_ca_and_server_cert(
         )
     })?;
 
-    let server = sign_leaf_with_ca(&ca_cert, &ca_key, &ca_cert.pem(), required_sans)?;
+    let server_key = KeyPair::generate().map_err(|_| {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            "Failed to generate server TLS keypair.",
+        )
+    })?;
+    let cert_pem = sign_leaf_with_ca(
+        &ca_cert,
+        &ca_key,
+        &ca_cert.pem(),
+        &server_key,
+        required_sans,
+    )?;
 
     Ok(GeneratedTlsPems {
         ca_pem: ca_cert.pem(),
         ca_key_pem: ca_key.serialize_pem(),
-        cert_pem: server.cert_pem,
-        key_pem: server.key_pem,
+        cert_pem,
+        key_pem: server_key.serialize_pem(),
     })
 }
 
-fn resign_server_cert_under_existing_ca(
+/// Re-signs a leaf certificate under an existing CA using the EXISTING server private key after
+/// verifying byte-for-byte that `ca-key.pem`'s SubjectPublicKeyInfo matches `ca.pem` (`REQ-023 R4`).
+fn resign_server_cert_with_existing_key(
+    ca_der: &CertificateDer<'_>,
     ca_pem: &str,
     ca_key_pem: &str,
+    existing_server_key_pem: &str,
     required_sans: &BTreeSet<NormalizedSan>,
-) -> Result<ResignedServerPems, DomainError> {
+) -> Result<String, DomainError> {
     let ca_key = KeyPair::from_pem(ca_key_pem).map_err(|_| {
         DomainError::new(
             ErrorCode::ErrInternal,
             "Failed to parse .nexus/tls/ca-key.pem for leaf certificate re-signing.",
         )
     })?;
+
+    // Verify `ca-key.pem` corresponds to the exact public key embedded in `ca.pem` BEFORE
+    // signing or touching any file on disk (`REQ-023 R4`).
+    let (_, parsed_ca) = x509_parser::parse_x509_certificate(ca_der.as_ref()).map_err(|_| {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            "Failed to parse .nexus/tls/ca.pem while verifying CA key consistency.",
+        )
+    })?;
+    let expected_spki_der = parsed_ca.public_key().raw;
+    let actual_spki_der = ca_key.public_key_der();
+    if actual_spki_der.as_slice() != expected_spki_der {
+        return Err(DomainError::validation(
+            "Refused TLS SAN renewal: .nexus/tls/ca-key.pem does not match the public key of .nexus/tls/ca.pem. \
+             Existing certificate and key were left untouched.",
+        ));
+    }
+
+    let server_key = KeyPair::from_pem(existing_server_key_pem).map_err(|_| {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            "Failed to parse existing .nexus/tls/key.pem for single-file SAN renewal.",
+        )
+    })?;
+
     let ca_params = CertificateParams::from_ca_cert_pem(ca_pem).map_err(|_| {
         DomainError::new(
             ErrorCode::ErrInternal,
@@ -548,22 +627,17 @@ fn resign_server_cert_under_existing_ca(
             "Failed to reconstruct local CA issuer from ca.pem and ca-key.pem.",
         )
     })?;
-    sign_leaf_with_ca(&ca_cert, &ca_key, ca_pem, required_sans)
+
+    sign_leaf_with_ca(&ca_cert, &ca_key, ca_pem, &server_key, required_sans)
 }
 
 fn sign_leaf_with_ca(
     ca_cert: &rcgen::Certificate,
     ca_key: &KeyPair,
     original_ca_pem: &str,
+    server_key: &KeyPair,
     required_sans: &BTreeSet<NormalizedSan>,
-) -> Result<ResignedServerPems, DomainError> {
-    let server_key = KeyPair::generate().map_err(|_| {
-        DomainError::new(
-            ErrorCode::ErrInternal,
-            "Failed to generate server TLS keypair.",
-        )
-    })?;
-
+) -> Result<String, DomainError> {
     let mut server_params = CertificateParams::default();
     server_params.is_ca = IsCa::NoCa;
     server_params.key_usages = vec![
@@ -577,7 +651,7 @@ fn sign_leaf_with_ca(
     server_params.subject_alt_names = to_rcgen_sans(required_sans);
 
     let server_cert = server_params
-        .signed_by(&server_key, ca_cert, ca_key)
+        .signed_by(server_key, ca_cert, ca_key)
         .map_err(|_| {
             DomainError::new(
                 ErrorCode::ErrInternal,
@@ -586,9 +660,7 @@ fn sign_leaf_with_ca(
         })?;
 
     // Preserve the exact original `ca.pem` in the served chain so trusting clients match byte-for-byte.
-    let cert_pem = format!("{}{}", server_cert.pem(), original_ca_pem);
-    let key_pem = server_key.serialize_pem();
-    Ok(ResignedServerPems { cert_pem, key_pem })
+    Ok(format!("{}{}", server_cert.pem(), original_ca_pem))
 }
 
 fn to_rcgen_sans(sans: &BTreeSet<NormalizedSan>) -> Vec<SanType> {
@@ -883,7 +955,10 @@ mod tests {
         );
         assert_eq!(first.fingerprint_sha256, second.fingerprint_sha256);
 
-        // 3. Changing bind address to a new LAN IP re-signs ONLY leaf under the SAME trusted `ca.pem`!
+        // 3. Changing bind address to a new LAN IP re-signs ONLY leaf under the SAME trusted `ca.pem`
+        //    and reuses the EXISTING `key.pem` byte-for-byte (`REQ-023 R4`)!
+        let key_bytes_before_resign =
+            std::fs::read(data_dir.tls_dir().join("key.pem")).expect("read key.pem before resign");
         let new_bind_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 50, 10));
         let resigned =
             prepare_tls_runtime_with_lan_ips(&data_dir, &tls_cfg, "192.168.50.10", &[nic1, nic2])
@@ -900,11 +975,103 @@ mod tests {
             resigned.fingerprint_sha256, first.fingerprint_sha256,
             "CA fingerprint must stay identical when re-signing leaf"
         );
+        let key_bytes_after_resign =
+            std::fs::read(data_dir.tls_dir().join("key.pem")).expect("read key.pem after resign");
+        assert_eq!(
+            key_bytes_after_resign, key_bytes_before_resign,
+            "SAN renewal must reuse existing key.pem unchanged (REQ-023 R4)"
+        );
         // Existing client trusting ORIGINAL `exported.ca_pem` completes handshake for the new IP!
         verify_tls_handshake_for_server_name(
             &resigned,
             exported.ca_pem.as_bytes(),
             ServerName::IpAddress(new_bind_ip.into()),
+        )
+        .await;
+
+        // 3b. Simulated mid-renewal `cert.pem` publish failure leaves existing `(cert.pem, key.pem)`
+        //     intact and bootable, and a subsequent retry succeeds cleanly (`REQ-023 R4`).
+        let cert_before_failed_publish =
+            std::fs::read(data_dir.tls_dir().join("cert.pem")).expect("read cert before failure");
+        let publish_err = super::prepare_tls_runtime_inner(
+            &data_dir,
+            &tls_cfg,
+            "192.168.60.20",
+            &[nic1, nic2],
+            |_path, _bytes| {
+                Err(nexus_protocol::DomainError::new(
+                    ErrorCode::ErrInternal,
+                    "simulated atomic cert.pem publish failure",
+                ))
+            },
+        )
+        .expect_err("simulated cert publish failure must propagate");
+        assert_eq!(publish_err.code, ErrorCode::ErrInternal);
+        assert_eq!(
+            std::fs::read(data_dir.tls_dir().join("cert.pem")).expect("read cert after failure"),
+            cert_before_failed_publish,
+            "failed publish must leave previous cert.pem untouched"
+        );
+        assert_eq!(
+            std::fs::read(data_dir.tls_dir().join("key.pem")).expect("read key after failure"),
+            key_bytes_before_resign,
+            "failed publish must leave key.pem untouched"
+        );
+        // Previous valid bundle still loads and completes TLS handshake!
+        let recovered_prev =
+            prepare_tls_runtime_with_lan_ips(&data_dir, &tls_cfg, "192.168.50.10", &[nic1, nic2])
+                .expect("previous cert/key pair must remain valid after failed renewal")
+                .expect("tls enabled");
+        verify_tls_handshake_for_server_name(
+            &recovered_prev,
+            exported.ca_pem.as_bytes(),
+            ServerName::IpAddress(new_bind_ip.into()),
+        )
+        .await;
+
+        // 3c. Mismatched `ca-key.pem` (different keypair than `ca.pem`) MUST be rejected BEFORE
+        //     touching `cert.pem` or `key.pem` (`REQ-023 R4`).
+        let saved_ca_key =
+            std::fs::read(data_dir.tls_dir().join("ca-key.pem")).expect("save valid ca-key.pem");
+        let wrong_ca_key = rcgen::KeyPair::generate().expect("generate mismatched ca key");
+        crate::infra::fs::write_file_atomic_safe(
+            &data_dir.tls_dir().join("ca-key.pem"),
+            wrong_ca_key.serialize_pem().as_bytes(),
+            true,
+        )
+        .expect("write mismatched ca-key.pem");
+        let mismatch_err =
+            prepare_tls_runtime_with_lan_ips(&data_dir, &tls_cfg, "192.168.70.30", &[nic1, nic2])
+                .expect_err("mismatched ca-key.pem must be rejected before writing cert.pem");
+        assert_eq!(mismatch_err.code, ErrorCode::ErrValidation);
+        assert_eq!(
+            std::fs::read(data_dir.tls_dir().join("cert.pem")).expect("cert unchanged on mismatch"),
+            cert_before_failed_publish
+        );
+        assert_eq!(
+            std::fs::read(data_dir.tls_dir().join("key.pem")).expect("key unchanged on mismatch"),
+            key_bytes_before_resign
+        );
+        // Restore valid ca-key.pem and confirm retry succeeds!
+        crate::infra::fs::write_file_atomic_safe(
+            &data_dir.tls_dir().join("ca-key.pem"),
+            &saved_ca_key,
+            true,
+        )
+        .expect("restore valid ca-key.pem");
+        let retried_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 70, 30));
+        let retried =
+            prepare_tls_runtime_with_lan_ips(&data_dir, &tls_cfg, "192.168.70.30", &[nic1, nic2])
+                .expect("retry after restoring ca-key.pem succeeds")
+                .expect("tls enabled");
+        assert_eq!(
+            std::fs::read(data_dir.tls_dir().join("key.pem")).expect("key still unchanged"),
+            key_bytes_before_resign
+        );
+        verify_tls_handshake_for_server_name(
+            &retried,
+            exported.ca_pem.as_bytes(),
+            ServerName::IpAddress(retried_ip.into()),
         )
         .await;
 

@@ -35,6 +35,9 @@ tokio-util.workspace = true
 tracing.workspace = true
 x509-parser.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-permissions.workspace = true
+
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 

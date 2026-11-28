@@ -142,6 +142,9 @@ struct ActiveHumanWs {
     active_room_id: Option<String>,
     connected_at: DateTime<Utc>,
     cancel_token: CancellationToken,
+    /// Watch channel waking this connection's active expiry watcher when a sliding refresh
+    /// extends `expires_at` (`REQ-023 R2`).
+    expiry_watch_tx: Option<tokio::sync::watch::Sender<Option<DateTime<Utc>>>>,
 }
 
 #[derive(Debug, Default)]
@@ -270,6 +273,9 @@ impl AuthRuntimeInner {
         for ws in self.human_ws_conns.values_mut() {
             if ws.session_id_hash.as_deref() == Some(session_id_hash) {
                 ws.expires_at = Some(new_expires_at);
+                if let Some(tx) = &ws.expiry_watch_tx {
+                    let _ = tx.send(Some(new_expires_at));
+                }
             }
         }
     }
@@ -1085,8 +1091,12 @@ impl AuthService {
 
         let runtime_tx = Arc::clone(&self.runtime);
         let runtime_post = Arc::clone(&self.runtime);
+        let runtime_cleanup = Arc::clone(&self.runtime);
         let ws_id_post = ws_conn_id.clone();
+        let ws_id_cleanup = ws_conn_id.clone();
         let cancel_post = cancel_token.clone();
+        let (expiry_watch_tx, expiry_watch_rx) =
+            tokio::sync::watch::channel::<Option<DateTime<Utc>>>(None);
 
         struct VerifiedWsOutcome {
             identity: HumanIdentity,
@@ -1096,7 +1106,7 @@ impl AuthService {
 
         let verified = self
             .store
-            .write_with_post_commit(
+            .write_cancellable_delivery(
                 move |tx| -> Result<VerifiedWsOutcome, DomainError> {
                     match cred {
                         WsCred::BearerHuman(digest, hex) => {
@@ -1140,6 +1150,9 @@ impl AuthService {
                     }
                 },
                 move |outcome| {
+                    if outcome.expires_at.is_some() {
+                        let _ = expiry_watch_tx.send(outcome.expires_at);
+                    }
                     let mut rt = runtime_post
                         .write()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1155,11 +1168,34 @@ impl AuthService {
                             active_room_id,
                             connected_at: now,
                             cancel_token: cancel_post,
+                            expiry_watch_tx: outcome.expires_at.map(|_| expiry_watch_tx),
                         },
                     );
                 },
+                move |_conn, _undelivered| {
+                    // Caller cancelled before receiving `HumanWsRegistration`; immediately remove
+                    // and cancel ONLY this undelivered `ws_conn_id` (`REQ-023 R1`).
+                    let mut rt = runtime_cleanup
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(ws) = rt.human_ws_conns.remove(&ws_id_cleanup) {
+                        ws.cancel_token.cancel();
+                    }
+                },
             )
             .await?;
+
+        // Spawn active expiry watcher for session-backed Human WebSockets so idle sockets
+        // disconnect automatically when `expires_at` passes with zero polling (`REQ-023 R2`).
+        if verified.expires_at.is_some() && !cancel_token.is_cancelled() {
+            tokio::spawn(run_human_ws_expiry_watcher(
+                ws_conn_id.clone(),
+                cancel_token.clone(),
+                expiry_watch_rx,
+                Arc::clone(&self.clock),
+                Arc::clone(&self.runtime),
+            ));
+        }
 
         Ok(HumanWsRegistration {
             ws_conn_id,
@@ -1168,13 +1204,16 @@ impl AuthService {
         })
     }
 
-    /// Removes a closed `WS /ws/ui` Human connection from presence tracking.
+    /// Removes a closed `WS /ws/ui` Human connection from presence tracking and cancels its
+    /// token so any active expiry watcher task exits immediately (`REQ-023 R2`).
     pub fn unregister_human_ws(&self, ws_conn_id: &str) {
         let mut rt = self
             .runtime
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        rt.human_ws_conns.remove(ws_conn_id);
+        if let Some(ws) = rt.human_ws_conns.remove(ws_conn_id) {
+            ws.cancel_token.cancel();
+        }
     }
 
     /// Cancels and removes any `WS /ws/ui` connections whose backing session has expired (`REQ-022 R2`).
@@ -1789,12 +1828,15 @@ impl AuthService {
 
         let target_id = worker_id.to_owned();
         let target_post = target_id.clone();
+        let target_cleanup = target_id.clone();
         let inst_owned = instance_id.to_owned();
         let connection_id = new_uuid_v7();
         let conn_id_tx = connection_id.clone();
         let conn_id_post = connection_id.clone();
+        let conn_id_cleanup = connection_id.clone();
         let now = self.clock.now_utc();
         let now_str = format_utc_ts(now);
+        let now_str_cleanup = now_str.clone();
         let auth_enabled = self.config.auth_enabled;
         let handshake_owned = handshake_token.cloned();
         let ticket_owned = takeover_ticket.cloned();
@@ -1806,6 +1848,7 @@ impl AuthService {
 
         let runtime_tx = Arc::clone(&self.runtime);
         let runtime_post = Arc::clone(&self.runtime);
+        let runtime_cleanup = Arc::clone(&self.runtime);
 
         struct EstablishedTx {
             conn_epoch: u64,
@@ -1814,7 +1857,7 @@ impl AuthService {
 
         let established = self
             .store
-            .write_with_post_commit(
+            .write_cancellable_delivery(
                 move |tx| -> Result<EstablishedTx, DomainError> {
                     let existing_state: Option<(String, Option<String>, Option<String>)> = tx
                         .query_row(
@@ -1916,6 +1959,27 @@ impl AuthService {
                             cancel_token: cancel_post,
                         },
                     );
+                },
+                move |conn, _undelivered| {
+                    // Caller dropped before receiving `WorkerSessionGrant`; immediately revert
+                    // ONLY this undelivered `connection_id` in SQLite and in-memory state (`REQ-023 R1`).
+                    let _ = (|| -> Result<(), rusqlite::Error> {
+                        let tx = conn
+                            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                        tx.execute(
+                            "UPDATE workers
+                             SET status = 'offline',
+                                 connection_id = NULL,
+                                 updated_at = ?1
+                             WHERE worker_id = ?2 AND connection_id = ?3",
+                            params![now_str_cleanup, target_cleanup, conn_id_cleanup],
+                        )?;
+                        tx.commit()
+                    })();
+                    let mut rt = runtime_cleanup
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    rt.disconnect_worker_connection(&conn_id_cleanup);
                 },
             )
             .await?;
@@ -2251,6 +2315,66 @@ impl AuthService {
         }
 
         Ok(Some((identity, slid)))
+    }
+}
+
+/// Active background watcher terminating an idle session-backed `WS /ws/ui` connection as soon
+/// as its `expires_at` deadline passes without requiring any other request to poll (`REQ-023 R2`).
+async fn run_human_ws_expiry_watcher(
+    ws_conn_id: String,
+    cancel_token: CancellationToken,
+    mut expiry_rx: tokio::sync::watch::Receiver<Option<DateTime<Utc>>>,
+    clock: Arc<dyn Clock>,
+    runtime: Arc<RwLock<AuthRuntimeInner>>,
+) {
+    loop {
+        let deadline = *expiry_rx.borrow_and_update();
+        let Some(exp) = deadline else {
+            tokio::select! {
+                () = cancel_token.cancelled() => return,
+                changed = expiry_rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+            }
+        };
+
+        let remaining = exp.signed_duration_since(clock.now_utc());
+        if remaining <= Duration::zero() {
+            let mut rt = runtime
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Re-verify against the latest stored deadline under write lock in case a sliding
+            // refresh committed right as the timer fired.
+            if let Some(ws) = rt.human_ws_conns.get(&ws_conn_id) {
+                if let Some(latest_exp) = ws.expires_at {
+                    if latest_exp > clock.now_utc() {
+                        continue;
+                    }
+                }
+            }
+            if let Some(ws) = rt.human_ws_conns.remove(&ws_conn_id) {
+                ws.cancel_token.cancel();
+            } else {
+                cancel_token.cancel();
+            }
+            return;
+        }
+
+        let sleep_std = remaining
+            .to_std()
+            .unwrap_or(std::time::Duration::from_secs(60));
+        tokio::select! {
+            () = cancel_token.cancelled() => return,
+            changed = expiry_rx.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            () = tokio::time::sleep(sleep_std) => {}
+        }
     }
 }
 
@@ -3647,5 +3771,310 @@ mod tests {
         );
         assert!(auth_svc.online_humans().is_empty());
         assert!(ws_reg.cancel_token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn cancelled_worker_and_human_ws_registrations_clean_up_undelivered_state() {
+        let clock = Arc::new(FixedClock::new(
+            Utc.with_ymd_and_hms(2026, 11, 28, 18, 0, 0).unwrap(),
+        ));
+        let store = Arc::new(HubStore::in_memory().expect("in-memory store"));
+        let svc = make_service(
+            HubConfig {
+                auth_enabled: true,
+                is_up_mode: false,
+                save_tokens: true,
+                ..HubConfig::default()
+            },
+            Arc::clone(&store),
+            Arc::clone(&clock),
+        );
+        let boot = svc.bootstrap().await.expect("bootstrap");
+        let admin_token = boot.initial_admin_token.expect("admin token");
+        let worker_token = boot.initial_worker_token.expect("worker token");
+
+        // Seed a worker row.
+        seed_test_worker(&store, "w-cancel", &format_utc_ts(clock.now_utc())).await;
+
+        // 1. Pre-transaction cancellation while writer thread is busy: ZERO DB mutation & ZERO
+        //    disturbance to existing state (`REQ-023 R1`).
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let store_block = Arc::clone(&store);
+        let blocker = tokio::spawn(async move {
+            store_block
+                .write(move |_tx| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    Ok(())
+                })
+                .await
+                .expect("blocker write");
+        });
+        entered_rx.await.expect("writer entered blocker tx");
+
+        let svc_pre = svc.clone();
+        let wt_pre = worker_token.clone();
+        let pre_cancel_task = tokio::spawn(async move {
+            let _ = svc_pre
+                .establish_worker_session("w-cancel", "inst-pre", Some(&wt_pre), None)
+                .await;
+        });
+        // Give the spawned task time to enqueue its writer job behind the blocker.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        pre_cancel_task.abort();
+        let _ = pre_cancel_task.await;
+
+        let _ = release_tx.send(());
+        blocker.await.expect("blocker finished");
+
+        // Drain the writer queue with a barrier write to ensure the skipped job has been processed.
+        store.write(|_| Ok(())).await.expect("drain writer");
+        let (status_after_pre, cid_after_pre, epoch_after_pre): (String, Option<String>, i64) =
+            store
+                .read(|conn| {
+                    conn.query_row(
+                        "SELECT status, connection_id, conn_epoch FROM workers WHERE worker_id = 'w-cancel'",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .map_err(super::map_sqlite_err)
+                })
+                .await
+                .expect("query worker after pre-cancel");
+        assert_eq!(status_after_pre, "offline");
+        assert!(cid_after_pre.is_none());
+        assert_eq!(
+            epoch_after_pre, 0,
+            "pre-tx cancelled job must not mutate DB"
+        );
+
+        // 2. Post-commit, pre-delivery cancellation for `establish_worker_session`:
+        //    SQLite commits & post_commit runs, then caller drops before receiving ownership ->
+        //    `on_undelivered` immediately clears DB `status='offline'`, `connection_id=NULL` and
+        //    revokes the undelivered `dnx_c_` so another instance can connect cleanly (`REQ-023 R1`).
+        let (committed_tx, committed_rx) = tokio::sync::oneshot::channel::<()>();
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel::<()>();
+        store.set_before_cancellable_send_hook(move || {
+            let _ = committed_tx.send(());
+            let _ = dropped_rx.recv();
+        });
+
+        let svc_post = svc.clone();
+        let wt_post = worker_token.clone();
+        let post_cancel_task = tokio::spawn(async move {
+            let _ = svc_post
+                .establish_worker_session("w-cancel", "inst-aborted", Some(&wt_post), None)
+                .await;
+        });
+        committed_rx
+            .await
+            .expect("worker registration committed before send hook");
+        post_cancel_task.abort();
+        let _ = post_cancel_task.await;
+        let _ = dropped_tx.send(());
+
+        // Drain writer queue so `on_undelivered` has completed synchronously.
+        store.write(|_| Ok(())).await.expect("drain writer");
+
+        let (status_after_post, cid_after_post, epoch_after_post): (String, Option<String>, i64) =
+            store
+                .read(|conn| {
+                    conn.query_row(
+                        "SELECT status, connection_id, conn_epoch FROM workers WHERE worker_id = 'w-cancel'",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .map_err(super::map_sqlite_err)
+                })
+                .await
+                .expect("query worker after post-commit cancel");
+        assert_eq!(status_after_post, "offline");
+        assert!(
+            cid_after_post.is_none(),
+            "undelivered worker registration must clear connection_id"
+        );
+        assert_eq!(epoch_after_post, 1);
+        {
+            let rt = svc.runtime.read().expect("runtime read");
+            assert!(
+                rt.active_worker_conns.is_empty(),
+                "undelivered dnx_c_ must not remain active in memory"
+            );
+            assert!(rt.worker_committed_sessions.is_empty());
+        }
+        // A different worker instance can now connect immediately without `ERR_WORKER_ID_CONFLICT`!
+        let live_grant = svc
+            .establish_worker_session("w-cancel", "inst-live", Some(&worker_token), None)
+            .await
+            .expect("subsequent live worker session succeeds without conflict");
+        assert_eq!(live_grant.conn_epoch, 2);
+
+        // 3. Post-commit, pre-delivery cancellation for `register_human_ws`:
+        //    no phantom Human presence entry remains after caller cancellation (`REQ-023 R1`).
+        let (_id, cookie) = svc.login(&admin_token).await.expect("admin login");
+        let (ws_committed_tx, ws_committed_rx) = tokio::sync::oneshot::channel::<()>();
+        let (ws_dropped_tx, ws_dropped_rx) = std::sync::mpsc::channel::<()>();
+        store.set_before_cancellable_send_hook(move || {
+            let _ = ws_committed_tx.send(());
+            let _ = ws_dropped_rx.recv();
+        });
+
+        let svc_ws = svc.clone();
+        let cookie_ws = cookie.clone();
+        let ws_cancel_task = tokio::spawn(async move {
+            let _ = svc_ws
+                .register_human_ws(
+                    &AuthHeaders {
+                        session_cookie: Some(SecretToken::new(cookie_ws)),
+                        ..AuthHeaders::default()
+                    },
+                    None,
+                )
+                .await;
+        });
+        ws_committed_rx
+            .await
+            .expect("human ws committed before send hook");
+        ws_cancel_task.abort();
+        let _ = ws_cancel_task.await;
+        let _ = ws_dropped_tx.send(());
+
+        store.write(|_| Ok(())).await.expect("drain writer");
+        assert!(
+            svc.online_humans().is_empty(),
+            "cancelled register_human_ws must not leave phantom presence entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_human_ws_expires_automatically_without_polling_and_tracks_sliding_extension() {
+        let clock: Arc<dyn Clock> = Arc::new(crate::ports::SystemClock);
+        let store = Arc::new(HubStore::in_memory().expect("in-memory store"));
+        let svc = AuthService::new(
+            HubConfig {
+                auth_enabled: true,
+                is_up_mode: false,
+                save_tokens: true,
+                ..HubConfig::default()
+            },
+            Arc::clone(&store),
+            Arc::clone(&clock),
+            Arc::new(RecordingEventPublisher::default()),
+        );
+        let boot = svc.bootstrap().await.expect("bootstrap");
+        let admin_token = boot.initial_admin_token.expect("admin token");
+
+        // 1. Idle session WS expires automatically at `expires_at` with ZERO calls to
+        //    `online_humans()`, `sweep_expired_human_ws()`, or any HTTP/WS request (`REQ-023 R2`).
+        let (_id, idle_cookie) = svc.login(&admin_token).await.expect("login 1");
+        let idle_sid_hash = super::sha256_hex(idle_cookie.as_bytes());
+        let short_exp = format_utc_ts(clock.now_utc() + Duration::milliseconds(200));
+        store
+            .write(move |tx| {
+                tx.execute(
+                    "UPDATE human_sessions SET expires_at = ?1 WHERE session_id = ?2",
+                    params![short_exp, idle_sid_hash],
+                )
+                .map_err(super::map_sqlite_err)?;
+                Ok(())
+            })
+            .await
+            .expect("shorten idle session expiry");
+
+        let idle_ws = svc
+            .register_human_ws(
+                &AuthHeaders {
+                    session_cookie: Some(SecretToken::new(idle_cookie)),
+                    ..AuthHeaders::default()
+                },
+                None,
+            )
+            .await
+            .expect("register idle ws");
+
+        // Wait for watcher to cancel automatically with ZERO polling calls.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            idle_ws.cancel_token.cancelled(),
+        )
+        .await
+        .expect("idle WS cancel_token must fire automatically on expiry without polling");
+        {
+            let rt = svc.runtime.read().expect("runtime read");
+            assert!(
+                !rt.human_ws_conns.contains_key(&idle_ws.ws_conn_id),
+                "watcher must remove expired WS from runtime map automatically"
+            );
+        }
+
+        // 2. Sliding session refresh reschedules the watcher past the original deadline,
+        //    then automatically disconnects at the NEW deadline (`REQ-023 R2`).
+        let (_id2, sliding_cookie) = svc.login(&admin_token).await.expect("login 2");
+        let sliding_sid_hash = super::sha256_hex(sliding_cookie.as_bytes());
+        let sliding_sid_for_update = sliding_sid_hash.clone();
+        let now = clock.now_utc();
+        let old_last_seen = format_utc_ts(now - Duration::hours(2));
+        let soon_exp = format_utc_ts(now + Duration::milliseconds(400));
+        store
+            .write(move |tx| {
+                tx.execute(
+                    "UPDATE human_sessions
+                     SET last_seen_at = ?1, expires_at = ?2
+                     WHERE session_id = ?3",
+                    params![old_last_seen, soon_exp, sliding_sid_for_update],
+                )
+                .map_err(super::map_sqlite_err)?;
+                Ok(())
+            })
+            .await
+            .expect("stage near-expiry slidable session");
+
+        let sliding_ws = svc
+            .register_human_ws(
+                &AuthHeaders {
+                    session_cookie: Some(SecretToken::new(sliding_cookie.clone())),
+                    ..AuthHeaders::default()
+                },
+                None,
+            )
+            .await
+            .expect("register sliding ws");
+
+        // Trigger a sliding refresh BEFORE the original 400ms deadline elapses -> extends to +7d.
+        let auth_res = svc
+            .authenticate_request(
+                &AuthHeaders {
+                    session_cookie: Some(SecretToken::new(sliding_cookie)),
+                    ..AuthHeaders::default()
+                },
+                RouteAuthTier::Human,
+            )
+            .await
+            .expect("sliding refresh succeeds");
+        assert!(auth_res.refreshed_session_cookie.is_some());
+
+        // Sleep past the original 400ms deadline -> watcher MUST NOT fire!
+        tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+        assert!(
+            !sliding_ws.cancel_token.is_cancelled(),
+            "slid session WS must survive past original deadline"
+        );
+
+        // Push a new near-term deadline through the same `extend_session_ws_expiry` watch path
+        // and confirm the watcher fires automatically at the rescheduled deadline with ZERO polling.
+        {
+            let mut rt = svc.runtime.write().expect("runtime write");
+            rt.extend_session_ws_expiry(
+                &sliding_sid_hash,
+                clock.now_utc() + Duration::milliseconds(150),
+            );
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            sliding_ws.cancel_token.cancelled(),
+        )
+        .await
+        .expect("rescheduled WS must expire automatically at extended deadline without polling");
     }
 }
