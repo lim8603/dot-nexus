@@ -19,20 +19,20 @@
 | 현재 Phase | Build |
 | 활성 Intent | `INT-001` |
 | 활성 Milestone | `MS-1` |
-| 활성 Task | `TASK-002` (`Review` — `REQ-021` 최종 재리뷰 대기) |
+| 활성 Task | `TASK-003` (`In Progress` — 다중 Human RBAC · `dnx_c_` · `up` 메모리 토큰 · `reset-admin-token` · 자동 TLS) |
 | 상태 | Green |
 | 대화 언어 | 한국어 |
 | 작업 문서 언어 | 한국어 |
 | 공식 산출물 문서 언어 | 영어 (소스코드·주석 영어) |
-| 마지막 갱신일 | 2026-11-27 |
+| 마지막 갱신일 | 2026-11-28 |
 | 마지막 갱신자 | AI |
 | 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-11-27_002.md` |
 
 ### 한 줄 상태
-- **`MS-1` `TASK-001` 독립 리뷰 사인오프(`Done`) 완료 · `TASK-002` `REQ-020` R1 해소 및 `REQ-021` 최종 재리뷰 대기 (`2026-11-27`, 47/47 테스트 통과)**.
+- **`MS-1` `TASK-002` 독립 리뷰 최종 사인오프(`REQ-021` 0/0/0, `Done`) 완료 · `TASK-003`(다중 Human RBAC/TLS/복구 CLI) 착수 (`2026-11-28`)**.
 
 ### 현재 작업 스트림
-- **`MS-1` (`v0.1` 기반) 구현 진행 중:** `TASK-001` 완료 → `TASK-002`(SQLite WAL 20개 테이블 `HubStore`) → `TASK-003`(다중 Human RBAC/TLS) → `TASK-004`(HTTP/WS 방·메시지·파일) → `TASK-005`(내장 Web UI).
+- **`MS-1` (`v0.1` 기반) 구현 진행 중:** `TASK-001` 완료 → `TASK-002` 완료 → `TASK-003`(다중 Human RBAC/TLS) → `TASK-004`(HTTP/WS 방·메시지·파일) → `TASK-005`(내장 Web UI).
 - **운영 방식:** 1인(`lim8603`, `solo`) + `dot-probe`(`PROP-006`) 준용 메인 작업 AI 세션 및 독립 리뷰 AI 세션(`../dot-nexus-review`, `review.py`). **Task 단위 완료 시마다 분리 커밋·푸시 → `REQ-NNN` 발행 → 리뷰 반영 → 재검증 사이클 적용.**
 
 ---
@@ -41,15 +41,14 @@
 
 | Task ID | 제목 | 담당 | 상태 | 마지막 갱신일 | 다음 액션 |
 |---|---|---|---|---|---|
-| `TASK-002` | SQLite WAL 저장소(`HubStore`, 단일 쓰기 직렬화, 20개 테이블·복합 FK·트리거·아웃박스·부팅 복구) | AI | Review | 2026-11-27 | `REQ-020` R1 해소(Windows NTFS 하드 링크 차단, 47/47 tests pass) → `REQ-021` 최종 사인오프 대기 |
+| `TASK-003` | 다중 Human 개별 토큰(`dnx_h_<id>_`) · 실용 협업형 RBAC · 연결 전용 `dnx_c_` · `up` 메모리 토큰 · 로컬 복구 CLI · 자동 TLS 구현 | AI | In Progress | 2026-11-28 | 설계·계약 반영 구현 및 단위·통합 테스트 완료 후 분리 커밋·푸시 → 리뷰 요청 발행 |
 
 ---
 
 ## 다음 시작점
 
-1. **`REQ-021` 리뷰 반입 및 `TASK-002` 완료 확정 (`MS-1`):** 리뷰 클론에서 `REQ-021`([REQ-021_task002_final_reverification.md](file:///c:/Users/lim86/Sources/dot-nexus/.cowork/members/sage/requests/REQ-021_task002_final_reverification.md)) 결과 반입(`리뷰 반입` → `review.py pull`) 후 사인오프 시 `TASK-002`를 `Done`으로 전환한다.
-2. **`TASK-003` 착수 (`MS-1`):** 다중 Human 개별 토큰(`dnx_h_<id>_`, SQLite `humans` 단일 권위 저장소) · 실용 협업형 RBAC(`Admin`/`Member`/`Worker`) · 연결 전용 `dnx_c_` · `up` 메모리 토큰 · 호스트 로컬 `reset-admin-token` 복구 CLI · 자동 TLS(`rcgen`+`rustls`) 구현 및 테스트.
-3. **후속 순서:** `TASK-004`(허브 HTTP/WS 방·메시지·스트리밍 파일·mDNS) → `TASK-005`(내장 Preact Web UI — 착수 전 Node/pnpm 확인 및 이월 트리거 `T2` `embedded-ui` Cargo feature 적용).
+1. **`TASK-003` 구현 및 검증 (`MS-1`):** 다중 Human 개별 토큰(`dnx_h_<id>_`, SQLite `humans` 단일 권위 저장소) · 실용 협업형 RBAC(`Admin`/`Member`/`Worker`) · 연결 전용 `dnx_c_` · `up` 메모리 토큰 · 호스트 로컬 `reset-admin-token` 복구 CLI · 자동 TLS(`rcgen`+`rustls`) 구현 및 테스트.
+2. **후속 순서:** `TASK-004`(허브 HTTP/WS 방·메시지·스트리밍 파일·mDNS) → `TASK-005`(내장 Preact Web UI — 착수 전 Node/pnpm 확인 및 이월 트리거 `T2` `embedded-ui` Cargo feature 적용).
 
 ### 이번 작업에서 다음에 읽을 문서
 
