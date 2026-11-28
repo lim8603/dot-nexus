@@ -20,7 +20,7 @@
 
 | Task ID | 제목 | 관련 Milestone | 상태 | 진행률 | 블로커 |
 |---|---|---|---|---|---|
-| `TASK-003` | 다중 Human 개별 토큰 · 실용 협업형 RBAC · `dnx_c_` · `up` 메모리 토큰 · 로컬 복구 CLI · 자동 TLS | `MS-1` | In Progress | 0% | 없음 |
+| `TASK-003` | 다중 Human 개별 토큰 · 실용 협업형 RBAC · `dnx_c_` · `up` 메모리 토큰 · 로컬 복구 CLI · 자동 TLS | `MS-1` | Review | 100% | `REQ-022` 대기 |
 
 ---
 
@@ -40,12 +40,13 @@
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: **`TASK-003`**(다중 Human 개별 토큰 · 실용 협업형 RBAC · `dnx_c_` · `up` 메모리 토큰 · 로컬 `reset-admin-token` 복구 CLI · 자동 TLS) 구현·테스트 및 독립 리뷰 요청 발행.
+- 다음 순서: **`REQ-022` 리뷰 반입** → `TASK-003` 리뷰 반영·완료(`Done`) 확정 → **`TASK-004`**(허브 HTTP/WS 방·메시지·스트리밍 파일·Human Presence·mDNS) 착수.
 
 ---
 
 ## 최근 결정/작업 메모
 
+- 2026-11-28: `TASK-003` 구현 완료(다중 Human 개별 토큰·SQLite `humans` 단일 권위 저장소·`.nexus/auth.json` 워커 해시 전용·3계층 RBAC/`Owner|Admin`·`dnx_c_` 연결 토큰·`up` 메모리 토큰 및 Case A/B/C 전환·로컬 `reset-admin-token`/`tls export-ca` CLI·자동 TLS `rcgen`+`rustls` `ring`, `fmt`/`clippy --locked` MSRV 1.85 경고 0건 · **63/63 테스트 통과**) → `REQ-022` 발행.
 - 2026-11-28: `REQ-021` (`review_2026-11-28_001.md`, Critical 0 · Major 0 · Minor 0) 반입 및 사인오프 수락 → `TASK-002` `Done` 확정, `TASK-003` 착수.
 - 2026-11-27 (#005 후속 4): `REQ-020` (`review_2026-11-27_009.md`, Critical 0 · Major 1 · Minor 0) 반입 및 R1 해소(Windows NTFS 하드 링크 `cap-fs-ext 3.4.6` 열린 핸들 `nlink() != 1` 차단·읽기 연결/사이드카 포함, `fmt`/`clippy --locked` MSRV 0건 · **47/47 테스트 통과**) → `REQ-021` 발행.
 - 2026-11-27 (#005 후속 3): `REQ-019` (`review_2026-11-27_008.md`, Critical 0 · Major 2 · Minor 1) 반입 및 R1~R3 전수 해소(파일 백엔드 소유 루트 일치 검증·`SQLITE_OPEN_NOFOLLOW`+DB/사이드카/락 비링크 검증·쓰기 스레드 소유 락 수명 결합/자기 join 방지, `fmt`/`clippy --locked` MSRV 0건 · **47/47 테스트 통과**) → `REQ-020` 발행.
