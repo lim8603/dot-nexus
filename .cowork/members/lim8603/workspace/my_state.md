@@ -20,7 +20,7 @@
 
 | Task ID | 제목 | 관련 Milestone | 상태 | 진행률 | 블로커 |
 |---|---|---|---|---|---|
-| `TASK-003` | 다중 Human 개별 토큰 · 실용 협업형 RBAC · `dnx_c_` · `up` 메모리 토큰 · 로컬 복구 CLI · 자동 TLS | `MS-1` | Review | 100% | `REQ-023` 대기 |
+| `TASK-003` | 다중 Human 개별 토큰 · 실용 협업형 RBAC · `dnx_c_` · `up` 메모리 토큰 · 로컬 복구 CLI · 자동 TLS | `MS-1` | Review | 100% | `REQ-024` 대기 |
 
 ---
 
@@ -40,11 +40,13 @@
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: **`REQ-023` 리뷰 반입** → `TASK-003` 완료(`Done`) 확정 → **`TASK-004`**(허브 HTTP/WS 방·메시지·스트리밍 파일·Human Presence·mDNS) 착수.
+- 다음 순서: **`REQ-024` 리뷰 반입** → `TASK-003` 완료(`Done`) 확정 → **`TASK-004`**(허브 HTTP/WS 방·메시지·스트리밍 파일·Human Presence·mDNS) 착수.
 
 ---
 
 ## 최근 결정/작업 메모
+
+- 2026-11-28: `REQ-023` (`review_2026-11-28_003.md`, Critical 0 · Major 4 · Minor 0) 반입 및 R1~R4 전수 해소(`write_cancellable_delivery`+`DeliveryGuard` 등록 취소 정리, 유휴 Human WS `watch` 자동 만료 감시, `windows-permissions` 열린 핸들 `GetSecurityInfo`/`SetSecurityInfo`·`.nexus-private-staging` 생성 시점 소유자 전용 ACL, `ca-key.pem` SPKI 선검증·기존 `key.pem` 재사용 단일 파일 원자 SAN 갱신, `fmt`/`clippy --locked` MSRV 1.85 경고 0건 · **66/66 테스트 통과**) → `REQ-024` 발행.
 
 - 2026-11-28: `REQ-022` (`review_2026-11-28_002.md`, Critical 0 · Major 5 · Minor 2) 반입 및 R1~R7 전수 해소(`write_with_post_commit` 워커·Human/WS 원자화, `--no-auth` CSRF 출처 검증, Windows `icacls`/Unix 소유자 전용 ACL, `if-addrs`+`x509-parser` 복수 NIC/기존 CA 리프 재서명, HTTP 슬라이딩 쿠키 갱신, CLI stdout 오류 전파, `fmt`/`clippy --locked` MSRV 1.85 경고 0건 · **64/64 테스트 통과**) → `REQ-023` 발행.
 

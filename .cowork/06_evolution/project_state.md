@@ -19,7 +19,7 @@
 | 현재 Phase | Build |
 | 활성 Intent | `INT-001` |
 | 활성 Milestone | `MS-1` |
-| 활성 Task | `TASK-003` (`Review` — `REQ-023` 재검증 대기) |
+| 활성 Task | `TASK-003` (`Review` — `REQ-024` 최종 재검증 대기) |
 | 상태 | Green |
 | 대화 언어 | 한국어 |
 | 작업 문서 언어 | 한국어 |
@@ -29,7 +29,7 @@
 | 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-11-27_002.md` |
 
 ### 한 줄 상태
-- **`MS-1` `TASK-002` `Done` · `TASK-003` `REQ-022` R1~R7 전수 해소 및 `REQ-023` 재검증 대기 (`2026-11-28`, 64/64 테스트 통과)**.
+- **`MS-1` `TASK-002` `Done` · `TASK-003` `REQ-023` R1~R4 전수 해소 및 `REQ-024` 최종 재검증 대기 (`2026-11-28`, 66/66 테스트 통과)**.
 
 ### 현재 작업 스트림
 - **`MS-1` (`v0.1` 기반) 구현 진행 중:** `TASK-001` 완료 → `TASK-002` 완료 → `TASK-003`(다중 Human RBAC/TLS, `Review`) → `TASK-004`(HTTP/WS 방·메시지·파일) → `TASK-005`(내장 Web UI).
@@ -41,13 +41,13 @@
 
 | Task ID | 제목 | 담당 | 상태 | 마지막 갱신일 | 다음 액션 |
 |---|---|---|---|---|---|
-| `TASK-003` | 다중 Human 개별 토큰(`dnx_h_<id>_`) · 실용 협업형 RBAC · 연결 전용 `dnx_c_` · `up` 메모리 토큰 · 로컬 복구 CLI · 자동 TLS 구현 | AI | Review | 2026-11-28 | `REQ-022` R1~R7 전수 해소(64/64 테스트 통과, clippy MSRV 1.85 경고 0건) → `REQ-023` 재검증 대기 |
+| `TASK-003` | 다중 Human 개별 토큰(`dnx_h_<id>_`) · 실용 협업형 RBAC · 연결 전용 `dnx_c_` · `up` 메모리 토큰 · 로컬 복구 CLI · 자동 TLS 구현 | AI | Review | 2026-11-28 | `REQ-023` R1~R4 전수 해소(66/66 테스트 통과, clippy `--locked` MSRV 1.85 경고 0건) → `REQ-024` 최종 재검증 대기 |
 
 ---
 
 ## 다음 시작점
 
-1. **`REQ-023` 리뷰 반입 및 `TASK-003` 완료 확정 (`MS-1`):** 리뷰 클론에서 `REQ-023`([REQ-023_task003_reverification.md](file:///c:/Users/lim86/Sources/dot-nexus/.cowork/members/sage/requests/REQ-023_task003_reverification.md)) 결과 반입(`리뷰 반입` → `review.py pull`) 후 사인오프 시 `TASK-003`을 `Done`으로 전환한다.
+1. **`REQ-024` 리뷰 반입 및 `TASK-003` 완료 확정 (`MS-1`):** 리뷰 클론에서 `REQ-024`([REQ-024_task003_final_reverification.md](file:///c:/Users/lim86/Sources/dot-nexus/.cowork/members/sage/requests/REQ-024_task003_final_reverification.md)) 결과 반입(`리뷰 반입` → `review.py pull`) 후 사인오프 시 `TASK-003`을 `Done`으로 전환한다.
 2. **`TASK-004` 착수 (`MS-1`):** 허브 HTTP/WS(`axum` + `tokio-rustls`) `up`/`hub` 리스너 기동 · 방·메시지·스트리밍 파일 업/다운로드(Range, XSS/경로이탈 차단) · Human Presence · mDNS 구현 및 테스트.
 3. **후속 순서:** `TASK-005`(내장 Preact Web UI — 착수 전 Node/pnpm 확인 및 이월 트리거 `T2` `embedded-ui` Cargo feature 적용).
 
@@ -135,7 +135,7 @@
 
 | 파일 | 변경 요약 | 관련 작업 |
 |---|---|---|
-| `Cargo.toml`, `Cargo.lock`, `crates/nexus-{protocol,core,cli}/*`, `data_model.md` | `TASK-003`: 다중 Human 개별 토큰(`dnx_h_<id>_`, SQLite `humans` 단일 권위 저장소 · `.nexus/auth.json` 워커 해시 전용), 3계층 RBAC + `Owner\|Admin`, `write_with_post_commit` 워커·Human/WS 원자화, `dnx_c_` DB 교차 검증, `--no-auth` CSRF 출처 검증, Windows `icacls`/Unix 소유자 전용 ACL, `if-addrs`+`x509-parser` 복수 NIC/기존 CA 리프 재서명, HTTP 슬라이딩 쿠키 갱신, 로컬 복구 CLI 출력 오류 전파 및 **64/64 테스트 통과** (`REQ-022` R1~R7 해소 → `REQ-023` 대기) | `MS-1` · `TASK-003` |
+| `Cargo.toml`, `Cargo.lock`, `crates/nexus-{protocol,core,cli}/*`, `data_model.md` | `TASK-003`: 다중 Human 개별 토큰(`dnx_h_<id>_`, SQLite `humans` 단일 권위 저장소 · `.nexus/auth.json` 워커 해시 전용), 3계층 RBAC + `Owner\|Admin`, `write_cancellable_delivery`+`DeliveryGuard` 등록 취소 정리, 유휴 Human WS `watch` 자동 만료 감시, `dnx_c_` DB 교차 검증, `--no-auth` CSRF 출처 검증, `windows-permissions` 열린 핸들 `GetSecurityInfo`/`SetSecurityInfo`·`.nexus-private-staging` 생성 시점 소유자 전용 ACL, `if-addrs`+`x509-parser` 복수 NIC/`ca-key.pem` SPKI 선검증·기존 `key.pem` 재사용 단일 파일 원자 SAN 갱신, HTTP 슬라이딩 쿠키 갱신, 로컬 복구 CLI 출력 오류 전파 및 **66/66 테스트 통과** (`REQ-023` R1~R4 해소 → `REQ-024` 대기) | `MS-1` · `TASK-003` |
 | `Cargo.toml`, `Cargo.lock`, `crates/nexus-core/src/infra/{migrations/0001_initial_schema.sql,store.rs,fs.rs}`, `data_model.md` | `TASK-002`: `rusqlite(bundled)` 단일 쓰기(`BEGIN IMMEDIATE`) `HubStore`, 20개 테이블·복합 FK/트리거·안전 삭제·`pending_file_deletions` `v4` 아웃박스(`fs4` `.nexus.lock` 쓰기 스레드 소유 락·`SQLITE_OPEN_NOFOLLOW`+POSIX/Windows NTFS `cap-fs-ext` 하드 링크 차단·파일 백엔드 소유 루트 고정 스윕·OS 스레드 스윕·`INSERT`/`UPDATE` 재사용 차단 트리거·무패닉 `ValueRef`)·`cap-std`/`open_dir_nofollow` 핸들 삭제·부팅 복구 및 **47/47 테스트 통과** (`REQ-021` 0/0/0 사인오프 `Done`) | `MS-1` · `TASK-002` |
 | `Cargo.toml`, `Cargo.lock`, `.gitignore`, `crates/nexus-{protocol,core,agent,mcp,cli}/*` | `TASK-001`: Cargo 워크스페이스 5개 크레이트, 실용적 헥사고날 계층(`transport`/`service`/`domain`/`ports`/`infra::store`), `AppState`, Port 3종(`Clock`, `EventPublisher`, `AgentAdapter`), `nexus-protocol` 에러·DTO·WS·MCP 계약 초기화 및 12개 단위 테스트 통과 | `MS-1` · `TASK-001` |
 | `.cowork/03_design_artifacts/` (5대 문서 `Approved`), `deliverable_plan.md`, `milestone_registry.md`, `task_registry.md`, `project_state.md`, `my_state.md` | Human Design Gate 3 최종 승인(`DEC-019`) · `Build` (`MS-1`) 전환 및 `TASK-001` 완료 기록 | Gate 3 통과 · `MS-1` |
