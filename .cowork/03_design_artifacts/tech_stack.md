@@ -30,12 +30,12 @@
 | Web UI 빌드 / 번들러 | Vite + pnpm (또는 npm) | Vite 6.x | `ADR-001` | 빌드 머신 전용, 오프라인 번들 + PWA `manifest.webmanifest` + Service Worker |
 | Web UI 마크다운·XSS 방어 | `marked` + `dompurify` | 로컬 정적 번들 | `ADR-001` | 모든 마크다운 HTML sanitize, 첨부 `.html`/`.svg` 인라인 실행 금지 |
 | 통신 프로토콜 | REST HTTP/JSON + WebSocket(JSON 프레임) + MCP(JSON-RPC 2.0 over stdio) | HTTP/1.1, WS RFC 6455, MCP 2025-03-26 | `ADR-002`, `ADR-004` | Post-MVP 확장 클라이언트(TUI/VS Code/LAN 모바일)와 호환되는 클라이언트 비종속 스키마 |
-| HTTP / WS 클라이언트 (`agent`, `mcp`) | `reqwest` (`rustls-tls`) + `tokio-tungstenite` (`rustls`) | OpenSSL 무의존 | `ADR-001`, `ADR-003` | `OpenAiCompatibleAdapter` SSE 스트리밍 및 Windows/Linux `arm64` 교차 컴파일 안정성 |
+| HTTP / WS 클라이언트 (`agent`, `mcp`) | `reqwest` (`rustls-tls`) + `tokio-tungstenite` (`rustls`) | OpenSSL 무의존 | `ADR-001`, `ADR-003` | `OpenAiCompatibleAdapter` SSE 스트리밍 및 Windows/Linux `arm64`/macOS(`aarch64`/`x86_64`) 교차 컴파일 안정성 |
 | LAN 자동 발견 (선택) | `mdns-sd` (pure Rust mDNS) | `_dot-nexus._tcp.local.` | `ADR-001` | `--no-mdns` 비활성화 가능, 차단망 시 `--hub` 명시 폴백(`FR-012`) |
 | 보안 / 암호 유틸 | `rand` (CSPRNG) + `sha2` + `subtle` | 256-bit 토큰, 상수 시간 비교 | `ADR-002` | `dnx_h_`/`dnx_w_` 이중 토큰, 첨부/스킬 SHA-256 검증 |
 | 로깅 / 관측성 | `tracing` + `tracing-subscriber` | 구조화 로그(토큰 마스킹) | `ADR-001` | 민감 토큰 원문 로그 출력 금지 |
 | 테스트 프레임워크 | `cargo test` + `tokio::test` + `wiremock`(Mock HTTP) + Vitest(UI) | 단위·통합·폐쇄망 E2E | `ADR-003` | `OpenAiCompatibleAdapter` Mock HTTP 및 `GenericCommandAdapter` 오프라인 E2E 자동화 |
-| CI/CD 및 배포 환경 | GitHub Actions (`windows-latest`, `ubuntu-latest`, `aarch64` 교차 빌드) | `Windows x64`, `Linux x64`, `Linux arm64` | `ADR-001` | `NFR-004`: `x64`/`arm64` 교차 빌드 + Win/Linux `x64` 통합 테스트 |
+| CI/CD 및 배포 환경 | GitHub Actions (`windows-latest`, `ubuntu-latest`, `macos-latest`, `aarch64`/`x86_64` 교차 빌드) | `Windows x64`, `Linux x64`, `Linux arm64`, `macOS aarch64-apple-darwin`, `macOS x86_64-apple-darwin` | `ADR-001` | `NFR-004`: Win/Linux/macOS 빌드·테스트 (`macos-latest` 네이티브 `aarch64` 테스트 + `x86_64-apple-darwin` 교차 빌드 포함) |
 | 오픈소스 라이선스 | `MIT OR Apache-2.0` | `LICENSE-MIT`, `LICENSE-APACHE` | `DEC-006` | `dot-logger` 생태계와 통일 |
 
 ---

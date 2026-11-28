@@ -59,7 +59,7 @@
 
 ## 이월 백로그 (Carryover Backlog)
 
-**채번:** 다음 `T` = `T3` · 다음 `B` = `B3`
+**채번:** 다음 `T` = `T4` · 다음 `B` = `B3`
 
 **트리거 대기 (T) — 무엇이 풀려야 착수할 수 있는 일**
 
@@ -67,6 +67,7 @@
 |---|---|---|---|---|
 | T1 | 미설치 CLI(`codex`, `gemini`, `agy`) 및 로컬 LLM 실기기 실측 | 대상 CLI 설치 머신 또는 로컬 LLM(Ollama/vLLM) 테스트 환경 확보 시 | `RSK-001`, `DEP-001` | `session_2026-11-25_001.md` |
 | T2 | `nexus-core` 내장 UI 분리용 `embedded-ui` Cargo feature 적용 (`default = ["embedded-ui"]`, `--no-default-features` 시 `web/dist` 없이 순수 API 서버/라이브러리 독립 빌드 검증) | `TASK-005`(내장 Web UI `rust-embed` 통합) 착수 시 | `TASK-005`, `ADR-001`, `FR-013`, `B2` | `session_2026-11-27_001.md` |
+| T3 | GitHub Actions `macos-latest` CI·릴리즈 매트릭스(`aarch64-apple-darwin` 네이티브 빌드·테스트 및 `x86_64-apple-darwin` 교차 빌드·릴리즈 아티팩트 검증) 구성 | `TASK-015`(`v0.1` 크로스 플랫폼 CI·릴리즈 게이트) 착수 시 | `TASK-015`, `NFR-004`, `RSK-004`, `DEC-020` | 2026-11-28 Human 요청 |
 
 **백로그 (B) — 지금 당장 처리하지 못했거나 새로 떠올라 쌓아둔 일**
 
@@ -126,6 +127,7 @@
 | DEC-017 | `REQ-009` R1~R2 전수 해소(`worker_runs.mission_task_outcome` 영속화 및 데몬·REST·MCP 3경로 완료 판정 단일화 `409 ERR_RUN_OUTCOME_NOT_DONE`, 허브 워커 연결별 `WorkerOutboundGate` 단일 FIFO 송신/취소 직렬화 + 데몬 `cancelled_run_ids` 툼스톤) — Design `v1.8` 및 `REQ-010` 최종 사인오프 발행 | `.cowork/members/sage/reviews/review_2026-11-26_005.md` | 2026-11-26 |
 | DEC-018 | `REQ-010` 마지막 지적 1건(R1) 해소: 허브 `DispatchFence (RwLock)` + `WorkerOutboundGate` 단일 직렬화 구간(`DispatchFence → WorkerOutboundGate → HubStore`)으로 DB 취소 커밋·게이트 등록·`dispatch.request`/`dispatch.cancel` FIFO 적재 순서 완전 보장 — Design `v1.9` 및 `REQ-011` 최종 사인오프 발행 | `.cowork/members/sage/reviews/review_2026-11-26_006.md` | 2026-11-26 |
 | DEC-019 | Human Design Gate 3 최종 승인 (`REQ-011` 0/0/0 사인오프 근거): Design 5대 기준 문서 `Approved` 전환, `Build` (`MS-1`) 진입 및 `TASK-001` 완료 | `04_implementation/task_registry.md` | 2026-11-27 |
+| DEC-020 | macOS(Apple Silicon `aarch64-apple-darwin` / Intel `x86_64-apple-darwin`, `macos-latest`) 공식 CI·릴리즈 검증 대상 추가 (`NFR-004`, `tech_stack.md`, `TASK-015`, 이월 트리거 `T3`) | `02_project_definition/requirement_spec.md` | 2026-11-28 |
 
 ---
 

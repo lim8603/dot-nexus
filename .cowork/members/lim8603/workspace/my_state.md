@@ -66,7 +66,7 @@
 
 ## 이월 항목
 
-- 공유 이월 참조: `T1`, `T2`, `B1`(1차 완료), `B2` ([project_state.md](../../../06_evolution/project_state.md))
+- 공유 이월 참조: `T1`, `T2`, `T3`, `B1`(1차 완료), `B2` ([project_state.md](../../../06_evolution/project_state.md))
 
 ---
 

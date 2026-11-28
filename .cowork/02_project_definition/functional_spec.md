@@ -76,7 +76,7 @@
 
 - [ ] 외부 인터넷·Docker·DB 없이 `dot-nexus up`은 기본 `127.0.0.1`(`--host 0.0.0.0` 명시 변경 확인), `dot-nexus hub`는 기본 `0.0.0.0` 바인딩으로 10초 이내 기동되며, 브라우저·허브·데몬 전 프로세스의 외부 요청 0건·기본 방(`#general`) 생성·로컬 워커 등록 확인
 - [ ] 기본 기동 시 최초 방문 브라우저에 공개 정적 UI 로그인 화면이 표시되고 유효 토큰 인증 후 대시보드 진입이 가능하며, 공개 로그인 경로·정적 UI 자산을 제외한 미인증 보호 API·미디어·WS 요청은 100% 차단(`401`/거부)됨. `--no-auth` 명시 시 인증은 해제되되 워커 채널의 Human 전용 명령 거부는 유지됨(`BR-007`)
-- [ ] Windows와 Linux(`x64`) 간 `hub` + `agent --hub <URL> --token <TOKEN>` 연결, 3초 이내 워커 패널 반영, 단절 복구 후 10초 이내 자동 재연결 및 Windows(`x64`)·Linux(`x64`/`arm64`) 교차 빌드 산출물 생성 확인(`NFR-004`, `arm64` 실기기 스모크 선택)
+- [ ] Windows·Linux·macOS 간 `hub` + `agent --hub <URL> --token <TOKEN>` 연결, 3초 이내 워커 패널 반영, 단절 복구 후 10초 이내 자동 재연결 및 Windows(`x64`)·Linux(`x64`/`arm64`)·macOS(`aarch64-apple-darwin`/`x86_64-apple-darwin`) 빌드·테스트 산출물 생성 확인(`NFR-004`, `Linux arm64`·`macOS x86_64` 실기기 스모크 선택)
 - [ ] mDNS 차단 환경에서 `--hub http://<IP>:<port> --token <TOKEN>` 명시 폴백 연결 및 허브 동시 워커 20대 이상 안정 처리(`NFR-003`) 확인
 
 #### 가정 (Assumptions)
