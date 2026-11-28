@@ -3,6 +3,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::secret::SecretToken;
+
 /// Role assigned to a Human account (`FR-019`, `ADR-002`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -614,4 +616,138 @@ pub struct KillSwitchStateDto {
     pub global: bool,
     /// Room IDs currently under a room-scoped Kill Switch.
     pub rooms: Vec<String>,
+}
+
+/// Request body for `POST /api/v1/auth/login` (`interface_contract.md` §2.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginRequest {
+    /// Individual Human credential (`dnx_h_<human_id>_...`).
+    pub token: SecretToken,
+}
+
+/// Optional request body for `POST /api/v1/auth/no-auth-session` (`ADR-002` §5).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NoAuthSessionRequest {
+    /// Optional browser display name override in `--no-auth` mode.
+    pub display_name: Option<String>,
+}
+
+/// Response body for `POST /api/v1/auth/logout`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogoutResponse {
+    /// Always `true` once the session cookie has been revoked/cleared.
+    pub logged_out: bool,
+}
+
+/// Response body for `GET /api/v1/humans/presence` (`FR-019`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumansPresenceResponse {
+    /// Currently connected Human accounts.
+    pub humans_online: Vec<HumanPresenceDto>,
+}
+
+/// Administrative view of a persisted Human account (never exposes `token_hash`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanAccountDto {
+    /// Stable lowercase slug identifier.
+    pub human_id: String,
+    /// Human-readable display name.
+    pub display_name: String,
+    /// Assigned role (`admin` or `member`).
+    pub role: HumanRole,
+    /// Whether the account is active (`false` once revoked).
+    pub is_active: bool,
+    /// Whether a persistent token hash is stored in SQLite (`false` for `up` memory-only `admin`).
+    pub has_persistent_token: bool,
+    /// Admin account that created this account, if recorded.
+    pub created_by_human_id: Option<String>,
+    /// Creation timestamp (UTC).
+    pub created_at: DateTime<Utc>,
+    /// Revocation timestamp (UTC), if revoked.
+    pub revoked_at: Option<DateTime<Utc>>,
+    /// Last update timestamp (UTC).
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Response body for `GET /api/v1/admin/humans`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanListResponse {
+    /// Persisted Human accounts (active and revoked).
+    pub humans: Vec<HumanAccountDto>,
+}
+
+/// Request body for `POST /api/v1/admin/humans` (`FR-019`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateHumanRequest {
+    /// Normalized slug identifier (`^[a-z0-9][a-z0-9_-]{0,31}$`).
+    pub human_id: String,
+    /// UI display name.
+    pub display_name: String,
+    /// Role to assign (`admin` or `member`).
+    pub role: HumanRole,
+}
+
+/// Response body for `POST /api/v1/admin/humans` and `POST /api/v1/admin/humans/:human_id/rotate-token`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanWithTokenResponse {
+    /// Created or updated Human account metadata.
+    pub human: HumanAccountDto,
+    /// Newly issued raw token shown exactly once (redacted in `Debug`).
+    pub token: SecretToken,
+}
+
+/// Request body for `PATCH /api/v1/admin/humans/:human_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct UpdateHumanRequest {
+    /// Optional updated display name.
+    pub display_name: Option<String>,
+    /// Optional updated role (`admin` or `member`).
+    pub role: Option<HumanRole>,
+}
+
+/// Response body for `POST /api/v1/admin/humans/:human_id/revoke`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeHumanResponse {
+    /// Revoked Human account metadata.
+    pub human: HumanAccountDto,
+}
+
+/// Response body for `POST /api/v1/admin/workers/:worker_id/token` (`ADR-002` §1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerTokenResponse {
+    /// Target worker identifier.
+    pub worker_id: String,
+    /// Newly issued worker-specific registration token (`dnx_w_<worker_id>_...`).
+    pub token: SecretToken,
+    /// Incremented connection epoch invalidating prior sessions.
+    pub conn_epoch: u64,
+}
+
+/// Response body for `POST /api/v1/admin/workers/:worker_id/kick`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerKickResponse {
+    /// Target worker identifier.
+    pub worker_id: String,
+    /// Incremented connection epoch invalidating prior sessions.
+    pub conn_epoch: u64,
+    /// Always `true`.
+    pub kicked: bool,
+}
+
+/// Response body for `POST /api/v1/admin/workers/:worker_id/takeover-ticket`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakeoverTicketResponse {
+    /// Target worker identifier.
+    pub worker_id: String,
+    /// Single-use takeover ticket (`dnx_t_...`, valid 60 seconds).
+    pub ticket: SecretToken,
+    /// Ticket expiration timestamp (UTC).
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Response body for `GET /api/v1/rooms`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomListResponse {
+    /// Rooms available on the hub (including `#general`).
+    pub rooms: Vec<RoomSummary>,
 }

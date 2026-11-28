@@ -2,14 +2,18 @@
 //! (`cap-std` + `cap_primitives::fs::open_dir_nofollow`) symlink/reparse/TOCTOU-safe deletion
 //! helpers (`data_model.md` §3, `NFR-005`, `REQ-014 R1`, `REQ-015 R1`, `REQ-016 R1`).
 
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_primitives::fs::open_dir_nofollow;
 use cap_std::ambient_authority;
-use cap_std::fs::{Dir, Metadata};
+use cap_std::fs::{Dir, Metadata, OpenOptions as CapOpenOptions};
 use io_lifetimes::AsFilelike;
-use nexus_protocol::{DomainError, ErrorCode};
+use nexus_protocol::{DomainError, ErrorCode, new_uuid_v7};
+use serde::{Deserialize, Serialize};
+
+use crate::domain::auth::is_valid_sha256_hex;
 
 /// Canonical filesystem layout rooted at `--data-dir` (default `.nexus/`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -369,6 +373,302 @@ fn map_cap_dir_error(err: std::io::Error) -> DomainError {
     DomainError::new(ErrorCode::ErrInternal, "Local filesystem operation failed.")
 }
 
+/// Persisted cluster worker token hash file (`.nexus/auth.json`, `ADR-002` §1, `REQ-006 R3`).
+///
+/// Intentionally stores ONLY `worker_token_hash` — Human token hashes live exclusively in
+/// SQLite `humans.token_hash` (`#[serde(deny_unknown_fields)]` rejects accidental schema drift).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthJsonFile {
+    /// Lowercase 64-char SHA-256 hex digest of the cluster-wide `dnx_w_` registration token.
+    pub worker_token_hash: String,
+}
+
+impl AuthJsonFile {
+    /// Loads and validates `.nexus/auth.json` without following symlinks, reparse points, or hard links.
+    pub fn load(data_dir: &NexusDataDir) -> Result<Option<Self>, DomainError> {
+        let path = data_dir.auth_json_path();
+        let Some(bytes) = read_file_non_link_optional(&path)? else {
+            return Ok(None);
+        };
+        let parsed: Self = serde_json::from_slice(&bytes).map_err(|_| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                "Failed to parse .nexus/auth.json (expected only worker_token_hash).",
+            )
+        })?;
+        if !is_valid_sha256_hex(&parsed.worker_token_hash) {
+            return Err(DomainError::new(
+                ErrorCode::ErrInternal,
+                ".nexus/auth.json contains an invalid SHA-256 worker_token_hash.",
+            ));
+        }
+        Ok(Some(parsed))
+    }
+
+    /// Atomically persists `.nexus/auth.json` with restrictive owner-only permissions (`0600` on Unix).
+    pub fn save(&self, data_dir: &NexusDataDir) -> Result<(), DomainError> {
+        if !is_valid_sha256_hex(&self.worker_token_hash) {
+            return Err(DomainError::validation(
+                "worker_token_hash must be a 64-character lowercase SHA-256 hex digest.",
+            ));
+        }
+        let mut bytes = serde_json::to_vec_pretty(self).map_err(|_| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                "Failed to serialize .nexus/auth.json.",
+            )
+        })?;
+        bytes.push(b'\n');
+        write_file_atomic_safe(&data_dir.auth_json_path(), &bytes, true)
+    }
+}
+
+/// Verifies that if `path` exists, it is a regular non-symlink, non-reparse-point file with a
+/// single link count (`nlink == 1`) on both POSIX and Windows NTFS (`REQ-019 R2`, `REQ-020 R1`).
+pub(crate) fn ensure_regular_non_link_file_path(path: &Path) -> Result<(), DomainError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(DomainError::new(
+                        ErrorCode::ErrPathTraversal,
+                        "Refused to access symlink or non-regular file.",
+                    ));
+                }
+                if meta.nlink() != 1 {
+                    return Err(DomainError::new(
+                        ErrorCode::ErrPathTraversal,
+                        "Refused to access hard-linked file alias.",
+                    ));
+                }
+                Ok(())
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(map_cap_dir_error(err)),
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use cap_fs_ext::MetadataExt as CapFsMetadataExt;
+        use cap_std::fs::MetadataExt as CapWinMetadataExt;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+        let std_file = match std::fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(map_cap_dir_error(err)),
+        };
+
+        let cap_file = cap_std::fs::File::from_std(std_file);
+        let meta = cap_file.metadata().map_err(map_cap_dir_error)?;
+        let is_reparse = (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        if meta.file_type().is_symlink() || is_reparse || !meta.file_type().is_file() {
+            return Err(DomainError::new(
+                ErrorCode::ErrPathTraversal,
+                "Refused to access symlink, reparse point, or non-regular file.",
+            ));
+        }
+        if meta.nlink() != 1 {
+            return Err(DomainError::new(
+                ErrorCode::ErrPathTraversal,
+                "Refused to access Windows NTFS hard-linked file alias.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Reads an optional file atomically without following symlinks (`FollowSymlinks::No` via
+/// `cap-primitives`) and rejects Windows reparse points and multi-hard-link aliases (`nlink != 1`).
+pub(crate) fn read_file_non_link_optional(path: &Path) -> Result<Option<Vec<u8>>, DomainError> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| DomainError::validation("Target file path must have a valid UTF-8 name."))?;
+    NexusDataDir::validate_single_segment(file_name, "file_name")?;
+
+    let Some(parent_handle) = open_root_dir_handle(parent)? else {
+        return Ok(None);
+    };
+    ensure_dir_not_link(parent)?;
+    ensure_regular_non_link_file_path(path)?;
+
+    let mut cap_opts = CapOpenOptions::new();
+    cap_opts.read(true).follow(FollowSymlinks::No);
+
+    let cap_file = match parent_handle.open_with(file_name, &cap_opts) {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(map_cap_dir_error(err)),
+    };
+    let mut file = cap_file.into_std();
+
+    // Re-verify opened handle metadata (no path re-resolution) on both Unix and Windows.
+    ensure_opened_file_non_link(&file)?;
+
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).map_err(|_| {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            "Failed to read local file contents.",
+        )
+    })?;
+    Ok(Some(buf))
+}
+
+fn ensure_opened_file_non_link(file: &std::fs::File) -> Result<(), DomainError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata().map_err(map_cap_dir_error)?;
+        if !meta.file_type().is_file() || meta.nlink() != 1 {
+            return Err(DomainError::new(
+                ErrorCode::ErrPathTraversal,
+                "Opened file handle is not a single-link regular file.",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        use cap_fs_ext::MetadataExt as CapFsMetadataExt;
+        use cap_std::fs::MetadataExt as CapWinMetadataExt;
+
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let cloned = file.try_clone().map_err(map_cap_dir_error)?;
+        let cap_file = cap_std::fs::File::from_std(cloned);
+        let meta = cap_file.metadata().map_err(map_cap_dir_error)?;
+        let is_reparse = (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        if meta.file_type().is_symlink() || is_reparse || !meta.file_type().is_file() {
+            return Err(DomainError::new(
+                ErrorCode::ErrPathTraversal,
+                "Opened file handle is a reparse point or non-regular file.",
+            ));
+        }
+        if meta.nlink() != 1 {
+            return Err(DomainError::new(
+                ErrorCode::ErrPathTraversal,
+                "Opened file handle has multiple NTFS hard links.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Atomically writes `bytes` to `path` via a unique sibling temp file (`create_new`), refusing
+/// symlink/reparse/hard-link targets and applying Unix `0600` at creation time when `owner_only`.
+pub(crate) fn write_file_atomic_safe(
+    path: &Path,
+    bytes: &[u8],
+    owner_only: bool,
+) -> Result<(), DomainError> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| DomainError::validation("Target file path must have a valid UTF-8 name."))?;
+
+    std::fs::create_dir_all(parent).map_err(map_cap_dir_error)?;
+    ensure_dir_not_link(parent)?;
+    ensure_regular_non_link_file_path(path)?;
+
+    let tmp_name = format!(".{file_name}.{}.tmp", new_uuid_v7());
+    let tmp_path = parent.join(tmp_name);
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(if owner_only { 0o600 } else { 0o644 });
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = owner_only;
+    }
+
+    let mut tmp_file = opts.open(&tmp_path).map_err(map_cap_dir_error)?;
+    let write_res = (|| -> std::io::Result<()> {
+        tmp_file.write_all(bytes)?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+    drop(tmp_file);
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(
+            if err.raw_os_error() == Some(28) || err.raw_os_error() == Some(112) {
+                DomainError::new(
+                    ErrorCode::ErrInsufficientStorage,
+                    "Local disk space exhausted while writing file.",
+                )
+            } else {
+                DomainError::new(
+                    ErrorCode::ErrInternal,
+                    "Failed to write temporary file safely.",
+                )
+            },
+        );
+    }
+
+    // Re-check destination right before atomic rename so a symlink cannot slip in.
+    if let Err(err) = ensure_regular_non_link_file_path(path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(map_cap_dir_error(err));
+    }
+
+    Ok(())
+}
+
+/// Verifies that an existing directory path is a real directory and not a symlink or Windows reparse point.
+pub(crate) fn ensure_dir_not_link(dir: &Path) -> Result<(), DomainError> {
+    let meta = std::fs::symlink_metadata(dir).map_err(map_cap_dir_error)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(DomainError::new(
+            ErrorCode::ErrPathTraversal,
+            "Directory path must not be a symlink or non-directory.",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(DomainError::new(
+                ErrorCode::ErrPathTraversal,
+                "Directory path must not be a Windows reparse point/junction.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use nexus_protocol::{ErrorCode, new_uuid_v7};
@@ -607,6 +907,44 @@ mod tests {
         assert!(sibling_file.exists(), "sibling room file must survive");
 
         drop(files_handle);
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn auth_json_rejects_hard_link_and_unknown_fields() {
+        let base_tmp =
+            std::env::temp_dir().join(format!("dot-nexus-auth-json-fs-test-{}", new_uuid_v7()));
+        let nexus_root = base_tmp.join("nexus");
+        let data_dir = NexusDataDir::new(&nexus_root);
+        let valid_hash = "a".repeat(64);
+
+        let auth = super::AuthJsonFile {
+            worker_token_hash: valid_hash.clone(),
+        };
+        auth.save(&data_dir).expect("save auth.json");
+        assert_eq!(
+            super::AuthJsonFile::load(&data_dir).expect("load auth.json"),
+            Some(auth)
+        );
+
+        // Hard-linked auth.json alias must be rejected on both POSIX and Windows NTFS.
+        let alias = base_tmp.join("auth-alias.json");
+        std::fs::hard_link(data_dir.auth_json_path(), &alias).expect("create hard link");
+        let err = super::AuthJsonFile::load(&data_dir)
+            .expect_err("hard-linked auth.json must be rejected");
+        assert_eq!(err.code, ErrorCode::ErrPathTraversal);
+        std::fs::remove_file(&alias).expect("remove hard link");
+
+        // Unknown fields (e.g. accidental human_token_hash) must be rejected (`REQ-006 R3`).
+        std::fs::write(
+            data_dir.auth_json_path(),
+            format!(r#"{{"worker_token_hash":"{valid_hash}","human_token_hash":"{valid_hash}"}}"#),
+        )
+        .expect("write poisoned auth.json");
+        let parse_err = super::AuthJsonFile::load(&data_dir)
+            .expect_err("unknown human_token_hash field must fail");
+        assert_eq!(parse_err.code, ErrorCode::ErrInternal);
+
         let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }

@@ -1,12 +1,19 @@
 //! Single binary entrypoint for `dot-nexus` (`interface_contract.md` §6).
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use nexus_agent::{AgentDaemon, AgentDaemonConfig};
+use nexus_core::domain::auth::DEFAULT_ADMIN_HUMAN_ID;
 use nexus_core::domain::model::DEFAULT_DISCONNECT_GRACE_SEC;
+use nexus_core::infra::fs::NexusDataDir;
+use nexus_core::infra::store::HubStore;
+use nexus_core::infra::tls::export_ca_pem;
+use nexus_core::ports::SystemClock;
+use nexus_core::service::auth::AuthService;
 use nexus_mcp::{McpServerConfig, McpToolRegistry};
 use nexus_protocol::mcp::McpMilestoneGate;
 use nexus_protocol::{AdapterKind, DomainError, SecretToken};
@@ -45,7 +52,7 @@ enum Command {
         /// Hub data directory.
         #[arg(long, default_value = ".nexus")]
         data_dir: PathBuf,
-        /// Persist initial human tokens to local config instead of memory-only Tier 1 mode.
+        /// Persist initial human tokens to local SQLite `humans` instead of memory-only Tier 1 mode.
         #[arg(long)]
         save_tokens: bool,
         /// Disable token authentication (loopback/explicit opt-in only).
@@ -174,21 +181,17 @@ enum Command {
 /// Top-level `dot-nexus admin` subcommand groups (`interface_contract.md` §6).
 #[derive(Debug, Subcommand)]
 enum AdminCommand {
-    /// Human account management and host-local `reset-admin-token` recovery.
+    /// Human account management and host-local `reset-admin-token` recovery (`ADR-002` §1).
     User {
-        /// User action (`create`, `list`, `role`, `rotate`, `revoke`, `reset-admin-token`).
-        action: String,
+        /// User action subcommand.
+        #[command(subcommand)]
+        action: AdminUserCommand,
     },
-    /// TLS certificate inspection and host-local `export-ca`.
+    /// TLS certificate inspection and host-local `export-ca` (`REQ-003 R9`, `REQ-004 R7`).
     Tls {
-        /// TLS action (`export-ca`).
-        action: String,
-        /// Hub data directory for host-local CA export.
-        #[arg(long, default_value = ".nexus")]
-        data_dir: PathBuf,
-        /// Output PEM path.
-        #[arg(long)]
-        out: Option<PathBuf>,
+        /// TLS action subcommand.
+        #[command(subcommand)]
+        action: AdminTlsCommand,
     },
     /// Trigger room or global Kill Switch.
     Kill {
@@ -210,6 +213,106 @@ enum AdminCommand {
         /// Room identifier when `--scope room`.
         #[arg(long)]
         room_id: Option<String>,
+    },
+}
+
+/// `dot-nexus admin user <subcommand>` actions (`interface_contract.md` §6).
+#[derive(Debug, Subcommand)]
+enum AdminUserCommand {
+    /// Host-local admin token recovery directly against `<data-dir>/nexus.db` (`REQ-008 R3`).
+    ResetAdminToken {
+        /// Hub data directory containing `nexus.db`.
+        #[arg(long, default_value = ".nexus")]
+        data_dir: PathBuf,
+        /// Target active admin account ID to rotate (default: `admin`).
+        #[arg(long, conflicts_with = "create_emergency_admin")]
+        human_id: Option<String>,
+        /// Create a brand-new emergency admin ONLY when zero active admin accounts exist.
+        #[arg(long, conflicts_with = "human_id")]
+        create_emergency_admin: Option<String>,
+        /// Optional display name when creating an emergency admin.
+        #[arg(long, requires = "create_emergency_admin")]
+        display_name: Option<String>,
+    },
+    /// Create a new Human account over the hub Admin API (wired with HTTP client in TASK-004).
+    Create {
+        /// Hub base URL.
+        #[arg(long, default_value = "http://127.0.0.1:7700")]
+        hub: String,
+        /// Admin token (`dnx_h_<id>_...`).
+        #[arg(long)]
+        token: Option<SecretToken>,
+        /// Target Human identifier slug.
+        #[arg(long)]
+        human_id: String,
+        /// Display name.
+        #[arg(long)]
+        display_name: String,
+        /// Role (`admin` or `member`).
+        #[arg(long, default_value = "member")]
+        role: String,
+    },
+    /// List Human accounts over the hub Admin API.
+    List {
+        /// Hub base URL.
+        #[arg(long, default_value = "http://127.0.0.1:7700")]
+        hub: String,
+        /// Admin token (`dnx_h_<id>_...`).
+        #[arg(long)]
+        token: Option<SecretToken>,
+    },
+    /// Update a Human account's role over the hub Admin API.
+    Role {
+        /// Hub base URL.
+        #[arg(long, default_value = "http://127.0.0.1:7700")]
+        hub: String,
+        /// Admin token (`dnx_h_<id>_...`).
+        #[arg(long)]
+        token: Option<SecretToken>,
+        /// Target Human identifier.
+        #[arg(long)]
+        human_id: String,
+        /// Target role (`admin` or `member`).
+        #[arg(long)]
+        role: String,
+    },
+    /// Rotate a Human account's token over the hub Admin API.
+    Rotate {
+        /// Hub base URL.
+        #[arg(long, default_value = "http://127.0.0.1:7700")]
+        hub: String,
+        /// Admin token (`dnx_h_<id>_...`).
+        #[arg(long)]
+        token: Option<SecretToken>,
+        /// Target Human identifier.
+        #[arg(long)]
+        human_id: String,
+    },
+    /// Revoke a Human account over the hub Admin API.
+    Revoke {
+        /// Hub base URL.
+        #[arg(long, default_value = "http://127.0.0.1:7700")]
+        hub: String,
+        /// Admin token (`dnx_h_<id>_...`).
+        #[arg(long)]
+        token: Option<SecretToken>,
+        /// Target Human identifier.
+        #[arg(long)]
+        human_id: String,
+    },
+}
+
+/// `dot-nexus admin tls <subcommand>` actions (`interface_contract.md` §6).
+#[derive(Debug, Subcommand)]
+enum AdminTlsCommand {
+    /// Export the hub's local CA public PEM and SHA-256 fingerprint directly from `--data-dir` (`REQ-003 R9`).
+    ExportCa {
+        /// Hub data directory containing `tls/ca.pem`.
+        #[arg(long, default_value = ".nexus")]
+        data_dir: PathBuf,
+        /// Optional destination path to write `ca.pem` (prints PEM to stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -246,10 +349,10 @@ impl From<CliAdapterKind> for AdapterKind {
 async fn execute(command: Command) -> Result<(), DomainError> {
     match command {
         Command::Up { host, port, .. } => Err(DomainError::feature_not_enabled(format!(
-            "dot-nexus up ({host}:{port}) runtime listener will be wired in TASK-004 after SQLite (TASK-002) and Auth/TLS (TASK-003)."
+            "dot-nexus up ({host}:{port}) runtime listener will be wired in TASK-004 (SQLite TASK-002 and Auth/TLS TASK-003 ready)."
         ))),
         Command::Hub { host, port, .. } => Err(DomainError::feature_not_enabled(format!(
-            "dot-nexus hub ({host}:{port}) runtime listener will be wired in TASK-004 after SQLite (TASK-002) and Auth/TLS (TASK-003)."
+            "dot-nexus hub ({host}:{port}) runtime listener will be wired in TASK-004 (SQLite TASK-002 and Auth/TLS TASK-003 ready)."
         ))),
         Command::Agent {
             hub,
@@ -291,20 +394,104 @@ async fn execute(command: Command) -> Result<(), DomainError> {
                 registry.list().len()
             )))
         }
-        Command::Admin { .. } => Err(DomainError::feature_not_enabled(
-            "dot-nexus admin commands will be wired across TASK-003, TASK-006, and TASK-007.",
-        )),
+        Command::Admin { action } => execute_admin(action).await,
         Command::Status { hub, .. } => Err(DomainError::feature_not_enabled(format!(
             "dot-nexus status ({hub}) client check will be wired in TASK-004."
         ))),
     }
 }
 
+async fn execute_admin(action: AdminCommand) -> Result<(), DomainError> {
+    match action {
+        AdminCommand::User {
+            action:
+                AdminUserCommand::ResetAdminToken {
+                    data_dir,
+                    human_id,
+                    create_emergency_admin,
+                    display_name,
+                },
+        } => {
+            let layout = NexusDataDir::new(&data_dir);
+            let db_path = layout.db_path();
+            if !db_path.exists() {
+                return Err(DomainError::not_found(format!(
+                    "Hub database not found at {}.",
+                    db_path.display()
+                )));
+            }
+            let store = HubStore::open_file(&db_path)?;
+            let clock = SystemClock;
+
+            let issued = if let Some(emergency_id) = create_emergency_admin {
+                AuthService::create_emergency_admin_local(
+                    &store,
+                    &clock,
+                    &emergency_id,
+                    display_name.as_deref(),
+                )
+                .await?
+            } else {
+                let target = human_id.as_deref().unwrap_or(DEFAULT_ADMIN_HUMAN_ID);
+                AuthService::reset_admin_token_local(&store, &clock, target).await?
+            };
+
+            let mut stdout = std::io::stdout().lock();
+            let _ = writeln!(
+                stdout,
+                "Admin token issued for '{}' (shown once; previous sessions revoked):",
+                issued.human.human_id
+            );
+            let _ = writeln!(stdout, "{}", issued.token.expose());
+            let _ = stdout.flush();
+            Ok(())
+        }
+        AdminCommand::Tls {
+            action: AdminTlsCommand::ExportCa { data_dir, out },
+        } => {
+            let layout = NexusDataDir::new(&data_dir);
+            let info = export_ca_pem(&layout, out.as_deref())?;
+            let mut stdout = std::io::stdout().lock();
+            if let Some(dest) = info.written_to {
+                let _ = writeln!(
+                    stdout,
+                    "Exported local CA certificate to: {}",
+                    dest.display()
+                );
+            } else {
+                let _ = write!(stdout, "{}", info.ca_pem);
+            }
+            let _ = writeln!(stdout, "SHA-256 (--tls-pin): {}", info.fingerprint_sha256);
+            let _ = writeln!(stdout, "SHA-256 (fingerprint): {}", info.fingerprint_colon);
+            let _ = stdout.flush();
+            Ok(())
+        }
+        AdminCommand::User { .. } => Err(DomainError::feature_not_enabled(
+            "Remote `dot-nexus admin user` HTTP client commands will be wired in TASK-004.",
+        )),
+        AdminCommand::Kill { .. } | AdminCommand::Resume { .. } => {
+            Err(DomainError::feature_not_enabled(
+                "dot-nexus admin kill/resume commands will be wired in TASK-007.",
+            ))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use clap::Parser;
+    use std::sync::Arc;
 
-    use super::{Cli, Command};
+    use chrono::{TimeZone, Utc};
+    use clap::Parser;
+    use nexus_core::domain::model::HubConfig;
+    use nexus_core::infra::fs::NexusDataDir;
+    use nexus_core::infra::store::HubStore;
+    use nexus_core::infra::tls::{TlsConfig, prepare_tls_runtime};
+    use nexus_core::ports::{FixedClock, RecordingEventPublisher};
+    use nexus_core::service::auth::AuthService;
+    use nexus_protocol::new_uuid_v7;
+
+    use super::{AdminCommand, AdminTlsCommand, AdminUserCommand, Cli, Command, execute};
 
     #[test]
     fn cli_defaults_match_bind_address_contract() {
@@ -378,5 +565,125 @@ mod tests {
         let status_dbg = format!("{status:?}");
         assert!(!status_dbg.contains("dnx_h_admin_super_secret"));
         assert!(status_dbg.contains("[REDACTED]"));
+
+        let admin_list = Cli::try_parse_from([
+            "dot-nexus",
+            "admin",
+            "user",
+            "list",
+            "--token",
+            "dnx_h_admin_cli_secret",
+        ])
+        .expect("parse admin user list");
+        let admin_dbg = format!("{admin_list:?}");
+        assert!(!admin_dbg.contains("dnx_h_admin_cli_secret"));
+        assert!(admin_dbg.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn host_local_admin_reset_and_tls_export_ca_cli_commands_succeed() {
+        let base_tmp =
+            std::env::temp_dir().join(format!("dot-nexus-cli-local-test-{}", new_uuid_v7()));
+        let data_dir = base_tmp.join("nexus");
+        let layout = NexusDataDir::new(&data_dir);
+
+        // Prepare persistent DB + Auto-TLS materials.
+        let store = Arc::new(HubStore::open_file(layout.db_path()).expect("open db"));
+        let clock = Arc::new(FixedClock::new(
+            Utc.with_ymd_and_hms(2026, 11, 28, 16, 0, 0).unwrap(),
+        ));
+        let svc = AuthService::new(
+            HubConfig {
+                data_dir: data_dir.clone(),
+                is_up_mode: false,
+                save_tokens: true,
+                ..HubConfig::default()
+            },
+            Arc::clone(&store),
+            clock,
+            Arc::new(RecordingEventPublisher::new()),
+        );
+        let boot = svc.bootstrap().await.expect("bootstrap");
+        let original_token = boot.initial_admin_token.expect("original admin token");
+        drop(svc);
+        drop(store);
+
+        let tls_cfg = TlsConfig::resolve("0.0.0.0", None, None, false).expect("tls");
+        let bundle = prepare_tls_runtime(&layout, &tls_cfg, "0.0.0.0")
+            .expect("prepare tls")
+            .expect("tls enabled");
+
+        // 1. Run `dot-nexus admin user reset-admin-token --data-dir <dir>`
+        let reset_cli = Cli::try_parse_from([
+            "dot-nexus",
+            "admin",
+            "user",
+            "reset-admin-token",
+            "--data-dir",
+            data_dir.to_str().expect("utf8 path"),
+        ])
+        .expect("parse reset-admin-token");
+        assert!(matches!(
+            reset_cli.command,
+            Command::Admin {
+                action: AdminCommand::User {
+                    action: AdminUserCommand::ResetAdminToken { .. }
+                }
+            }
+        ));
+        execute(reset_cli.command)
+            .await
+            .expect("reset-admin-token executes locally");
+
+        // Verify original token is now invalid after local reset!
+        let store2 = Arc::new(HubStore::open_file(layout.db_path()).expect("reopen db"));
+        let svc2 = AuthService::new(
+            HubConfig {
+                data_dir: data_dir.clone(),
+                is_up_mode: false,
+                save_tokens: true,
+                ..HubConfig::default()
+            },
+            Arc::clone(&store2),
+            Arc::new(FixedClock::new(
+                Utc.with_ymd_and_hms(2026, 11, 28, 16, 1, 0).unwrap(),
+            )),
+            Arc::new(RecordingEventPublisher::new()),
+        );
+        svc2.bootstrap().await.expect("re-bootstrap");
+        assert!(svc2.login(&original_token).await.is_err());
+        drop(svc2);
+        drop(store2);
+
+        // 2. Run `dot-nexus admin tls export-ca --data-dir <dir> --out <out>`
+        let out_ca = base_tmp.join("cli-ca.pem");
+        let export_cli = Cli::try_parse_from([
+            "dot-nexus",
+            "admin",
+            "tls",
+            "export-ca",
+            "--data-dir",
+            data_dir.to_str().expect("utf8 path"),
+            "--out",
+            out_ca.to_str().expect("utf8 out path"),
+        ])
+        .expect("parse export-ca");
+        assert!(matches!(
+            export_cli.command,
+            Command::Admin {
+                action: AdminCommand::Tls {
+                    action: AdminTlsCommand::ExportCa { .. }
+                }
+            }
+        ));
+        execute(export_cli.command)
+            .await
+            .expect("export-ca executes locally");
+        assert_eq!(
+            std::fs::read_to_string(&out_ca).expect("read exported ca"),
+            bundle.ca_pem.expect("ca pem")
+        );
+
+        let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }

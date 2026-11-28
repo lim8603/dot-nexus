@@ -2,6 +2,7 @@
 //!
 //! This module MUST remain free of `axum`, SQLite, filesystem, and network I/O dependencies.
 
+pub mod auth;
 pub mod blind_guard;
 pub mod mention;
 pub mod model;

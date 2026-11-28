@@ -1,20 +1,246 @@
-//! Authentication, 3-tier RBAC, and Human account service (`TASK-003`).
+//! Authentication, 3-tier RBAC (`Admin` / `Member` / `Worker`), multi-Human account management,
+//! connection-bound `dnx_c_` tokens, `up` ephemeral admin tokens, and host-local recovery
+//! (`ADR-002`, `BR-007`, `FR-019`, `REQ-006 R3`, `REQ-007 R4`, `REQ-008 R3`, `TASK-003`).
 
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, RwLock};
 
-use nexus_protocol::{AuthModeResponse, HealthResponse, PROTOCOL_VERSION};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::{DateTime, Duration, Utc};
+use nexus_protocol::{
+    AuthModeResponse, CreateHumanRequest, DomainError, ErrorCode, HealthResponse, HumanAccountDto,
+    HumanIdentity, HumanPresenceDto, HumanRole, HumanWithTokenResponse, NoAuthSessionRequest,
+    PROTOCOL_VERSION, SecretToken, TakeoverTicketResponse, UpdateHumanRequest, WorkerKickResponse,
+    WorkerTokenResponse, new_uuid_v7,
+};
+use rand::RngCore;
+use rand::rngs::OsRng;
+use rusqlite::{OptionalExtension, params};
+use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
 
-use crate::domain::model::HubConfig;
-use crate::infra::store::HubStore;
+use crate::domain::auth::{
+    DEFAULT_ADMIN_HUMAN_ID, NO_AUTH_ADMIN_HUMAN_ID, SESSION_SLIDE_MIN_INTERVAL_SEC,
+    SESSION_TTL_DAYS, TAKEOVER_TICKET_TTL_SEC, TOKEN_PREFIX_CONNECTION, TOKEN_PREFIX_HUMAN,
+    TOKEN_PREFIX_TAKEOVER, TOKEN_PREFIX_WORKER, TokenKind, account_revoked_error, classify_token,
+    constant_time_eq_digest, constant_time_eq_str, encode_hex_lower, is_same_origin_fetch_site,
+    is_worker_client_header, no_active_admin_credential_error, validate_creatable_human_id,
+    validate_display_name, validate_worker_id,
+};
+use crate::domain::model::{ActorContext, BootstrapMode, HubConfig};
+use crate::infra::fs::{AuthJsonFile, NexusDataDir};
+use crate::infra::store::{HubStore, StoreBackend, format_utc_ts};
+use crate::infra::tls::{ExportedCaInfo, export_ca_pem};
 use crate::ports::{Clock, EventPublisher};
 
-/// Service coordinating hub authentication, sessions, and Human RBAC.
+/// Maximum number of revoked/superseded `dnx_c_` hashes retained for deterministic `409 ERR_STALE_CONNECTION`.
+const MAX_STALE_CONN_TOKEN_TOMBSTONES: usize = 4096;
+
+/// Extracted HTTP/WS authentication headers passed from transport into `AuthService`.
+#[derive(Debug, Clone, Default)]
+pub struct AuthHeaders {
+    /// Raw bearer token from `Authorization: Bearer <token>`, if present.
+    pub bearer_token: Option<SecretToken>,
+    /// Raw `dnx_session` cookie value, if present.
+    pub session_cookie: Option<SecretToken>,
+    /// Value of `X-Nexus-Client` header, if present.
+    pub client_header: Option<String>,
+    /// Value of `Sec-Fetch-Site` header, if present.
+    pub sec_fetch_site: Option<String>,
+}
+
+/// Authorization tier enforced by a protected route (`ADR-002` §4, `interface_contract.md` §2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteAuthTier {
+    /// Shared Worker (`dnx_c_`) + Human (`Admin` | `Member`) routes.
+    Shared,
+    /// Human-only routes (`Admin` | `Member`; rejects Workers with `403 ERR_HUMAN_PRIVILEGE_REQUIRED`).
+    Human,
+    /// Admin-only routes (`/api/v1/admin/*`; rejects `Member` with `403 ERR_ADMIN_PRIVILEGE_REQUIRED`
+    /// and `Worker` with `403 ERR_HUMAN_PRIVILEGE_REQUIRED`).
+    Admin,
+}
+
+/// Authenticated actor plus optional session hash bound to the current request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedRequest {
+    /// Server-derived actor identity.
+    pub actor: ActorContext,
+    /// SHA-256 hex of the `dnx_session` cookie when authenticated via browser session.
+    pub session_id_hash: Option<String>,
+}
+
+/// One-time credential material returned by [`AuthService::bootstrap`].
+#[derive(Debug, Clone, Default)]
+pub struct BootstrapOutcome {
+    /// Newly minted `admin` token shown exactly once (ephemeral in `up`, persistent in `hub`/`up --save-tokens`).
+    pub initial_admin_token: Option<SecretToken>,
+    /// `true` when `initial_admin_token` exists only in process memory (`up` without `--save-tokens`).
+    pub admin_token_ephemeral: bool,
+    /// `true` when an existing memory-only `up` DB was automatically upgraded to persistent `admin`
+    /// (`REQ-007 R4`, `REQ-008 R3` — CLI must flush stdout and display local recovery command).
+    pub admin_auto_persisted_from_up: bool,
+    /// Newly minted cluster worker registration token (`dnx_w_...`) when `.nexus/auth.json` was created.
+    pub initial_worker_token: Option<SecretToken>,
+}
+
+/// Active WebSocket registration guard for a Human UI connection (`WS /ws/ui`).
+#[derive(Debug, Clone)]
+pub struct HumanWsRegistration {
+    /// Unique WebSocket connection ID.
+    pub ws_conn_id: String,
+    /// Cancellation token fired immediately upon `revoke`, `rotate-token`, or `logout`.
+    pub cancel_token: CancellationToken,
+}
+
+/// Active WebSocket registration grant for a Worker connection (`WS /ws/worker`).
+#[derive(Debug, Clone)]
+pub struct WorkerSessionGrant {
+    /// Newly assigned worker connection identifier.
+    pub connection_id: String,
+    /// Monotonically incremented connection epoch persisted in SQLite `workers.conn_epoch`.
+    pub conn_epoch: u64,
+    /// Ephemeral memory-only connection-bound REST token (`dnx_c_...`).
+    pub conn_token: SecretToken,
+    /// Cancellation token fired immediately upon `kick`, approved takeover, or worker token rotation.
+    pub cancel_token: CancellationToken,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveWorkerConn {
+    worker_id: String,
+    connection_id: String,
+    conn_epoch: u64,
+    cancel_token: CancellationToken,
+}
+
+#[derive(Debug, Clone)]
+struct TakeoverTicketRecord {
+    worker_id: String,
+    expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveHumanWs {
+    human_id: String,
+    display_name: String,
+    role: HumanRole,
+    session_id_hash: Option<String>,
+    active_room_id: Option<String>,
+    connected_at: DateTime<Utc>,
+    cancel_token: CancellationToken,
+}
+
+#[derive(Debug, Default)]
+struct AuthRuntimeInner {
+    /// Ephemeral `up`-mode memory-only `admin` token SHA-256 digest (cleared on rotate/revoke).
+    ephemeral_admin_token_hash: Option<[u8; 32]>,
+    /// Cluster-wide long-lived `dnx_w_` registration token SHA-256 digest (`.nexus/auth.json`).
+    cluster_worker_token_hash: Option<[u8; 32]>,
+    /// Active connection-bound `dnx_c_` token hashes -> worker connection state.
+    active_worker_conns: HashMap<[u8; 32], ActiveWorkerConn>,
+    /// Bounded FIFO set of revoked/superseded `dnx_c_` hashes -> `409 ERR_STALE_CONNECTION`.
+    stale_worker_conn_order: VecDeque<[u8; 32]>,
+    stale_worker_conn_set: HashSet<[u8; 32]>,
+    /// One-time Admin takeover tickets (`sha256(dnx_t_...)` -> record).
+    takeover_tickets: HashMap<[u8; 32], TakeoverTicketRecord>,
+    /// Live Human `WS /ws/ui` connections for presence and instant disconnect on revoke/rotate/logout.
+    human_ws_conns: HashMap<String, ActiveHumanWs>,
+}
+
+impl AuthRuntimeInner {
+    fn mark_stale_conn_hash(&mut self, hash: [u8; 32]) {
+        if self.stale_worker_conn_set.insert(hash) {
+            self.stale_worker_conn_order.push_back(hash);
+            while self.stale_worker_conn_order.len() > MAX_STALE_CONN_TOKEN_TOMBSTONES {
+                if let Some(evicted) = self.stale_worker_conn_order.pop_front() {
+                    self.stale_worker_conn_set.remove(&evicted);
+                }
+            }
+        }
+    }
+
+    fn revoke_worker_connections(&mut self, worker_id: &str) -> usize {
+        let hashes: Vec<[u8; 32]> = self
+            .active_worker_conns
+            .iter()
+            .filter_map(|(&hash, conn)| (conn.worker_id == worker_id).then_some(hash))
+            .collect();
+        let count = hashes.len();
+        for hash in hashes {
+            if let Some(conn) = self.active_worker_conns.remove(&hash) {
+                conn.cancel_token.cancel();
+            }
+            self.mark_stale_conn_hash(hash);
+        }
+        count
+    }
+
+    fn disconnect_worker_connection(&mut self, connection_id: &str) -> bool {
+        let maybe_hash = self
+            .active_worker_conns
+            .iter()
+            .find_map(|(&hash, conn)| (conn.connection_id == connection_id).then_some(hash));
+        if let Some(hash) = maybe_hash {
+            if let Some(conn) = self.active_worker_conns.remove(&hash) {
+                conn.cancel_token.cancel();
+            }
+            self.mark_stale_conn_hash(hash);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn disconnect_human_ws(&mut self, human_id: &str) -> usize {
+        let ids: Vec<String> = self
+            .human_ws_conns
+            .iter()
+            .filter_map(|(id, ws)| (ws.human_id == human_id).then_some(id.clone()))
+            .collect();
+        let count = ids.len();
+        for id in ids {
+            if let Some(ws) = self.human_ws_conns.remove(&id) {
+                ws.cancel_token.cancel();
+            }
+        }
+        count
+    }
+
+    fn disconnect_session_ws(&mut self, session_id_hash: &str) -> usize {
+        let ids: Vec<String> = self
+            .human_ws_conns
+            .iter()
+            .filter_map(|(id, ws)| {
+                (ws.session_id_hash.as_deref() == Some(session_id_hash)).then_some(id.clone())
+            })
+            .collect();
+        let count = ids.len();
+        for id in ids {
+            if let Some(ws) = self.human_ws_conns.remove(&id) {
+                ws.cancel_token.cancel();
+            }
+        }
+        count
+    }
+}
+
+struct BootstrapTxOutcome {
+    initial_admin_token: Option<SecretToken>,
+    admin_token_ephemeral: bool,
+    admin_auto_persisted_from_up: bool,
+    ephemeral_admin_digest: Option<[u8; 32]>,
+}
+
+/// Service coordinating hub authentication, sessions, multi-Human RBAC, `dnx_c_`, and local recovery.
 #[derive(Clone)]
 pub struct AuthService {
     config: HubConfig,
     store: Arc<HubStore>,
     clock: Arc<dyn Clock>,
     events: Arc<dyn EventPublisher>,
+    runtime: Arc<RwLock<AuthRuntimeInner>>,
 }
 
 impl AuthService {
@@ -31,6 +257,7 @@ impl AuthService {
             store,
             clock,
             events,
+            runtime: Arc::new(RwLock::new(AuthRuntimeInner::default())),
         }
     }
 
@@ -55,6 +282,12 @@ impl AuthService {
         }
     }
 
+    /// Returns a copy of the active `HubConfig`.
+    #[must_use]
+    pub fn config(&self) -> &HubConfig {
+        &self.config
+    }
+
     /// Returns a reference to the backing `HubStore`.
     #[must_use]
     pub fn store(&self) -> &Arc<HubStore> {
@@ -65,5 +298,2766 @@ impl AuthService {
     #[must_use]
     pub fn events(&self) -> &Arc<dyn EventPublisher> {
         &self.events
+    }
+
+    /// Runs idempotent startup credential bootstrap (`ADR-002` §1, `REQ-006 R3`, `REQ-007 R4`):
+    /// - SQLite `humans` is the single authoritative store for all Human credentials.
+    /// - `.nexus/auth.json` stores ONLY `worker_token_hash` (for file-backed stores).
+    /// - Case A (`COUNT(*) == 0`): seed `admin` (ephemeral in `up`, persistent in `hub`/`up --save-tokens`).
+    /// - Case B (`COUNT(*) > 0`, `up` memory-only): mint ephemeral token ONLY if `admin` has
+    ///   `is_active = 1 AND role = 'admin' AND token_hash IS NULL` (never restores rotated/revoked `admin`).
+    /// - Case C (`COUNT(*) > 0`, persistent): keep active persistent admin(s) unchanged; if 0 active
+    ///   persistent admins and active memory-only `admin` exists, auto-persist in a single transaction;
+    ///   otherwise refuse startup with `ERR_NO_ACTIVE_ADMIN_CREDENTIAL`.
+    pub async fn bootstrap(&self) -> Result<BootstrapOutcome, DomainError> {
+        let mode = self.config.bootstrap_mode();
+        let now = self.clock.now_utc();
+        let now_str = format_utc_ts(now);
+        let data_dir_display = self.config.data_dir.display().to_string();
+
+        // Pre-generate candidate 256-bit admin token outside SQLite lock if needed.
+        let candidate_admin_token = generate_human_token(DEFAULT_ADMIN_HUMAN_ID);
+        let candidate_admin_digest = sha256_bytes(candidate_admin_token.expose().as_bytes());
+        let candidate_admin_hash_hex = encode_hex_lower(&candidate_admin_digest);
+
+        let tx_outcome = self
+            .store
+            .write(move |tx| -> Result<BootstrapTxOutcome, DomainError> {
+                // Sweep expired sessions on every boot.
+                tx.execute(
+                    "DELETE FROM human_sessions WHERE expires_at <= ?1",
+                    params![now_str],
+                )
+                .map_err(map_sqlite_err)?;
+
+                match mode {
+                    BootstrapMode::NoAuth => {
+                        tracing::warn!(
+                            "Hub authentication is disabled (--no-auth); use only on trusted local/LAN environments. Worker channels remain isolated."
+                        );
+                        // Ensure synthetic `local-admin` exists for `no-auth-session` FK without
+                        // ever modifying or reactivating existing real accounts.
+                        tx.execute(
+                            "INSERT OR IGNORE INTO humans
+                                (human_id, display_name, role, token_hash, is_active, created_by_human_id, created_at, revoked_at, updated_at)
+                             VALUES (?1, 'Local Admin', 'admin', NULL, 1, NULL, ?2, NULL, ?2)",
+                            params![NO_AUTH_ADMIN_HUMAN_ID, now_str],
+                        )
+                        .map_err(map_sqlite_err)?;
+                        Ok(BootstrapTxOutcome {
+                            initial_admin_token: None,
+                            admin_token_ephemeral: false,
+                            admin_auto_persisted_from_up: false,
+                            ephemeral_admin_digest: None,
+                        })
+                    }
+                    BootstrapMode::UpMemoryOnly => {
+                        // Never allow `--no-auth` sessions to carry over into authenticated mode.
+                        tx.execute("DELETE FROM human_sessions WHERE is_no_auth = 1", [])
+                            .map_err(map_sqlite_err)?;
+
+                        // Exclude synthetic `--no-auth` `local-admin` so an earlier `--no-auth` run
+                        // never prevents fresh Case A bootstrap when auth is enabled later.
+                        let total_real_humans: i64 = tx
+                            .query_row(
+                                "SELECT COUNT(*) FROM humans WHERE human_id != ?1",
+                                params![NO_AUTH_ADMIN_HUMAN_ID],
+                                |row| row.get(0),
+                            )
+                            .map_err(map_sqlite_err)?;
+
+                        if total_real_humans == 0 {
+                            // Case A: no real humans -> seed memory-only admin (`token_hash = NULL`).
+                            tx.execute(
+                                "INSERT INTO humans
+                                    (human_id, display_name, role, token_hash, is_active, created_by_human_id, created_at, revoked_at, updated_at)
+                                 VALUES (?1, 'Admin', 'admin', NULL, 1, NULL, ?2, NULL, ?2)",
+                                params![DEFAULT_ADMIN_HUMAN_ID, now_str],
+                            )
+                            .map_err(map_sqlite_err)?;
+                            return Ok(BootstrapTxOutcome {
+                                initial_admin_token: Some(candidate_admin_token),
+                                admin_token_ephemeral: true,
+                                admin_auto_persisted_from_up: false,
+                                ephemeral_admin_digest: Some(candidate_admin_digest),
+                            });
+                        }
+
+                        // Case B: existing DB restarted in `up` memory-only mode.
+                        let eligible_memory_admin: bool = tx
+                            .query_row(
+                                "SELECT EXISTS(
+                                     SELECT 1 FROM humans
+                                     WHERE human_id = ?1
+                                       AND role = 'admin'
+                                       AND is_active = 1
+                                       AND token_hash IS NULL
+                                 )",
+                                params![DEFAULT_ADMIN_HUMAN_ID],
+                                |row| row.get(0),
+                            )
+                            .map_err(map_sqlite_err)?;
+
+                        if eligible_memory_admin {
+                            // Old ephemeral sessions from previous `up` run must NOT outlive process restart.
+                            tx.execute(
+                                "DELETE FROM human_sessions WHERE human_id = ?1",
+                                params![DEFAULT_ADMIN_HUMAN_ID],
+                            )
+                            .map_err(map_sqlite_err)?;
+                            Ok(BootstrapTxOutcome {
+                                initial_admin_token: Some(candidate_admin_token),
+                                admin_token_ephemeral: true,
+                                admin_auto_persisted_from_up: false,
+                                ephemeral_admin_digest: Some(candidate_admin_digest),
+                            })
+                        } else {
+                            // Rotated or revoked `admin` MUST NEVER be overwritten or restored (`REQ-006 R3`).
+                            Ok(BootstrapTxOutcome {
+                                initial_admin_token: None,
+                                admin_token_ephemeral: false,
+                                admin_auto_persisted_from_up: false,
+                                ephemeral_admin_digest: None,
+                            })
+                        }
+                    }
+                    BootstrapMode::Persistent => {
+                        tx.execute("DELETE FROM human_sessions WHERE is_no_auth = 1", [])
+                            .map_err(map_sqlite_err)?;
+
+                        let total_real_humans: i64 = tx
+                            .query_row(
+                                "SELECT COUNT(*) FROM humans WHERE human_id != ?1",
+                                params![NO_AUTH_ADMIN_HUMAN_ID],
+                                |row| row.get(0),
+                            )
+                            .map_err(map_sqlite_err)?;
+
+                        if total_real_humans == 0 {
+                            // Case A (persistent): seed default admin with persistent SHA-256 hash in SQLite `humans`.
+                            tx.execute(
+                                "INSERT INTO humans
+                                    (human_id, display_name, role, token_hash, is_active, created_by_human_id, created_at, revoked_at, updated_at)
+                                 VALUES (?1, 'Admin', 'admin', ?2, 1, NULL, ?3, NULL, ?3)",
+                                params![DEFAULT_ADMIN_HUMAN_ID, candidate_admin_hash_hex, now_str],
+                            )
+                            .map_err(map_sqlite_err)?;
+                            return Ok(BootstrapTxOutcome {
+                                initial_admin_token: Some(candidate_admin_token),
+                                admin_token_ephemeral: false,
+                                admin_auto_persisted_from_up: false,
+                                ephemeral_admin_digest: None,
+                            });
+                        }
+
+                        // Case C.1: at least one active persistent admin exists -> preserve untouched.
+                        let active_persistent_admins: i64 = tx
+                            .query_row(
+                                "SELECT COUNT(*) FROM humans
+                                 WHERE role = 'admin'
+                                   AND is_active = 1
+                                   AND token_hash IS NOT NULL
+                                   AND human_id != ?1",
+                                params![NO_AUTH_ADMIN_HUMAN_ID],
+                                |row| row.get(0),
+                            )
+                            .map_err(map_sqlite_err)?;
+
+                        if active_persistent_admins > 0 {
+                            return Ok(BootstrapTxOutcome {
+                                initial_admin_token: None,
+                                admin_token_ephemeral: false,
+                                admin_auto_persisted_from_up: false,
+                                ephemeral_admin_digest: None,
+                            });
+                        }
+
+                        // Case C.2: 0 active persistent admins, check active memory-only `admin` (`up` -> persistent transition).
+                        let updated = tx
+                            .execute(
+                                "UPDATE humans
+                                 SET token_hash = ?1,
+                                     updated_at = ?2
+                                 WHERE human_id = ?3
+                                   AND role = 'admin'
+                                   AND is_active = 1
+                                   AND token_hash IS NULL",
+                                params![
+                                    candidate_admin_hash_hex,
+                                    now_str,
+                                    DEFAULT_ADMIN_HUMAN_ID
+                                ],
+                            )
+                            .map_err(map_sqlite_err)?;
+
+                        if updated == 1 {
+                            tx.execute(
+                                "DELETE FROM human_sessions WHERE human_id = ?1",
+                                params![DEFAULT_ADMIN_HUMAN_ID],
+                            )
+                            .map_err(map_sqlite_err)?;
+                            return Ok(BootstrapTxOutcome {
+                                initial_admin_token: Some(candidate_admin_token),
+                                admin_token_ephemeral: false,
+                                admin_auto_persisted_from_up: true,
+                                ephemeral_admin_digest: None,
+                            });
+                        }
+
+                        // Case C.3: neither active persistent admin nor active memory-only admin exists.
+                        Err(no_active_admin_credential_error(&data_dir_display))
+                    }
+                }
+            })
+            .await?;
+
+        // Load or initialize cluster worker registration token hash (`.nexus/auth.json` for file-backed stores).
+        let (cluster_worker_hash, initial_worker_token) = if self.config.auth_enabled {
+            match self.store.backend() {
+                StoreBackend::File(_) => {
+                    let data_dir = NexusDataDir::new(&self.config.data_dir);
+                    if let Some(auth_file) = AuthJsonFile::load(&data_dir)? {
+                        (Some(decode_hex_32(&auth_file.worker_token_hash)?), None)
+                    } else {
+                        let raw_worker = generate_cluster_worker_token();
+                        let digest = sha256_bytes(raw_worker.expose().as_bytes());
+                        let auth_file = AuthJsonFile {
+                            worker_token_hash: encode_hex_lower(&digest),
+                        };
+                        auth_file.save(&data_dir)?;
+                        (Some(digest), Some(raw_worker))
+                    }
+                }
+                StoreBackend::InMemory => {
+                    let raw_worker = generate_cluster_worker_token();
+                    let digest = sha256_bytes(raw_worker.expose().as_bytes());
+                    (Some(digest), Some(raw_worker))
+                }
+            }
+        } else {
+            (None, None)
+        };
+
+        {
+            let mut rt = self
+                .runtime
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            rt.ephemeral_admin_token_hash = tx_outcome.ephemeral_admin_digest;
+            rt.cluster_worker_token_hash = cluster_worker_hash;
+        }
+
+        Ok(BootstrapOutcome {
+            initial_admin_token: tx_outcome.initial_admin_token,
+            admin_token_ephemeral: tx_outcome.admin_token_ephemeral,
+            admin_auto_persisted_from_up: tx_outcome.admin_auto_persisted_from_up,
+            initial_worker_token,
+        })
+    }
+
+    /// Host-local recovery command (`REQ-008 R3`, `ADR-002` §1): resets an active `admin`'s token
+    /// directly in SQLite `humans` and invalidates all existing sessions.
+    ///
+    /// NEVER reactivates a revoked (`is_active = 0`) account (`ERR_ACCOUNT_REVOKED`).
+    pub async fn reset_admin_token_local(
+        store: &HubStore,
+        clock: &dyn Clock,
+        human_id: &str,
+    ) -> Result<HumanWithTokenResponse, DomainError> {
+        validate_creatable_human_id(human_id)?;
+        let now_str = format_utc_ts(clock.now_utc());
+        let target_id = human_id.to_owned();
+        let new_token = generate_human_token(&target_id);
+        let new_hash_hex = sha256_hex(new_token.expose().as_bytes());
+
+        let human = store
+            .write(move |tx| {
+                let row: Option<(String, bool)> = tx
+                    .query_row(
+                        "SELECT role, is_active FROM humans WHERE human_id = ?1",
+                        params![target_id],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0)),
+                    )
+                    .optional()
+                    .map_err(map_sqlite_err)?;
+
+                let Some((role_str, is_active)) = row else {
+                    return Err(DomainError::not_found(format!(
+                        "Human account '{target_id}' does not exist."
+                    )));
+                };
+
+                if !is_active {
+                    return Err(account_revoked_error(&target_id));
+                }
+
+                if role_str != "admin" {
+                    return Err(DomainError::validation(format!(
+                        "Account '{target_id}' is not an admin (role='{role_str}')."
+                    )));
+                }
+
+                tx.execute(
+                    "UPDATE humans
+                     SET token_hash = ?1, updated_at = ?2
+                     WHERE human_id = ?3 AND role = 'admin' AND is_active = 1",
+                    params![new_hash_hex, now_str, target_id],
+                )
+                .map_err(map_sqlite_err)?;
+
+                tx.execute(
+                    "DELETE FROM human_sessions WHERE human_id = ?1",
+                    params![target_id],
+                )
+                .map_err(map_sqlite_err)?;
+
+                query_human_account_tx(tx, &target_id)?.ok_or_else(|| {
+                    DomainError::not_found("Admin account disappeared during reset.")
+                })
+            })
+            .await?;
+
+        Ok(HumanWithTokenResponse {
+            human,
+            token: new_token,
+        })
+    }
+
+    /// Host-local emergency recovery command (`REQ-008 R3`, `ADR-002` §1): creates a brand-new active
+    /// `admin` account ONLY when zero active `admin` accounts remain in SQLite `humans`.
+    pub async fn create_emergency_admin_local(
+        store: &HubStore,
+        clock: &dyn Clock,
+        new_human_id: &str,
+        display_name: Option<&str>,
+    ) -> Result<HumanWithTokenResponse, DomainError> {
+        validate_creatable_human_id(new_human_id)?;
+        let validated_display = match display_name {
+            Some(raw) => validate_display_name(raw)?,
+            None => format!("Emergency Admin ({new_human_id})"),
+        };
+        let now_str = format_utc_ts(clock.now_utc());
+        let target_id = new_human_id.to_owned();
+        let new_token = generate_human_token(&target_id);
+        let new_hash_hex = sha256_hex(new_token.expose().as_bytes());
+
+        let human = store
+            .write(move |tx| {
+                let active_admins: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM humans
+                         WHERE role = 'admin'
+                           AND is_active = 1
+                           AND human_id != ?1",
+                        params![NO_AUTH_ADMIN_HUMAN_ID],
+                        |row| row.get(0),
+                    )
+                    .map_err(map_sqlite_err)?;
+
+                if active_admins > 0 {
+                    return Err(DomainError::validation(
+                        "Active admin account(s) still exist; use `reset-admin-token --human-id <active_admin_id>` instead of `--create-emergency-admin`.",
+                    ));
+                }
+
+                let existing_id: Option<bool> = tx
+                    .query_row(
+                        "SELECT is_active FROM humans WHERE human_id = ?1",
+                        params![target_id],
+                        |row| Ok(row.get::<_, i64>(0)? != 0),
+                    )
+                    .optional()
+                    .map_err(map_sqlite_err)?;
+
+                if let Some(is_active) = existing_id {
+                    return Err(if !is_active {
+                        account_revoked_error(&target_id)
+                    } else {
+                        DomainError::validation(format!(
+                            "Account '{target_id}' already exists; choose a brand-new emergency admin ID."
+                        ))
+                    });
+                }
+
+                tx.execute(
+                    "INSERT INTO humans
+                        (human_id, display_name, role, token_hash, is_active, created_by_human_id, created_at, revoked_at, updated_at)
+                     VALUES (?1, ?2, 'admin', ?3, 1, NULL, ?4, NULL, ?4)",
+                    params![target_id, validated_display, new_hash_hex, now_str],
+                )
+                .map_err(map_sqlite_err)?;
+
+                query_human_account_tx(tx, &target_id)?
+                    .ok_or_else(|| DomainError::new(ErrorCode::ErrInternal, "Failed to load emergency admin."))
+            })
+            .await?;
+
+        Ok(HumanWithTokenResponse {
+            human,
+            token: new_token,
+        })
+    }
+
+    /// Authenticates an HTTP or WS request and enforces the requested 3-tier authorization scope
+    /// (`ADR-002` §4–§5, `interface_contract.md` §2.1).
+    pub async fn authenticate_request(
+        &self,
+        headers: &AuthHeaders,
+        tier: RouteAuthTier,
+    ) -> Result<AuthenticatedRequest, DomainError> {
+        let worker_client_hdr = headers
+            .client_header
+            .as_deref()
+            .is_some_and(is_worker_client_header);
+
+        // 1. Explicit Authorization Bearer token takes precedence over cookies.
+        if let Some(bearer) = &headers.bearer_token {
+            let raw = bearer.expose();
+            match classify_token(raw) {
+                TokenKind::Connection => {
+                    let worker_actor = self.authenticate_connection_token(raw)?;
+                    return enforce_route_tier(worker_actor, None, tier);
+                }
+                TokenKind::Worker => {
+                    if self.config.auth_enabled {
+                        // In auth mode, verify the `dnx_w_` token before returning 403/connection-required
+                        // so an unauthenticated forged token always gets `401 ERR_UNAUTHORIZED`.
+                        if !self.is_valid_any_worker_registration_token(raw).await? {
+                            return Err(DomainError::unauthorized(
+                                "Invalid or revoked Worker token.",
+                            ));
+                        }
+                    }
+                    return match tier {
+                        RouteAuthTier::Shared => Err(DomainError::new(
+                            ErrorCode::ErrConnectionTokenRequired,
+                            "Long-lived dnx_w_ tokens are restricted to WS /ws/worker handshake; use dnx_c_ connection token.",
+                        )),
+                        RouteAuthTier::Human | RouteAuthTier::Admin => Err(DomainError::new(
+                            ErrorCode::ErrHumanPrivilegeRequired,
+                            "Worker credentials cannot access Human or Admin endpoints.",
+                        )),
+                    };
+                }
+                TokenKind::Human => {
+                    let identity = self.verify_human_token(raw).await?;
+                    if worker_client_hdr
+                        && matches!(tier, RouteAuthTier::Human | RouteAuthTier::Admin)
+                    {
+                        return Err(DomainError::new(
+                            ErrorCode::ErrHumanPrivilegeRequired,
+                            "Worker/MCP client headers cannot access Human or Admin endpoints.",
+                        ));
+                    }
+                    let actor = ActorContext::Human {
+                        human_id: identity.human_id,
+                        display_name: identity.display_name,
+                        role: identity.role,
+                    };
+                    return enforce_route_tier(actor, None, tier);
+                }
+                TokenKind::Takeover | TokenKind::Unknown => {
+                    return Err(DomainError::unauthorized(
+                        "Invalid or unsupported Authorization bearer token.",
+                    ));
+                }
+            }
+        }
+
+        // 2. Session cookie (`dnx_session`) when no Bearer token was supplied.
+        if let Some(cookie) = &headers.session_cookie {
+            let session_hash = sha256_hex(cookie.expose().as_bytes());
+            let maybe_identity = self.resolve_session_cookie(&session_hash).await?;
+            if let Some(identity) = maybe_identity {
+                if worker_client_hdr && matches!(tier, RouteAuthTier::Human | RouteAuthTier::Admin)
+                {
+                    return Err(DomainError::new(
+                        ErrorCode::ErrHumanPrivilegeRequired,
+                        "Worker/MCP client headers cannot access Human or Admin endpoints.",
+                    ));
+                }
+                let actor = ActorContext::Human {
+                    human_id: identity.human_id,
+                    display_name: identity.display_name,
+                    role: identity.role,
+                };
+                return enforce_route_tier(actor, Some(session_hash), tier);
+            }
+            if self.config.auth_enabled {
+                return Err(DomainError::unauthorized(
+                    "Session is missing, expired, or revoked.",
+                ));
+            }
+        }
+
+        // 3. No valid Bearer token or session cookie.
+        if self.config.auth_enabled {
+            return Err(DomainError::unauthorized(
+                "Authentication is required for this endpoint.",
+            ));
+        }
+
+        // 4. Explicit `--no-auth` mode (`ADR-002` §5):
+        // Worker/MCP clients MUST still use `dnx_c_` for Shared REST and are ALWAYS blocked from Human/Admin.
+        if worker_client_hdr {
+            return match tier {
+                RouteAuthTier::Shared => Err(DomainError::new(
+                    ErrorCode::ErrConnectionTokenRequired,
+                    "Worker REST requests require an active dnx_c_ connection token even in --no-auth mode.",
+                )),
+                RouteAuthTier::Human | RouteAuthTier::Admin => Err(DomainError::new(
+                    ErrorCode::ErrHumanPrivilegeRequired,
+                    "Worker/MCP clients cannot access Human or Admin endpoints.",
+                )),
+            };
+        }
+
+        let local_admin = ActorContext::Human {
+            human_id: NO_AUTH_ADMIN_HUMAN_ID.to_owned(),
+            display_name: "Local Admin".to_owned(),
+            role: HumanRole::Admin,
+        };
+        enforce_route_tier(local_admin, None, tier)
+    }
+
+    /// Authenticates `POST /api/v1/auth/login` with an individual Human token (`dnx_h_...`) and
+    /// creates a sliding 7-day `human_sessions` record, returning `(identity, raw_session_cookie)`.
+    pub async fn login(&self, token: &SecretToken) -> Result<(HumanIdentity, String), DomainError> {
+        let raw = token.expose();
+        if classify_token(raw) != TokenKind::Human {
+            return Err(DomainError::unauthorized(
+                "Invalid Human authentication token.",
+            ));
+        }
+        let identity = self.verify_human_token(raw).await?;
+        let raw_cookie = generate_random_b64url_32();
+        let session_hash = sha256_hex(raw_cookie.as_bytes());
+        let now = self.clock.now_utc();
+        let now_str = format_utc_ts(now);
+        let expires_str = format_utc_ts(now + Duration::days(SESSION_TTL_DAYS));
+        let human_id = identity.human_id.clone();
+
+        self.store
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO human_sessions
+                        (session_id, human_id, display_name_override, is_no_auth, created_at, expires_at, last_seen_at)
+                     VALUES (?1, ?2, NULL, 0, ?3, ?4, ?3)",
+                    params![session_hash, human_id, now_str, expires_str],
+                )
+                .map_err(map_sqlite_err)?;
+                Ok(())
+            })
+            .await?;
+
+        Ok((identity, raw_cookie))
+    }
+
+    /// Issues a `local-admin` session cookie for Web UI in `--no-auth` mode (`ADR-002` §5).
+    /// Enforces `Sec-Fetch-Site: same-origin` CSRF defense and blocks worker headers/tokens.
+    pub async fn create_no_auth_session(
+        &self,
+        req: &NoAuthSessionRequest,
+        headers: &AuthHeaders,
+    ) -> Result<(HumanIdentity, String), DomainError> {
+        if self.config.auth_enabled {
+            return Err(DomainError::not_found(
+                "no-auth-session is only available when the hub runs with --no-auth.",
+            ));
+        }
+
+        let worker_client_hdr = headers
+            .client_header
+            .as_deref()
+            .is_some_and(is_worker_client_header);
+        let worker_bearer = headers.bearer_token.as_ref().is_some_and(|tok| {
+            matches!(
+                classify_token(tok.expose()),
+                TokenKind::Worker | TokenKind::Connection
+            )
+        });
+        if worker_client_hdr || worker_bearer {
+            return Err(DomainError::new(
+                ErrorCode::ErrHumanPrivilegeRequired,
+                "Worker/MCP clients cannot open a Human no-auth session.",
+            ));
+        }
+
+        let same_origin = headers
+            .sec_fetch_site
+            .as_deref()
+            .is_some_and(is_same_origin_fetch_site);
+        if !same_origin {
+            return Err(DomainError::new(
+                ErrorCode::ErrHumanPrivilegeRequired,
+                "POST /api/v1/auth/no-auth-session requires Sec-Fetch-Site: same-origin.",
+            ));
+        }
+
+        let display_override = match &req.display_name {
+            Some(raw) => Some(validate_display_name(raw)?),
+            None => None,
+        };
+        let effective_display = display_override
+            .clone()
+            .unwrap_or_else(|| "Local Admin".to_owned());
+
+        let raw_cookie = generate_random_b64url_32();
+        let session_hash = sha256_hex(raw_cookie.as_bytes());
+        let now = self.clock.now_utc();
+        let now_str = format_utc_ts(now);
+        let expires_str = format_utc_ts(now + Duration::days(SESSION_TTL_DAYS));
+
+        self.store
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT OR IGNORE INTO humans
+                        (human_id, display_name, role, token_hash, is_active, created_by_human_id, created_at, revoked_at, updated_at)
+                     VALUES (?1, 'Local Admin', 'admin', NULL, 1, NULL, ?2, NULL, ?2)",
+                    params![NO_AUTH_ADMIN_HUMAN_ID, now_str],
+                )
+                .map_err(map_sqlite_err)?;
+
+                tx.execute(
+                    "INSERT INTO human_sessions
+                        (session_id, human_id, display_name_override, is_no_auth, created_at, expires_at, last_seen_at)
+                     VALUES (?1, ?2, ?3, 1, ?4, ?5, ?4)",
+                    params![
+                        session_hash,
+                        NO_AUTH_ADMIN_HUMAN_ID,
+                        display_override,
+                        now_str,
+                        expires_str
+                    ],
+                )
+                .map_err(map_sqlite_err)?;
+                Ok(())
+            })
+            .await?;
+
+        Ok((
+            HumanIdentity {
+                human_id: NO_AUTH_ADMIN_HUMAN_ID.to_owned(),
+                display_name: effective_display,
+                role: HumanRole::Admin,
+            },
+            raw_cookie,
+        ))
+    }
+
+    /// Revokes the active browser session cookie and terminates any `WS /ws/ui` sockets bound to it.
+    pub async fn logout(&self, session_id_hash: Option<&str>) -> Result<(), DomainError> {
+        if let Some(hash) = session_id_hash {
+            let owned = hash.to_owned();
+            self.store
+                .write(move |tx| {
+                    tx.execute(
+                        "DELETE FROM human_sessions WHERE session_id = ?1",
+                        params![owned],
+                    )
+                    .map_err(map_sqlite_err)?;
+                    Ok(())
+                })
+                .await?;
+            let mut rt = self
+                .runtime
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            rt.disconnect_session_ws(hash);
+        }
+        Ok(())
+    }
+
+    /// Registers a live `WS /ws/ui` Human connection for presence tracking and instant revocation.
+    #[must_use]
+    pub fn register_human_ws(
+        &self,
+        identity: &HumanIdentity,
+        session_id_hash: Option<String>,
+        active_room_id: Option<String>,
+    ) -> HumanWsRegistration {
+        let ws_conn_id = new_uuid_v7();
+        let cancel_token = CancellationToken::new();
+        let record = ActiveHumanWs {
+            human_id: identity.human_id.clone(),
+            display_name: identity.display_name.clone(),
+            role: identity.role,
+            session_id_hash,
+            active_room_id,
+            connected_at: self.clock.now_utc(),
+            cancel_token: cancel_token.clone(),
+        };
+        let mut rt = self
+            .runtime
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        rt.human_ws_conns.insert(ws_conn_id.clone(), record);
+        HumanWsRegistration {
+            ws_conn_id,
+            cancel_token,
+        }
+    }
+
+    /// Removes a closed `WS /ws/ui` Human connection from presence tracking.
+    pub fn unregister_human_ws(&self, ws_conn_id: &str) {
+        let mut rt = self
+            .runtime
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        rt.human_ws_conns.remove(ws_conn_id);
+    }
+
+    /// Returns currently online Human accounts (`GET /api/v1/humans/presence`, `FR-019`).
+    #[must_use]
+    pub fn online_humans(&self) -> Vec<HumanPresenceDto> {
+        let rt = self
+            .runtime
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut out: Vec<HumanPresenceDto> = rt
+            .human_ws_conns
+            .values()
+            .map(|ws| HumanPresenceDto {
+                human_id: ws.human_id.clone(),
+                display_name: ws.display_name.clone(),
+                role: ws.role,
+                active_room_id: ws.active_room_id.clone(),
+                connected_at: ws.connected_at,
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.connected_at
+                .cmp(&b.connected_at)
+                .then_with(|| a.human_id.cmp(&b.human_id))
+        });
+        out
+    }
+
+    /// Lists all persisted Human accounts (`GET /api/v1/admin/humans`, `Admin` ONLY).
+    pub async fn list_humans(
+        &self,
+        actor: &ActorContext,
+    ) -> Result<Vec<HumanAccountDto>, DomainError> {
+        actor.require_admin()?;
+        self.store
+            .read(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT human_id, display_name, role, token_hash IS NOT NULL, is_active,
+                                created_by_human_id, created_at, revoked_at, updated_at
+                         FROM humans
+                         ORDER BY created_at ASC, human_id ASC",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let rows = stmt
+                    .query_map([], map_human_account_row)
+                    .map_err(map_sqlite_err)?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row.map_err(map_sqlite_err)?);
+                }
+                Ok(out)
+            })
+            .await
+    }
+
+    /// Creates a new Human account with a fresh 256-bit `dnx_h_<id>_...` token (`POST /api/v1/admin/humans`).
+    pub async fn create_human(
+        &self,
+        actor: &ActorContext,
+        req: CreateHumanRequest,
+    ) -> Result<HumanWithTokenResponse, DomainError> {
+        actor.require_admin()?;
+        validate_creatable_human_id(&req.human_id)?;
+        let display_name = validate_display_name(&req.display_name)?;
+        let creator_id = match actor {
+            ActorContext::Human { human_id, .. } => human_id.clone(),
+            ActorContext::Worker { .. } => {
+                return Err(DomainError::new(
+                    ErrorCode::ErrHumanPrivilegeRequired,
+                    "Worker cannot create Human accounts.",
+                ));
+            }
+        };
+
+        let human_id = req.human_id;
+        let role = req.role;
+        let role_str = role_to_str(role);
+        let raw_token = generate_human_token(&human_id);
+        let token_hash_hex = sha256_hex(raw_token.expose().as_bytes());
+        let now_str = format_utc_ts(self.clock.now_utc());
+
+        let human = self
+            .store
+            .write(move |tx| {
+                let exists: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM humans WHERE human_id = ?1)",
+                        params![human_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(map_sqlite_err)?;
+                if exists {
+                    return Err(DomainError::validation(format!(
+                        "Human account '{human_id}' already exists."
+                    )));
+                }
+
+                // Only populate `created_by_human_id` when the creator row exists in `humans`.
+                let creator_exists: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM humans WHERE human_id = ?1)",
+                        params![creator_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(map_sqlite_err)?;
+                let created_by = creator_exists.then_some(creator_id);
+
+                tx.execute(
+                    "INSERT INTO humans
+                        (human_id, display_name, role, token_hash, is_active, created_by_human_id, created_at, revoked_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, NULL, ?6)",
+                    params![
+                        human_id,
+                        display_name,
+                        role_str,
+                        token_hash_hex,
+                        created_by,
+                        now_str
+                    ],
+                )
+                .map_err(map_sqlite_err)?;
+
+                query_human_account_tx(tx, &human_id)?.ok_or_else(|| {
+                    DomainError::new(ErrorCode::ErrInternal, "Failed to read newly created human.")
+                })
+            })
+            .await?;
+
+        Ok(HumanWithTokenResponse {
+            human,
+            token: raw_token,
+        })
+    }
+
+    /// Updates a Human account's `display_name` and/or `role` (`PATCH /api/v1/admin/humans/:human_id`).
+    /// Protects the last active `admin` from demotion with `409 ERR_LAST_ADMIN_PROTECTED`.
+    pub async fn update_human(
+        &self,
+        actor: &ActorContext,
+        human_id: &str,
+        req: UpdateHumanRequest,
+    ) -> Result<HumanAccountDto, DomainError> {
+        actor.require_admin()?;
+        validate_creatable_human_id(human_id)?;
+
+        let new_display = match req.display_name {
+            Some(raw) => Some(validate_display_name(&raw)?),
+            None => None,
+        };
+        let new_role = req.role;
+        if new_display.is_none() && new_role.is_none() {
+            return Err(DomainError::validation(
+                "At least one of display_name or role must be supplied.",
+            ));
+        }
+
+        let target_id = human_id.to_owned();
+        let now_str = format_utc_ts(self.clock.now_utc());
+        let has_ephemeral_admin = self.has_ephemeral_admin();
+
+        let updated = self
+            .store
+            .write(move |tx| {
+                let current = query_human_account_tx(tx, &target_id)?.ok_or_else(|| {
+                    DomainError::not_found(format!("Human account '{target_id}' not found."))
+                })?;
+
+                if !current.is_active {
+                    return Err(account_revoked_error(&target_id));
+                }
+
+                if current.role == HumanRole::Admin && new_role == Some(HumanRole::Member) {
+                    let usable_admins = count_usable_active_admins_tx(tx, has_ephemeral_admin)?;
+                    if usable_admins <= 1 {
+                        return Err(DomainError::new(
+                            ErrorCode::ErrLastAdminProtected,
+                            "Cannot demote the last active admin account.",
+                        ));
+                    }
+                }
+
+                let final_display = new_display.unwrap_or(current.display_name);
+                let final_role = new_role.unwrap_or(current.role);
+                tx.execute(
+                    "UPDATE humans
+                     SET display_name = ?1, role = ?2, updated_at = ?3
+                     WHERE human_id = ?4",
+                    params![final_display, role_to_str(final_role), now_str, target_id],
+                )
+                .map_err(map_sqlite_err)?;
+
+                query_human_account_tx(tx, &target_id)?.ok_or_else(|| {
+                    DomainError::not_found("Human account disappeared during update.")
+                })
+            })
+            .await?;
+
+        // If default `admin` was demoted to `member`, immediately clear any ephemeral admin hash.
+        if updated.human_id == DEFAULT_ADMIN_HUMAN_ID && updated.role != HumanRole::Admin {
+            let mut rt = self
+                .runtime
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            rt.ephemeral_admin_token_hash = None;
+        }
+
+        Ok(updated)
+    }
+
+    /// Rotates a Human account's token (`POST /api/v1/admin/humans/:human_id/rotate-token`),
+    /// invalidates all existing `human_sessions`, and disconnects active `WS /ws/ui` sockets immediately.
+    pub async fn rotate_human_token(
+        &self,
+        actor: &ActorContext,
+        human_id: &str,
+    ) -> Result<HumanWithTokenResponse, DomainError> {
+        actor.require_admin()?;
+        validate_creatable_human_id(human_id)?;
+
+        let target_id = human_id.to_owned();
+        let new_token = generate_human_token(&target_id);
+        let new_hash_hex = sha256_hex(new_token.expose().as_bytes());
+        let now_str = format_utc_ts(self.clock.now_utc());
+
+        let human = self
+            .store
+            .write(move |tx| {
+                let current = query_human_account_tx(tx, &target_id)?.ok_or_else(|| {
+                    DomainError::not_found(format!("Human account '{target_id}' not found."))
+                })?;
+
+                if !current.is_active {
+                    return Err(account_revoked_error(&target_id));
+                }
+
+                tx.execute(
+                    "UPDATE humans
+                     SET token_hash = ?1, updated_at = ?2
+                     WHERE human_id = ?3 AND is_active = 1",
+                    params![new_hash_hex, now_str, target_id],
+                )
+                .map_err(map_sqlite_err)?;
+
+                tx.execute(
+                    "DELETE FROM human_sessions WHERE human_id = ?1",
+                    params![target_id],
+                )
+                .map_err(map_sqlite_err)?;
+
+                query_human_account_tx(tx, &target_id)?.ok_or_else(|| {
+                    DomainError::not_found("Human account disappeared during token rotation.")
+                })
+            })
+            .await?;
+
+        {
+            let mut rt = self
+                .runtime
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if human_id == DEFAULT_ADMIN_HUMAN_ID {
+                rt.ephemeral_admin_token_hash = None;
+            }
+            rt.disconnect_human_ws(human_id);
+        }
+
+        Ok(HumanWithTokenResponse {
+            human,
+            token: new_token,
+        })
+    }
+
+    /// Soft-revokes a Human account (`POST /api/v1/admin/humans/:human_id/revoke`), preserving all
+    /// historical rows (`ON DELETE RESTRICT`), protecting the last active `admin`
+    /// (`409 ERR_LAST_ADMIN_PROTECTED`), clearing `human_sessions`, and terminating `WS /ws/ui`.
+    pub async fn revoke_human(
+        &self,
+        actor: &ActorContext,
+        human_id: &str,
+    ) -> Result<HumanAccountDto, DomainError> {
+        actor.require_admin()?;
+        validate_creatable_human_id(human_id)?;
+
+        let target_id = human_id.to_owned();
+        let now_str = format_utc_ts(self.clock.now_utc());
+        let has_ephemeral_admin = self.has_ephemeral_admin();
+
+        let human = self
+            .store
+            .write(move |tx| {
+                let current = query_human_account_tx(tx, &target_id)?.ok_or_else(|| {
+                    DomainError::not_found(format!("Human account '{target_id}' not found."))
+                })?;
+
+                if !current.is_active {
+                    return Ok(current);
+                }
+
+                if current.role == HumanRole::Admin {
+                    let usable_admins = count_usable_active_admins_tx(tx, has_ephemeral_admin)?;
+                    if usable_admins <= 1 {
+                        return Err(DomainError::new(
+                            ErrorCode::ErrLastAdminProtected,
+                            "Cannot revoke the last active admin account.",
+                        ));
+                    }
+                }
+
+                tx.execute(
+                    "UPDATE humans
+                     SET is_active = 0,
+                         token_hash = NULL,
+                         revoked_at = ?1,
+                         updated_at = ?1
+                     WHERE human_id = ?2",
+                    params![now_str, target_id],
+                )
+                .map_err(map_sqlite_err)?;
+
+                tx.execute(
+                    "DELETE FROM human_sessions WHERE human_id = ?1",
+                    params![target_id],
+                )
+                .map_err(map_sqlite_err)?;
+
+                query_human_account_tx(tx, &target_id)?.ok_or_else(|| {
+                    DomainError::not_found("Human account disappeared during revoke.")
+                })
+            })
+            .await?;
+
+        {
+            let mut rt = self
+                .runtime
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if human_id == DEFAULT_ADMIN_HUMAN_ID {
+                rt.ephemeral_admin_token_hash = None;
+            }
+            rt.disconnect_human_ws(human_id);
+        }
+
+        Ok(human)
+    }
+
+    /// Issues or rotates a worker-specific long-lived registration token (`dnx_w_<worker_id>_...`),
+    /// increments `conn_epoch`, and immediately kicks active sessions + invalidates `dnx_c_`
+    /// (`POST /api/v1/admin/workers/:worker_id/token`).
+    pub async fn issue_worker_token(
+        &self,
+        actor: &ActorContext,
+        worker_id: &str,
+    ) -> Result<WorkerTokenResponse, DomainError> {
+        actor.require_admin()?;
+        validate_worker_id(worker_id)?;
+
+        let target_id = worker_id.to_owned();
+        let raw_token = generate_worker_specific_token(&target_id);
+        let token_hash_hex = sha256_hex(raw_token.expose().as_bytes());
+        let now_str = format_utc_ts(self.clock.now_utc());
+
+        let new_epoch = self
+            .store
+            .write(move |tx| {
+                let updated = tx
+                    .execute(
+                        "UPDATE workers
+                         SET worker_token_hash = ?1,
+                             conn_epoch = conn_epoch + 1,
+                             status = 'offline',
+                             connection_id = NULL,
+                             updated_at = ?2
+                         WHERE worker_id = ?3",
+                        params![token_hash_hex, now_str, target_id],
+                    )
+                    .map_err(map_sqlite_err)?;
+
+                if updated == 0 {
+                    return Err(DomainError::not_found(format!(
+                        "Worker '{target_id}' not found."
+                    )));
+                }
+
+                let epoch: i64 = tx
+                    .query_row(
+                        "SELECT conn_epoch FROM workers WHERE worker_id = ?1",
+                        params![target_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(map_sqlite_err)?;
+                Ok(u64::try_from(epoch).unwrap_or(0))
+            })
+            .await?;
+
+        {
+            let mut rt = self
+                .runtime
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            rt.revoke_worker_connections(worker_id);
+        }
+
+        Ok(WorkerTokenResponse {
+            worker_id: worker_id.to_owned(),
+            token: raw_token,
+            conn_epoch: new_epoch,
+        })
+    }
+
+    /// Forces termination of an active worker connection (`conn_epoch += 1`, invalidates `dnx_c_`
+    /// and cancels its active WS session, `POST /api/v1/admin/workers/:worker_id/kick`).
+    pub async fn kick_worker(
+        &self,
+        actor: &ActorContext,
+        worker_id: &str,
+    ) -> Result<WorkerKickResponse, DomainError> {
+        actor.require_admin()?;
+        validate_worker_id(worker_id)?;
+
+        let target_id = worker_id.to_owned();
+        let now_str = format_utc_ts(self.clock.now_utc());
+
+        let new_epoch = self
+            .store
+            .write(move |tx| {
+                let updated = tx
+                    .execute(
+                        "UPDATE workers
+                         SET conn_epoch = conn_epoch + 1,
+                             status = 'offline',
+                             connection_id = NULL,
+                             updated_at = ?1
+                         WHERE worker_id = ?2",
+                        params![now_str, target_id],
+                    )
+                    .map_err(map_sqlite_err)?;
+
+                if updated == 0 {
+                    return Err(DomainError::not_found(format!(
+                        "Worker '{target_id}' not found."
+                    )));
+                }
+
+                let epoch: i64 = tx
+                    .query_row(
+                        "SELECT conn_epoch FROM workers WHERE worker_id = ?1",
+                        params![target_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(map_sqlite_err)?;
+                Ok(u64::try_from(epoch).unwrap_or(0))
+            })
+            .await?;
+
+        {
+            let mut rt = self
+                .runtime
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            rt.revoke_worker_connections(worker_id);
+        }
+
+        Ok(WorkerKickResponse {
+            worker_id: worker_id.to_owned(),
+            conn_epoch: new_epoch,
+            kicked: true,
+        })
+    }
+
+    /// Issues a single-use 60-second Admin takeover ticket (`dnx_t_...`) bound to `worker_id`
+    /// (`POST /api/v1/admin/workers/:worker_id/takeover-ticket`).
+    pub async fn issue_takeover_ticket(
+        &self,
+        actor: &ActorContext,
+        worker_id: &str,
+    ) -> Result<TakeoverTicketResponse, DomainError> {
+        actor.require_admin()?;
+        validate_worker_id(worker_id)?;
+
+        let target_id = worker_id.to_owned();
+        let exists = self
+            .store
+            .read(move |conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workers WHERE worker_id = ?1)",
+                    params![target_id],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(map_sqlite_err)
+            })
+            .await?;
+
+        if !exists {
+            return Err(DomainError::not_found(format!(
+                "Worker '{worker_id}' not found."
+            )));
+        }
+
+        let now = self.clock.now_utc();
+        let expires_at = now + Duration::seconds(TAKEOVER_TICKET_TTL_SEC);
+        let raw_ticket = generate_takeover_ticket();
+        let ticket_hash = sha256_bytes(raw_ticket.expose().as_bytes());
+
+        {
+            let mut rt = self
+                .runtime
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            rt.takeover_tickets
+                .retain(|_, record| record.expires_at > now);
+            rt.takeover_tickets.insert(
+                ticket_hash,
+                TakeoverTicketRecord {
+                    worker_id: worker_id.to_owned(),
+                    expires_at,
+                },
+            );
+        }
+
+        Ok(TakeoverTicketResponse {
+            worker_id: worker_id.to_owned(),
+            ticket: raw_ticket,
+            expires_at,
+        })
+    }
+
+    /// Verifies a worker's `WS /ws/worker` handshake token (`dnx_w_` cluster or `dnx_w_<id>_`
+    /// worker-specific token). Skipped only under `--no-auth`.
+    ///
+    /// When a worker has a dedicated `workers.worker_token_hash`, ONLY that dedicated token is
+    /// accepted for that `worker_id` (the cluster token cannot bypass per-worker token rotation).
+    pub async fn verify_worker_handshake_token(
+        &self,
+        worker_id: &str,
+        provided: Option<&SecretToken>,
+    ) -> Result<(), DomainError> {
+        validate_worker_id(worker_id)?;
+        if !self.config.auth_enabled {
+            return Ok(());
+        }
+
+        let Some(token) = provided else {
+            return Err(DomainError::unauthorized(
+                "Worker registration requires a dnx_w_ bearer token.",
+            ));
+        };
+        let raw = token.expose();
+        if classify_token(raw) != TokenKind::Worker {
+            return Err(DomainError::unauthorized(
+                "WS /ws/worker handshake requires a long-lived dnx_w_ token.",
+            ));
+        }
+
+        let provided_digest = sha256_bytes(raw.as_bytes());
+        let provided_hex = encode_hex_lower(&provided_digest);
+
+        let target_id = worker_id.to_owned();
+        let dedicated_hash: Option<String> = self
+            .store
+            .read(move |conn| {
+                conn.query_row(
+                    "SELECT worker_token_hash FROM workers WHERE worker_id = ?1",
+                    params![target_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)
+                .map(|opt| opt.flatten())
+            })
+            .await?;
+
+        if let Some(expected_hex) = dedicated_hash {
+            if constant_time_eq_str(&provided_hex, &expected_hex) {
+                return Ok(());
+            }
+            return Err(DomainError::unauthorized(
+                "Invalid worker-specific registration token.",
+            ));
+        }
+
+        let cluster_match = {
+            let rt = self
+                .runtime
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            rt.cluster_worker_token_hash
+                .is_some_and(|expected| constant_time_eq_digest(&provided_digest, &expected))
+        };
+
+        if cluster_match {
+            Ok(())
+        } else {
+            Err(DomainError::unauthorized(
+                "Invalid cluster worker registration token.",
+            ))
+        }
+    }
+
+    /// Registers or reconnects a worker WebSocket session, enforcing duplicate `@worker-id`
+    /// conflict protection (`409 ERR_WORKER_ID_CONFLICT`), single-use `dnx_t_` takeover tickets,
+    /// monotonic `conn_epoch += 1`, and memory-only `dnx_c_` issuance (in both auth & `--no-auth`).
+    pub async fn establish_worker_session(
+        &self,
+        worker_id: &str,
+        instance_id: &str,
+        handshake_token: Option<&SecretToken>,
+        takeover_ticket: Option<&SecretToken>,
+    ) -> Result<WorkerSessionGrant, DomainError> {
+        validate_worker_id(worker_id)?;
+        if instance_id.trim().is_empty() {
+            return Err(DomainError::validation("instance_id must not be empty."));
+        }
+
+        self.verify_worker_handshake_token(worker_id, handshake_token)
+            .await?;
+
+        let target_id = worker_id.to_owned();
+        let inst_owned = instance_id.to_owned();
+        let connection_id = new_uuid_v7();
+        let conn_id_owned = connection_id.clone();
+        let now = self.clock.now_utc();
+        let now_str = format_utc_ts(now);
+        let ticket_owned = takeover_ticket.cloned();
+        let runtime_arc = Arc::clone(&self.runtime);
+
+        let conn_epoch = self
+            .store
+            .write(move |tx| {
+                let existing_state: Option<(String, Option<String>)> = tx
+                    .query_row(
+                        "SELECT status, instance_id FROM workers WHERE worker_id = ?1",
+                        params![target_id],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                    )
+                    .optional()
+                    .map_err(map_sqlite_err)?;
+
+                let Some((status, active_instance)) = existing_state else {
+                    return Err(DomainError::not_found(format!(
+                        "Worker '{target_id}' must exist before establishing a connection session."
+                    )));
+                };
+
+                let is_conflict =
+                    status != "offline" && active_instance.as_deref() != Some(inst_owned.as_str());
+
+                if is_conflict {
+                    let Some(ticket) = ticket_owned.as_ref() else {
+                        return Err(DomainError::new(
+                            ErrorCode::ErrWorkerIdConflict,
+                            format!(
+                                "Worker '@{target_id}' is already active under another instance; \
+                                 use Admin `worker kick` or a one-time takeover ticket."
+                            ),
+                        ));
+                    };
+                    consume_takeover_ticket_in_runtime(&runtime_arc, &target_id, ticket, now)?;
+                }
+
+                tx.execute(
+                    "UPDATE workers
+                     SET status = 'idle',
+                         instance_id = ?1,
+                         connection_id = ?2,
+                         conn_epoch = conn_epoch + 1,
+                         last_heartbeat_at = ?3,
+                         updated_at = ?3
+                     WHERE worker_id = ?4",
+                    params![inst_owned, conn_id_owned, now_str, target_id],
+                )
+                .map_err(map_sqlite_err)?;
+
+                let epoch: i64 = tx
+                    .query_row(
+                        "SELECT conn_epoch FROM workers WHERE worker_id = ?1",
+                        params![target_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(map_sqlite_err)?;
+                Ok(u64::try_from(epoch).unwrap_or(1))
+            })
+            .await?;
+
+        let raw_conn_token = generate_connection_token();
+        let conn_token_hash = sha256_bytes(raw_conn_token.expose().as_bytes());
+        let cancel_token = CancellationToken::new();
+
+        {
+            let mut rt = self
+                .runtime
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Immediately invalidate any superseded connection token and cancel old WS socket.
+            rt.revoke_worker_connections(worker_id);
+            rt.active_worker_conns.insert(
+                conn_token_hash,
+                ActiveWorkerConn {
+                    worker_id: worker_id.to_owned(),
+                    connection_id: connection_id.clone(),
+                    conn_epoch,
+                    cancel_token: cancel_token.clone(),
+                },
+            );
+        }
+
+        Ok(WorkerSessionGrant {
+            connection_id,
+            conn_epoch,
+            conn_token: raw_conn_token,
+            cancel_token,
+        })
+    }
+
+    /// Marks a specific worker connection disconnected, immediately moving its `dnx_c_` to stale.
+    pub fn disconnect_worker_session(&self, connection_id: &str) {
+        let mut rt = self
+            .runtime
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        rt.disconnect_worker_connection(connection_id);
+    }
+
+    /// Admin-only remote re-export of the built-in local CA PEM (`GET /api/v1/admin/tls/ca.pem`).
+    pub fn export_ca_for_admin(&self, actor: &ActorContext) -> Result<ExportedCaInfo, DomainError> {
+        actor.require_admin()?;
+        let data_dir = NexusDataDir::new(&self.config.data_dir);
+        export_ca_pem(&data_dir, None)
+    }
+
+    fn has_ephemeral_admin(&self) -> bool {
+        let rt = self
+            .runtime
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        rt.ephemeral_admin_token_hash.is_some()
+    }
+
+    fn authenticate_connection_token(&self, raw_token: &str) -> Result<ActorContext, DomainError> {
+        let digest = sha256_bytes(raw_token.as_bytes());
+        let rt = self
+            .runtime
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if let Some((stored_hash, conn)) = rt.active_worker_conns.get_key_value(&digest) {
+            if constant_time_eq_digest(stored_hash, &digest) {
+                return Ok(ActorContext::Worker {
+                    worker_id: conn.worker_id.clone(),
+                    connection_id: conn.connection_id.clone(),
+                    conn_epoch: conn.conn_epoch,
+                });
+            }
+        }
+
+        if rt.stale_worker_conn_set.contains(&digest) {
+            return Err(DomainError::new(
+                ErrorCode::ErrStaleConnection,
+                "Worker connection token has been superseded, kicked, or disconnected.",
+            ));
+        }
+
+        Err(DomainError::unauthorized(
+            "Invalid or unknown worker connection token.",
+        ))
+    }
+
+    async fn is_valid_any_worker_registration_token(
+        &self,
+        raw_token: &str,
+    ) -> Result<bool, DomainError> {
+        let digest = sha256_bytes(raw_token.as_bytes());
+        let hex = encode_hex_lower(&digest);
+
+        let cluster_match = {
+            let rt = self
+                .runtime
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            rt.cluster_worker_token_hash
+                .is_some_and(|expected| constant_time_eq_digest(&digest, &expected))
+        };
+        if cluster_match {
+            return Ok(true);
+        }
+
+        self.store
+            .read(move |conn| {
+                let found: Option<String> = conn
+                    .query_row(
+                        "SELECT worker_token_hash FROM workers WHERE worker_token_hash = ?1 LIMIT 1",
+                        params![hex],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(map_sqlite_err)?;
+                Ok(found.is_some_and(|stored| constant_time_eq_str(&hex, &stored)))
+            })
+            .await
+    }
+
+    async fn verify_human_token(&self, raw_token: &str) -> Result<HumanIdentity, DomainError> {
+        let digest = sha256_bytes(raw_token.as_bytes());
+        let hex = encode_hex_lower(&digest);
+
+        // 1. Check ephemeral in-memory `up` admin token first (constant-time digest compare).
+        let ephemeral_match = {
+            let rt = self
+                .runtime
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            rt.ephemeral_admin_token_hash
+                .is_some_and(|expected| constant_time_eq_digest(&digest, &expected))
+        };
+
+        if ephemeral_match {
+            let maybe_admin = self
+                .store
+                .read(|conn| {
+                    conn.query_row(
+                        "SELECT human_id, display_name, role
+                         FROM humans
+                         WHERE human_id = ?1
+                           AND role = 'admin'
+                           AND is_active = 1
+                           AND token_hash IS NULL",
+                        params![DEFAULT_ADMIN_HUMAN_ID],
+                        |row| {
+                            Ok(HumanIdentity {
+                                human_id: row.get(0)?,
+                                display_name: row.get(1)?,
+                                role: parse_role(&row.get::<_, String>(2)?)?,
+                            })
+                        },
+                    )
+                    .optional()
+                    .map_err(map_sqlite_err)
+                })
+                .await?;
+
+            if let Some(identity) = maybe_admin {
+                return Ok(identity);
+            }
+        }
+
+        // 2. Check persistent SQLite `humans` table (single authoritative store).
+        let found = self
+            .store
+            .read(move |conn| {
+                let row: Option<(String, String, String, String)> = conn
+                    .query_row(
+                        "SELECT human_id, display_name, role, token_hash
+                         FROM humans
+                         WHERE token_hash = ?1 AND is_active = 1",
+                        params![hex],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .optional()
+                    .map_err(map_sqlite_err)?;
+
+                match row {
+                    Some((human_id, display_name, role_str, stored_hash))
+                        if constant_time_eq_str(&hex, &stored_hash) =>
+                    {
+                        Ok(Some(HumanIdentity {
+                            human_id,
+                            display_name,
+                            role: parse_role(&role_str).map_err(map_sqlite_err)?,
+                        }))
+                    }
+                    _ => Ok(None),
+                }
+            })
+            .await?;
+
+        found.ok_or_else(|| DomainError::unauthorized("Invalid or revoked Human token."))
+    }
+
+    async fn resolve_session_cookie(
+        &self,
+        session_id_hash: &str,
+    ) -> Result<Option<HumanIdentity>, DomainError> {
+        let now = self.clock.now_utc();
+        let now_str = format_utc_ts(now);
+        let auth_enabled = self.config.auth_enabled;
+        let has_ephemeral_admin = self.has_ephemeral_admin();
+        let hash_owned = session_id_hash.to_owned();
+
+        let record = self
+            .store
+            .read(move |conn| {
+                conn.query_row(
+                    "SELECT s.session_id, s.human_id, s.display_name_override, s.is_no_auth,
+                            s.expires_at, s.last_seen_at,
+                            h.display_name, h.role, h.is_active, h.token_hash IS NOT NULL
+                     FROM human_sessions s
+                     JOIN humans h ON h.human_id = s.human_id
+                     WHERE s.session_id = ?1",
+                    params![hash_owned],
+                    |row| {
+                        Ok(SessionLookupRow {
+                            session_id: row.get(0)?,
+                            human_id: row.get(1)?,
+                            display_name_override: row.get(2)?,
+                            is_no_auth: row.get::<_, i64>(3)? != 0,
+                            expires_at: row.get(4)?,
+                            last_seen_at: row.get(5)?,
+                            display_name: row.get(6)?,
+                            role_str: row.get(7)?,
+                            is_active: row.get::<_, i64>(8)? != 0,
+                            has_persistent_token: row.get::<_, i64>(9)? != 0,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(map_sqlite_err)
+            })
+            .await?;
+
+        let Some(row) = record else {
+            return Ok(None);
+        };
+
+        if !constant_time_eq_str(session_id_hash, &row.session_id) {
+            return Ok(None);
+        }
+
+        if !row.is_active || row.expires_at <= now_str {
+            return Ok(None);
+        }
+
+        if auth_enabled {
+            if row.is_no_auth {
+                return Ok(None);
+            }
+            // If the account has no persistent token (`token_hash IS NULL`), it is ONLY valid for
+            // `admin` while this process still holds an active `up` ephemeral admin token.
+            if !row.has_persistent_token
+                && !(row.human_id == DEFAULT_ADMIN_HUMAN_ID && has_ephemeral_admin)
+            {
+                return Ok(None);
+            }
+        }
+
+        // Slide expiration window if `last_seen_at` is at least `SESSION_SLIDE_MIN_INTERVAL_SEC` old.
+        if let Ok(last_seen) = DateTime::parse_from_rfc3339(&row.last_seen_at) {
+            let elapsed = now.signed_duration_since(last_seen.with_timezone(&Utc));
+            if elapsed >= Duration::seconds(SESSION_SLIDE_MIN_INTERVAL_SEC) {
+                let sid = row.session_id.clone();
+                let new_expires = format_utc_ts(now + Duration::days(SESSION_TTL_DAYS));
+                let _ = self
+                    .store
+                    .write(move |tx| {
+                        tx.execute(
+                            "UPDATE human_sessions
+                             SET last_seen_at = ?1, expires_at = ?2
+                             WHERE session_id = ?3",
+                            params![now_str, new_expires, sid],
+                        )
+                        .map_err(map_sqlite_err)?;
+                        Ok(())
+                    })
+                    .await;
+            }
+        }
+
+        let role = parse_role(&row.role_str).map_err(map_sqlite_err)?;
+        let effective_display = row.display_name_override.unwrap_or(row.display_name);
+
+        Ok(Some(HumanIdentity {
+            human_id: row.human_id,
+            display_name: effective_display,
+            role,
+        }))
+    }
+}
+
+struct SessionLookupRow {
+    session_id: String,
+    human_id: String,
+    display_name_override: Option<String>,
+    is_no_auth: bool,
+    expires_at: String,
+    last_seen_at: String,
+    display_name: String,
+    role_str: String,
+    is_active: bool,
+    has_persistent_token: bool,
+}
+
+fn consume_takeover_ticket_in_runtime(
+    runtime: &Arc<RwLock<AuthRuntimeInner>>,
+    worker_id: &str,
+    ticket: &SecretToken,
+    now: DateTime<Utc>,
+) -> Result<(), DomainError> {
+    let raw = ticket.expose();
+    if classify_token(raw) != TokenKind::Takeover {
+        return Err(DomainError::unauthorized("Invalid takeover ticket format."));
+    }
+    let digest = sha256_bytes(raw.as_bytes());
+
+    let mut rt = runtime
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    rt.takeover_tickets
+        .retain(|_, record| record.expires_at > now);
+
+    let matched_key = rt
+        .takeover_tickets
+        .keys()
+        .find(|&k| constant_time_eq_digest(k, &digest))
+        .copied();
+
+    if let Some(key) = matched_key {
+        if let Some(record) = rt.takeover_tickets.remove(&key) {
+            if record.worker_id == worker_id && record.expires_at > now {
+                return Ok(());
+            }
+        }
+    }
+
+    Err(DomainError::new(
+        ErrorCode::ErrWorkerIdConflict,
+        "Takeover ticket is invalid, expired, already used, or bound to a different worker.",
+    ))
+}
+
+fn enforce_route_tier(
+    actor: ActorContext,
+    session_id_hash: Option<String>,
+    tier: RouteAuthTier,
+) -> Result<AuthenticatedRequest, DomainError> {
+    match tier {
+        RouteAuthTier::Shared => Ok(AuthenticatedRequest {
+            actor,
+            session_id_hash,
+        }),
+        RouteAuthTier::Human => {
+            actor.require_human()?;
+            Ok(AuthenticatedRequest {
+                actor,
+                session_id_hash,
+            })
+        }
+        RouteAuthTier::Admin => {
+            actor.require_admin()?;
+            Ok(AuthenticatedRequest {
+                actor,
+                session_id_hash,
+            })
+        }
+    }
+}
+
+fn count_usable_active_admins_tx(
+    tx: &rusqlite::Transaction<'_>,
+    has_ephemeral_admin: bool,
+) -> Result<i64, DomainError> {
+    let ephem_flag: i64 = i64::from(has_ephemeral_admin);
+    tx.query_row(
+        "SELECT COUNT(*) FROM humans
+         WHERE role = 'admin'
+           AND is_active = 1
+           AND (token_hash IS NOT NULL OR (?1 = 1 AND human_id = ?2))",
+        params![ephem_flag, DEFAULT_ADMIN_HUMAN_ID],
+        |row| row.get(0),
+    )
+    .map_err(map_sqlite_err)
+}
+
+fn query_human_account_tx(
+    tx: &rusqlite::Transaction<'_>,
+    human_id: &str,
+) -> Result<Option<HumanAccountDto>, DomainError> {
+    tx.query_row(
+        "SELECT human_id, display_name, role, token_hash IS NOT NULL, is_active,
+                created_by_human_id, created_at, revoked_at, updated_at
+         FROM humans
+         WHERE human_id = ?1",
+        params![human_id],
+        map_human_account_row,
+    )
+    .optional()
+    .map_err(map_sqlite_err)
+}
+
+fn map_human_account_row(row: &rusqlite::Row<'_>) -> Result<HumanAccountDto, rusqlite::Error> {
+    let role_str: String = row.get(2)?;
+    let created_str: String = row.get(6)?;
+    let revoked_str: Option<String> = row.get(7)?;
+    let updated_str: String = row.get(8)?;
+
+    Ok(HumanAccountDto {
+        human_id: row.get(0)?,
+        display_name: row.get(1)?,
+        role: parse_role(&role_str)?,
+        has_persistent_token: row.get::<_, i64>(3)? != 0,
+        is_active: row.get::<_, i64>(4)? != 0,
+        created_by_human_id: row.get(5)?,
+        created_at: parse_utc_ts(&created_str)?,
+        revoked_at: match revoked_str {
+            Some(ts) => Some(parse_utc_ts(&ts)?),
+            None => None,
+        },
+        updated_at: parse_utc_ts(&updated_str)?,
+    })
+}
+
+fn role_to_str(role: HumanRole) -> &'static str {
+    match role {
+        HumanRole::Admin => "admin",
+        HumanRole::Member => "member",
+    }
+}
+
+fn parse_role(raw: &str) -> Result<HumanRole, rusqlite::Error> {
+    match raw {
+        "admin" => Ok(HumanRole::Admin),
+        "member" => Ok(HumanRole::Member),
+        _ => Err(rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid human role",
+            )),
+        )),
+    }
+}
+
+fn parse_utc_ts(raw: &str) -> Result<DateTime<Utc>, rusqlite::Error> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err))
+        })
+}
+
+fn generate_random_b64url_32() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn generate_human_token(human_id: &str) -> SecretToken {
+    SecretToken::new(format!(
+        "{TOKEN_PREFIX_HUMAN}{human_id}_{}",
+        generate_random_b64url_32()
+    ))
+}
+
+fn generate_cluster_worker_token() -> SecretToken {
+    SecretToken::new(format!(
+        "{TOKEN_PREFIX_WORKER}{}",
+        generate_random_b64url_32()
+    ))
+}
+
+fn generate_worker_specific_token(worker_id: &str) -> SecretToken {
+    SecretToken::new(format!(
+        "{TOKEN_PREFIX_WORKER}{worker_id}_{}",
+        generate_random_b64url_32()
+    ))
+}
+
+fn generate_connection_token() -> SecretToken {
+    SecretToken::new(format!(
+        "{TOKEN_PREFIX_CONNECTION}{}",
+        generate_random_b64url_32()
+    ))
+}
+
+fn generate_takeover_ticket() -> SecretToken {
+    SecretToken::new(format!(
+        "{TOKEN_PREFIX_TAKEOVER}{}",
+        generate_random_b64url_32()
+    ))
+}
+
+fn sha256_bytes(input: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(input);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_slice());
+    out
+}
+
+fn sha256_hex(input: &[u8]) -> String {
+    encode_hex_lower(&sha256_bytes(input))
+}
+
+fn decode_hex_32(hex: &str) -> Result<[u8; 32], DomainError> {
+    if hex.len() != 64 {
+        return Err(DomainError::new(
+            ErrorCode::ErrInternal,
+            "Expected 64-char SHA-256 hex digest.",
+        ));
+    }
+    let mut out = [0u8; 32];
+    let bytes = hex.as_bytes();
+    for i in 0..32 {
+        let hi = hex_nibble(bytes[i * 2])?;
+        let lo = hex_nibble(bytes[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Result<u8, DomainError> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        _ => Err(DomainError::new(
+            ErrorCode::ErrInternal,
+            "Invalid lowercase hex digit in SHA-256 digest.",
+        )),
+    }
+}
+
+fn map_sqlite_err(err: rusqlite::Error) -> DomainError {
+    DomainError::new(
+        ErrorCode::ErrInternal,
+        format!("SQLite auth operation failed: {err}"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use chrono::{Duration, TimeZone, Utc};
+    use nexus_protocol::{
+        CreateHumanRequest, ErrorCode, HumanRole, SecretToken, UpdateHumanRequest, new_uuid_v7,
+    };
+    use rusqlite::params;
+
+    use crate::domain::auth::DEFAULT_ADMIN_HUMAN_ID;
+    use crate::domain::model::{ActorContext, HubConfig};
+    use crate::infra::fs::{AuthJsonFile, NexusDataDir};
+    use crate::infra::store::{HubStore, format_utc_ts};
+    use crate::ports::{Clock, FixedClock, RecordingEventPublisher};
+
+    use super::{AuthHeaders, AuthService, RouteAuthTier};
+
+    fn make_service(
+        config: HubConfig,
+        store: Arc<HubStore>,
+        clock: Arc<FixedClock>,
+    ) -> AuthService {
+        AuthService::new(
+            config,
+            store,
+            clock,
+            Arc::new(RecordingEventPublisher::new()),
+        )
+    }
+
+    async fn seed_test_worker(store: &HubStore, worker_id: &str, now_str: &str) {
+        let wid = worker_id.to_owned();
+        let ts = now_str.to_owned();
+        store
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO workers
+                        (worker_id, display_name, mode, adapter_kind, model_id, supports_readonly_plan,
+                         host_name, os_arch, worktree_path, status, instance_id, connection_id,
+                         conn_epoch, worker_token_hash, active_generation, active_session_handle,
+                         context_pct, context_metric_kind, turn_count_in_gen, handoff_requested,
+                         last_heartbeat_at, updated_at)
+                     VALUES (?1, ?1, 'daemon', 'claude_code', 'claude-sonnet-4-6', 1,
+                             'host-a', 'windows/x86_64', '.', 'offline', NULL, NULL,
+                             0, NULL, 1, NULL, 0, 'exact', 0, 0, ?2, ?2)",
+                    params![wid, ts],
+                )
+                .map_err(super::map_sqlite_err)?;
+                Ok(())
+            })
+            .await
+            .expect("seed worker");
+    }
+
+    #[tokio::test]
+    async fn up_memory_admin_restart_and_never_restores_rotated_or_revoked_admin() {
+        let base_tmp =
+            std::env::temp_dir().join(format!("dot-nexus-auth-up-test-{}", new_uuid_v7()));
+        let data_dir = base_tmp.join("nexus");
+        let db_path = NexusDataDir::new(&data_dir).db_path();
+        let clock = Arc::new(FixedClock::new(
+            Utc.with_ymd_and_hms(2026, 11, 28, 10, 0, 0).unwrap(),
+        ));
+
+        let up_cfg = HubConfig {
+            data_dir: data_dir.clone(),
+            auth_enabled: true,
+            is_up_mode: true,
+            save_tokens: false,
+            ..HubConfig::default()
+        };
+
+        // 1. Fresh `up` boot (Case A): seeds memory-only admin (`token_hash IS NULL`), writes ONLY
+        //    `worker_token_hash` to `.nexus/auth.json`.
+        let store1 = Arc::new(HubStore::open_file(&db_path).expect("open store1"));
+        let svc1 = make_service(up_cfg.clone(), Arc::clone(&store1), Arc::clone(&clock));
+        let boot1 = svc1.bootstrap().await.expect("boot1");
+        let ephem1 = boot1
+            .initial_admin_token
+            .clone()
+            .expect("ephemeral admin token");
+        assert!(boot1.admin_token_ephemeral);
+        assert!(boot1.initial_worker_token.is_some());
+
+        let auth_json_raw = std::fs::read_to_string(NexusDataDir::new(&data_dir).auth_json_path())
+            .expect("read auth.json");
+        assert!(auth_json_raw.contains("worker_token_hash"));
+        assert!(!auth_json_raw.contains("human"));
+        assert!(
+            AuthJsonFile::load(&NexusDataDir::new(&data_dir))
+                .expect("parse auth.json")
+                .is_some()
+        );
+
+        // Login with ephemeral token works and creates session.
+        let (id1, cookie1) = svc1.login(&ephem1).await.expect("login ephem1");
+        assert_eq!(id1.human_id, DEFAULT_ADMIN_HUMAN_ID);
+        drop(svc1);
+        drop(store1);
+
+        // 2. Restart `up` (Case B): issues NEW ephemeral token and invalidates old token & old session!
+        let store2 = Arc::new(HubStore::open_file(&db_path).expect("open store2"));
+        let svc2 = make_service(up_cfg.clone(), Arc::clone(&store2), Arc::clone(&clock));
+        let boot2 = svc2.bootstrap().await.expect("boot2");
+        let ephem2 = boot2
+            .initial_admin_token
+            .clone()
+            .expect("fresh ephemeral admin token");
+        assert!(boot2.admin_token_ephemeral);
+        assert_ne!(ephem1.expose(), ephem2.expose());
+        assert!(boot2.initial_worker_token.is_none());
+
+        // Old ephemeral token and old session cookie are rejected.
+        assert_eq!(
+            svc2.login(&ephem1)
+                .await
+                .expect_err("old ephemeral rejected")
+                .code,
+            ErrorCode::ErrUnauthorized
+        );
+        assert_eq!(
+            svc2.authenticate_request(
+                &AuthHeaders {
+                    session_cookie: Some(SecretToken::new(cookie1)),
+                    ..AuthHeaders::default()
+                },
+                RouteAuthTier::Human,
+            )
+            .await
+            .expect_err("old up session invalidated across restart")
+            .code,
+            ErrorCode::ErrUnauthorized
+        );
+
+        // Create second admin `alice`, then revoke default `admin` (`REQ-006 R3`).
+        let admin_actor = svc2
+            .authenticate_request(
+                &AuthHeaders {
+                    bearer_token: Some(ephem2.clone()),
+                    ..AuthHeaders::default()
+                },
+                RouteAuthTier::Admin,
+            )
+            .await
+            .expect("ephem2 admin")
+            .actor;
+        let alice = svc2
+            .create_human(
+                &admin_actor,
+                CreateHumanRequest {
+                    human_id: "alice".to_owned(),
+                    display_name: "Alice".to_owned(),
+                    role: HumanRole::Admin,
+                },
+            )
+            .await
+            .expect("create alice");
+        svc2.revoke_human(&admin_actor, DEFAULT_ADMIN_HUMAN_ID)
+            .await
+            .expect("revoke default admin");
+        drop(svc2);
+        drop(store2);
+
+        // 3. Restart `up` again: revoked `admin` MUST NEVER be restored or receive an ephemeral token!
+        let store3 = Arc::new(HubStore::open_file(&db_path).expect("open store3"));
+        let svc3 = make_service(up_cfg, Arc::clone(&store3), Arc::clone(&clock));
+        let boot3 = svc3.bootstrap().await.expect("boot3");
+        assert!(boot3.initial_admin_token.is_none());
+        assert!(!boot3.admin_token_ephemeral);
+
+        let alice_auth = svc3
+            .authenticate_request(
+                &AuthHeaders {
+                    bearer_token: Some(alice.token),
+                    ..AuthHeaders::default()
+                },
+                RouteAuthTier::Admin,
+            )
+            .await
+            .expect("alice persistent admin works");
+        assert_eq!(
+            alice_auth.actor.human_identity().expect("human").human_id,
+            "alice"
+        );
+
+        drop(svc3);
+        drop(store3);
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[tokio::test]
+    async fn up_to_persistent_transition_and_local_reset_admin_token_recovery_flow() {
+        let base_tmp =
+            std::env::temp_dir().join(format!("dot-nexus-auth-recover-{}", new_uuid_v7()));
+        let data_dir = base_tmp.join("nexus");
+        let db_path = NexusDataDir::new(&data_dir).db_path();
+        let clock = Arc::new(FixedClock::new(
+            Utc.with_ymd_and_hms(2026, 11, 28, 11, 0, 0).unwrap(),
+        ));
+
+        // 1. Start in `up` memory-only mode (Case A) and add a member account.
+        let up_cfg = HubConfig {
+            data_dir: data_dir.clone(),
+            auth_enabled: true,
+            is_up_mode: true,
+            save_tokens: false,
+            ..HubConfig::default()
+        };
+        let store1 = Arc::new(HubStore::open_file(&db_path).expect("open store1"));
+        let svc1 = make_service(up_cfg, Arc::clone(&store1), Arc::clone(&clock));
+        let boot1 = svc1.bootstrap().await.expect("boot1");
+        let ephem_admin = boot1.initial_admin_token.expect("ephemeral admin");
+        let admin_actor = svc1
+            .authenticate_request(
+                &AuthHeaders {
+                    bearer_token: Some(ephem_admin),
+                    ..AuthHeaders::default()
+                },
+                RouteAuthTier::Admin,
+            )
+            .await
+            .expect("admin actor")
+            .actor;
+        let bob = svc1
+            .create_human(
+                &admin_actor,
+                CreateHumanRequest {
+                    human_id: "bob".to_owned(),
+                    display_name: "Bob".to_owned(),
+                    role: HumanRole::Member,
+                },
+            )
+            .await
+            .expect("create bob");
+        drop(svc1);
+        drop(store1);
+
+        // 2. Restart in persistent `hub` mode (Case C.2): auto-persists `admin` token in SQLite!
+        let hub_cfg = HubConfig {
+            data_dir: data_dir.clone(),
+            auth_enabled: true,
+            is_up_mode: false,
+            save_tokens: true,
+            ..HubConfig::default()
+        };
+        let store2 = Arc::new(HubStore::open_file(&db_path).expect("open store2"));
+        let svc2 = make_service(hub_cfg.clone(), Arc::clone(&store2), Arc::clone(&clock));
+        let boot2 = svc2.bootstrap().await.expect("boot2 auto-persist");
+        assert!(boot2.admin_auto_persisted_from_up);
+        assert!(!boot2.admin_token_ephemeral);
+        let lost_token = boot2
+            .initial_admin_token
+            .expect("auto-persisted token returned once");
+
+        // Simulate operator crashing BEFORE copying `lost_token` from stdout:
+        // Subsequent `hub` restarts see an active persistent admin (Case C.1) and do NOT re-print!
+        drop(svc2);
+        drop(store2);
+
+        let store3 = Arc::new(HubStore::open_file(&db_path).expect("open store3"));
+        let svc3 = make_service(hub_cfg.clone(), Arc::clone(&store3), Arc::clone(&clock));
+        let boot3 = svc3.bootstrap().await.expect("boot3 case C.1");
+        assert!(boot3.initial_admin_token.is_none());
+        // Existing member `bob` was preserved.
+        assert!(
+            svc3.authenticate_request(
+                &AuthHeaders {
+                    bearer_token: Some(bob.token.clone()),
+                    ..AuthHeaders::default()
+                },
+                RouteAuthTier::Human,
+            )
+            .await
+            .is_ok()
+        );
+        drop(svc3);
+        drop(store3);
+
+        // 3. Operator runs host-local `reset-admin-token` (`REQ-008 R3`) to recover access!
+        let store4 = Arc::new(HubStore::open_file(&db_path).expect("open store4"));
+        let recovered =
+            AuthService::reset_admin_token_local(&store4, clock.as_ref(), DEFAULT_ADMIN_HUMAN_ID)
+                .await
+                .expect("local reset-admin-token");
+        assert_ne!(recovered.token.expose(), lost_token.expose());
+
+        // Non-admin (`bob`) cannot be reset via `reset-admin-token`.
+        assert_eq!(
+            AuthService::reset_admin_token_local(&store4, clock.as_ref(), "bob")
+                .await
+                .expect_err("non-admin reset refused")
+                .code,
+            ErrorCode::ErrValidation
+        );
+
+        let svc4 = make_service(hub_cfg.clone(), Arc::clone(&store4), Arc::clone(&clock));
+        svc4.bootstrap().await.expect("boot4");
+        assert_eq!(
+            svc4.login(&lost_token)
+                .await
+                .expect_err("lost token invalidated")
+                .code,
+            ErrorCode::ErrUnauthorized
+        );
+        assert!(svc4.login(&recovered.token).await.is_ok());
+
+        // 4. Simulate all admins revoked manually in DB -> Case C.3 rejects startup with
+        //    `ERR_NO_ACTIVE_ADMIN_CREDENTIAL`, `reset-admin-token` refuses revoked `admin`
+        //    with `ERR_ACCOUNT_REVOKED`, and `--create-emergency-admin` recovers without reactivating `admin`!
+        let now_str = format_utc_ts(clock.now_utc());
+        store4
+            .write(move |tx| {
+                tx.execute(
+                    "UPDATE humans SET is_active = 0, token_hash = NULL, revoked_at = ?1 WHERE human_id = 'admin'",
+                    params![now_str],
+                )
+                .map_err(super::map_sqlite_err)?;
+                Ok(())
+            })
+            .await
+            .expect("revoke admin in db");
+
+        let boot_fail = svc4
+            .bootstrap()
+            .await
+            .expect_err("zero active admins must refuse persistent startup");
+        assert_eq!(
+            boot_fail.details.get("reason").and_then(|v| v.as_str()),
+            Some("ERR_NO_ACTIVE_ADMIN_CREDENTIAL")
+        );
+
+        let revoked_err =
+            AuthService::reset_admin_token_local(&store4, clock.as_ref(), DEFAULT_ADMIN_HUMAN_ID)
+                .await
+                .expect_err("revoked admin must NEVER be reactivated");
+        assert_eq!(
+            revoked_err.details.get("reason").and_then(|v| v.as_str()),
+            Some("ERR_ACCOUNT_REVOKED")
+        );
+
+        let emergency = AuthService::create_emergency_admin_local(
+            &store4,
+            clock.as_ref(),
+            "recovery-admin",
+            Some("Recovery Admin"),
+        )
+        .await
+        .expect("create emergency admin");
+        assert_eq!(emergency.human.human_id, "recovery-admin");
+        assert_eq!(emergency.human.role, HumanRole::Admin);
+
+        // Now hub starts cleanly AND original revoked `admin` stays revoked (`is_active = 0`)!
+        svc4.bootstrap()
+            .await
+            .expect("boot succeeds after emergency admin");
+        let emergency_actor = svc4
+            .authenticate_request(
+                &AuthHeaders {
+                    bearer_token: Some(emergency.token),
+                    ..AuthHeaders::default()
+                },
+                RouteAuthTier::Admin,
+            )
+            .await
+            .expect("emergency admin auth")
+            .actor;
+        let all_humans = svc4
+            .list_humans(&emergency_actor)
+            .await
+            .expect("list humans");
+        let orig_admin = all_humans
+            .iter()
+            .find(|h| h.human_id == DEFAULT_ADMIN_HUMAN_ID)
+            .expect("original admin row preserved");
+        assert!(!orig_admin.is_active);
+
+        drop(svc4);
+        drop(store4);
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[tokio::test]
+    async fn revoke_and_rotate_immediately_invalidate_sessions_ws_and_protect_last_admin() {
+        let clock = Arc::new(FixedClock::new(
+            Utc.with_ymd_and_hms(2026, 11, 28, 12, 0, 0).unwrap(),
+        ));
+        let store = Arc::new(HubStore::in_memory().expect("in-memory store"));
+        let svc = make_service(
+            HubConfig {
+                is_up_mode: false,
+                save_tokens: true,
+                ..HubConfig::default()
+            },
+            Arc::clone(&store),
+            Arc::clone(&clock),
+        );
+        let boot = svc.bootstrap().await.expect("bootstrap");
+        let admin_token = boot.initial_admin_token.expect("admin token");
+        let admin_actor = svc
+            .authenticate_request(
+                &AuthHeaders {
+                    bearer_token: Some(admin_token),
+                    ..AuthHeaders::default()
+                },
+                RouteAuthTier::Admin,
+            )
+            .await
+            .expect("admin auth")
+            .actor;
+
+        // Last active admin cannot be demoted or revoked (`409 ERR_LAST_ADMIN_PROTECTED`).
+        assert_eq!(
+            svc.update_human(
+                &admin_actor,
+                DEFAULT_ADMIN_HUMAN_ID,
+                UpdateHumanRequest {
+                    display_name: None,
+                    role: Some(HumanRole::Member),
+                },
+            )
+            .await
+            .expect_err("cannot demote last admin")
+            .code,
+            ErrorCode::ErrLastAdminProtected
+        );
+        assert_eq!(
+            svc.revoke_human(&admin_actor, DEFAULT_ADMIN_HUMAN_ID)
+                .await
+                .expect_err("cannot revoke last admin")
+                .code,
+            ErrorCode::ErrLastAdminProtected
+        );
+
+        // Create member `alice`, login, register WS connection, then rotate token -> session + WS terminated immediately.
+        let alice = svc
+            .create_human(
+                &admin_actor,
+                CreateHumanRequest {
+                    human_id: "alice".to_owned(),
+                    display_name: "Alice".to_owned(),
+                    role: HumanRole::Member,
+                },
+            )
+            .await
+            .expect("create alice");
+        let (alice_id, alice_cookie) = svc.login(&alice.token).await.expect("alice login");
+        let alice_ws = svc.register_human_ws(&alice_id, None, Some("general".to_owned()));
+        assert!(!alice_ws.cancel_token.is_cancelled());
+        assert_eq!(svc.online_humans().len(), 1);
+
+        let rotated = svc
+            .rotate_human_token(&admin_actor, "alice")
+            .await
+            .expect("rotate alice");
+        assert!(
+            alice_ws.cancel_token.is_cancelled(),
+            "rotate-token must immediately terminate active WS /ws/ui"
+        );
+        assert!(svc.online_humans().is_empty());
+        assert_eq!(
+            svc.authenticate_request(
+                &AuthHeaders {
+                    session_cookie: Some(SecretToken::new(alice_cookie)),
+                    ..AuthHeaders::default()
+                },
+                RouteAuthTier::Human,
+            )
+            .await
+            .expect_err("rotated session must fail")
+            .code,
+            ErrorCode::ErrUnauthorized
+        );
+
+        // Login with new rotated token, register new WS, then revoke -> WS + token immediately invalidated.
+        let (alice_id2, alice_cookie2) = svc
+            .login(&rotated.token)
+            .await
+            .expect("login with rotated token");
+        let alice_ws2 = svc.register_human_ws(&alice_id2, None, None);
+        svc.revoke_human(&admin_actor, "alice")
+            .await
+            .expect("revoke alice");
+        assert!(
+            alice_ws2.cancel_token.is_cancelled(),
+            "revoke must immediately terminate active WS /ws/ui"
+        );
+        assert_eq!(
+            svc.authenticate_request(
+                &AuthHeaders {
+                    session_cookie: Some(SecretToken::new(alice_cookie2)),
+                    ..AuthHeaders::default()
+                },
+                RouteAuthTier::Human,
+            )
+            .await
+            .expect_err("revoked session must fail")
+            .code,
+            ErrorCode::ErrUnauthorized
+        );
+        assert_eq!(
+            svc.login(&rotated.token)
+                .await
+                .expect_err("revoked token must fail")
+                .code,
+            ErrorCode::ErrUnauthorized
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_dnx_w_vs_dnx_c_conflict_takeover_kick_and_stale_connection_enforcement() {
+        let clock = Arc::new(FixedClock::new(
+            Utc.with_ymd_and_hms(2026, 11, 28, 13, 0, 0).unwrap(),
+        ));
+        let store = Arc::new(HubStore::in_memory().expect("in-memory store"));
+        let svc = make_service(
+            HubConfig {
+                is_up_mode: false,
+                save_tokens: true,
+                ..HubConfig::default()
+            },
+            Arc::clone(&store),
+            Arc::clone(&clock),
+        );
+        let boot = svc.bootstrap().await.expect("bootstrap");
+        let admin_token = boot.initial_admin_token.expect("admin token");
+        let cluster_worker_token = boot.initial_worker_token.expect("cluster worker token");
+        let admin_actor = svc
+            .authenticate_request(
+                &AuthHeaders {
+                    bearer_token: Some(admin_token),
+                    ..AuthHeaders::default()
+                },
+                RouteAuthTier::Admin,
+            )
+            .await
+            .expect("admin actor")
+            .actor;
+
+        seed_test_worker(&store, "claude-desk", &format_utc_ts(clock.now_utc())).await;
+
+        // 1. Long-lived `dnx_w_` is REJECTED on Shared REST with `401 ERR_CONNECTION_TOKEN_REQUIRED`
+        //    and on Human/Admin REST with `403 ERR_HUMAN_PRIVILEGE_REQUIRED`.
+        assert_eq!(
+            svc.authenticate_request(
+                &AuthHeaders {
+                    bearer_token: Some(cluster_worker_token.clone()),
+                    ..AuthHeaders::default()
+                },
+                RouteAuthTier::Shared,
+            )
+            .await
+            .expect_err("dnx_w_ rejected on shared REST")
+            .code,
+            ErrorCode::ErrConnectionTokenRequired
+        );
+        assert_eq!(
+            svc.authenticate_request(
+                &AuthHeaders {
+                    bearer_token: Some(cluster_worker_token.clone()),
+                    ..AuthHeaders::default()
+                },
+                RouteAuthTier::Admin,
+            )
+            .await
+            .expect_err("dnx_w_ rejected on admin REST")
+            .code,
+            ErrorCode::ErrHumanPrivilegeRequired
+        );
+
+        // 2. Establish WS session -> receives memory-only `dnx_c_` bound to conn_epoch 1.
+        let grant1 = svc
+            .establish_worker_session("claude-desk", "inst-1", Some(&cluster_worker_token), None)
+            .await
+            .expect("worker session 1");
+        assert_eq!(grant1.conn_epoch, 1);
+
+        let worker_auth = svc
+            .authenticate_request(
+                &AuthHeaders {
+                    bearer_token: Some(grant1.conn_token.clone()),
+                    ..AuthHeaders::default()
+                },
+                RouteAuthTier::Shared,
+            )
+            .await
+            .expect("dnx_c_ allowed on shared REST");
+        assert_eq!(
+            worker_auth.actor,
+            ActorContext::Worker {
+                worker_id: "claude-desk".to_owned(),
+                connection_id: grant1.connection_id.clone(),
+                conn_epoch: 1,
+            }
+        );
+        // `dnx_c_` is forbidden on Human and Admin tiers.
+        assert_eq!(
+            svc.authenticate_request(
+                &AuthHeaders {
+                    bearer_token: Some(grant1.conn_token.clone()),
+                    ..AuthHeaders::default()
+                },
+                RouteAuthTier::Human,
+            )
+            .await
+            .expect_err("dnx_c_ rejected on human tier")
+            .code,
+            ErrorCode::ErrHumanPrivilegeRequired
+        );
+
+        // 3. Another `instance_id` without takeover ticket -> `409 ERR_WORKER_ID_CONFLICT`.
+        assert_eq!(
+            svc.establish_worker_session(
+                "claude-desk",
+                "inst-2",
+                Some(&cluster_worker_token),
+                None
+            )
+            .await
+            .expect_err("duplicate active worker rejected")
+            .code,
+            ErrorCode::ErrWorkerIdConflict
+        );
+
+        // 4. Issue 60s takeover ticket -> expires after 61s, fresh ticket succeeds ONCE and
+        //    immediately cancels old WS + marks old `dnx_c_` stale (`409 ERR_STALE_CONNECTION`).
+        let expired_ticket = svc
+            .issue_takeover_ticket(&admin_actor, "claude-desk")
+            .await
+            .expect("ticket 1");
+        clock.advance(Duration::seconds(61));
+        assert_eq!(
+            svc.establish_worker_session(
+                "claude-desk",
+                "inst-2",
+                Some(&cluster_worker_token),
+                Some(&expired_ticket.ticket),
+            )
+            .await
+            .expect_err("expired takeover ticket rejected")
+            .code,
+            ErrorCode::ErrWorkerIdConflict
+        );
+
+        let ticket2 = svc
+            .issue_takeover_ticket(&admin_actor, "claude-desk")
+            .await
+            .expect("ticket 2");
+        let grant2 = svc
+            .establish_worker_session(
+                "claude-desk",
+                "inst-2",
+                Some(&cluster_worker_token),
+                Some(&ticket2.ticket),
+            )
+            .await
+            .expect("takeover succeeds");
+        assert_eq!(grant2.conn_epoch, 2);
+        assert!(grant1.cancel_token.is_cancelled());
+
+        // Reusing single-use ticket fails.
+        assert_eq!(
+            svc.establish_worker_session(
+                "claude-desk",
+                "inst-3",
+                Some(&cluster_worker_token),
+                Some(&ticket2.ticket),
+            )
+            .await
+            .expect_err("single-use ticket cannot be reused")
+            .code,
+            ErrorCode::ErrWorkerIdConflict
+        );
+
+        // Old `dnx_c_` returns `409 ERR_STALE_CONNECTION`.
+        assert_eq!(
+            svc.authenticate_request(
+                &AuthHeaders {
+                    bearer_token: Some(grant1.conn_token),
+                    ..AuthHeaders::default()
+                },
+                RouteAuthTier::Shared,
+            )
+            .await
+            .expect_err("old dnx_c_ must return stale connection")
+            .code,
+            ErrorCode::ErrStaleConnection
+        );
+
+        // 5. Rotating worker-specific token immediately kicks `grant2` and blocks cluster token for this worker.
+        let dedicated = svc
+            .issue_worker_token(&admin_actor, "claude-desk")
+            .await
+            .expect("issue dedicated worker token");
+        assert_eq!(dedicated.conn_epoch, 3);
+        assert!(grant2.cancel_token.is_cancelled());
+        assert_eq!(
+            svc.authenticate_request(
+                &AuthHeaders {
+                    bearer_token: Some(grant2.conn_token),
+                    ..AuthHeaders::default()
+                },
+                RouteAuthTier::Shared,
+            )
+            .await
+            .expect_err("kicked dnx_c_ is stale")
+            .code,
+            ErrorCode::ErrStaleConnection
+        );
+        // Cluster token is now rejected for `claude-desk`; dedicated token succeeds.
+        assert_eq!(
+            svc.verify_worker_handshake_token("claude-desk", Some(&cluster_worker_token))
+                .await
+                .expect_err("cluster token cannot bypass dedicated worker token")
+                .code,
+            ErrorCode::ErrUnauthorized
+        );
+        svc.verify_worker_handshake_token("claude-desk", Some(&dedicated.token))
+            .await
+            .expect("dedicated worker token succeeds");
+    }
+
+    #[tokio::test]
+    async fn sliding_session_expiry_and_no_auth_to_auth_transition_are_enforced() {
+        let clock = Arc::new(FixedClock::new(
+            Utc.with_ymd_and_hms(2026, 11, 28, 17, 0, 0).unwrap(),
+        ));
+        let store = Arc::new(HubStore::in_memory().expect("in-memory store"));
+
+        // 1. Start first in `--no-auth` mode and open a browser `no-auth-session` (creates `local-admin`).
+        let no_auth_svc = make_service(
+            HubConfig {
+                auth_enabled: false,
+                ..HubConfig::default()
+            },
+            Arc::clone(&store),
+            Arc::clone(&clock),
+        );
+        no_auth_svc.bootstrap().await.expect("bootstrap no-auth");
+        let (_local_id, no_auth_cookie) = no_auth_svc
+            .create_no_auth_session(
+                &nexus_protocol::NoAuthSessionRequest {
+                    display_name: Some("Dev".to_owned()),
+                },
+                &AuthHeaders {
+                    sec_fetch_site: Some("same-origin".to_owned()),
+                    ..AuthHeaders::default()
+                },
+            )
+            .await
+            .expect("create no-auth session");
+
+        // 2. Restart same DB in persistent auth-enabled mode:
+        //    - `local-admin` row MUST NOT block Case A `admin` bootstrap!
+        //    - Previous `--no-auth` session MUST be invalidated!
+        let auth_svc = make_service(
+            HubConfig {
+                auth_enabled: true,
+                is_up_mode: false,
+                save_tokens: true,
+                ..HubConfig::default()
+            },
+            Arc::clone(&store),
+            Arc::clone(&clock),
+        );
+        let boot = auth_svc
+            .bootstrap()
+            .await
+            .expect("bootstrap auth mode after no-auth");
+        let admin_token = boot
+            .initial_admin_token
+            .expect("real admin seeded even when local-admin row existed");
+        assert_eq!(
+            auth_svc
+                .authenticate_request(
+                    &AuthHeaders {
+                        session_cookie: Some(SecretToken::new(no_auth_cookie)),
+                        ..AuthHeaders::default()
+                    },
+                    RouteAuthTier::Human,
+                )
+                .await
+                .expect_err("no-auth session invalidated after auth enabled")
+                .code,
+            ErrorCode::ErrUnauthorized
+        );
+
+        // 3. Sliding 7-day session: activity at day 6 extends expiry; 8 days of idle expires it.
+        let (_id, cookie) = auth_svc.login(&admin_token).await.expect("admin login");
+        clock.advance(Duration::days(6));
+        auth_svc
+            .authenticate_request(
+                &AuthHeaders {
+                    session_cookie: Some(SecretToken::new(cookie.clone())),
+                    ..AuthHeaders::default()
+                },
+                RouteAuthTier::Human,
+            )
+            .await
+            .expect("session valid at day 6 and slides expiration");
+
+        clock.advance(Duration::days(2)); // 8 days since login, 2 days since last activity
+        auth_svc
+            .authenticate_request(
+                &AuthHeaders {
+                    session_cookie: Some(SecretToken::new(cookie.clone())),
+                    ..AuthHeaders::default()
+                },
+                RouteAuthTier::Human,
+            )
+            .await
+            .expect("slid session still valid 8 days after initial login");
+
+        clock.advance(Duration::days(8)); // 8 days idle -> expired
+        assert_eq!(
+            auth_svc
+                .authenticate_request(
+                    &AuthHeaders {
+                        session_cookie: Some(SecretToken::new(cookie)),
+                        ..AuthHeaders::default()
+                    },
+                    RouteAuthTier::Human,
+                )
+                .await
+                .expect_err("idle session must expire after 7 days")
+                .code,
+            ErrorCode::ErrUnauthorized
+        );
     }
 }

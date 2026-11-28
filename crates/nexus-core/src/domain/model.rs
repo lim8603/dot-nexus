@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use nexus_protocol::{
-    ActorScope, DomainError, ErrorCode, HumanRole, KillSwitchStateDto, MessageDto, RoomSummary,
-    ThreadSummary, WorkerRunDto, WorkerSummary,
+    ActorScope, DomainError, ErrorCode, HumanIdentity, HumanRole, KillSwitchStateDto, MessageDto,
+    RoomSummary, ThreadSummary, WorkerRunDto, WorkerSummary,
 };
 
 /// Default built-in room identifier (`#general`).
@@ -50,26 +50,60 @@ pub const MAX_LOCK_TTL_SEC: u64 = 3600;
 /// Default worker disconnect deadman grace period in seconds (`REQ-002 R7`).
 pub const DEFAULT_DISCONNECT_GRACE_SEC: u64 = 30;
 
+/// Credential bootstrap mode selected from CLI flags (`ADR-002` §1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootstrapMode {
+    /// `dot-nexus up` (without `--save-tokens` / `--no-auth`): ephemeral in-memory `admin` token.
+    UpMemoryOnly,
+    /// `dot-nexus hub` or `dot-nexus up --save-tokens` (without `--no-auth`): persistent SQLite `humans.token_hash`.
+    Persistent,
+    /// Explicit `--no-auth`: token verification bypassed while keeping `dnx_c_` and Worker channel isolation.
+    NoAuth,
+}
+
 /// Runtime configuration passed to the hub composition root (`AppState`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubConfig {
     /// Directory storing `.nexus/` state (`nexus.db`, `files/`, `handoffs/`, `skills/`, `tls/`).
     pub data_dir: PathBuf,
+    /// Bind host address (`127.0.0.1` for `up`, `0.0.0.0` for `hub`).
+    pub bind_host: String,
     /// Whether authentication is enabled (`false` only for explicit `--no-auth`).
     pub auth_enabled: bool,
     /// Whether HTTPS/WSS TLS is active on the listener.
     pub tls_enabled: bool,
-    /// Whether running in Tier 1 all-in-one `up` mode (ephemeral in-memory admin token).
+    /// Whether running in Tier 1 all-in-one `up` mode (ephemeral in-memory admin token unless `save_tokens`).
     pub is_up_mode: bool,
+    /// Whether `up --save-tokens` or `hub` persists the initial `admin` token hash in SQLite `humans`.
+    pub save_tokens: bool,
+    /// Whether plaintext HTTP/WS was explicitly permitted on non-loopback interfaces.
+    pub allow_insecure_http: bool,
+}
+
+impl HubConfig {
+    /// Resolves the active credential bootstrap mode according to `ADR-002` §1.
+    #[must_use]
+    pub const fn bootstrap_mode(&self) -> BootstrapMode {
+        if !self.auth_enabled {
+            BootstrapMode::NoAuth
+        } else if self.is_up_mode && !self.save_tokens {
+            BootstrapMode::UpMemoryOnly
+        } else {
+            BootstrapMode::Persistent
+        }
+    }
 }
 
 impl Default for HubConfig {
     fn default() -> Self {
         Self {
             data_dir: PathBuf::from(".nexus"),
+            bind_host: "127.0.0.1".to_owned(),
             auth_enabled: true,
             tls_enabled: false,
             is_up_mode: true,
+            save_tokens: false,
+            allow_insecure_http: false,
         }
     }
 }
@@ -142,6 +176,53 @@ impl ActorContext {
             Self::Worker { .. } => Err(DomainError::new(
                 ErrorCode::ErrHumanPrivilegeRequired,
                 "This endpoint requires Human Admin privileges.",
+            )),
+        }
+    }
+
+    /// Enforces `Owner | Admin` authorization (`FR-019`, `ADR-002` §4): allows `Admin` or a
+    /// `Member` matching `owner_human_id`, rejecting non-owner `Member` with
+    /// `403 ERR_FORBIDDEN_NOT_OWNER_OR_ADMIN` and `Worker` with `403 ERR_HUMAN_PRIVILEGE_REQUIRED`.
+    pub fn require_owner_or_admin(&self, owner_human_id: &str) -> Result<(), DomainError> {
+        match self {
+            Self::Human {
+                role: HumanRole::Admin,
+                ..
+            } => Ok(()),
+            Self::Human {
+                role: HumanRole::Member,
+                human_id,
+                ..
+            } if human_id == owner_human_id => Ok(()),
+            Self::Human {
+                role: HumanRole::Member,
+                ..
+            } => Err(DomainError::new(
+                ErrorCode::ErrForbiddenNotOwnerOrAdmin,
+                "This operation is restricted to the resource owner or an Admin.",
+            )),
+            Self::Worker { .. } => Err(DomainError::new(
+                ErrorCode::ErrHumanPrivilegeRequired,
+                "This endpoint requires Human privileges.",
+            )),
+        }
+    }
+
+    /// Returns the authenticated `HumanIdentity` if this actor is a Human, rejecting Workers with `403`.
+    pub fn human_identity(&self) -> Result<HumanIdentity, DomainError> {
+        match self {
+            Self::Human {
+                human_id,
+                display_name,
+                role,
+            } => Ok(HumanIdentity {
+                human_id: human_id.clone(),
+                display_name: display_name.clone(),
+                role: *role,
+            }),
+            Self::Worker { .. } => Err(DomainError::new(
+                ErrorCode::ErrHumanPrivilegeRequired,
+                "This endpoint requires Human privileges.",
             )),
         }
     }
@@ -220,6 +301,23 @@ mod tests {
             worker
                 .require_admin()
                 .expect_err("worker denied admin")
+                .code,
+            ErrorCode::ErrHumanPrivilegeRequired
+        );
+
+        assert!(admin.require_owner_or_admin("alice").is_ok());
+        assert!(member.require_owner_or_admin("alice").is_ok());
+        assert_eq!(
+            member
+                .require_owner_or_admin("bob")
+                .expect_err("non-owner member denied")
+                .code,
+            ErrorCode::ErrForbiddenNotOwnerOrAdmin
+        );
+        assert_eq!(
+            worker
+                .require_owner_or_admin("alice")
+                .expect_err("worker denied owner-or-admin")
                 .code,
             ErrorCode::ErrHumanPrivilegeRequired
         );
