@@ -471,10 +471,11 @@ erDiagram
 .nexus/
 ├── config.toml                          # 허브/에이전트 선택 설정 (바인드, 포트, 기본 예산/TTL, 어댑터 정의)
 ├── auth.json                            # 클러스터 worker 등록 토큰 해시(worker_token_hash) 전용 — Human 토큰 해시는 SQLite humans가 단일 권위 저장소 (`REQ-006 R3`)
-├── tls/                                 # 비루프백 LAN 자동 생성 로컬 CA + SAN 인증서 (rcgen, R11)
-│   ├── ca.pem
-│   ├── cert.pem
-│   └── key.pem                          # Unix 0600 / Windows 소유자 전용 ACL
+├── tls/                                 # 비루프백 LAN 자동 생성 로컬 CA + SAN 인증서 (rcgen, R11, REQ-022 R4/R5)
+│   ├── ca.pem                           # 공개 로컬 Root CA 인증서 (export-ca 배포 대상)
+│   ├── ca-key.pem                       # Unix 0600 / Windows 소유자 전용 보호 DACL (로컬 리프 SAN 재서명 전용, HTTP/export-ca 미노출)
+│   ├── cert.pem                         # 서버 리프 인증서(+ CA 체인, 전체 로컬 LAN NIC + 바인드 SAN 검증)
+│   └── key.pem                          # Unix 0600 / Windows 소유자 전용 보호 DACL (생성 전 적용·재사용 시 검증)
 ├── nexus.db                             # SQLite 메인 DB (WAL: nexus.db-wal, nexus.db-shm)
 ├── .nexus.lock                          # 허브 단일 소유권 OS 배타적 락 파일 (fs4 LockFileEx/flock, 비정상 종료 시 OS 자동 해제, REQ-018 R2)
 ├── files/

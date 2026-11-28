@@ -20,7 +20,7 @@
 
 | Task ID | 제목 | 관련 Milestone | 상태 | 진행률 | 블로커 |
 |---|---|---|---|---|---|
-| `TASK-003` | 다중 Human 개별 토큰 · 실용 협업형 RBAC · `dnx_c_` · `up` 메모리 토큰 · 로컬 복구 CLI · 자동 TLS | `MS-1` | Review | 100% | `REQ-022` 대기 |
+| `TASK-003` | 다중 Human 개별 토큰 · 실용 협업형 RBAC · `dnx_c_` · `up` 메모리 토큰 · 로컬 복구 CLI · 자동 TLS | `MS-1` | Review | 100% | `REQ-023` 대기 |
 
 ---
 
@@ -40,11 +40,13 @@
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: **`REQ-022` 리뷰 반입** → `TASK-003` 리뷰 반영·완료(`Done`) 확정 → **`TASK-004`**(허브 HTTP/WS 방·메시지·스트리밍 파일·Human Presence·mDNS) 착수.
+- 다음 순서: **`REQ-023` 리뷰 반입** → `TASK-003` 완료(`Done`) 확정 → **`TASK-004`**(허브 HTTP/WS 방·메시지·스트리밍 파일·Human Presence·mDNS) 착수.
 
 ---
 
 ## 최근 결정/작업 메모
+
+- 2026-11-28: `REQ-022` (`review_2026-11-28_002.md`, Critical 0 · Major 5 · Minor 2) 반입 및 R1~R7 전수 해소(`write_with_post_commit` 워커·Human/WS 원자화, `--no-auth` CSRF 출처 검증, Windows `icacls`/Unix 소유자 전용 ACL, `if-addrs`+`x509-parser` 복수 NIC/기존 CA 리프 재서명, HTTP 슬라이딩 쿠키 갱신, CLI stdout 오류 전파, `fmt`/`clippy --locked` MSRV 1.85 경고 0건 · **64/64 테스트 통과**) → `REQ-023` 발행.
 
 - 2026-11-28: `TASK-003` 구현 완료(다중 Human 개별 토큰·SQLite `humans` 단일 권위 저장소·`.nexus/auth.json` 워커 해시 전용·3계층 RBAC/`Owner|Admin`·`dnx_c_` 연결 토큰·`up` 메모리 토큰 및 Case A/B/C 전환·로컬 `reset-admin-token`/`tls export-ca` CLI·자동 TLS `rcgen`+`rustls` `ring`, `fmt`/`clippy --locked` MSRV 1.85 경고 0건 · **63/63 테스트 통과**) → `REQ-022` 발행.
 - 2026-11-28: `REQ-021` (`review_2026-11-28_001.md`, Critical 0 · Major 0 · Minor 0) 반입 및 사인오프 수락 → `TASK-002` `Done` 확정, `TASK-003` 착수.
