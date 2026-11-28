@@ -1,7 +1,7 @@
 //! Single binary entrypoint for `dot-nexus` (`interface_contract.md` §6).
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -11,12 +11,12 @@ use nexus_core::domain::auth::DEFAULT_ADMIN_HUMAN_ID;
 use nexus_core::domain::model::DEFAULT_DISCONNECT_GRACE_SEC;
 use nexus_core::infra::fs::NexusDataDir;
 use nexus_core::infra::store::HubStore;
-use nexus_core::infra::tls::export_ca_pem;
+use nexus_core::infra::tls::{ExportedCaInfo, export_ca_pem};
 use nexus_core::ports::SystemClock;
 use nexus_core::service::auth::AuthService;
 use nexus_mcp::{McpServerConfig, McpToolRegistry};
 use nexus_protocol::mcp::McpMilestoneGate;
-use nexus_protocol::{AdapterKind, DomainError, SecretToken};
+use nexus_protocol::{AdapterKind, DomainError, ErrorCode, HumanWithTokenResponse, SecretToken};
 use tracing_subscriber::EnvFilter;
 
 /// Local-first, air-gapped multi-agent collaboration hub (`dot-nexus`).
@@ -437,14 +437,7 @@ async fn execute_admin(action: AdminCommand) -> Result<(), DomainError> {
             };
 
             let mut stdout = std::io::stdout().lock();
-            let _ = writeln!(
-                stdout,
-                "Admin token issued for '{}' (shown once; previous sessions revoked):",
-                issued.human.human_id
-            );
-            let _ = writeln!(stdout, "{}", issued.token.expose());
-            let _ = stdout.flush();
-            Ok(())
+            write_reset_admin_token_output(&mut stdout, &issued, &data_dir)
         }
         AdminCommand::Tls {
             action: AdminTlsCommand::ExportCa { data_dir, out },
@@ -452,19 +445,7 @@ async fn execute_admin(action: AdminCommand) -> Result<(), DomainError> {
             let layout = NexusDataDir::new(&data_dir);
             let info = export_ca_pem(&layout, out.as_deref())?;
             let mut stdout = std::io::stdout().lock();
-            if let Some(dest) = info.written_to {
-                let _ = writeln!(
-                    stdout,
-                    "Exported local CA certificate to: {}",
-                    dest.display()
-                );
-            } else {
-                let _ = write!(stdout, "{}", info.ca_pem);
-            }
-            let _ = writeln!(stdout, "SHA-256 (--tls-pin): {}", info.fingerprint_sha256);
-            let _ = writeln!(stdout, "SHA-256 (fingerprint): {}", info.fingerprint_colon);
-            let _ = stdout.flush();
-            Ok(())
+            write_export_ca_output(&mut stdout, &info)
         }
         AdminCommand::User { .. } => Err(DomainError::feature_not_enabled(
             "Remote `dot-nexus admin user` HTTP client commands will be wired in TASK-004.",
@@ -475,6 +456,68 @@ async fn execute_admin(action: AdminCommand) -> Result<(), DomainError> {
             ))
         }
     }
+}
+
+/// Writes and flushes the one-time rotated admin token to `writer`, returning a failure exit error
+/// with host-local re-rotation instructions if stdout writing or flushing fails (`REQ-022 R7`).
+fn write_reset_admin_token_output<W: Write>(
+    writer: &mut W,
+    issued: &HumanWithTokenResponse,
+    data_dir: &Path,
+) -> Result<(), DomainError> {
+    let io_res = (|| -> std::io::Result<()> {
+        writeln!(
+            writer,
+            "Admin token issued for '{}' (shown once; previous sessions revoked):",
+            issued.human.human_id
+        )?;
+        writeln!(writer, "{}", issued.token.expose())?;
+        writer.flush()?;
+        Ok(())
+    })();
+
+    io_res.map_err(|err| {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            format!(
+                "Failed to write or flush rotated admin token to stdout ({err}). \
+                 The new token hash was committed and previous sessions were revoked; \
+                 the raw token cannot be reprinted — re-run `dot-nexus admin user reset-admin-token \
+                 --data-dir {} --human-id {}` locally on the hub host to rotate and issue a fresh token.",
+                data_dir.display(),
+                issued.human.human_id
+            ),
+        )
+    })
+}
+
+/// Writes and flushes `export-ca` output to `writer`, propagating any stdout write/flush failure (`REQ-022 R7`).
+fn write_export_ca_output<W: Write>(
+    writer: &mut W,
+    info: &ExportedCaInfo,
+) -> Result<(), DomainError> {
+    let io_res = (|| -> std::io::Result<()> {
+        if let Some(dest) = &info.written_to {
+            writeln!(
+                writer,
+                "Exported local CA certificate to: {}",
+                dest.display()
+            )?;
+        } else {
+            write!(writer, "{}", info.ca_pem)?;
+        }
+        writeln!(writer, "SHA-256 (--tls-pin): {}", info.fingerprint_sha256)?;
+        writeln!(writer, "SHA-256 (fingerprint): {}", info.fingerprint_colon)?;
+        writer.flush()?;
+        Ok(())
+    })();
+
+    io_res.map_err(|err| {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            format!("Failed to write or flush exported CA certificate output ({err})."),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -685,5 +728,76 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn reset_admin_token_output_propagates_write_and_flush_failures_with_rerotation_hint() {
+        use nexus_protocol::{HumanAccountDto, HumanRole, HumanWithTokenResponse, SecretToken};
+        use std::io::{self, Write};
+
+        struct FailWriter {
+            fail_on_write: bool,
+            fail_on_flush: bool,
+        }
+
+        impl Write for FailWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.fail_on_write {
+                    Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+                } else {
+                    Ok(buf.len())
+                }
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                if self.fail_on_flush {
+                    Err(io::Error::new(io::ErrorKind::BrokenPipe, "flush failed"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let now = Utc.with_ymd_and_hms(2026, 11, 28, 18, 0, 0).unwrap();
+        let issued = HumanWithTokenResponse {
+            human: HumanAccountDto {
+                human_id: "admin".to_owned(),
+                display_name: "Admin".to_owned(),
+                role: HumanRole::Admin,
+                is_active: true,
+                has_persistent_token: true,
+                created_by_human_id: None,
+                created_at: now,
+                revoked_at: None,
+                updated_at: now,
+            },
+            token: SecretToken::new("dnx_h_admin_secret_test_value"),
+        };
+
+        let mut fail_write = FailWriter {
+            fail_on_write: true,
+            fail_on_flush: false,
+        };
+        let err_write = super::write_reset_admin_token_output(
+            &mut fail_write,
+            &issued,
+            std::path::Path::new(".nexus"),
+        )
+        .expect_err("write failure must return error");
+        assert!(err_write.message.contains("reset-admin-token"));
+        assert!(!err_write.message.contains("dnx_h_admin_secret_test_value"));
+
+        let mut fail_flush = FailWriter {
+            fail_on_write: false,
+            fail_on_flush: true,
+        };
+        let err_flush = super::write_reset_admin_token_output(
+            &mut fail_flush,
+            &issued,
+            std::path::Path::new(".nexus"),
+        )
+        .expect_err("flush failure must return error");
+        assert!(err_flush.message.contains("reset-admin-token"));
+        assert!(!err_flush.message.contains("dnx_h_admin_secret_test_value"));
     }
 }

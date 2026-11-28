@@ -1,8 +1,9 @@
 //! Built-in automatic TLS / local CA (`rcgen` + `rustls` `ring`) and host-local CA export
-//! (`ADR-002` §3, `data_model.md` §3, `interface_contract.md` §2.1 & §6, `TASK-003`).
+//! (`ADR-002` §3, `data_model.md` §3, `interface_contract.md` §2.1 & §6, `TASK-003`, `REQ-022 R4/R5`).
 
+use std::collections::BTreeSet;
 use std::io::BufReader;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -14,10 +15,12 @@ use rcgen::{
 use rustls::ServerConfig;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use sha2::{Digest, Sha256};
+use x509_parser::extensions::GeneralName;
 
 use crate::domain::auth::{encode_hex_lower, format_fingerprint_colon, is_loopback_host};
 use crate::infra::fs::{
-    NexusDataDir, ensure_dir_not_link, read_file_non_link_optional, write_file_atomic_safe,
+    NexusDataDir, ensure_dir_not_link, read_file_non_link_optional,
+    read_file_non_link_optional_checked, write_file_atomic_safe,
 };
 
 /// Ensures the process-wide `rustls` `ring` CryptoProvider is installed exactly once.
@@ -37,6 +40,8 @@ pub struct TlsConfig {
     pub cert_path: Option<PathBuf>,
     /// Optional operator-supplied private key path (`--tls-key`).
     pub key_path: Option<PathBuf>,
+    /// Optional additional DNS names or IP addresses to embed in auto-generated server SANs.
+    pub extra_sans: Vec<String>,
     /// `true` when non-loopback plaintext HTTP/WS was explicitly permitted via `--allow-insecure-http`.
     pub insecure_http_warning: bool,
 }
@@ -67,6 +72,7 @@ impl TlsConfig {
                 enabled: true,
                 cert_path: tls_cert,
                 key_path: tls_key,
+                extra_sans: Vec::new(),
                 insecure_http_warning: false,
             });
         }
@@ -76,6 +82,7 @@ impl TlsConfig {
                 enabled: false,
                 cert_path: None,
                 key_path: None,
+                extra_sans: Vec::new(),
                 insecure_http_warning: false,
             });
         }
@@ -89,6 +96,7 @@ impl TlsConfig {
                 enabled: false,
                 cert_path: None,
                 key_path: None,
+                extra_sans: Vec::new(),
                 insecure_http_warning: true,
             });
         }
@@ -97,6 +105,7 @@ impl TlsConfig {
             enabled: true,
             cert_path: None,
             key_path: None,
+            extra_sans: Vec::new(),
             insecure_http_warning: false,
         })
     }
@@ -105,10 +114,12 @@ impl TlsConfig {
 /// Origin of the active TLS certificate material.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TlsCertSource {
-    /// Auto-generated `.nexus/tls/{ca.pem,cert.pem,key.pem}` local CA + SAN leaf certificate.
+    /// Auto-generated `.nexus/tls/{ca.pem,ca-key.pem,cert.pem,key.pem}` local CA + SAN leaf certificate.
     AutoLocalCa {
-        /// `true` when freshly generated on this boot; `false` when reused from disk.
+        /// `true` when freshly generated (or re-signed for new SANs) on this boot; `false` when reused as-is.
         newly_generated: bool,
+        /// `true` when an existing trusted `ca.pem` re-signed `cert.pem` to cover updated LAN/bind SANs.
+        leaf_resigned_under_existing_ca: bool,
     },
     /// Operator-supplied enterprise PKI certificate (`--tls-cert` + `--tls-key`).
     CustomPki,
@@ -160,11 +171,40 @@ pub struct ExportedCaInfo {
     pub written_to: Option<PathBuf>,
 }
 
-/// Loads or generates TLS materials according to `config` and returns a ready `rustls::ServerConfig`.
+/// Normalized SAN entry used for deterministic SAN comparison (`REQ-022 R5`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum NormalizedSan {
+    Dns(String),
+    Ip(IpAddr),
+}
+
+impl NormalizedSan {
+    fn display_label(&self) -> String {
+        match self {
+            Self::Dns(name) => name.clone(),
+            Self::Ip(ip) => ip.to_string(),
+        }
+    }
+}
+
+/// Loads or generates TLS materials according to `config`, enumerating all local OS network
+/// interfaces without requiring a default route (`REQ-022 R4/R5`).
 pub fn prepare_tls_runtime(
     data_dir: &NexusDataDir,
     config: &TlsConfig,
     bind_host: &str,
+) -> Result<Option<TlsRuntimeBundle>, DomainError> {
+    let lan_ips = discover_local_lan_ips();
+    prepare_tls_runtime_with_lan_ips(data_dir, config, bind_host, &lan_ips)
+}
+
+/// Deterministic entry point allowing tests to simulate air-gapped no-default-route LANs,
+/// multi-NIC hosts, and bind-address changes (`REQ-022 R5`).
+pub fn prepare_tls_runtime_with_lan_ips(
+    data_dir: &NexusDataDir,
+    config: &TlsConfig,
+    bind_host: &str,
+    discovered_lan_ips: &[IpAddr],
 ) -> Result<Option<TlsRuntimeBundle>, DomainError> {
     if !config.enabled {
         return Ok(None);
@@ -179,6 +219,7 @@ pub fn prepare_tls_runtime(
                 cert_path.display()
             ))
         })?;
+        // Custom private keys must also satisfy non-link checks.
         let key_bytes = read_file_non_link_optional(key_path)?.ok_or_else(|| {
             DomainError::not_found(format!(
                 "Custom TLS private key not found at {}",
@@ -202,6 +243,7 @@ pub fn prepare_tls_runtime(
 
     let tls_dir = data_dir.tls_dir();
     let ca_path = tls_dir.join("ca.pem");
+    let ca_key_path = tls_dir.join("ca-key.pem");
     let cert_path = tls_dir.join("cert.pem");
     let key_path = tls_dir.join("key.pem");
 
@@ -211,26 +253,87 @@ pub fn prepare_tls_runtime(
 
     let existing_ca = read_file_non_link_optional(&ca_path)?;
     let existing_cert = read_file_non_link_optional(&cert_path)?;
-    let existing_key = read_file_non_link_optional(&key_path)?;
+    // Enforce owner-only ACL (`0600` on Unix / protected owner-only DACL on Windows) before loading `key.pem` (`REQ-022 R4`).
+    let existing_key = read_file_non_link_optional_checked(&key_path, true)?;
+
+    let required_sans = collect_required_sans(bind_host, &config.extra_sans, discovered_lan_ips);
 
     match (existing_ca, existing_cert, existing_key) {
         (Some(ca_bytes), Some(cert_bytes), Some(key_bytes)) => {
             let ca_certs = parse_pem_certs(&ca_bytes)?;
             let server_certs = parse_pem_certs(&cert_bytes)?;
-            let server_key = parse_pem_private_key(&key_bytes)?;
-            let (fingerprint_sha256, fingerprint_colon) = cert_der_fingerprint(&ca_certs[0]);
-            let server_config = build_server_config(server_certs, server_key)?;
             let ca_pem = String::from_utf8(ca_bytes).map_err(|_| {
                 DomainError::new(
                     ErrorCode::ErrInternal,
                     ".nexus/tls/ca.pem is not valid UTF-8 PEM.",
                 )
             })?;
+            let (fingerprint_sha256, fingerprint_colon) = cert_der_fingerprint(&ca_certs[0]);
+
+            // Verify whether the existing leaf certificate already covers every required SAN (`REQ-022 R5`).
+            let existing_sans = extract_cert_sans(&server_certs[0])?;
+            let missing: Vec<NormalizedSan> = required_sans
+                .iter()
+                .filter(|san| !existing_sans.contains(*san))
+                .cloned()
+                .collect();
+
+            if missing.is_empty() {
+                let server_key = parse_pem_private_key(&key_bytes)?;
+                let server_config = build_server_config(server_certs, server_key)?;
+                return Ok(Some(TlsRuntimeBundle {
+                    server_config,
+                    source: TlsCertSource::AutoLocalCa {
+                        newly_generated: false,
+                        leaf_resigned_under_existing_ca: false,
+                    },
+                    ca_pem: Some(ca_pem),
+                    fingerprint_sha256,
+                    fingerprint_colon,
+                }));
+            }
+
+            // SANs changed (e.g. bind host changed or new LAN NIC appeared). Re-sign ONLY the leaf
+            // certificate under the existing trusted `ca.pem` if owner-only `ca-key.pem` exists.
+            let existing_ca_key = read_file_non_link_optional_checked(&ca_key_path, true)?;
+            let Some(ca_key_bytes) = existing_ca_key else {
+                let missing_list = missing
+                    .iter()
+                    .map(NormalizedSan::display_label)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(DomainError::validation(format!(
+                    "Existing .nexus/tls/cert.pem does not cover current bind/LAN SAN(s): [{missing_list}], \
+                     and .nexus/tls/ca-key.pem is absent so the leaf certificate cannot be re-signed under the existing CA. \
+                     Provide --tls-cert/--tls-key or regenerate .nexus/tls/."
+                )));
+            };
+
+            let ca_key_pem = String::from_utf8(ca_key_bytes).map_err(|_| {
+                DomainError::new(
+                    ErrorCode::ErrInternal,
+                    ".nexus/tls/ca-key.pem is not valid UTF-8 PEM.",
+                )
+            })?;
+
+            // Keep previously covered SANs as well as all newly required SANs so existing clients stay valid.
+            let mut merged_sans = existing_sans;
+            merged_sans.extend(required_sans);
+
+            let resigned =
+                resign_server_cert_under_existing_ca(&ca_pem, &ca_key_pem, &merged_sans)?;
+            write_file_atomic_safe(&cert_path, resigned.cert_pem.as_bytes(), false)?;
+            write_file_atomic_safe(&key_path, resigned.key_pem.as_bytes(), true)?;
+
+            let new_server_certs = parse_pem_certs(resigned.cert_pem.as_bytes())?;
+            let new_server_key = parse_pem_private_key(resigned.key_pem.as_bytes())?;
+            let server_config = build_server_config(new_server_certs, new_server_key)?;
 
             Ok(Some(TlsRuntimeBundle {
                 server_config,
                 source: TlsCertSource::AutoLocalCa {
-                    newly_generated: false,
+                    newly_generated: true,
+                    leaf_resigned_under_existing_ca: true,
                 },
                 ca_pem: Some(ca_pem),
                 fingerprint_sha256,
@@ -238,7 +341,7 @@ pub fn prepare_tls_runtime(
             }))
         }
         (None, None, None) => {
-            let generated = generate_local_ca_and_server_cert(bind_host)?;
+            let generated = generate_local_ca_and_server_cert(&required_sans)?;
 
             std::fs::create_dir_all(&tls_dir).map_err(|_| {
                 DomainError::new(
@@ -248,9 +351,9 @@ pub fn prepare_tls_runtime(
             })?;
             ensure_dir_not_link(&tls_dir)?;
 
-            // Persist only public ca.pem, server cert.pem, and owner-only server key.pem
-            // (`data_model.md` §3). The ephemeral CA signing key is intentionally never written to disk.
+            // Persist public `ca.pem`/`cert.pem` and strictly owner-only `key.pem`/`ca-key.pem` (`REQ-022 R4/R5`).
             write_file_atomic_safe(&ca_path, generated.ca_pem.as_bytes(), false)?;
+            write_file_atomic_safe(&ca_key_path, generated.ca_key_pem.as_bytes(), true)?;
             write_file_atomic_safe(&cert_path, generated.cert_pem.as_bytes(), false)?;
             write_file_atomic_safe(&key_path, generated.key_pem.as_bytes(), true)?;
 
@@ -264,6 +367,7 @@ pub fn prepare_tls_runtime(
                 server_config,
                 source: TlsCertSource::AutoLocalCa {
                     newly_generated: true,
+                    leaf_resigned_under_existing_ca: false,
                 },
                 ca_pem: Some(generated.ca_pem),
                 fingerprint_sha256,
@@ -339,13 +443,52 @@ pub fn build_client_config_with_ca_pem(
     Ok(Arc::new(cfg))
 }
 
+/// Enumerates all local non-loopback, non-link-local unicast IPv4/IPv6 addresses directly from OS
+/// interface tables (`GetAdaptersAddresses` / `getifaddrs`) without requiring a default route or
+/// sending any network packet (`REQ-022 R5`, `BR-005`).
+#[must_use]
+pub fn discover_local_lan_ips() -> Vec<IpAddr> {
+    let mut found = BTreeSet::new();
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        for iface in ifaces {
+            let ip = iface.ip();
+            if is_usable_lan_ip(ip) {
+                found.insert(ip);
+            }
+        }
+    }
+    found.into_iter().collect()
+}
+
+fn is_usable_lan_ip(ip: IpAddr) -> bool {
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => !v4.is_link_local() && !v4.is_broadcast(),
+        IpAddr::V6(v6) => !is_ipv6_link_local(v6),
+    }
+}
+
+const fn is_ipv6_link_local(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xffc0) == 0xfe80
+}
+
 struct GeneratedTlsPems {
     ca_pem: String,
+    ca_key_pem: String,
     cert_pem: String,
     key_pem: String,
 }
 
-fn generate_local_ca_and_server_cert(bind_host: &str) -> Result<GeneratedTlsPems, DomainError> {
+struct ResignedServerPems {
+    cert_pem: String,
+    key_pem: String,
+}
+
+fn generate_local_ca_and_server_cert(
+    required_sans: &BTreeSet<NormalizedSan>,
+) -> Result<GeneratedTlsPems, DomainError> {
     let ca_key = KeyPair::generate().map_err(|_| {
         DomainError::new(
             ErrorCode::ErrInternal,
@@ -372,6 +515,48 @@ fn generate_local_ca_and_server_cert(bind_host: &str) -> Result<GeneratedTlsPems
         )
     })?;
 
+    let server = sign_leaf_with_ca(&ca_cert, &ca_key, &ca_cert.pem(), required_sans)?;
+
+    Ok(GeneratedTlsPems {
+        ca_pem: ca_cert.pem(),
+        ca_key_pem: ca_key.serialize_pem(),
+        cert_pem: server.cert_pem,
+        key_pem: server.key_pem,
+    })
+}
+
+fn resign_server_cert_under_existing_ca(
+    ca_pem: &str,
+    ca_key_pem: &str,
+    required_sans: &BTreeSet<NormalizedSan>,
+) -> Result<ResignedServerPems, DomainError> {
+    let ca_key = KeyPair::from_pem(ca_key_pem).map_err(|_| {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            "Failed to parse .nexus/tls/ca-key.pem for leaf certificate re-signing.",
+        )
+    })?;
+    let ca_params = CertificateParams::from_ca_cert_pem(ca_pem).map_err(|_| {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            "Failed to parse .nexus/tls/ca.pem parameters for leaf certificate re-signing.",
+        )
+    })?;
+    let ca_cert = ca_params.self_signed(&ca_key).map_err(|_| {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            "Failed to reconstruct local CA issuer from ca.pem and ca-key.pem.",
+        )
+    })?;
+    sign_leaf_with_ca(&ca_cert, &ca_key, ca_pem, required_sans)
+}
+
+fn sign_leaf_with_ca(
+    ca_cert: &rcgen::Certificate,
+    ca_key: &KeyPair,
+    original_ca_pem: &str,
+    required_sans: &BTreeSet<NormalizedSan>,
+) -> Result<ResignedServerPems, DomainError> {
     let server_key = KeyPair::generate().map_err(|_| {
         DomainError::new(
             ErrorCode::ErrInternal,
@@ -389,10 +574,10 @@ fn generate_local_ca_and_server_cert(bind_host: &str) -> Result<GeneratedTlsPems
     let mut server_dn = DistinguishedName::new();
     server_dn.push(DnType::CommonName, "dot-nexus Hub");
     server_params.distinguished_name = server_dn;
-    server_params.subject_alt_names = collect_server_sans(bind_host);
+    server_params.subject_alt_names = to_rcgen_sans(required_sans);
 
     let server_cert = server_params
-        .signed_by(&server_key, &ca_cert, &ca_key)
+        .signed_by(&server_key, ca_cert, ca_key)
         .map_err(|_| {
             DomainError::new(
                 ErrorCode::ErrInternal,
@@ -400,56 +585,81 @@ fn generate_local_ca_and_server_cert(bind_host: &str) -> Result<GeneratedTlsPems
             )
         })?;
 
-    let ca_pem = ca_cert.pem();
-    // Include leaf + CA in cert chain so verifying clients can inspect the chain cleanly.
-    let cert_pem = format!("{}{}", server_cert.pem(), ca_pem);
+    // Preserve the exact original `ca.pem` in the served chain so trusting clients match byte-for-byte.
+    let cert_pem = format!("{}{}", server_cert.pem(), original_ca_pem);
     let key_pem = server_key.serialize_pem();
-
-    Ok(GeneratedTlsPems {
-        ca_pem,
-        cert_pem,
-        key_pem,
-    })
+    Ok(ResignedServerPems { cert_pem, key_pem })
 }
 
-fn push_dns_san(sans: &mut Vec<SanType>, name: &str) {
-    if let Ok(ia5) = name.try_into() {
-        let candidate = SanType::DnsName(ia5);
-        if !sans.contains(&candidate) {
-            sans.push(candidate);
+fn to_rcgen_sans(sans: &BTreeSet<NormalizedSan>) -> Vec<SanType> {
+    let mut out = Vec::with_capacity(sans.len());
+    for san in sans {
+        match san {
+            NormalizedSan::Dns(name) => {
+                if let Ok(ia5) = name.clone().try_into() {
+                    out.push(SanType::DnsName(ia5));
+                }
+            }
+            NormalizedSan::Ip(ip) => out.push(SanType::IpAddress(*ip)),
         }
     }
+    out
 }
 
-fn push_ip_san(sans: &mut Vec<SanType>, ip: IpAddr) {
-    let candidate = SanType::IpAddress(ip);
-    if !sans.contains(&candidate) {
-        sans.push(candidate);
-    }
-}
+fn collect_required_sans(
+    bind_host: &str,
+    extra_sans: &[String],
+    discovered_lan_ips: &[IpAddr],
+) -> BTreeSet<NormalizedSan> {
+    let mut sans = BTreeSet::new();
 
-fn collect_server_sans(bind_host: &str) -> Vec<SanType> {
-    let mut sans: Vec<SanType> = Vec::new();
-
-    push_dns_san(&mut sans, "localhost");
-    push_ip_san(&mut sans, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-    push_ip_san(&mut sans, IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
+    sans.insert(NormalizedSan::Dns("localhost".to_owned()));
+    sans.insert(NormalizedSan::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    sans.insert(NormalizedSan::Ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
 
     let trimmed = bind_host
         .trim()
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(bind_host.trim());
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        if !ip.is_unspecified() {
-            push_ip_san(&mut sans, ip);
+
+    let bind_is_wildcard = match trimmed.parse::<IpAddr>() {
+        Ok(ip) if ip.is_unspecified() => true,
+        Ok(ip) => {
+            sans.insert(NormalizedSan::Ip(ip));
+            false
         }
-    } else if !trimmed.is_empty() {
-        push_dns_san(&mut sans, trimmed);
+        Err(_) => {
+            if !trimmed.is_empty() {
+                sans.insert(NormalizedSan::Dns(trimmed.to_ascii_lowercase()));
+            }
+            false
+        }
+    };
+
+    // Include ALL enumerated non-loopback LAN IPs when binding wildcard (`0.0.0.0`/`::`) or any
+    // non-loopback address so air-gapped and multi-NIC hosts are always reachable (`REQ-022 R5`).
+    if bind_is_wildcard || !is_loopback_host(bind_host) {
+        for &ip in discovered_lan_ips {
+            if is_usable_lan_ip(ip) {
+                sans.insert(NormalizedSan::Ip(ip));
+            }
+        }
     }
 
-    if let Some(local_ip) = detect_outbound_lan_ip() {
-        push_ip_san(&mut sans, local_ip);
+    for extra in extra_sans {
+        let candidate = extra
+            .trim()
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(extra.trim());
+        if let Ok(ip) = candidate.parse::<IpAddr>() {
+            if !ip.is_unspecified() {
+                sans.insert(NormalizedSan::Ip(ip));
+            }
+        } else if !candidate.is_empty() {
+            sans.insert(NormalizedSan::Dns(candidate.to_ascii_lowercase()));
+        }
     }
 
     if let Ok(host_env) = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")) {
@@ -459,9 +669,9 @@ fn collect_server_sans(bind_host: &str) -> Vec<SanType> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
         {
-            push_dns_san(&mut sans, &lower);
+            sans.insert(NormalizedSan::Dns(lower.clone()));
             if !lower.contains('.') {
-                push_dns_san(&mut sans, &format!("{lower}.local"));
+                sans.insert(NormalizedSan::Dns(format!("{lower}.local")));
             }
         }
     }
@@ -469,19 +679,37 @@ fn collect_server_sans(bind_host: &str) -> Vec<SanType> {
     sans
 }
 
-/// Best-effort non-transmitting UDP route probe to discover the primary local LAN IPv4 address
-/// without sending any packet over the network (`BR-005` air-gap safe).
-fn detect_outbound_lan_ip() -> Option<IpAddr> {
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    // RFC 5737 TEST-NET-1 documentation address; `connect` on UDP performs a local OS routing
-    // table lookup only and transmits zero packets.
-    socket.connect("192.0.2.1:80").ok()?;
-    let local = socket.local_addr().ok()?.ip();
-    if local.is_unspecified() || local.is_loopback() {
-        None
-    } else {
-        Some(local)
+fn extract_cert_sans(cert: &CertificateDer<'_>) -> Result<BTreeSet<NormalizedSan>, DomainError> {
+    let (_, parsed) = x509_parser::parse_x509_certificate(cert.as_ref()).map_err(|_| {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            "Failed to parse X.509 leaf certificate while inspecting SANs.",
+        )
+    })?;
+    let mut sans = BTreeSet::new();
+    if let Ok(Some(ext)) = parsed.subject_alternative_name() {
+        for name in &ext.value.general_names {
+            match name {
+                GeneralName::DNSName(dns) => {
+                    sans.insert(NormalizedSan::Dns(dns.to_ascii_lowercase()));
+                }
+                GeneralName::IPAddress(bytes) => match bytes.len() {
+                    4 => {
+                        let octets: [u8; 4] = [bytes[0], bytes[1], bytes[2], bytes[3]];
+                        sans.insert(NormalizedSan::Ip(IpAddr::V4(Ipv4Addr::from(octets))));
+                    }
+                    16 => {
+                        let mut octets = [0u8; 16];
+                        octets.copy_from_slice(bytes);
+                        sans.insert(NormalizedSan::Ip(IpAddr::V6(Ipv6Addr::from(octets))));
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
     }
+    Ok(sans)
 }
 
 fn parse_pem_certs(pem_bytes: &[u8]) -> Result<Vec<CertificateDer<'static>>, DomainError> {
@@ -530,18 +758,57 @@ fn build_server_config(
 
 #[cfg(test)]
 mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
     use nexus_protocol::{ErrorCode, new_uuid_v7};
     use rustls_pki_types::ServerName;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
-    use tokio_rustls::{TlsAcceptor, TlsConnector};
+    use tokio_rustls::TlsConnector;
 
     use crate::infra::fs::NexusDataDir;
 
     use super::{
         TlsCertSource, TlsConfig, build_client_config_with_ca_pem, export_ca_pem,
-        prepare_tls_runtime,
+        prepare_tls_runtime, prepare_tls_runtime_with_lan_ips,
     };
+
+    async fn verify_tls_handshake_for_server_name(
+        bundle: &super::TlsRuntimeBundle,
+        ca_pem: &[u8],
+        server_name: ServerName<'static>,
+    ) {
+        let client_cfg =
+            build_client_config_with_ca_pem(ca_pem).expect("build client config trusting CA");
+        let acceptor = bundle.tls_acceptor();
+        let connector = TlsConnector::from(client_cfg);
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test tcp listener");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut tls_stream = acceptor.accept(stream).await.expect("tls server accept");
+            let mut buf = [0u8; 4];
+            tls_stream.read_exact(&mut buf).await.expect("read ping");
+            assert_eq!(&buf, b"ping");
+            tls_stream.write_all(b"pong").await.expect("write pong");
+            tls_stream.shutdown().await.expect("shutdown");
+        });
+
+        let tcp = TcpStream::connect(addr).await.expect("connect");
+        let mut client_tls = connector
+            .connect(server_name, tcp)
+            .await
+            .expect("tls client handshake with local CA");
+        client_tls.write_all(b"ping").await.expect("write ping");
+        let mut reply = [0u8; 4];
+        client_tls.read_exact(&mut reply).await.expect("read pong");
+        assert_eq!(&reply, b"pong");
+        server_task.await.expect("server task finished");
+    }
 
     #[test]
     fn tls_policy_resolution_enforces_loopback_vs_lan_rules() {
@@ -564,79 +831,112 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auto_tls_generates_reuses_exports_ca_and_completes_real_tls_handshake() {
+    async fn auto_tls_covers_multi_nic_lan_ips_resigns_on_bind_change_and_enforces_key_acl() {
         let base_tmp = std::env::temp_dir().join(format!("dot-nexus-tls-test-{}", new_uuid_v7()));
         let data_dir = NexusDataDir::new(base_tmp.join("nexus"));
         let tls_cfg = TlsConfig::resolve("0.0.0.0", None, None, false).expect("lan tls");
 
-        // 1. First boot generates ca.pem, cert.pem, key.pem (no ca-key.pem on disk).
-        let first = prepare_tls_runtime(&data_dir, &tls_cfg, "0.0.0.0")
+        let nic1 = IpAddr::V4(Ipv4Addr::new(10, 10, 0, 5));
+        let nic2 = IpAddr::V4(Ipv4Addr::new(172, 16, 20, 8));
+
+        // 1. First boot generates ca.pem, ca-key.pem, cert.pem, key.pem covering BOTH LAN NICs.
+        let first = prepare_tls_runtime_with_lan_ips(&data_dir, &tls_cfg, "0.0.0.0", &[nic1, nic2])
             .expect("generate auto tls")
             .expect("tls enabled");
         assert_eq!(
             first.source,
             TlsCertSource::AutoLocalCa {
-                newly_generated: true
+                newly_generated: true,
+                leaf_resigned_under_existing_ca: false,
             }
         );
-        assert!(data_dir.tls_dir().join("ca.pem").exists());
-        assert!(data_dir.tls_dir().join("cert.pem").exists());
-        assert!(data_dir.tls_dir().join("key.pem").exists());
-        assert!(!data_dir.tls_dir().join("ca-key.pem").exists());
 
-        // 2. Second boot reuses the exact same CA and fingerprint without regenerating.
-        let second = prepare_tls_runtime(&data_dir, &tls_cfg, "0.0.0.0")
-            .expect("reuse auto tls")
-            .expect("tls enabled");
+        let exported_path = base_tmp.join("exported-ca.pem");
+        let exported = export_ca_pem(&data_dir, Some(&exported_path)).expect("export ca.pem");
+        assert_eq!(exported.fingerprint_sha256, first.fingerprint_sha256);
+
+        // Verify REAL TLS handshakes using BOTH LAN IP SANs (not just localhost!).
+        verify_tls_handshake_for_server_name(
+            &first,
+            exported.ca_pem.as_bytes(),
+            ServerName::IpAddress(nic1.into()),
+        )
+        .await;
+        verify_tls_handshake_for_server_name(
+            &first,
+            exported.ca_pem.as_bytes(),
+            ServerName::IpAddress(nic2.into()),
+        )
+        .await;
+
+        // 2. Second boot with same NICs reuses cert/key untouched.
+        let second =
+            prepare_tls_runtime_with_lan_ips(&data_dir, &tls_cfg, "0.0.0.0", &[nic1, nic2])
+                .expect("reuse auto tls")
+                .expect("tls enabled");
         assert_eq!(
             second.source,
             TlsCertSource::AutoLocalCa {
-                newly_generated: false
+                newly_generated: false,
+                leaf_resigned_under_existing_ca: false,
             }
         );
         assert_eq!(first.fingerprint_sha256, second.fingerprint_sha256);
 
-        // 3. Host-local export-ca writes ca.pem and returns identical SHA-256 fingerprint.
-        let exported_path = base_tmp.join("exported-ca.pem");
-        let exported = export_ca_pem(&data_dir, Some(&exported_path)).expect("export local ca.pem");
-        assert_eq!(exported.fingerprint_sha256, first.fingerprint_sha256);
+        // 3. Changing bind address to a new LAN IP re-signs ONLY leaf under the SAME trusted `ca.pem`!
+        let new_bind_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 50, 10));
+        let resigned =
+            prepare_tls_runtime_with_lan_ips(&data_dir, &tls_cfg, "192.168.50.10", &[nic1, nic2])
+                .expect("re-sign under existing CA")
+                .expect("tls enabled");
         assert_eq!(
-            std::fs::read_to_string(&exported_path).expect("read exported ca"),
-            exported.ca_pem
+            resigned.source,
+            TlsCertSource::AutoLocalCa {
+                newly_generated: true,
+                leaf_resigned_under_existing_ca: true,
+            }
         );
+        assert_eq!(
+            resigned.fingerprint_sha256, first.fingerprint_sha256,
+            "CA fingerprint must stay identical when re-signing leaf"
+        );
+        // Existing client trusting ORIGINAL `exported.ca_pem` completes handshake for the new IP!
+        verify_tls_handshake_for_server_name(
+            &resigned,
+            exported.ca_pem.as_bytes(),
+            ServerName::IpAddress(new_bind_ip.into()),
+        )
+        .await;
 
-        // 4. Perform a REAL rustls TLS handshake using the exported CA PEM.
-        let client_cfg = build_client_config_with_ca_pem(exported.ca_pem.as_bytes())
-            .expect("build client config trusting exported CA");
-        let acceptor = TlsAcceptor::from(second.server_config.clone());
-        let connector = TlsConnector::from(client_cfg);
+        // 4. If `ca-key.pem` was removed by operator and bind address changes again -> explicit ERR_VALIDATION!
+        std::fs::remove_file(data_dir.tls_dir().join("ca-key.pem")).expect("remove ca-key.pem");
+        let missing_san_err =
+            prepare_tls_runtime_with_lan_ips(&data_dir, &tls_cfg, "192.168.99.42", &[nic1, nic2])
+                .expect_err("missing SAN without ca-key.pem must fail explicitly");
+        assert_eq!(missing_san_err.code, ErrorCode::ErrValidation);
+        assert!(missing_san_err.message.contains("192.168.99.42"));
 
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind test tcp listener");
-        let addr = listener.local_addr().expect("local addr");
-
-        let server_task = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("accept");
-            let mut tls_stream = acceptor.accept(stream).await.expect("tls server accept");
-            let mut buf = [0u8; 4];
-            tls_stream.read_exact(&mut buf).await.expect("read ping");
-            assert_eq!(&buf, b"ping");
-            tls_stream.write_all(b"pong").await.expect("write pong");
-            tls_stream.shutdown().await.expect("shutdown");
-        });
-
-        let tcp = TcpStream::connect(addr).await.expect("connect");
-        let server_name = ServerName::try_from("localhost").expect("localhost sni");
-        let mut client_tls = connector
-            .connect(server_name, tcp)
-            .await
-            .expect("tls client handshake with local CA");
-        client_tls.write_all(b"ping").await.expect("write ping");
-        let mut reply = [0u8; 4];
-        client_tls.read_exact(&mut reply).await.expect("read pong");
-        assert_eq!(&reply, b"pong");
-        server_task.await.expect("server task finished");
+        // 5. Widening ACL on `key.pem` MUST cause reload to refuse loading (`REQ-022 R4`).
+        let key_path = data_dir.tls_dir().join("key.pem");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("icacls.exe")
+                .arg(&key_path)
+                .args(["/grant", "*S-1-1-0:(R)"])
+                .status()
+                .expect("widen key.pem ACL with Everyone read");
+            assert!(status.success());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644))
+                .expect("widen key.pem permissions");
+        }
+        let acl_err =
+            prepare_tls_runtime_with_lan_ips(&data_dir, &tls_cfg, "192.168.50.10", &[nic1, nic2])
+                .expect_err("overly permissive key.pem ACL must be rejected on reuse");
+        assert_eq!(acl_err.code, ErrorCode::ErrInternal);
 
         let _ = std::fs::remove_dir_all(&base_tmp);
     }

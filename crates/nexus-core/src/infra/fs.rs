@@ -385,10 +385,11 @@ pub struct AuthJsonFile {
 }
 
 impl AuthJsonFile {
-    /// Loads and validates `.nexus/auth.json` without following symlinks, reparse points, or hard links.
+    /// Loads and validates `.nexus/auth.json` without following symlinks, reparse points, or hard
+    /// links, and enforces owner-only file permissions/ACL (`REQ-022 R4`).
     pub fn load(data_dir: &NexusDataDir) -> Result<Option<Self>, DomainError> {
         let path = data_dir.auth_json_path();
-        let Some(bytes) = read_file_non_link_optional(&path)? else {
+        let Some(bytes) = read_file_non_link_optional_checked(&path, true)? else {
             return Ok(None);
         };
         let parsed: Self = serde_json::from_slice(&bytes).map_err(|_| {
@@ -406,7 +407,8 @@ impl AuthJsonFile {
         Ok(Some(parsed))
     }
 
-    /// Atomically persists `.nexus/auth.json` with restrictive owner-only permissions (`0600` on Unix).
+    /// Atomically persists `.nexus/auth.json` with restrictive owner-only permissions (`0600` on
+    /// Unix / owner-only protected DACL on Windows, `REQ-022 R4`).
     pub fn save(&self, data_dir: &NexusDataDir) -> Result<(), DomainError> {
         if !is_valid_sha256_hex(&self.worker_token_hash) {
             return Err(DomainError::validation(
@@ -493,6 +495,16 @@ pub(crate) fn ensure_regular_non_link_file_path(path: &Path) -> Result<(), Domai
 /// Reads an optional file atomically without following symlinks (`FollowSymlinks::No` via
 /// `cap-primitives`) and rejects Windows reparse points and multi-hard-link aliases (`nlink != 1`).
 pub(crate) fn read_file_non_link_optional(path: &Path) -> Result<Option<Vec<u8>>, DomainError> {
+    read_file_non_link_optional_checked(path, false)
+}
+
+/// Reads an optional file atomically with non-link/reparse/hard-link checks and, when
+/// `require_owner_only` is `true`, verifies owner-only permissions/ACL BEFORE returning secrets
+/// (`REQ-022 R4`, `data_model.md` §3).
+pub(crate) fn read_file_non_link_optional_checked(
+    path: &Path,
+    require_owner_only: bool,
+) -> Result<Option<Vec<u8>>, DomainError> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -521,6 +533,10 @@ pub(crate) fn read_file_non_link_optional(path: &Path) -> Result<Option<Vec<u8>>
 
     // Re-verify opened handle metadata (no path re-resolution) on both Unix and Windows.
     ensure_opened_file_non_link(&file)?;
+
+    if require_owner_only {
+        verify_owner_only_permissions(path, &file)?;
+    }
 
     let mut buf = Vec::new();
     file.read_to_end(&mut buf).map_err(|_| {
@@ -573,7 +589,8 @@ fn ensure_opened_file_non_link(file: &std::fs::File) -> Result<(), DomainError> 
 }
 
 /// Atomically writes `bytes` to `path` via a unique sibling temp file (`create_new`), refusing
-/// symlink/reparse/hard-link targets and applying Unix `0600` at creation time when `owner_only`.
+/// symlink/reparse/hard-link targets and enforcing owner-only permissions BEFORE any secret byte
+/// is written (`0600` on Unix, protected owner-only DACL via `icacls` on Windows, `REQ-022 R4`).
 pub(crate) fn write_file_atomic_safe(
     path: &Path,
     bytes: &[u8],
@@ -602,12 +619,42 @@ pub(crate) fn write_file_atomic_safe(
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(if owner_only { 0o600 } else { 0o644 });
     }
-    #[cfg(not(unix))]
-    {
-        let _ = owner_only;
-    }
 
-    let mut tmp_file = opts.open(&tmp_path).map_err(map_cap_dir_error)?;
+    let tmp_file = opts.open(&tmp_path).map_err(map_cap_dir_error)?;
+
+    // On Windows, apply AND verify the protected owner-only DACL on the empty 0-byte temp file
+    // BEFORE writing a single secret byte (`REQ-022 R4`).
+    #[cfg(windows)]
+    let mut tmp_file = if owner_only {
+        drop(tmp_file);
+        if let Err(err) = apply_and_verify_windows_owner_only_acl(&tmp_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let reopened = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&tmp_path)
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                map_cap_dir_error(e)
+            })?;
+        if let Err(err) = ensure_opened_file_non_link(&reopened) {
+            drop(reopened);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        reopened
+    } else {
+        tmp_file
+    };
+
+    #[cfg(not(windows))]
+    let mut tmp_file = tmp_file;
+
     let write_res = (|| -> std::io::Result<()> {
         tmp_file.write_all(bytes)?;
         tmp_file.sync_all()?;
@@ -643,6 +690,281 @@ pub(crate) fn write_file_atomic_safe(
         return Err(map_cap_dir_error(err));
     }
 
+    if owner_only {
+        verify_owner_only_acl_path(path)?;
+    }
+
+    Ok(())
+}
+
+/// Verifies owner-only permissions on an already-opened file handle and path (`REQ-022 R4`).
+fn verify_owner_only_permissions(path: &Path, file: &std::fs::File) -> Result<(), DomainError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = path;
+        let meta = file.metadata().map_err(map_cap_dir_error)?;
+        if (meta.mode() & 0o077) != 0 {
+            return Err(DomainError::new(
+                ErrorCode::ErrInternal,
+                "Refused to load secret file: POSIX permissions must be owner-only (0600).",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = file;
+        verify_windows_owner_only_acl(path)
+    }
+}
+
+fn verify_owner_only_acl_path(path: &Path) -> Result<(), DomainError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).map_err(map_cap_dir_error)?;
+        if (meta.mode() & 0o077) != 0 {
+            return Err(DomainError::new(
+                ErrorCode::ErrInternal,
+                "Secret file POSIX permissions are broader than 0600.",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        verify_windows_owner_only_acl(path)
+    }
+}
+
+#[cfg(windows)]
+fn system32_exe(name: &str) -> PathBuf {
+    let sys_root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    PathBuf::from(sys_root).join("System32").join(name)
+}
+
+#[cfg(windows)]
+fn current_windows_user_sid() -> Result<&'static str, DomainError> {
+    use std::sync::OnceLock;
+    static USER_SID: OnceLock<Result<String, String>> = OnceLock::new();
+    let cached = USER_SID.get_or_init(|| {
+        let output = std::process::Command::new(system32_exe("whoami.exe"))
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()
+            .map_err(|e| format!("failed to invoke whoami.exe: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "whoami.exe exited with status {:?}",
+                output.status.code()
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let line = stdout
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .ok_or_else(|| "whoami.exe returned empty output".to_owned())?;
+        // CSV format: `"DOMAIN\\User","S-1-5-21-..."`
+        let sid = line
+            .rsplit(',')
+            .next()
+            .map(|s| s.trim().trim_matches('"').to_owned())
+            .ok_or_else(|| "unable to parse SID column from whoami output".to_owned())?;
+        if !sid.starts_with("S-1-") {
+            return Err(format!("unexpected Windows SID format: '{sid}'"));
+        }
+        Ok(sid)
+    });
+
+    match cached {
+        Ok(sid) => Ok(sid.as_str()),
+        Err(reason) => Err(DomainError::new(
+            ErrorCode::ErrInternal,
+            format!("Unable to resolve current Windows owner SID for secret ACL: {reason}"),
+        )),
+    }
+}
+
+#[cfg(windows)]
+fn apply_and_verify_windows_owner_only_acl(path: &Path) -> Result<(), DomainError> {
+    let sid = current_windows_user_sid()?;
+    let grant_arg = format!("*{sid}:(F)");
+    let output = std::process::Command::new(system32_exe("icacls.exe"))
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r", &grant_arg])
+        .output()
+        .map_err(|_| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                "Failed to execute icacls.exe to restrict secret file ACL.",
+            )
+        })?;
+    if !output.status.success() {
+        return Err(DomainError::new(
+            ErrorCode::ErrInternal,
+            "icacls.exe failed to apply owner-only DACL to secret file.",
+        ));
+    }
+    verify_windows_owner_only_acl(path)
+}
+
+#[cfg(windows)]
+fn verify_windows_owner_only_acl(path: &Path) -> Result<(), DomainError> {
+    let expected_sid = current_windows_user_sid()?;
+    let sddl = read_windows_sddl_via_icacls(path)?;
+    validate_owner_only_sddl(&sddl, expected_sid)
+}
+
+#[cfg(windows)]
+fn read_windows_sddl_via_icacls(path: &Path) -> Result<String, DomainError> {
+    let tmp_acl = std::env::temp_dir().join(format!("dot-nexus-acl-{}.sddl", new_uuid_v7()));
+    let output = std::process::Command::new(system32_exe("icacls.exe"))
+        .arg(path)
+        .arg("/save")
+        .arg(&tmp_acl)
+        .output();
+
+    let raw_bytes = match output {
+        Ok(out) if out.status.success() => std::fs::read(&tmp_acl),
+        _ => {
+            let _ = std::fs::remove_file(&tmp_acl);
+            return Err(DomainError::new(
+                ErrorCode::ErrInternal,
+                "icacls.exe failed to inspect secret file security descriptor.",
+            ));
+        }
+    };
+    let _ = std::fs::remove_file(&tmp_acl);
+
+    let bytes = raw_bytes.map_err(|_| {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            "Failed to read exported SDDL inspection file.",
+        )
+    })?;
+    let decoded = decode_utf16le_or_utf8(&bytes)?;
+
+    // `icacls /save` writes two lines: line 1 = file name, line 2 = SDDL string (e.g. `D:PAI(...)`).
+    decoded
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("D:") || line.contains("D:"))
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                "No DACL found in secret file security descriptor.",
+            )
+        })
+}
+
+#[cfg(windows)]
+fn decode_utf16le_or_utf8(bytes: &[u8]) -> Result<String, DomainError> {
+    let slice = if bytes.starts_with(&[0xFF, 0xFE]) {
+        &bytes[2..]
+    } else if bytes.len() >= 2 && bytes[1] == 0 {
+        bytes
+    } else {
+        return String::from_utf8(bytes.to_vec()).map_err(|_| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                "Invalid UTF-8 in icacls SDDL output.",
+            )
+        });
+    };
+
+    if slice.len() % 2 != 0 {
+        return Err(DomainError::new(
+            ErrorCode::ErrInternal,
+            "Truncated UTF-16LE SDDL output from icacls.",
+        ));
+    }
+    let units: Vec<u16> = slice
+        .chunks_exact(2)
+        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .collect();
+    String::from_utf16(&units).map_err(|_| {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            "Invalid UTF-16LE SDDL output from icacls.",
+        )
+    })
+}
+
+/// Validates a Windows SDDL string (`D:PAI(A;;FA;;;S-1-5-...)`) strictly permits ONLY
+/// `expected_owner_sid` with inheritance disabled (`P` flag on DACL).
+pub(crate) fn validate_owner_only_sddl(
+    sddl: &str,
+    expected_owner_sid: &str,
+) -> Result<(), DomainError> {
+    let dacl_start = sddl.find("D:").ok_or_else(|| {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            "Secret file SDDL does not contain a DACL (`D:`).",
+        )
+    })?;
+    let after_d = &sddl[dacl_start + 2..];
+    // Stop before SACL (`S:`) if present.
+    let dacl_section = match after_d.find("S:") {
+        Some(idx) => &after_d[..idx],
+        None => after_d,
+    };
+
+    let first_paren = dacl_section.find('(').ok_or_else(|| {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            "Secret file DACL contains no ACE entries.",
+        )
+    })?;
+    let dacl_flags = &dacl_section[..first_paren];
+    if !dacl_flags.contains('P') {
+        return Err(DomainError::new(
+            ErrorCode::ErrInternal,
+            "Secret file DACL must disable inheritance (`D:P...`) so broader parent ACLs cannot leak access.",
+        ));
+    }
+
+    let aces_str = &dacl_section[first_paren..];
+    let mut ace_count = 0usize;
+    let mut rest = aces_str;
+    while let Some(open) = rest.find('(') {
+        let after_open = &rest[open + 1..];
+        let close = after_open.find(')').ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                "Malformed ACE entry in secret file SDDL.",
+            )
+        })?;
+        let ace = &after_open[..close];
+        let fields: Vec<&str> = ace.split(';').collect();
+        if fields.len() != 6 {
+            return Err(DomainError::new(
+                ErrorCode::ErrInternal,
+                "Unexpected ACE field structure in secret file SDDL.",
+            ));
+        }
+        let ace_type = fields[0];
+        let account_sid = fields[5];
+        if ace_type != "A" || account_sid != expected_owner_sid {
+            return Err(DomainError::new(
+                ErrorCode::ErrInternal,
+                format!(
+                    "Refused secret file with non-owner ACL entry (principal '{account_sid}' != owner)."
+                ),
+            ));
+        }
+        ace_count += 1;
+        rest = &after_open[close + 1..];
+    }
+
+    if ace_count == 0 {
+        return Err(DomainError::new(
+            ErrorCode::ErrInternal,
+            "Secret file DACL contains zero owner ACE entries.",
+        ));
+    }
     Ok(())
 }
 
@@ -936,14 +1258,38 @@ mod tests {
         std::fs::remove_file(&alias).expect("remove hard link");
 
         // Unknown fields (e.g. accidental human_token_hash) must be rejected (`REQ-006 R3`).
-        std::fs::write(
-            data_dir.auth_json_path(),
-            format!(r#"{{"worker_token_hash":"{valid_hash}","human_token_hash":"{valid_hash}"}}"#),
-        )
-        .expect("write poisoned auth.json");
+        let poisoned =
+            format!(r#"{{"worker_token_hash":"{valid_hash}","human_token_hash":"{valid_hash}"}}"#);
+        super::write_file_atomic_safe(&data_dir.auth_json_path(), poisoned.as_bytes(), true)
+            .expect("write poisoned auth.json with valid owner ACL");
         let parse_err = super::AuthJsonFile::load(&data_dir)
             .expect_err("unknown human_token_hash field must fail");
         assert_eq!(parse_err.code, ErrorCode::ErrInternal);
+
+        // SDDL owner-only validator unit checks (`REQ-022 R4`).
+        assert!(
+            super::validate_owner_only_sddl(
+                "D:PAI(A;;FA;;;S-1-5-21-100-200-300-1001)",
+                "S-1-5-21-100-200-300-1001"
+            )
+            .is_ok()
+        );
+        assert!(
+            super::validate_owner_only_sddl(
+                "D:AI(A;;FA;;;S-1-5-21-100-200-300-1001)",
+                "S-1-5-21-100-200-300-1001"
+            )
+            .is_err(),
+            "unprotected inherited DACL must be rejected"
+        );
+        assert!(
+            super::validate_owner_only_sddl(
+                "D:PAI(A;;FA;;;S-1-5-21-100-200-300-1001)(A;;FR;;;WD)",
+                "S-1-5-21-100-200-300-1001"
+            )
+            .is_err(),
+            "Everyone (WD) read ACE must be rejected"
+        );
 
         let _ = std::fs::remove_dir_all(&base_tmp);
     }

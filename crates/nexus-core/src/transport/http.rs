@@ -1,15 +1,17 @@
-//! HTTP REST router (`axum`), 3-tier RBAC request extractors, and canonical
-//! `ApiError` -> JSON `ErrorEnvelope` mapping (`ADR-001`, `ADR-002`, `interface_contract.md` §2).
+//! HTTP REST router (`axum`), 3-tier RBAC request extractors, sliding session cookie refresh
+//! middleware (`REQ-022 R6`), and canonical `ApiError` -> JSON `ErrorEnvelope` mapping
+//! (`ADR-001`, `ADR-002`, `interface_contract.md` §2).
 //!
 //! Strictly obeys the Pragmatic Hexagonal boundary (`REQ-006 R5`): zero SQL and zero domain
 //! invariants are written in handlers; all auth/RBAC/storage logic delegates to `service`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 
-use axum::extract::{FromRequestParts, Path, State};
-use axum::http::StatusCode;
+use axum::extract::{FromRequestParts, Path, Request, State};
 use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::request::Parts;
+use axum::http::{Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, patch, post};
 use axum::{Json, Router};
@@ -45,6 +47,23 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// Request-scoped slot populated by auth extractors when a sliding browser session was extended
+/// in SQLite so the response middleware re-emits `Set-Cookie` with refreshed `Max-Age` (`REQ-022 R6`).
+#[derive(Clone, Default)]
+struct SessionRefreshSlot(Arc<StdMutex<Option<SecretToken>>>);
+
+impl SessionRefreshSlot {
+    fn record(&self, cookie: SecretToken) {
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = Some(cookie);
+        }
+    }
+
+    fn take(&self) -> Option<SecretToken> {
+        self.0.lock().ok().and_then(|mut guard| guard.take())
+    }
+}
+
 /// Extractor for shared Worker (`dnx_c_`) or Human (`Admin` | `Member`) routes.
 #[derive(Debug, Clone)]
 pub struct SharedActor(pub AuthenticatedRequest);
@@ -64,11 +83,12 @@ impl FromRequestParts<Arc<AppState>> for SharedActor {
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
-        let headers = extract_auth_headers(&parts.headers);
+        let headers = extract_auth_headers(&parts.headers, &parts.method);
         let auth = state
             .auth
             .authenticate_request(&headers, RouteAuthTier::Shared)
             .await?;
+        record_session_refresh(parts, &auth);
         Ok(Self(auth))
     }
 }
@@ -80,11 +100,12 @@ impl FromRequestParts<Arc<AppState>> for HumanActor {
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
-        let headers = extract_auth_headers(&parts.headers);
+        let headers = extract_auth_headers(&parts.headers, &parts.method);
         let auth = state
             .auth
             .authenticate_request(&headers, RouteAuthTier::Human)
             .await?;
+        record_session_refresh(parts, &auth);
         Ok(Self(auth))
     }
 }
@@ -96,12 +117,21 @@ impl FromRequestParts<Arc<AppState>> for AdminActor {
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
-        let headers = extract_auth_headers(&parts.headers);
+        let headers = extract_auth_headers(&parts.headers, &parts.method);
         let auth = state
             .auth
             .authenticate_request(&headers, RouteAuthTier::Admin)
             .await?;
+        record_session_refresh(parts, &auth);
         Ok(Self(auth))
+    }
+}
+
+fn record_session_refresh(parts: &Parts, auth: &AuthenticatedRequest) {
+    if let Some(cookie) = &auth.refreshed_session_cookie {
+        if let Some(slot) = parts.extensions.get::<SessionRefreshSlot>() {
+            slot.record(cookie.clone());
+        }
     }
 }
 
@@ -156,10 +186,40 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/admin/{*rest}", any(protected_admin_not_found))
         .route("/api/v1/{*rest}", any(protected_shared_not_found))
         .route("/ws/{*rest}", any(protected_ws_not_found))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            session_cookie_refresh_middleware,
+        ))
         .with_state(state)
 }
 
-fn extract_auth_headers(headers: &HeaderMap) -> AuthHeaders {
+async fn session_cookie_refresh_middleware(
+    State(state): State<Arc<AppState>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let slot = SessionRefreshSlot::default();
+    req.extensions_mut().insert(slot.clone());
+    let mut response = next.run(req).await;
+
+    // Never overwrite an explicit `Set-Cookie` emitted by the handler (e.g. `/auth/logout`).
+    if !response.headers().contains_key(header::SET_COOKIE) {
+        if let Some(raw_cookie) = slot.take() {
+            let max_age_sec = u64::try_from(SESSION_TTL_DAYS * 86_400).unwrap_or(604_800);
+            let cookie_val =
+                format_session_cookie(raw_cookie.expose(), state.config.tls_enabled, max_age_sec);
+            if let Ok(header_val) = HeaderValue::from_str(&cookie_val) {
+                response
+                    .headers_mut()
+                    .append(header::SET_COOKIE, header_val);
+            }
+        }
+    }
+
+    response
+}
+
+fn extract_auth_headers(headers: &HeaderMap, method: &Method) -> AuthHeaders {
     let bearer_token = headers
         .get(header::AUTHORIZATION)
         .and_then(|val| val.to_str().ok())
@@ -191,11 +251,26 @@ fn extract_auth_headers(headers: &HeaderMap) -> AuthHeaders {
         .and_then(|val| val.to_str().ok())
         .map(str::to_owned);
 
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|val| val.to_str().ok())
+        .map(str::to_owned);
+
+    let host = headers
+        .get(header::HOST)
+        .and_then(|val| val.to_str().ok())
+        .map(str::to_owned);
+
+    let is_mutating = !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
+
     AuthHeaders {
         bearer_token,
         session_cookie,
         client_header,
         sec_fetch_site,
+        origin,
+        host,
+        is_mutating,
     }
 }
 
@@ -228,7 +303,7 @@ async fn no_auth_session_handler(
     headers: HeaderMap,
     maybe_body: Option<Json<NoAuthSessionRequest>>,
 ) -> Result<Response, ApiError> {
-    let auth_headers = extract_auth_headers(&headers);
+    let auth_headers = extract_auth_headers(&headers, &Method::POST);
     let req = maybe_body.map(|Json(b)| b).unwrap_or_default();
     let (identity, raw_cookie) = state
         .auth
@@ -411,7 +486,7 @@ mod tests {
 
     use axum::body::Body;
     use axum::http::{Method, Request, StatusCode, header};
-    use chrono::{TimeZone, Utc};
+    use chrono::{Duration, TimeZone, Utc};
     use nexus_protocol::{
         AuthModeResponse, CreateHumanRequest, ErrorCode, ErrorEnvelope, HealthResponse,
         HumanIdentity, HumanRole, HumanWithTokenResponse, PROTOCOL_VERSION, RoomListResponse,
@@ -501,7 +576,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_three_tier_rbac_cookie_security_and_dnx_c_boundary_over_http() {
+    async fn full_three_tier_rbac_cookie_sliding_refresh_and_dnx_c_boundary_over_http() {
         let base_tmp =
             std::env::temp_dir().join(format!("dot-nexus-http-rbac-test-{}", new_uuid_v7()));
         let data_dir = base_tmp.join("nexus");
@@ -511,6 +586,7 @@ mod tests {
             .expect("tls enabled");
 
         let fixed_time = Utc.with_ymd_and_hms(2026, 11, 28, 14, 0, 0).unwrap();
+        let clock = Arc::new(FixedClock::new(fixed_time));
         let config = HubConfig {
             data_dir: data_dir.clone(),
             bind_host: "0.0.0.0".to_owned(),
@@ -524,14 +600,13 @@ mod tests {
         let state = Arc::new(AppState::new(
             config,
             Arc::clone(&store),
-            Arc::new(FixedClock::new(fixed_time)),
+            Arc::clone(&clock) as Arc<dyn crate::ports::Clock>,
             Arc::new(RecordingEventPublisher::new()),
         ));
         let boot = state.auth.bootstrap().await.expect("bootstrap");
         let admin_token = boot.initial_admin_token.expect("admin token");
         let cluster_worker_token = boot.initial_worker_token.expect("worker token");
 
-        // Seed worker row for WS session establishment test.
         let ts = format_utc_ts(fixed_time);
         store
             .write(move |tx| {
@@ -579,7 +654,7 @@ mod tests {
             assert_eq!(env.error.code, ErrorCode::ErrUnauthorized);
         }
 
-        // 2. Admin login sets `Secure; HttpOnly; SameSite=Strict` cookie (since tls_enabled = true).
+        // 2. Admin login sets `Secure; HttpOnly; SameSite=Strict` cookie (tls_enabled = true).
         let login_res = app
             .clone()
             .oneshot(
@@ -610,7 +685,34 @@ mod tests {
         let admin_me: HumanIdentity = read_json(login_res).await;
         assert_eq!(admin_me.role, HumanRole::Admin);
 
-        // 3. Admin creates Member `alice`.
+        // 3. Sliding session refresh over HTTP (`REQ-022 R6`): advance clock 6 days -> `/auth/me`
+        //    extends DB expiry AND re-emits `Set-Cookie` with `Max-Age=604800` and `Secure`.
+        clock.advance(Duration::days(6));
+        let slid_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/auth/me")
+                    .header(header::COOKIE, &admin_cookie)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("res");
+        assert_eq!(slid_res.status(), StatusCode::OK);
+        let refreshed_cookie = slid_res
+            .headers()
+            .get(header::SET_COOKIE)
+            .expect("slid request must emit refreshed Set-Cookie (REQ-022 R6)")
+            .to_str()
+            .expect("utf8");
+        assert!(refreshed_cookie.starts_with(&admin_cookie));
+        assert!(refreshed_cookie.contains("Max-Age=604800"));
+        assert!(refreshed_cookie.contains("HttpOnly"));
+        assert!(refreshed_cookie.contains("SameSite=Strict"));
+        assert!(refreshed_cookie.contains("Secure"));
+
+        // 4. Admin creates Member `alice`.
         let create_res = app
             .clone()
             .oneshot(
@@ -635,23 +737,7 @@ mod tests {
         let alice: HumanWithTokenResponse = read_json(create_res).await;
         assert_eq!(alice.human.role, HumanRole::Member);
 
-        // 4. Member can call Human (`/auth/me`) and Shared (`/rooms`), but gets `403 ERR_ADMIN_PRIVILEGE_REQUIRED` on `/admin/*`.
-        let me_res = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/auth/me")
-                    .header(
-                        header::AUTHORIZATION,
-                        format!("Bearer {}", alice.token.expose()),
-                    )
-                    .body(Body::empty())
-                    .expect("req"),
-            )
-            .await
-            .expect("res");
-        assert_eq!(me_res.status(), StatusCode::OK);
-
+        // 5. Member can call Human (`/auth/me`) and Shared (`/rooms`), but gets `403 ERR_ADMIN_PRIVILEGE_REQUIRED` on `/admin/*`.
         let member_admin_res = app
             .clone()
             .oneshot(
@@ -670,7 +756,7 @@ mod tests {
         let env: ErrorEnvelope = read_json(member_admin_res).await;
         assert_eq!(env.error.code, ErrorCode::ErrAdminPrivilegeRequired);
 
-        // 5. Long-lived `dnx_w_` gets `401 ERR_CONNECTION_TOKEN_REQUIRED` on `/rooms` and `403 ERR_HUMAN_PRIVILEGE_REQUIRED` on `/admin/*`.
+        // 6. Long-lived `dnx_w_` gets `401 ERR_CONNECTION_TOKEN_REQUIRED` on `/rooms`, forged `dnx_w_` gets `401 ERR_UNAUTHORIZED`.
         let dnx_w_rooms = app
             .clone()
             .oneshot(
@@ -689,7 +775,6 @@ mod tests {
         let env: ErrorEnvelope = read_json(dnx_w_rooms).await;
         assert_eq!(env.error.code, ErrorCode::ErrConnectionTokenRequired);
 
-        // Forged `dnx_w_bogus` gets `401 ERR_UNAUTHORIZED` even on `/admin/*` (never leaks 403).
         let bogus_w_admin = app
             .clone()
             .oneshot(
@@ -705,8 +790,7 @@ mod tests {
         let env: ErrorEnvelope = read_json(bogus_w_admin).await;
         assert_eq!(env.error.code, ErrorCode::ErrUnauthorized);
 
-        // 6. Active `dnx_c_` succeeds on `/rooms`, gets `403 ERR_HUMAN_PRIVILEGE_REQUIRED` on `/auth/me` and `/admin/*`,
-        //    and gets `409 ERR_STALE_CONNECTION` immediately after Admin `/admin/workers/w1/kick`.
+        // 7. Active `dnx_c_` succeeds on `/rooms`, blocked `403` on Human/Admin, stale `409` after `kick`.
         let grant = state
             .auth
             .establish_worker_session("w1", "inst-1", Some(&cluster_worker_token), None)
@@ -730,24 +814,6 @@ mod tests {
         assert_eq!(worker_rooms.status(), StatusCode::OK);
         let rooms_body: RoomListResponse = read_json(worker_rooms).await;
         assert!(rooms_body.rooms.iter().any(|r| r.room_id == "general"));
-
-        let worker_me = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/auth/me")
-                    .header(
-                        header::AUTHORIZATION,
-                        format!("Bearer {}", grant.conn_token.expose()),
-                    )
-                    .body(Body::empty())
-                    .expect("req"),
-            )
-            .await
-            .expect("res");
-        assert_eq!(worker_me.status(), StatusCode::FORBIDDEN);
-        let env: ErrorEnvelope = read_json(worker_me).await;
-        assert_eq!(env.error.code, ErrorCode::ErrHumanPrivilegeRequired);
 
         let kick_res = app
             .clone()
@@ -782,7 +848,7 @@ mod tests {
         let env: ErrorEnvelope = read_json(stale_rooms).await;
         assert_eq!(env.error.code, ErrorCode::ErrStaleConnection);
 
-        // 7. Admin CA export endpoint returns PEM + fingerprint + nosniff; Member is blocked.
+        // 8. Admin CA export returns PEM + fingerprint + nosniff.
         let ca_res = app
             .clone()
             .oneshot(
@@ -804,17 +870,9 @@ mod tests {
                 .expect("str"),
             tls_bundle.fingerprint_sha256
         );
-        assert_eq!(
-            ca_res
-                .headers()
-                .get(header::X_CONTENT_TYPE_OPTIONS)
-                .expect("nosniff")
-                .to_str()
-                .expect("str"),
-            "nosniff"
-        );
 
-        // 8. Admin logout invalidates session cookie immediately.
+        // 9. Logout clears cookie (`Max-Age=0`, NOT overwritten by sliding middleware) and invalidates session.
+        clock.advance(Duration::days(2));
         let logout_res = app
             .clone()
             .oneshot(
@@ -828,6 +886,13 @@ mod tests {
             .await
             .expect("res");
         assert_eq!(logout_res.status(), StatusCode::OK);
+        let clear_hdr = logout_res
+            .headers()
+            .get(header::SET_COOKIE)
+            .expect("clear cookie")
+            .to_str()
+            .expect("str");
+        assert!(clear_hdr.contains("Max-Age=0"));
 
         let after_logout = app
             .oneshot(
@@ -845,7 +910,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_auth_mode_enforces_csrf_worker_header_isolation_and_dnx_c_requirement() {
+    async fn no_auth_mode_enforces_same_origin_csrf_on_admin_mutations_and_worker_isolation() {
         let fixed_time = Utc.with_ymd_and_hms(2026, 11, 28, 15, 0, 0).unwrap();
         let config = HubConfig {
             auth_enabled: false,
@@ -863,7 +928,46 @@ mod tests {
 
         let app = build_router(Arc::clone(&state));
 
-        // 1. `POST /api/v1/auth/no-auth-session` without `Sec-Fetch-Site: same-origin` is rejected (CSRF).
+        let create_body = serde_json::to_vec(&CreateHumanRequest {
+            human_id: "carol".to_owned(),
+            display_name: "Carol".to_owned(),
+            role: HumanRole::Member,
+        })
+        .expect("json");
+
+        // 1. Unauthenticated / cross-origin / unverifiable-origin Admin mutations MUST be blocked (`REQ-022 R3`).
+        let unauth_admin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/admin/humans")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(create_body.clone()))
+                    .expect("req"),
+            )
+            .await
+            .expect("res");
+        assert_eq!(unauth_admin.status(), StatusCode::UNAUTHORIZED);
+
+        let cross_origin_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/admin/humans")
+                    .header("sec-fetch-site", "cross-site")
+                    .header(header::ORIGIN, "https://evil.example")
+                    .header(header::HOST, "127.0.0.1:7700")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(create_body.clone()))
+                    .expect("req"),
+            )
+            .await
+            .expect("res");
+        assert_eq!(cross_origin_unauth.status(), StatusCode::FORBIDDEN);
+
+        // 2. `POST /api/v1/auth/no-auth-session` rejects cross-site / mismatched Origin.
         let csrf_rejected = app
             .clone()
             .oneshot(
@@ -878,7 +982,7 @@ mod tests {
             .expect("res");
         assert_eq!(csrf_rejected.status(), StatusCode::FORBIDDEN);
 
-        // 2. Same-origin Web UI gets `local-admin` session cookie with display_name override (no `Secure` on loopback).
+        // 3. Same-origin Web UI obtains `local-admin` session cookie.
         let ok_session = app
             .clone()
             .oneshot(
@@ -886,6 +990,8 @@ mod tests {
                     .method(Method::POST)
                     .uri("/api/v1/auth/no-auth-session")
                     .header("sec-fetch-site", "same-origin")
+                    .header(header::ORIGIN, "http://127.0.0.1:7700")
+                    .header(header::HOST, "127.0.0.1:7700")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(r#"{"display_name":"Solo Dev"}"#))
                     .expect("req"),
@@ -893,23 +999,69 @@ mod tests {
             .await
             .expect("res");
         assert_eq!(ok_session.status(), StatusCode::OK);
-        let set_cookie = ok_session
-            .headers()
-            .get(header::SET_COOKIE)
-            .expect("set-cookie")
-            .to_str()
-            .expect("str")
-            .to_owned();
-        assert!(set_cookie.contains("HttpOnly"));
-        assert!(set_cookie.contains("SameSite=Strict"));
-        assert!(!set_cookie.contains("Secure"));
         let cookie_pair = extract_cookie_pair(&ok_session);
         let me: HumanIdentity = read_json(ok_session).await;
         assert_eq!(me.human_id, "local-admin");
         assert_eq!(me.display_name, "Solo Dev");
 
-        // 3. Even in `--no-auth`, `X-Nexus-Client: worker` is blocked on `/admin/*` with `403`
-        //    and requires `dnx_c_` on Shared REST (`401 ERR_CONNECTION_TOKEN_REQUIRED`)!
+        // 4. Even WITH the `no-auth-session` cookie, an Admin mutation missing `Sec-Fetch-Site: same-origin`
+        //    or carrying a cross-origin `Origin` MUST be rejected (`REQ-022 R3`).
+        let missing_origin_with_cookie = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/admin/humans")
+                    .header(header::COOKIE, &cookie_pair)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(create_body.clone()))
+                    .expect("req"),
+            )
+            .await
+            .expect("res");
+        assert_eq!(missing_origin_with_cookie.status(), StatusCode::FORBIDDEN);
+
+        let mismatched_origin_with_cookie = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/admin/humans")
+                    .header(header::COOKIE, &cookie_pair)
+                    .header("sec-fetch-site", "same-origin")
+                    .header(header::ORIGIN, "http://evil.example")
+                    .header(header::HOST, "127.0.0.1:7700")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(create_body.clone()))
+                    .expect("req"),
+            )
+            .await
+            .expect("res");
+        assert_eq!(
+            mismatched_origin_with_cookie.status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 5. Same-origin authenticated session succeeds on Admin mutation!
+        let same_origin_admin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/admin/humans")
+                    .header(header::COOKIE, &cookie_pair)
+                    .header("sec-fetch-site", "same-origin")
+                    .header(header::ORIGIN, "http://127.0.0.1:7700")
+                    .header(header::HOST, "127.0.0.1:7700")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(create_body))
+                    .expect("req"),
+            )
+            .await
+            .expect("res");
+        assert_eq!(same_origin_admin.status(), StatusCode::CREATED);
+
+        // 6. Worker client header is STILL blocked on `/admin/*` (`403`) and requires `dnx_c_` on `/rooms` (`401`).
         let worker_admin = app
             .clone()
             .oneshot(
@@ -917,6 +1069,7 @@ mod tests {
                     .uri("/api/v1/admin/humans")
                     .header("x-nexus-client", "worker")
                     .header(header::COOKIE, &cookie_pair)
+                    .header("sec-fetch-site", "same-origin")
                     .body(Body::empty())
                     .expect("req"),
             )

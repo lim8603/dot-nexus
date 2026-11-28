@@ -16,6 +16,7 @@ cap-primitives.workspace = true
 cap-std.workspace = true
 chrono.workspace = true
 fs4.workspace = true
+if-addrs.workspace = true
 io-lifetimes.workspace = true
 nexus-protocol.workspace = true
 rand.workspace = true
@@ -32,6 +33,7 @@ tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+x509-parser.workspace = true
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

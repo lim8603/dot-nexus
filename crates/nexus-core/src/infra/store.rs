@@ -793,9 +793,32 @@ impl HubStore {
         T: Send + 'static,
         F: FnOnce(&Transaction<'_>) -> Result<T, DomainError> + Send + 'static,
     {
+        self.write_with_post_commit(op, |_| {}).await
+    }
+
+    /// Executes an atomic `BEGIN IMMEDIATE` write transaction on the dedicated writer thread and,
+    /// ONLY if `COMMIT` succeeds, immediately executes `post_commit(&value)` synchronously on the
+    /// same writer thread before the next write job can begin.
+    ///
+    /// Guarantees strict total ordering between SQLite commits and in-memory state transitions
+    /// (such as connection token / WebSocket revocation) even under concurrent requests or caller
+    /// async cancellation (`REQ-022 R1`, `REQ-022 R2`).
+    pub async fn write_with_post_commit<T, F, P>(
+        &self,
+        op: F,
+        post_commit: P,
+    ) -> Result<T, DomainError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>) -> Result<T, DomainError> + Send + 'static,
+        P: FnOnce(&T) + Send + 'static,
+    {
         let (reply_tx, reply_rx) = oneshot::channel();
         let job: WriterJob = Box::new(move |conn: &mut Connection| {
             let outcome = run_immediate_tx(conn, op);
+            if let Ok(ref value) = outcome {
+                post_commit(value);
+            }
             let _ = reply_tx.send(outcome);
         });
 

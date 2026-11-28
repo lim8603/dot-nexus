@@ -177,6 +177,61 @@ pub fn is_same_origin_fetch_site(value: &str) -> bool {
     value.trim().eq_ignore_ascii_case("same-origin")
 }
 
+/// Returns `true` when an HTTP `Origin` header (`http[s]://<authority>`) matches the request's
+/// `Host` header authority (`REQ-022 R3`), defending against cross-origin browser requests.
+#[must_use]
+pub fn is_origin_matching_host(origin: &str, host: &str, tls_enabled: bool) -> bool {
+    let origin_trimmed = origin.trim().trim_end_matches('/');
+    let host_trimmed = host.trim();
+    if origin_trimmed.is_empty()
+        || host_trimmed.is_empty()
+        || origin_trimmed.eq_ignore_ascii_case("null")
+    {
+        return false;
+    }
+
+    let (scheme, authority) = if let Some(rest) = origin_trimmed.strip_prefix("https://") {
+        ("https", rest)
+    } else if let Some(rest) = origin_trimmed.strip_prefix("http://") {
+        ("http", rest)
+    } else {
+        return false;
+    };
+
+    // Origin must not contain path/query/userinfo delimiters.
+    if authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+    {
+        return false;
+    }
+
+    if tls_enabled && scheme != "https" {
+        return false;
+    }
+
+    let default_port = if scheme == "https" { "443" } else { "80" };
+    normalize_authority_with_default_port(authority, default_port).eq_ignore_ascii_case(
+        &normalize_authority_with_default_port(host_trimmed, default_port),
+    )
+}
+
+fn normalize_authority_with_default_port(authority: &str, default_port: &str) -> String {
+    let lower = authority.to_ascii_lowercase();
+    if lower.starts_with('[') {
+        if lower.contains("]:") {
+            lower
+        } else {
+            format!("{lower}:{default_port}")
+        }
+    } else if lower.contains(':') {
+        lower
+    } else {
+        format!("{lower}:{default_port}")
+    }
+}
+
 /// Extracts the `dnx_session` cookie value from one or more HTTP `Cookie` header strings.
 #[must_use]
 pub fn extract_session_cookie<'a, I>(cookie_headers: I) -> Option<&'a str>
@@ -398,6 +453,32 @@ mod tests {
             Some("abc123")
         );
         assert_eq!(extract_session_cookie(["foo=bar"]), None);
+
+        assert!(super::is_origin_matching_host(
+            "http://127.0.0.1:7700",
+            "127.0.0.1:7700",
+            false
+        ));
+        assert!(super::is_origin_matching_host(
+            "https://hub.lan",
+            "hub.lan:443",
+            true
+        ));
+        assert!(!super::is_origin_matching_host(
+            "http://hub.lan",
+            "hub.lan",
+            true
+        ));
+        assert!(!super::is_origin_matching_host(
+            "https://evil.example",
+            "127.0.0.1:7700",
+            false
+        ));
+        assert!(!super::is_origin_matching_host(
+            "null",
+            "127.0.0.1:7700",
+            false
+        ));
     }
 
     #[test]
