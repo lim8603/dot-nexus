@@ -1269,25 +1269,30 @@ impl HubStore {
         let (reply_tx, reply_rx) = oneshot::channel();
         let error_guard_writer = Arc::clone(&error_guard);
         #[cfg(test)]
-        let hook_inner = Arc::clone(&self.inner);
+        let hook_inner = Arc::downgrade(&self.inner);
 
         let job: WriterJob = Box::new(move |conn: &mut Connection| {
             #[cfg(test)]
-            if let Some(hook) = hook_inner
-                .before_write_run_hook
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take()
-            {
-                hook();
-            }
+            let (before_hook, injected_fault) = if let Some(inner) = hook_inner.upgrade() {
+                let hook = inner
+                    .before_write_run_hook
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                let fault = inner
+                    .next_write_fault
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                (hook, fault)
+            } else {
+                (None, None)
+            };
 
             #[cfg(test)]
-            let injected_fault = hook_inner
-                .next_write_fault
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take();
+            if let Some(hook) = before_hook {
+                hook();
+            }
 
             #[cfg(test)]
             let outcome = run_immediate_tx_with_fault(conn, op, injected_fault);
@@ -1414,7 +1419,7 @@ impl HubStore {
         let cleanup_slot: Arc<StdMutex<Option<C>>> = Arc::new(StdMutex::new(Some(on_undelivered)));
         let cleanup_writer = Arc::clone(&cleanup_slot);
         #[cfg(test)]
-        let hook_inner = Arc::clone(&self.inner);
+        let hook_inner = Arc::downgrade(&self.inner);
 
         let job: WriterJob = Box::new(move |conn: &mut Connection| {
             if reply_tx.is_closed() {
@@ -1425,13 +1430,17 @@ impl HubStore {
                 post_commit(value);
             }
             #[cfg(test)]
-            if let Some(hook) = hook_inner
-                .before_cancellable_send_hook
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take()
             {
-                hook();
+                let before_send = hook_inner.upgrade().and_then(|inner| {
+                    inner
+                        .before_cancellable_send_hook
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take()
+                });
+                if let Some(hook) = before_send {
+                    hook();
+                }
             }
             if let Err(Ok(undelivered)) = reply_tx.send(outcome) {
                 let cleanup = cleanup_writer

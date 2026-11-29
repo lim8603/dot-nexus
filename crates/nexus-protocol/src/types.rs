@@ -353,6 +353,9 @@ pub struct AuthModeResponse {
     pub auth_enabled: bool,
     /// Whether TLS (HTTPS/WSS) is enabled.
     pub tls_enabled: bool,
+    /// Whether the hub was started via `dot-nexus up` (Tier 1 same-OS-user isolation notice, `SCR-001`).
+    #[serde(default)]
+    pub is_up_mode: bool,
 }
 
 /// Authenticated Human identity payload (`FR-019`).

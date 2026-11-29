@@ -46,6 +46,7 @@ use crate::service::room::{
     MessageListQuery, PublishedAttachmentCleanup, RoomService, UploadedAttachmentCommit,
 };
 use crate::state::AppState;
+use crate::transport::ui::serve_embedded_ui;
 use crate::transport::ws::{WS_UI_PATH, ws_ui_handler};
 
 /// HTTP transport adapter mapping `DomainError` 1:1 to HTTP status code and `ErrorEnvelope`.
@@ -220,6 +221,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/admin/{*rest}", any(protected_admin_not_found))
         .route("/api/v1/{*rest}", any(protected_shared_not_found))
         .route("/ws/{*rest}", any(protected_ws_not_found))
+        // Embedded Web UI static assets & SPA fallback (`TASK-005`, `T2`, `embedded-ui` feature)
+        .fallback(serve_embedded_ui)
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             session_cookie_refresh_middleware,
@@ -1180,6 +1183,7 @@ mod tests {
             AuthModeResponse {
                 auth_enabled: true,
                 tls_enabled: true,
+                is_up_mode: true,
             }
         );
     }
@@ -1882,5 +1886,169 @@ mod tests {
         drop(room_dir);
         drop(state);
         let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[tokio::test]
+    async fn embedded_ui_routes_security_headers_spa_fallback_and_api_isolation() {
+        let store = HubStore::in_memory().expect("open in-memory store");
+        let config = HubConfig {
+            auth_enabled: true,
+            tls_enabled: false,
+            is_up_mode: true,
+            save_tokens: false,
+            allow_insecure_http: true,
+            ..HubConfig::default()
+        };
+        let (state, _bus) = AppState::with_defaults(config, store);
+        let app = build_router(Arc::new(state));
+
+        // API and WS catch-alls MUST remain `401` regardless of `embedded-ui` feature.
+        for path in ["/api/v1/unknown-route", "/ws/unknown-socket"] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .body(Body::empty())
+                        .expect("req"),
+                )
+                .await
+                .expect("res");
+            assert_eq!(
+                res.status(),
+                StatusCode::UNAUTHORIZED,
+                "protected path {path} must never fall back to embedded UI"
+            );
+        }
+
+        // POST / is always 405 Method Not Allowed.
+        let post_root = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("res");
+        assert_eq!(post_root.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        #[cfg(feature = "embedded-ui")]
+        {
+            let root_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/")
+                        .body(Body::empty())
+                        .expect("req"),
+                )
+                .await
+                .expect("res");
+            assert_eq!(root_res.status(), StatusCode::OK);
+            let ct = root_res
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(ct.starts_with("text/html"));
+            assert_eq!(
+                root_res
+                    .headers()
+                    .get(header::X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff")
+            );
+            let csp = root_res
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(csp.contains("default-src 'self'"));
+            assert!(csp.contains("object-src 'none'"));
+            let html = String::from_utf8(
+                axum::body::to_bytes(root_res.into_body(), 1024 * 1024)
+                    .await
+                    .expect("bytes")
+                    .to_vec(),
+            )
+            .expect("utf8");
+            assert!(html.contains("<div id=\"app\"></div>"));
+            assert!(
+                !html.contains("http://") && !html.contains("https://"),
+                "embedded index.html must contain zero external CDN/font URLs"
+            );
+
+            // PWA manifest, service worker, and local SVG icon must be served with exact MIME types.
+            for (uri, expected_prefix) in [
+                ("/manifest.webmanifest", "application/manifest+json"),
+                ("/sw.js", "application/javascript"),
+                ("/icons/icon.svg", "image/svg+xml"),
+            ] {
+                let res = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(uri)
+                            .body(Body::empty())
+                            .expect("req"),
+                    )
+                    .await
+                    .expect("res");
+                assert_eq!(res.status(), StatusCode::OK, "expected 200 for {uri}");
+                let got_ct = res
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                assert!(
+                    got_ct.starts_with(expected_prefix),
+                    "expected {expected_prefix} for {uri}, got {got_ct}"
+                );
+            }
+
+            // SPA client-side route falls back to index.html (`200`).
+            let spa_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/rooms/general")
+                        .body(Body::empty())
+                        .expect("req"),
+                )
+                .await
+                .expect("res");
+            assert_eq!(spa_res.status(), StatusCode::OK);
+
+            // Missing static asset MUST return `404`, never HTML.
+            let missing_asset = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/assets/nonexistent-chunk.js")
+                        .body(Body::empty())
+                        .expect("req"),
+                )
+                .await
+                .expect("res");
+            assert_eq!(missing_asset.status(), StatusCode::NOT_FOUND);
+        }
+
+        #[cfg(not(feature = "embedded-ui"))]
+        {
+            let root_res = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/")
+                        .body(Body::empty())
+                        .expect("req"),
+                )
+                .await
+                .expect("res");
+            assert_eq!(root_res.status(), StatusCode::NOT_FOUND);
+            let env: ErrorEnvelope = read_json(root_res).await;
+            assert_eq!(env.error.code, ErrorCode::ErrNotFound);
+        }
     }
 }

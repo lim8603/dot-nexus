@@ -1,0 +1,269 @@
+import type {
+  AttachmentDto,
+  AuthModeResponse,
+  CreateHumanRequest,
+  CreateRoomRequest,
+  ErrorEnvelope,
+  HumanIdentity,
+  HumanListResponse,
+  HumanWithTokenResponse,
+  MessageDto,
+  MessageListResponse,
+  PostMessageRequest,
+  RevokeHumanResponse,
+  RoomListResponse,
+  RoomSummary,
+  UpdateHumanRequest,
+} from "../types";
+
+export class ApiClientError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = "ApiClientError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function parseErrorResponse(res: Response): Promise<ApiClientError> {
+  try {
+    const body = (await res.json()) as Partial<ErrorEnvelope>;
+    if (body.error && typeof body.error.code === "string") {
+      return new ApiClientError(
+        res.status,
+        body.error.code,
+        body.error.message || res.statusText,
+      );
+    }
+  } catch {
+    // Fall through to status text.
+  }
+  return new ApiClientError(
+    res.status,
+    res.status === 401 ? "ERR_UNAUTHORIZED" : "ERR_HTTP",
+    res.statusText || `HTTP ${res.status}`,
+  );
+}
+
+async function requestJson<T>(
+  path: string,
+  init: RequestInit = {},
+): Promise<T> {
+  const headers = new Headers(init.headers);
+  if (init.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  const res = await fetch(path, {
+    ...init,
+    credentials: "same-origin",
+    headers,
+  });
+  if (!res.ok) {
+    throw await parseErrorResponse(res);
+  }
+  return (await res.json()) as T;
+}
+
+export function getAuthMode(): Promise<AuthModeResponse> {
+  return requestJson<AuthModeResponse>("/api/v1/auth/mode");
+}
+
+export function getAuthMe(): Promise<HumanIdentity> {
+  return requestJson<HumanIdentity>("/api/v1/auth/me");
+}
+
+export function loginWithToken(token: string): Promise<HumanIdentity> {
+  return requestJson<HumanIdentity>("/api/v1/auth/login", {
+    method: "POST",
+    body: JSON.stringify({ token }),
+  });
+}
+
+export function createNoAuthSession(displayName?: string): Promise<HumanIdentity> {
+  return requestJson<HumanIdentity>("/api/v1/auth/no-auth-session", {
+    method: "POST",
+    body: JSON.stringify(displayName ? { display_name: displayName } : {}),
+  });
+}
+
+export function logoutSession(): Promise<{ logged_out: boolean }> {
+  return requestJson<{ logged_out: boolean }>("/api/v1/auth/logout", {
+    method: "POST",
+  });
+}
+
+export function listRooms(): Promise<RoomListResponse> {
+  return requestJson<RoomListResponse>("/api/v1/rooms");
+}
+
+export function createRoom(req: CreateRoomRequest): Promise<RoomSummary> {
+  return requestJson<RoomSummary>("/api/v1/rooms", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+export interface ListMessagesOptions {
+  afterSeq?: number;
+  beforeSeq?: number;
+  threadId?: string;
+  includeThreads?: boolean;
+  limit?: number;
+}
+
+export function listMessages(
+  roomId: string,
+  opts: ListMessagesOptions = {},
+): Promise<MessageListResponse> {
+  const params = new URLSearchParams();
+  if (opts.afterSeq !== undefined) params.set("after_seq", String(opts.afterSeq));
+  if (opts.beforeSeq !== undefined) params.set("before_seq", String(opts.beforeSeq));
+  if (opts.threadId) params.set("thread_id", opts.threadId);
+  if (opts.includeThreads) params.set("include_threads", "true");
+  if (opts.limit !== undefined) params.set("limit", String(opts.limit));
+  const qs = params.toString();
+  const encodedRoom = encodeURIComponent(roomId);
+  return requestJson<MessageListResponse>(
+    `/api/v1/rooms/${encodedRoom}/messages${qs ? `?${qs}` : ""}`,
+  );
+}
+
+export function postMessage(
+  roomId: string,
+  req: PostMessageRequest,
+): Promise<MessageDto> {
+  return requestJson<MessageDto>(`/api/v1/rooms/${encodeURIComponent(roomId)}/messages`, {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+/**
+ * Streams a multipart file upload to `POST /api/v1/rooms/{room_id}/files` with real-time
+ * progress reporting and `AbortSignal` cancellation (`FR-003`).
+ */
+export function uploadRoomFile(
+  roomId: string,
+  file: File,
+  onProgress?: (loaded: number, total: number) => void,
+  signal?: AbortSignal,
+): Promise<AttachmentDto> {
+  return new Promise<AttachmentDto>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `/api/v1/rooms/${encodeURIComponent(roomId)}/files`, true);
+    xhr.withCredentials = true;
+
+    const onAbort = () => {
+      xhr.abort();
+      reject(new ApiClientError(0, "ERR_CANCELLED", "Upload cancelled."));
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    const cleanup = () => {
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
+
+    xhr.upload.onprogress = (ev) => {
+      if (onProgress) {
+        const total = ev.lengthComputable && ev.total > 0 ? ev.total : file.size;
+        onProgress(ev.loaded, total);
+      }
+    };
+
+    xhr.onerror = () => {
+      cleanup();
+      reject(new ApiClientError(0, "ERR_NETWORK", "Network error during file upload."));
+    };
+
+    xhr.onload = () => {
+      cleanup();
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(JSON.parse(xhr.responseText) as AttachmentDto);
+        } catch {
+          reject(new ApiClientError(xhr.status, "ERR_PARSE", "Invalid upload response."));
+        }
+        return;
+      }
+      try {
+        const body = JSON.parse(xhr.responseText) as Partial<ErrorEnvelope>;
+        if (body.error && typeof body.error.code === "string") {
+          reject(
+            new ApiClientError(
+              xhr.status,
+              body.error.code,
+              body.error.message || xhr.statusText,
+            ),
+          );
+          return;
+        }
+      } catch {
+        // Ignore parse failure.
+      }
+      reject(
+        new ApiClientError(
+          xhr.status,
+          "ERR_UPLOAD_FAILED",
+          xhr.statusText || `Upload failed (HTTP ${xhr.status})`,
+        ),
+      );
+    };
+
+    const form = new FormData();
+    form.append("file", file, file.name);
+    xhr.send(form);
+  });
+}
+
+export function adminListHumans(): Promise<HumanListResponse> {
+  return requestJson<HumanListResponse>("/api/v1/admin/humans");
+}
+
+export function adminCreateHuman(
+  req: CreateHumanRequest,
+): Promise<HumanWithTokenResponse> {
+  return requestJson<HumanWithTokenResponse>("/api/v1/admin/humans", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+export function adminUpdateHuman(
+  humanId: string,
+  req: UpdateHumanRequest,
+): Promise<{ human_id: string }> {
+  return requestJson<{ human_id: string }>(
+    `/api/v1/admin/humans/${encodeURIComponent(humanId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(req),
+    },
+  );
+}
+
+export function adminRotateHumanToken(
+  humanId: string,
+): Promise<HumanWithTokenResponse> {
+  return requestJson<HumanWithTokenResponse>(
+    `/api/v1/admin/humans/${encodeURIComponent(humanId)}/rotate-token`,
+    { method: "POST" },
+  );
+}
+
+export function adminRevokeHuman(humanId: string): Promise<RevokeHumanResponse> {
+  return requestJson<RevokeHumanResponse>(
+    `/api/v1/admin/humans/${encodeURIComponent(humanId)}/revoke`,
+    { method: "POST" },
+  );
+}

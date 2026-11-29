@@ -12,10 +12,14 @@ repository.workspace = true
 name = "dot-nexus"
 path = "src/main.rs"
 
+[features]
+default = ["embedded-ui"]
+embedded-ui = ["nexus-core/embedded-ui"]
+
 [dependencies]
 clap.workspace = true
 nexus-agent.workspace = true
-nexus-core.workspace = true
+nexus-core = { workspace = true, default-features = false }
 nexus-mcp.workspace = true
 nexus-protocol.workspace = true
 reqwest.workspace = true

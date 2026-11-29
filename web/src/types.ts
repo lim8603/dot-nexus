@@ -1,0 +1,206 @@
+/**
+ * TypeScript wire contracts mirroring `nexus-protocol` (`interface_contract.md` §2–§3).
+ */
+
+export type HumanRole = "admin" | "member";
+export type SenderType = "human" | "worker" | "system";
+export type LeaderType = "none" | "human" | "worker";
+export type WorkerMode = "daemon" | "mcp_only";
+export type WorkerStatus = "idle" | "busy" | "offline";
+export type AdapterKind =
+  | "claude_code"
+  | "codex"
+  | "gemini"
+  | "open_ai_compatible"
+  | "generic_command";
+export type ContextMetricKind = "exact" | "estimated";
+
+export interface ErrorEnvelope {
+  error: {
+    code: string;
+    message: string;
+    details?: unknown;
+  };
+}
+
+export interface AuthModeResponse {
+  auth_enabled: boolean;
+  tls_enabled: boolean;
+  is_up_mode?: boolean;
+}
+
+export interface HumanIdentity {
+  human_id: string;
+  display_name: string;
+  role: HumanRole;
+}
+
+export interface HumanPresenceDto {
+  human_id: string;
+  display_name: string;
+  role: HumanRole;
+  active_room_id: string | null;
+  connected_at: string;
+}
+
+export interface HumanAccountDto {
+  human_id: string;
+  display_name: string;
+  role: HumanRole;
+  is_active: boolean;
+  has_persistent_token: boolean;
+  created_by_human_id: string | null;
+  created_at: string;
+  revoked_at: string | null;
+  updated_at: string;
+}
+
+export interface HumanListResponse {
+  humans: HumanAccountDto[];
+}
+
+export interface CreateHumanRequest {
+  human_id: string;
+  display_name: string;
+  role: HumanRole;
+}
+
+export interface UpdateHumanRequest {
+  display_name?: string;
+  role?: HumanRole;
+}
+
+export interface HumanWithTokenResponse {
+  human: HumanAccountDto;
+  token: string;
+}
+
+export interface RevokeHumanResponse {
+  human: HumanAccountDto;
+}
+
+export interface RoomSummary {
+  room_id: string;
+  name: string;
+  description: string;
+  leader_type: LeaderType;
+  leader_id: string | null;
+  turn_budget: number;
+  auto_turn_count: number;
+  kill_switch: boolean;
+  ambient_worker_count: number;
+}
+
+export interface RoomListResponse {
+  rooms: RoomSummary[];
+}
+
+export interface CreateRoomRequest {
+  name: string;
+  description?: string;
+  turn_budget?: number;
+}
+
+export interface AttachmentDto {
+  attachment_id: string;
+  room_id: string;
+  filename: string;
+  mime_type: string;
+  byte_size: number;
+  sha256: string;
+  is_inline_safe: boolean;
+}
+
+export interface MessageDto {
+  message_id: string;
+  room_id: string;
+  thread_id: string | null;
+  seq_id: number;
+  sender_type: SenderType;
+  sender_id: string;
+  sender_display_name: string;
+  body_md: string;
+  attachments: AttachmentDto[];
+  created_at: string;
+}
+
+export interface PostMessageRequest {
+  body_md: string;
+  thread_id?: string | null;
+  attachment_ids?: string[];
+}
+
+export interface MessageListResponse {
+  messages: MessageDto[];
+  next_seq: number | null;
+  has_more: boolean;
+}
+
+export interface WorkerSummary {
+  worker_id: string;
+  display_name: string;
+  mode: WorkerMode;
+  adapter_kind: AdapterKind;
+  model_id: string;
+  supports_readonly_plan: boolean;
+  status: WorkerStatus;
+  active_generation: number;
+  context_pct: number | null;
+  context_metric_kind: ContextMetricKind | null;
+  host_name: string;
+  skills: string[];
+}
+
+export interface ResourceLockDto {
+  resource_name: string;
+  owner_worker_id: string;
+  lease_id: number;
+  reason: string;
+  acquired_at: string;
+  expires_at: string;
+}
+
+export interface LockWaiterDto {
+  resource_name: string;
+  seq: number;
+  worker_id: string;
+  expires_at: string;
+}
+
+export interface KillSwitchStateDto {
+  global: boolean;
+  rooms: string[];
+}
+
+export interface UiSnapshotInit {
+  me: HumanIdentity;
+  humans_online: HumanPresenceDto[];
+  rooms: RoomSummary[];
+  workers: WorkerSummary[];
+  locks: ResourceLockDto[];
+  waiters: LockWaiterDto[];
+  kill_switch: KillSwitchStateDto;
+}
+
+export type UiServerFrame =
+  | { type: "snapshot.init"; payload: UiSnapshotInit }
+  | { type: "human.presence_updated"; payload: { humans_online: HumanPresenceDto[] } }
+  | { type: "room.updated"; payload: RoomSummary }
+  | { type: "ambient.updated"; payload: { room_id: string; ambient_worker_count: number } }
+  | { type: "message.created"; payload: MessageDto }
+  | { type: "worker.updated"; payload: WorkerSummary }
+  | {
+      type: "lock.updated";
+      payload: { locks: ResourceLockDto[]; waiters: LockWaiterDto[] };
+    }
+  | { type: "kill_switch.updated"; payload: KillSwitchStateDto }
+  | {
+      type: "resync.required";
+      payload: { skipped_events: number; reason: string };
+    }
+  | { type: string; payload: unknown };
+
+export type UiClientFrame = {
+  type: "room.subscribe";
+  payload: { room_id: string };
+};

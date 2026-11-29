@@ -381,6 +381,7 @@ impl AuthService {
         AuthModeResponse {
             auth_enabled: self.config.auth_enabled,
             tls_enabled: self.config.tls_enabled,
+            is_up_mode: self.config.is_up_mode,
         }
     }
 
