@@ -407,6 +407,8 @@ let authGeneration = 0;
 let wsConnectionGeneration = 0;
 /** Batch-level AbortControllers for every active multi-file upload loop (`REQ-031 R2`). */
 const activeUploadBatchAborts = new Set<AbortController>();
+/** Shared in-flight initial room load promises so reconnect resyncs await completion instead of dropping (`REQ-032 R1`). */
+const inFlightRoomLoads = new Map<string, Promise<void>>();
 /** Pending logout HTTP request awaited before a rapid re-login to prevent cookie clobbering (`REQ-031 R2`). */
 let pendingLogoutPromise: Promise<void> | null = null;
 
@@ -438,6 +440,7 @@ const wsClient = new UiWsClient({
 function invalidateAuthSessionState(): void {
   authGeneration += 1;
   wsConnectionGeneration += 1;
+  inFlightRoomLoads.clear();
   for (const batchAbort of activeUploadBatchAborts) {
     batchAbort.abort();
   }
@@ -711,6 +714,7 @@ export async function ensureRoomLoaded(
   roomId: string,
   fetchPage: FetchMessagesPageFn = listMessages,
 ): Promise<void> {
+  const startAuthGen = authGeneration;
   const existing = timelines.value[roomId];
   if (existing && existing.loaded) {
     // If an inactive room became stale during a WS disconnect, replay its gap now (`REQ-030 R2`).
@@ -719,46 +723,89 @@ export async function ensureRoomLoaded(
     }
     return;
   }
-  if (existing && existing.loading) {
+
+  // If an initial load is already in flight (e.g., WS reconnect snapshot arrived before the slow
+  // initial REST response), await the shared promise and then trigger resync/retry (`REQ-032 R1`).
+  const inFlight = inFlightRoomLoads.get(roomId);
+  if (inFlight) {
+    await inFlight;
+    if (authGeneration !== startAuthGen || me.value === null) {
+      return;
+    }
+    const after = timelines.value[roomId];
+    if (after?.loaded) {
+      if (after.stale && !after.resyncInProgress) {
+        await resyncRoomAfterLag(roomId, fetchPage);
+      }
+      return;
+    }
+    if (after?.loading) {
+      return;
+    }
+    // Initial load failed before reconnect completed; fall through to retry cleanly now.
+  } else if (existing && existing.loading) {
     return;
   }
 
-  const startAuthGen = authGeneration;
   const startWsGen = wsConnectionGeneration;
-  updateTimeline(roomId, (prev) => ({ ...prev, loading: true }));
-  try {
-    const page = await fetchPage(roomId, { limit: 50 });
-    if (authGeneration !== startAuthGen) {
-      return;
-    }
-    const disconnectedDuringLoad =
-      wsConnectionGeneration !== startWsGen || wsState.value !== "connected";
-    const fetchedMaxSeq = computeMaxSeq(0, page.messages);
+  let needsAutoResync = false;
 
-    updateTimeline(roomId, (prev) => {
-      const merged = mergeMessagesAsc(prev.messages, page.messages);
-      return {
-        ...prev,
-        messages: merged,
-        loaded: true,
-        loading: false,
-        hasMore: page.has_more,
-        oldestCursor: page.next_seq,
-        lastRoomSeq: computeMaxSeq(prev.lastRoomSeq, page.messages),
-        stale: disconnectedDuringLoad,
-        staleEpoch: disconnectedDuringLoad ? prev.staleEpoch + 1 : prev.staleEpoch,
-        resyncCursor: disconnectedDuringLoad
-          ? (prev.resyncCursor ?? fetchedMaxSeq)
-          : null,
-        resyncError: null,
-      };
-    });
-  } catch (err) {
-    if (authGeneration !== startAuthGen) {
-      return;
+  const loadPromise = (async () => {
+    updateTimeline(roomId, (prev) => ({ ...prev, loading: true }));
+    try {
+      const page = await fetchPage(roomId, { limit: 50 });
+      if (authGeneration !== startAuthGen) {
+        return;
+      }
+      const disconnectedDuringLoad =
+        wsConnectionGeneration !== startWsGen || wsState.value !== "connected";
+      const fetchedMaxSeq = computeMaxSeq(0, page.messages);
+
+      updateTimeline(roomId, (prev) => {
+        const merged = mergeMessagesAsc(prev.messages, page.messages);
+        return {
+          ...prev,
+          messages: merged,
+          loaded: true,
+          loading: false,
+          hasMore: page.has_more,
+          oldestCursor: page.next_seq,
+          lastRoomSeq: computeMaxSeq(prev.lastRoomSeq, page.messages),
+          stale: disconnectedDuringLoad,
+          staleEpoch: disconnectedDuringLoad ? prev.staleEpoch + 1 : prev.staleEpoch,
+          resyncCursor: disconnectedDuringLoad
+            ? (prev.resyncCursor ?? fetchedMaxSeq)
+            : null,
+          resyncError: null,
+        };
+      });
+
+      needsAutoResync =
+        disconnectedDuringLoad &&
+        wsState.value === "connected" &&
+        activeRoomId.value === roomId &&
+        authGeneration === startAuthGen &&
+        me.value !== null;
+    } catch (err) {
+      if (authGeneration !== startAuthGen) {
+        return;
+      }
+      updateTimeline(roomId, (prev) => ({ ...prev, loading: false }));
+      handleApiFailure(err, startAuthGen);
     }
-    updateTimeline(roomId, (prev) => ({ ...prev, loading: false }));
-    handleApiFailure(err, startAuthGen);
+  })();
+
+  inFlightRoomLoads.set(roomId, loadPromise);
+  try {
+    await loadPromise;
+  } finally {
+    if (inFlightRoomLoads.get(roomId) === loadPromise) {
+      inFlightRoomLoads.delete(roomId);
+    }
+  }
+
+  if (needsAutoResync && authGeneration === startAuthGen && me.value !== null) {
+    await resyncRoomAfterLag(roomId, fetchPage);
   }
 }
 

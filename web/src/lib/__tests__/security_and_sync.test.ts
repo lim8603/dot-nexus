@@ -12,6 +12,7 @@ import { UiWsClient, type SessionProbeResult, type WsConnectionState } from "../
 import {
   EMPTY_COMPOSER,
   EMPTY_TIMELINE,
+  activeRoomId,
   addStagedAttachmentForRoom,
   adminUsersModalOpen,
   applyLiveMessageToTimeline,
@@ -614,6 +615,115 @@ describe("WS disconnect immediate cursor freeze and initial-load/nested-reconnec
     expect(timelines.value["room-init"]?.stale).toBe(false);
     expect(timelines.value["room-init"]?.resyncCursor).toBeNull();
     expect(timelines.value["room-init"]?.messages.map((m) => m.seq_id)).toEqual([5, 6, 7]);
+  });
+
+  it("automatically triggers after_seq replay when WS reconnect completes BEFORE a slow initial REST load finishes (REQ-032 R1)", async () => {
+    me.value = { human_id: "admin", display_name: "Admin", role: "admin" };
+    activeRoomId.value = "room-rev";
+    wsState.value = "connected";
+    timelines.value = {};
+
+    let resolveInitial!: (resp: MessageListResponse) => void;
+    const replayCalls: number[] = [];
+    let failFirstReplay = true;
+
+    const fetchPage = vi.fn(
+      async (
+        _roomId: string,
+        opts: { afterSeq?: number; includeThreads?: boolean; limit?: number },
+      ): Promise<MessageListResponse> => {
+        if (opts.afterSeq === undefined) {
+          return new Promise<MessageListResponse>((resolve) => {
+            resolveInitial = resolve;
+          });
+        }
+        replayCalls.push(opts.afterSeq);
+        if (failFirstReplay) {
+          failFirstReplay = false;
+          throw new Error("Simulated transient reconnect failure during auto-resync");
+        }
+        return {
+          messages: [{ ...sampleMessage(6), room_id: "room-rev" }],
+          has_more: false,
+          next_seq: 6,
+        };
+      },
+    );
+
+    // 1. Initial REST room load starts and is delayed on the network (server snapshot is seq 5).
+    const initialLoadPromise = ensureRoomLoaded("room-rev", fetchPage);
+
+    // 2. WS disconnects, another user posts seq 6, and WS reconnect snapshot arrives BEFORE seq 5 resolves.
+    wsState.value = "resyncing";
+    handleWsDisconnect();
+    wsState.value = "connected";
+    const reconnectResyncPromise = resyncRoomAfterLag("room-rev", fetchPage);
+
+    // 3. Now release the delayed initial seq 5 response (NO manual resync call after this!).
+    resolveInitial({
+      messages: [{ ...sampleMessage(5), room_id: "room-rev" }],
+      has_more: false,
+      next_seq: 5,
+    });
+    await Promise.all([initialLoadPromise, reconnectResyncPromise]);
+
+    // Automatic replay MUST have started with afterSeq=5, surfaced resyncError on first failure, and kept cursor=5.
+    expect(replayCalls).toEqual([5]);
+    expect(timelines.value["room-rev"]?.stale).toBe(true);
+    expect(timelines.value["room-rev"]?.resyncCursor).toBe(5);
+    expect(timelines.value["room-rev"]?.resyncError).toContain("transient reconnect failure");
+
+    // 4. Subsequent reconnect (or Retry Resync) replays from preserved cursor 5 and delivers seq 6.
+    await resyncRoomAfterLag("room-rev", fetchPage);
+    expect(replayCalls).toEqual([5, 5]);
+    expect(timelines.value["room-rev"]?.stale).toBe(false);
+    expect(timelines.value["room-rev"]?.resyncCursor).toBeNull();
+    expect(timelines.value["room-rev"]?.resyncError).toBeNull();
+    expect(timelines.value["room-rev"]?.messages.map((m) => m.seq_id)).toEqual([5, 6]);
+  });
+
+  it("cancels pending auto-resync cleanly if user signs out while initial load and reconnect are both in flight (REQ-032 R1)", async () => {
+    me.value = { human_id: "alice", display_name: "Alice", role: "member" };
+    activeRoomId.value = "room-logout";
+    wsState.value = "connected";
+    timelines.value = {};
+
+    let resolveInitial!: (resp: MessageListResponse) => void;
+    const replayCalls: number[] = [];
+
+    const fetchPage = vi.fn(
+      async (
+        _roomId: string,
+        opts: { afterSeq?: number; includeThreads?: boolean; limit?: number },
+      ): Promise<MessageListResponse> => {
+        if (opts.afterSeq === undefined) {
+          return new Promise<MessageListResponse>((resolve) => {
+            resolveInitial = resolve;
+          });
+        }
+        replayCalls.push(opts.afterSeq);
+        return { messages: [], has_more: false, next_seq: opts.afterSeq };
+      },
+    );
+
+    const initialLoadPromise = ensureRoomLoaded("room-logout", fetchPage);
+    wsState.value = "resyncing";
+    handleWsDisconnect();
+    wsState.value = "connected";
+    const reconnectResyncPromise = resyncRoomAfterLag("room-logout", fetchPage);
+
+    // User signs out BEFORE the slow initial REST response finishes.
+    await signOut(async () => {});
+    resolveInitial({
+      messages: [{ ...sampleMessage(5), room_id: "room-logout" }],
+      has_more: false,
+      next_seq: 5,
+    });
+    await Promise.all([initialLoadPromise, reconnectResyncPromise]);
+
+    // Zero replay calls and zero stale timeline written after sign-out.
+    expect(replayCalls).toEqual([]);
+    expect(timelines.value["room-logout"]).toBeUndefined();
   });
 });
 
