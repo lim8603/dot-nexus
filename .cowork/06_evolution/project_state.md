@@ -18,7 +18,7 @@
 | 협업 실행 모드 | solo |
 | 현재 Phase | Build |
 | 활성 Intent | `INT-001` |
-| 활성 Milestone | `MS-1` |
+| 활성 Milestone | `MS-2` (`MS-1` 완료, `TASK-006` 대기) |
 | 활성 Task | 없음 (`TASK-005` `Done` — `REQ-033` 0/0/0 사인오프, `MS-1` 완료 · 다음 `MS-2` `TASK-006`) |
 | 상태 | Green |
 | 대화 언어 | 한국어 |
@@ -29,7 +29,7 @@
 | 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-11-28_001.md` |
 
 ### 한 줄 상태
-- **`MS-1` `TASK-001`~`005` 전부 `Done` (`2026-11-29`, `REQ-033` 0/0/0 사인오프, Rust 83/83 + Web 15/15 통과)**. 다음은 `MS-2` `TASK-006`.
+- **`MS-1` 완료 · `TASK-001`~`005` 전부 `Done` (`2026-11-29`, `REQ-033` 0/0/0 사인오프, Rust 83/83 + Web 15/15 통과)**. 다음은 `MS-2` `TASK-006`.
 
 ### 현재 작업 스트림
 - **`MS-1` (`v0.1` 기반) 마무리 단계:** `TASK-001` 완료 → `TASK-002` 완료 → `TASK-003` 완료 → `TASK-004` 완료 → **`TASK-005`(내장 Preact Web UI + `T2` `embedded-ui`) 완료 · `MS-1` 마감** → `MS-2`(`TASK-006`~`008`).
