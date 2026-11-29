@@ -19,7 +19,7 @@
 | 현재 Phase | Build |
 | 활성 Intent | `INT-001` |
 | 활성 Milestone | `MS-1` |
-| 활성 Task | `TASK-004` (`Review` — `REQ-027` R1~R3 전수 해소 후 `REQ-028` 최종 재검증 대기) |
+| 활성 Task | `TASK-004` (`Review` — `REQ-028` R1 해소 후 `REQ-029` 최종 재검증 대기) |
 | 상태 | Green |
 | 대화 언어 | 한국어 |
 | 작업 문서 언어 | 한국어 |
@@ -29,7 +29,7 @@
 | 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-11-28_001.md` |
 
 ### 한 줄 상태
-- **`MS-1` `TASK-001`~`003` `Done` · `TASK-004` `REQ-027` R1~R3 전수 해소 완료 및 `REQ-028` 최종 재검증 대기 (`2026-11-29`, 81/81 테스트 통과)**.
+- **`MS-1` `TASK-001`~`003` `Done` · `TASK-004` `REQ-028` R1 해소 완료 및 `REQ-029` 최종 재검증 대기 (`2026-11-29`, 82/82 테스트 통과)**.
 
 ### 현재 작업 스트림
 - **`MS-1` (`v0.1` 기반) 구현 진행 중:** `TASK-001` 완료 → `TASK-002` 완료 → `TASK-003` 완료 → **`TASK-004`(HTTP/WS 방·메시지·파일·Human Presence·mDNS, `Review`)** → `TASK-005`(내장 Web UI).
@@ -41,13 +41,13 @@
 
 | Task ID | 제목 | 담당 | 상태 | 마지막 갱신일 | 다음 액션 |
 |---|---|---|---|---|---|
-| `TASK-004` | 허브 HTTP/WS(`axum` + `tokio-rustls`) `up`/`hub` 리스너 · 방·메시지·스트리밍 파일 업/다운로드(Range, XSS/경로이탈 차단) · Human Presence · mDNS 구현 | AI | Review | 2026-11-29 | `REQ-027` R1~R3 전수 해소(81/81 테스트 통과, `clippy --locked` MSRV 1.85 경고 0건) → `REQ-028` 리뷰어(`Sage`) Orca 직접 요청 및 사인오프 반입 대기 |
+| `TASK-004` | 허브 HTTP/WS(`axum` + `tokio-rustls`) `up`/`hub` 리스너 · 방·메시지·스트리밍 파일 업/다운로드(Range, XSS/경로이탈 차단) · Human Presence · mDNS 구현 | AI | Review | 2026-11-29 | `REQ-028` R1 해소(82/82 테스트 통과, `clippy --locked` MSRV 1.85 경고 0건) → `REQ-029` 리뷰어(`Sage`) Orca 직접 요청 및 사인오프 반입 대기 |
 
 ---
 
 ## 다음 시작점
 
-1. **`REQ-028` 최종 재검증 반입 및 `TASK-004` 완료 확정 (`MS-1`):** Orca 리뷰어 회신 확인 후 `review.py pull`로 `REQ-028` 결과를 반입·처리하고 사인오프 시 `TASK-004`를 `Done`으로 전환한다.
+1. **`REQ-029` 최종 재검증 반입 및 `TASK-004` 완료 확정 (`MS-1`):** Orca 리뷰어 회신 확인 후 `review.py pull`로 `REQ-029` 결과를 반입·처리하고 사인오프 시 `TASK-004`를 `Done`으로 전환한다.
 2. **`TASK-005` 착수 (`MS-1`):** 내장 Preact Web UI 구현 — 착수 전 Node/pnpm 확인 및 **이월 트리거 `T2`(`embedded-ui` Cargo feature 분리)** 적용.
 3. **리뷰 왕복 자동화(Orca):** `REQ-NNN` 커밋·푸시 후 `orca.exe agent list --json`으로 `dot-nexus-review`(`sage/reviews`) 세션을 찾아 `orca.exe orchestration send --to "orca_session_id:<id>" --type question --body-file <파일>`로 직접 리뷰를 요청하고 응답 수신 후 `review.py pull`로 반입한다.
 
