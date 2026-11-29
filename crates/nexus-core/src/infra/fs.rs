@@ -613,50 +613,101 @@ pub(crate) fn write_file_atomic_safe(
 
     let tmp_name = format!(".{file_name}.{}.tmp", new_uuid_v7());
 
-    #[cfg(windows)]
-    let (tmp_path, mut tmp_file) = if owner_only {
-        // Ensure a protected owner-only staging directory (`D:P(A;OICI;FA;;;<SID>)`) verified on
-        // its open handle BEFORE creating the temp file, so `CreateFileW` inherits ONLY the owner
-        // SID from kernel object creation time with zero exposure window (`REQ-023 R3`).
-        let (staging_dir, staging_path) = ensure_windows_private_staging_dir(parent)?;
-        let tmp_path = staging_path.join(&tmp_name);
+    enum StagedTemp {
+        #[cfg(windows)]
+        WindowsDir {
+            parent_dir: Dir,
+            staging_dir: Dir,
+            name: String,
+        },
+        Path(PathBuf),
+    }
 
-        use std::os::windows::fs::OpenOptionsExt;
+    impl StagedTemp {
+        fn remove_best_effort(&self) {
+            match self {
+                #[cfg(windows)]
+                Self::WindowsDir {
+                    staging_dir, name, ..
+                } => {
+                    let _ = staging_dir.remove_file(name);
+                }
+                Self::Path(tmp_path) => {
+                    let _ = std::fs::remove_file(tmp_path);
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    let (staged, mut tmp_file) = if owner_only {
+        // Open verified parent directory handle, then open/create and verify
+        // `<parent>/.nexus-private-staging` (`D:P(A;OICI;FA;;;<SID>)`) relative to it, and create
+        // the temporary secret file directly relative to that verified staging directory handle
+        // (`CreateFileAtW` / `NtCreateFile(RootDirectory = staging_handle)`) with zero path
+        // re-resolution (`REQ-023 R3`, `REQ-024 R2`).
+        let Some(parent_dir) = open_root_dir_handle(parent)? else {
+            return Err(DomainError::new(
+                ErrorCode::ErrInternal,
+                "Parent directory disappeared before staging secret file.",
+            ));
+        };
+        let staging_dir = ensure_windows_private_staging_dir(&parent_dir)?;
+
+        use cap_std::fs::OpenOptionsExt as CapWinOpenOptionsExt;
         // Request GENERIC_READ | GENERIC_WRITE | READ_CONTROL | WRITE_DAC on the single handle
-        // used for SetSecurityInfo, GetSecurityInfo, and secret I/O.
+        // used for creation-time ACL verification, SetSecurityInfo, GetSecurityInfo, and secret I/O.
         const GENERIC_READ: u32 = 0x8000_0000;
         const GENERIC_WRITE: u32 = 0x4000_0000;
         const READ_CONTROL: u32 = 0x0002_0000;
         const WRITE_DAC: u32 = 0x0004_0000;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create_new(true)
+        let mut cap_opts = CapOpenOptions::new();
+        cap_opts
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .follow(FollowSymlinks::No)
             .access_mode(GENERIC_READ | GENERIC_WRITE | READ_CONTROL | WRITE_DAC)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        let mut file = opts.open(&tmp_path).map_err(map_cap_dir_error)?;
-        drop(staging_dir);
+        let mut file = staging_dir
+            .open_with(&tmp_name, &cap_opts)
+            .map_err(map_cap_dir_error)?
+            .into_std();
 
         if let Err(err) = (|| -> Result<(), DomainError> {
             ensure_opened_file_non_link(&file)?;
+            // Verify BEFORE calling `SetSecurityInfo` that the newly created file ALREADY
+            // inherited strictly owner-only DACL at kernel object creation time (`REQ-024 R2`).
+            verify_windows_owner_only_handle(&file, false)?;
+            // Lock Protected DACL (`D:P(A;;FA;;;<SID>)`) on the same handle so protection is
+            // preserved after atomic rename out of staging into `parent`.
             apply_and_verify_windows_owner_only_handle(&mut file)?;
             Ok(())
         })() {
             drop(file);
-            let _ = std::fs::remove_file(&tmp_path);
+            let _ = staging_dir.remove_file(&tmp_name);
             return Err(err);
         }
-        (tmp_path, file)
+        (
+            StagedTemp::WindowsDir {
+                parent_dir,
+                staging_dir,
+                name: tmp_name,
+            },
+            file,
+        )
     } else {
         let tmp_path = parent.join(&tmp_name);
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         let file = opts.open(&tmp_path).map_err(map_cap_dir_error)?;
-        (tmp_path, file)
+        (StagedTemp::Path(tmp_path), file)
     };
 
     #[cfg(not(windows))]
-    let (tmp_path, mut tmp_file) = {
+    let (staged, mut tmp_file) = {
         let tmp_path = parent.join(&tmp_name);
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -673,7 +724,7 @@ pub(crate) fn write_file_atomic_safe(
                 return Err(err);
             }
         }
-        (tmp_path, file)
+        (StagedTemp::Path(tmp_path), file)
     };
 
     let write_res = (|| -> std::io::Result<()> {
@@ -684,7 +735,7 @@ pub(crate) fn write_file_atomic_safe(
     drop(tmp_file);
 
     if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
+        staged.remove_best_effort();
         return Err(
             if err.raw_os_error() == Some(28) || err.raw_os_error() == Some(112) {
                 DomainError::new(
@@ -702,30 +753,48 @@ pub(crate) fn write_file_atomic_safe(
 
     // Re-check destination right before atomic rename so a symlink cannot slip in.
     if let Err(err) = ensure_regular_non_link_file_path(path) {
-        let _ = std::fs::remove_file(&tmp_path);
+        staged.remove_best_effort();
         return Err(err);
     }
 
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
+    let publish_res = match &staged {
+        #[cfg(windows)]
+        StagedTemp::WindowsDir {
+            parent_dir,
+            staging_dir,
+            name,
+        } => staging_dir.rename(name, parent_dir, file_name),
+        StagedTemp::Path(tmp_path) => std::fs::rename(tmp_path, path),
+    };
+    if let Err(err) = publish_res {
+        staged.remove_best_effort();
         return Err(map_cap_dir_error(err));
     }
 
     if owner_only {
         // Re-open the published file atomically (`FollowSymlinks::No`) and verify owner-only ACL
-        // directly on the opened handle (`REQ-023 R3`).
-        let Some(parent_handle) = open_root_dir_handle(parent)? else {
-            return Err(DomainError::new(
-                ErrorCode::ErrInternal,
-                "Parent directory disappeared immediately after atomic secret publish.",
-            ));
-        };
+        // directly on the opened handle (`REQ-023 R3`, `REQ-024 R2`).
         let mut cap_opts = CapOpenOptions::new();
         cap_opts.read(true).follow(FollowSymlinks::No);
-        let opened = parent_handle
-            .open_with(file_name, &cap_opts)
-            .map_err(map_cap_dir_error)?
-            .into_std();
+        let opened = match &staged {
+            #[cfg(windows)]
+            StagedTemp::WindowsDir { parent_dir, .. } => parent_dir
+                .open_with(file_name, &cap_opts)
+                .map_err(map_cap_dir_error)?
+                .into_std(),
+            StagedTemp::Path(_) => {
+                let Some(parent_handle) = open_root_dir_handle(parent)? else {
+                    return Err(DomainError::new(
+                        ErrorCode::ErrInternal,
+                        "Parent directory disappeared immediately after atomic secret publish.",
+                    ));
+                };
+                parent_handle
+                    .open_with(file_name, &cap_opts)
+                    .map_err(map_cap_dir_error)?
+                    .into_std()
+            }
+        };
         ensure_opened_file_non_link(&opened)?;
         verify_owner_only_permissions(&opened)?;
     }
@@ -750,7 +819,7 @@ fn verify_owner_only_permissions(file: &std::fs::File) -> Result<(), DomainError
 
     #[cfg(windows)]
     {
-        verify_windows_owner_only_handle(file)
+        verify_windows_owner_only_handle(file, true)
     }
 }
 
@@ -801,35 +870,51 @@ fn current_windows_user_sid() -> Result<&'static str, DomainError> {
     }
 }
 
-/// Ensures `<parent>/.nexus-private-staging` exists as a non-link directory with a handle-verified
-/// protected owner-only inheriting DACL (`D:P(A;OICI;FA;;;<SID>)`) so newly created secret files
-/// inherit owner-only access at kernel `CreateFileW` creation time (`REQ-023 R3`).
+/// Ensures `<parent>/.nexus-private-staging` exists relative to the verified `parent_dir` handle
+/// as a non-link directory with a handle-verified protected owner-only inheriting DACL
+/// (`D:P(A;OICI;FA;;;<SID>)`) and returns that exact verified `Dir` handle for handle-relative
+/// secret temp file creation (`REQ-023 R3`, `REQ-024 R2`).
 #[cfg(windows)]
-fn ensure_windows_private_staging_dir(
-    parent: &Path,
-) -> Result<(std::fs::File, PathBuf), DomainError> {
-    use std::os::windows::fs::OpenOptionsExt;
+fn ensure_windows_private_staging_dir(parent_dir: &Dir) -> Result<Dir, DomainError> {
+    use cap_std::fs::OpenOptionsExt as CapWinOpenOptionsExt;
     use windows_permissions::constants::{SeObjectType, SecurityInformation};
     use windows_permissions::{LocalBox, SecurityDescriptor, wrappers};
 
     const STAGING_DIR_NAME: &str = ".nexus-private-staging";
+    const FILE_LIST_DIRECTORY: u32 = 0x0001;
+    const FILE_ADD_FILE: u32 = 0x0002;
+    const FILE_TRAVERSE: u32 = 0x0020;
+    const FILE_DELETE_CHILD: u32 = 0x0040;
     const READ_CONTROL: u32 = 0x0002_0000;
     const WRITE_DAC: u32 = 0x0004_0000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
-    let staging_path = parent.join(STAGING_DIR_NAME);
-    match std::fs::create_dir(&staging_path) {
+    match parent_dir.create_dir(STAGING_DIR_NAME) {
         Ok(()) => {}
         Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
         Err(err) => return Err(map_cap_dir_error(err)),
     }
 
-    let mut dir_file = std::fs::OpenOptions::new()
-        .access_mode(READ_CONTROL | WRITE_DAC)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&staging_path)
-        .map_err(map_cap_dir_error)?;
+    let mut dir_opts = CapOpenOptions::new();
+    dir_opts
+        .read(true)
+        .follow(FollowSymlinks::No)
+        .access_mode(
+            FILE_LIST_DIRECTORY
+                | FILE_ADD_FILE
+                | FILE_TRAVERSE
+                | FILE_DELETE_CHILD
+                | READ_CONTROL
+                | WRITE_DAC
+                | SYNCHRONIZE,
+        )
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    let mut dir_file = parent_dir
+        .open_with(STAGING_DIR_NAME, &dir_opts)
+        .map_err(map_cap_dir_error)?
+        .into_std();
 
     // Verify opened directory handle is a real non-link directory (not a junction/reparse point).
     {
@@ -881,8 +966,8 @@ fn ensure_windows_private_staging_dir(
         )
     })?;
 
-    verify_windows_owner_only_handle(&dir_file)?;
-    Ok((dir_file, staging_path))
+    verify_windows_owner_only_handle(&dir_file, true)?;
+    Ok(Dir::from_std_file(dir_file))
 }
 
 /// Applies and immediately verifies a protected owner-only DACL (`D:P(A;;FA;;;<SID>)`) directly
@@ -923,17 +1008,26 @@ fn apply_and_verify_windows_owner_only_handle(file: &mut std::fs::File) -> Resul
         )
     })?;
 
-    verify_windows_owner_only_handle(file)
+    verify_windows_owner_only_handle(file, true)
 }
 
-/// Inspects Owner SID and Protected DACL directly on an open Windows file/directory handle via
-/// Win32 `GetSecurityInfo` (`SE_FILE_OBJECT`, `Owner | Dacl`) without any path re-resolution (`REQ-023 R3`).
+/// Inspects Owner SID and DACL directly on an open Windows file/directory handle via Win32
+/// `GetSecurityInfo` (`SE_FILE_OBJECT`, `Owner | Dacl`) without any path re-resolution and
+/// validates principals via binary `Sid` equality (`EqualSid`, `REQ-023 R3`, `REQ-024 R2/R3`).
 #[cfg(windows)]
-fn verify_windows_owner_only_handle(file: &std::fs::File) -> Result<(), DomainError> {
+fn verify_windows_owner_only_handle(
+    file: &std::fs::File,
+    require_protected_dacl: bool,
+) -> Result<(), DomainError> {
     use windows_permissions::constants::{SeObjectType, SecurityInformation};
-    use windows_permissions::wrappers;
+    use windows_permissions::{LocalBox, Sid, wrappers};
 
-    let expected_sid = current_windows_user_sid()?;
+    let expected_sid: LocalBox<Sid> = current_windows_user_sid()?.parse().map_err(|_| {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            "Failed to parse current Windows owner SID into binary Sid.",
+        )
+    })?;
     let sec_info = SecurityInformation::Owner | SecurityInformation::Dacl;
     let sd =
         wrappers::GetSecurityInfo(file, SeObjectType::SE_FILE_OBJECT, sec_info).map_err(|_| {
@@ -942,119 +1036,115 @@ fn verify_windows_owner_only_handle(file: &std::fs::File) -> Result<(), DomainEr
                 "GetSecurityInfo failed while inspecting open secret file handle ACL.",
             )
         })?;
-    let sddl_os = wrappers::ConvertSecurityDescriptorToStringSecurityDescriptor(&sd, sec_info)
-        .map_err(|_| {
-            DomainError::new(
-                ErrorCode::ErrInternal,
-                "Failed to serialize open file handle security descriptor to SDDL.",
-            )
-        })?;
-    let sddl = sddl_os.to_str().ok_or_else(|| {
-        DomainError::new(
-            ErrorCode::ErrInternal,
-            "Open file handle SDDL contains non-UTF-8 characters.",
-        )
-    })?;
-    validate_owner_only_sddl(sddl, expected_sid, true)
+    validate_owner_only_security_descriptor(&sd, &expected_sid, require_protected_dacl)
 }
 
-/// Validates a Windows SDDL string (`O:<SID>D:PAI(A;;FA;;;<SID>)` or `D:PAI(...)`) strictly
-/// permits ONLY `expected_owner_sid` with inheritance disabled (`P` flag on DACL), and when
-/// `require_owner_tag` is `true`, also confirms the kernel Owner SID equals `expected_owner_sid`.
-pub(crate) fn validate_owner_only_sddl(
-    sddl: &str,
-    expected_owner_sid: &str,
-    require_owner_tag: bool,
+/// Validates a Windows `SecurityDescriptor` using binary `Sid` equality (`EqualSid`) on both
+/// `sd.owner()` and every DACL ACE (`Ace::sid()`), so well-known SDDL aliases (`SY` == `S-1-5-18`,
+/// `LS` == `S-1-5-19`, `NS` == `S-1-5-20`, etc.) normalize identically to their numeric SIDs
+/// (`REQ-024 R3`). When `require_protected_dacl` is `true`, also enforces `SE_DACL_PROTECTED`
+/// (`D:P...`) so broader parent ACLs cannot inherit onto the object.
+#[cfg(windows)]
+pub(crate) fn validate_owner_only_security_descriptor(
+    sd: &windows_permissions::SecurityDescriptor,
+    expected_owner_sid: &windows_permissions::Sid,
+    require_protected_dacl: bool,
 ) -> Result<(), DomainError> {
-    if require_owner_tag {
-        let owner_start = sddl.find("O:").ok_or_else(|| {
-            DomainError::new(
-                ErrorCode::ErrInternal,
-                "Secret file security descriptor does not contain an Owner (`O:`) SID.",
-            )
-        })?;
-        let after_o = &sddl[owner_start + 2..];
-        let owner_end = after_o
-            .find("G:")
-            .or_else(|| after_o.find("D:"))
-            .or_else(|| after_o.find("S:"))
-            .unwrap_or(after_o.len());
-        let owner_sid = &after_o[..owner_end];
-        if owner_sid != expected_owner_sid {
-            return Err(DomainError::new(
-                ErrorCode::ErrInternal,
-                format!(
-                    "Refused secret file whose Owner SID ('{owner_sid}') does not match the current process owner."
-                ),
-            ));
-        }
-    }
+    use windows_permissions::constants::{AceType, SecurityInformation};
+    use windows_permissions::wrappers;
 
-    let dacl_start = sddl.find("D:").ok_or_else(|| {
+    let owner_sid = sd.owner().ok_or_else(|| {
         DomainError::new(
             ErrorCode::ErrInternal,
-            "Secret file SDDL does not contain a DACL (`D:`).",
+            "Secret file security descriptor does not contain an Owner SID.",
         )
     })?;
-    let after_d = &sddl[dacl_start + 2..];
-    let dacl_section = match after_d.find("S:") {
-        Some(idx) => &after_d[..idx],
-        None => after_d,
-    };
-
-    let first_paren = dacl_section.find('(').ok_or_else(|| {
-        DomainError::new(
-            ErrorCode::ErrInternal,
-            "Secret file DACL contains no ACE entries.",
-        )
-    })?;
-    let dacl_flags = &dacl_section[..first_paren];
-    if !dacl_flags.contains('P') {
+    if owner_sid != expected_owner_sid {
         return Err(DomainError::new(
             ErrorCode::ErrInternal,
-            "Secret file DACL must disable inheritance (`D:P...`) so broader parent ACLs cannot leak access.",
+            "Refused secret file whose Owner SID does not match the current process owner.",
         ));
     }
 
-    let aces_str = &dacl_section[first_paren..];
-    let mut ace_count = 0usize;
-    let mut rest = aces_str;
-    while let Some(open) = rest.find('(') {
-        let after_open = &rest[open + 1..];
-        let close = after_open.find(')').ok_or_else(|| {
+    if require_protected_dacl {
+        let dacl_sddl_os = wrappers::ConvertSecurityDescriptorToStringSecurityDescriptor(
+            sd,
+            SecurityInformation::Dacl,
+        )
+        .map_err(|_| {
             DomainError::new(
                 ErrorCode::ErrInternal,
-                "Malformed ACE entry in secret file SDDL.",
+                "Failed to inspect DACL protection flags from security descriptor.",
             )
         })?;
-        let ace = &after_open[..close];
-        let fields: Vec<&str> = ace.split(';').collect();
-        if fields.len() != 6 {
+        let dacl_sddl = dacl_sddl_os.to_str().ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                "Open file handle DACL SDDL contains non-UTF-8 characters.",
+            )
+        })?;
+        let dacl_start = dacl_sddl.find("D:").ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                "Secret file security descriptor does not contain a DACL (`D:`).",
+            )
+        })?;
+        let after_d = &dacl_sddl[dacl_start + 2..];
+        let first_paren = after_d.find('(').ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                "Secret file DACL contains no ACE entries.",
+            )
+        })?;
+        let dacl_flags = &after_d[..first_paren];
+        if !dacl_flags.contains('P') {
             return Err(DomainError::new(
                 ErrorCode::ErrInternal,
-                "Unexpected ACE field structure in secret file SDDL.",
+                "Secret file DACL must disable inheritance (`D:P...`) so broader parent ACLs cannot leak access.",
             ));
         }
-        let ace_type = fields[0];
-        let account_sid = fields[5];
-        if ace_type != "A" || account_sid != expected_owner_sid {
-            return Err(DomainError::new(
-                ErrorCode::ErrInternal,
-                format!(
-                    "Refused secret file with non-owner ACL entry (principal '{account_sid}' != owner)."
-                ),
-            ));
-        }
-        ace_count += 1;
-        rest = &after_open[close + 1..];
     }
 
+    let dacl = sd.dacl().ok_or_else(|| {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            "Secret file security descriptor does not contain a DACL.",
+        )
+    })?;
+    let ace_count = dacl.len();
     if ace_count == 0 {
         return Err(DomainError::new(
             ErrorCode::ErrInternal,
             "Secret file DACL contains zero owner ACE entries.",
         ));
     }
+    for idx in 0..ace_count {
+        let ace = dacl.get_ace(idx).ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                "Failed to read ACE entry from secret file DACL.",
+            )
+        })?;
+        if ace.ace_type() != AceType::ACCESS_ALLOWED_ACE_TYPE {
+            return Err(DomainError::new(
+                ErrorCode::ErrInternal,
+                "Refused secret file with disallowed non-ACCESS_ALLOWED ACL entry.",
+            ));
+        }
+        let ace_sid = ace.sid().ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                "Secret file ACE does not expose a principal SID.",
+            )
+        })?;
+        if ace_sid != expected_owner_sid {
+            return Err(DomainError::new(
+                ErrorCode::ErrInternal,
+                "Refused secret file with non-owner ACL entry.",
+            ));
+        }
+    }
+
     Ok(())
 }
 
@@ -1356,82 +1446,136 @@ mod tests {
             .expect_err("unknown human_token_hash field must fail");
         assert_eq!(parse_err.code, ErrorCode::ErrInternal);
 
-        // SDDL owner-only validator unit checks (`REQ-022 R4`, `REQ-023 R3`).
-        assert!(
-            super::validate_owner_only_sddl(
-                "O:S-1-5-21-100-200-300-1001D:PAI(A;;FA;;;S-1-5-21-100-200-300-1001)",
-                "S-1-5-21-100-200-300-1001",
-                true
-            )
-            .is_ok()
-        );
-        assert!(
-            super::validate_owner_only_sddl(
-                "O:S-1-5-21-999-999-999-500D:PAI(A;;FA;;;S-1-5-21-100-200-300-1001)",
-                "S-1-5-21-100-200-300-1001",
-                true
-            )
-            .is_err(),
-            "mismatched Owner SID must be rejected"
-        );
-        assert!(
-            super::validate_owner_only_sddl(
-                "O:S-1-5-21-100-200-300-1001D:AI(A;;FA;;;S-1-5-21-100-200-300-1001)",
-                "S-1-5-21-100-200-300-1001",
-                true
-            )
-            .is_err(),
-            "unprotected inherited DACL must be rejected"
-        );
-        assert!(
-            super::validate_owner_only_sddl(
-                "O:S-1-5-21-100-200-300-1001D:PAI(A;;FA;;;S-1-5-21-100-200-300-1001)(A;;FR;;;WD)",
-                "S-1-5-21-100-200-300-1001",
-                true
-            )
-            .is_err(),
-            "Everyone (WD) read ACE must be rejected"
-        );
-
-        // Verify Windows handle-bound ACL checks directly on the opened handle (`REQ-023 R3`).
+        // Binary SID + handle-bound Windows ACL regression checks (`REQ-023 R3`, `REQ-024 R2/R3`).
         #[cfg(windows)]
         {
-            let staging = data_dir.root().join(".nexus-private-staging");
+            use windows_permissions::{LocalBox, SecurityDescriptor, Sid};
+
+            // 1. R3: Well-known Windows service SIDs serialize to SDDL aliases (`SY`, `LS`, `NS`);
+            //    binary `Sid` comparison (`EqualSid`) must accept numeric/alias equivalents identically
+            //    while still rejecting non-owner ACEs, Deny ACEs, and unprotected DACLs.
+            for (numeric_sid, alias) in [
+                ("S-1-5-18", "SY"),
+                ("S-1-5-19", "LS"),
+                ("S-1-5-20", "NS"),
+                ("S-1-5-21-100-200-300-1001", "S-1-5-21-100-200-300-1001"),
+            ] {
+                let expected: LocalBox<Sid> = numeric_sid.parse().expect("parse numeric SID");
+                let alias_sd: LocalBox<SecurityDescriptor> =
+                    format!("O:{alias}D:PAI(A;;FA;;;{alias})")
+                        .parse()
+                        .expect("parse alias SD");
+                super::validate_owner_only_security_descriptor(&alias_sd, &expected, true)
+                    .expect("equivalent SDDL alias and numeric SID must match identically");
+
+                // Unprotected inherited DACL (no `P`) accepted for birth-time inheritance check
+                // (`require_protected_dacl = false`), rejected for finalized secret files (`true`).
+                let inherited_sd: LocalBox<SecurityDescriptor> =
+                    format!("O:{alias}D:AI(A;ID;FA;;;{alias})")
+                        .parse()
+                        .expect("parse inherited SD");
+                super::validate_owner_only_security_descriptor(&inherited_sd, &expected, false)
+                    .expect("owner-only inherited DACL must pass birth-time check");
+                assert!(
+                    super::validate_owner_only_security_descriptor(&inherited_sd, &expected, true)
+                        .is_err(),
+                    "unprotected DACL must fail finalized protected-DACL check"
+                );
+
+                // Broader principal (`WD` Everyone) or mismatched owner must be rejected.
+                let broad_sd: LocalBox<SecurityDescriptor> =
+                    format!("O:{alias}D:PAI(A;;FA;;;{alias})(A;;FR;;;WD)")
+                        .parse()
+                        .expect("parse broad SD");
+                assert!(
+                    super::validate_owner_only_security_descriptor(&broad_sd, &expected, true)
+                        .is_err(),
+                    "Everyone (WD) read ACE must be rejected"
+                );
+                let deny_sd: LocalBox<SecurityDescriptor> =
+                    format!("O:{alias}D:PAI(D;;FA;;;{alias})")
+                        .parse()
+                        .expect("parse deny SD");
+                assert!(
+                    super::validate_owner_only_security_descriptor(&deny_sd, &expected, true)
+                        .is_err(),
+                    "non-ACCESS_ALLOWED (Deny) ACE must be rejected"
+                );
+            }
+
+            let wrong_owner_expected: LocalBox<Sid> = "S-1-5-18".parse().expect("parse S-1-5-18");
+            let wrong_owner_sd: LocalBox<SecurityDescriptor> = "O:LSD:PAI(A;;FA;;;SY)"
+                .parse()
+                .expect("parse mismatched owner SD");
             assert!(
-                staging.is_dir(),
-                "private staging directory must exist for creation-time owner-only inheritance"
+                super::validate_owner_only_security_descriptor(
+                    &wrong_owner_sd,
+                    &wrong_owner_expected,
+                    true
+                )
+                .is_err(),
+                "mismatched Owner SID must be rejected"
             );
-            let probe = staging.join("inherited-check.tmp");
-            let probe_file = std::fs::OpenOptions::new()
+
+            // 2. R2: Verify staging directory handle-bound creation (`CreateFileAtW` / `NtCreateFile`
+            //    with `RootDirectory = staging_dir_handle`) creates the temp file inside the verified
+            //    directory object even if the staging path entry is renamed/swapped after verification,
+            //    and that the newly created file ALREADY has owner-only DACL at birth BEFORE `SetSecurityInfo`.
+            let parent_handle = super::open_root_dir_handle(data_dir.root())
+                .expect("open root handle")
+                .expect("root exists");
+            let staging_handle =
+                super::ensure_windows_private_staging_dir(&parent_handle).expect("staging handle");
+            let staging_path = data_dir.root().join(".nexus-private-staging");
+            let moved_staging = base_tmp.join("moved-private-staging");
+            let decoy_staging = base_tmp.join("decoy-world-dir");
+            std::fs::create_dir_all(&decoy_staging).expect("create decoy dir");
+
+            let swapped = std::fs::rename(&staging_path, &moved_staging).is_ok();
+            if swapped {
+                let _ = std::process::Command::new("cmd")
+                    .args([
+                        "/C",
+                        "mklink",
+                        "/J",
+                        &staging_path.to_string_lossy(),
+                        &decoy_staging.to_string_lossy(),
+                    ])
+                    .status();
+            }
+
+            use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+            use cap_std::fs::OpenOptionsExt as CapWinOpenOptionsExt;
+            let mut probe_opts = cap_std::fs::OpenOptions::new();
+            probe_opts
                 .read(true)
                 .write(true)
                 .create_new(true)
-                .open(&probe)
-                .expect("create probe file inside private staging dir");
-            // Newly created file in staging dir MUST already only allow current user SID at birth.
-            let sd = windows_permissions::wrappers::GetSecurityInfo(
-                &probe_file,
-                windows_permissions::constants::SeObjectType::SE_FILE_OBJECT,
-                windows_permissions::constants::SecurityInformation::Owner
-                    | windows_permissions::constants::SecurityInformation::Dacl,
-            )
-            .expect("inspect newly created file handle");
-            let sddl =
-                windows_permissions::wrappers::ConvertSecurityDescriptorToStringSecurityDescriptor(
-                    &sd,
-                    windows_permissions::constants::SecurityInformation::Owner
-                        | windows_permissions::constants::SecurityInformation::Dacl,
-                )
-                .expect("convert sddl")
-                .to_string_lossy()
-                .into_owned();
-            let sid = super::current_windows_user_sid().expect("current sid");
-            assert!(sddl.contains(sid));
-            assert!(!sddl.contains(";;;WD)"));
-            assert!(!sddl.contains(";;;BU)"));
-            assert!(!sddl.contains(";;;AU)"));
+                .follow(FollowSymlinks::No)
+                .access_mode(0x8000_0000 | 0x4000_0000 | 0x0002_0000 | 0x0004_0000)
+                .custom_flags(0x0020_0000);
+            let probe_file = staging_handle
+                .open_with("handle-bound-probe.tmp", &probe_opts)
+                .expect("handle-relative create inside verified staging dir must succeed")
+                .into_std();
+            // Must pass birth-time inherited owner-only check BEFORE any SetSecurityInfo call!
+            super::verify_windows_owner_only_handle(&probe_file, false)
+                .expect("newly created file must inherit strictly owner-only DACL at birth");
             drop(probe_file);
-            let _ = std::fs::remove_file(&probe);
+            assert!(
+                !decoy_staging.join("handle-bound-probe.tmp").exists(),
+                "handle-relative temp creation must NEVER land in swapped-in decoy directory"
+            );
+            staging_handle
+                .remove_file("handle-bound-probe.tmp")
+                .expect("handle-relative cleanup");
+            drop(staging_handle);
+            drop(parent_handle);
+
+            if swapped {
+                let _ = std::fs::remove_dir(&staging_path);
+                let _ = std::fs::remove_dir_all(&moved_staging);
+            }
         }
 
         let _ = std::fs::remove_dir_all(&base_tmp);

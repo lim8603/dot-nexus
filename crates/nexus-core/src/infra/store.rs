@@ -896,9 +896,14 @@ impl HubStore {
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .take();
                         if let Some(cleanup) = cleanup {
-                            let _ = self.store.send_writer_job(Box::new(move |conn| {
+                            if let Err(err) = self.store.send_writer_job(Box::new(move |conn| {
                                 cleanup(conn, undelivered);
-                            }));
+                            })) {
+                                tracing::error!(
+                                    error = %err,
+                                    "failed to enqueue undelivered registration cleanup onto SQLite writer"
+                                );
+                            }
                         }
                     }
                 }

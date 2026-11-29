@@ -33,7 +33,7 @@ Then  10초 이내에 `.nexus/` 상태 폴더·기본 방(`#general`)·공유 �
 - [ ] AC-2: `dot-nexus hub`와 다른 OS 머신의 `dot-nexus agent --hub <URL> --token <TOKEN>` 연결 시 워커(기기·OS·worktree·어댑터)가 Web UI에 3초 이내 표시된다.
 - [ ] AC-3: 네트워크 일시 단절 후 복구 시 에이전트 데몬이 10초 이내 자동 재연결된다.
 - [ ] AC-4: 기본 기동 시 최초 방문 브라우저에 공개 정적 UI 로그인 화면이 열리고 유효 토큰 인증 후 대시보드에 진입하며, 로그인 경로·공개 정적 자산을 제외한 미인증 보호 API·미디어·WS 요청은 100% 차단(`401`/거부)된다. `--no-auth` 명시 시에만 인증이 해제되되 워커 채널의 Human 전용 명령 거부는 유지된다(`NFR-005`, `BR-007`).
-- [ ] AC-5: mDNS 차단망에서도 `--hub http://<IP>:<port> --token <TOKEN>` 명시 폴백으로 정상 연결되고 허브가 동시 워커 20대 이상을 안정 처리하며(`NFR-003`), Windows(`x64`) 및 Linux(`x64`/`arm64`) 교차 빌드 산출물이 생성된다(`NFR-004`, `arm64` 실기기 스모크 선택).
+- [ ] AC-5: mDNS 차단망에서도 `--hub http://<IP>:<port> --token <TOKEN>` 명시 폴백으로 정상 연결되고 허브가 동시 워커 20대 이상을 안정 처리하며(`NFR-003`), Windows(`x64`), Linux(`x64`/`arm64`), macOS(`aarch64-apple-darwin` 네이티브 빌드·테스트 / `x86_64-apple-darwin` 교차 빌드, `macos-latest`) 빌드·릴리즈 산출물이 생성된다(`NFR-004`, `DEC-020`, `Linux arm64`·`macOS x86_64` 실기기 스모크 선택).
 
 ---
 

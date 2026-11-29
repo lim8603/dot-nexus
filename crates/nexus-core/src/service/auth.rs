@@ -164,6 +164,16 @@ struct AuthRuntimeInner {
     takeover_tickets: HashMap<[u8; 32], TakeoverTicketRecord>,
     /// Live Human `WS /ws/ui` connections for presence and instant disconnect on revoke/rotate/logout/expiry.
     human_ws_conns: HashMap<String, ActiveHumanWs>,
+    /// Undelivered worker registrations whose immediate SQLite rollback failed transiently and must
+    /// be retried/reconciled (`WHERE worker_id = ? AND connection_id = ?`) without affecting newer
+    /// generations (`REQ-024 R1`). Key: `connection_id`, Value: `(worker_id, updated_at)`.
+    pending_worker_cleanups: HashMap<String, (String, String)>,
+    /// Guards spawning at most one background retry loop for `pending_worker_cleanups`.
+    worker_cleanup_retry_running: bool,
+    #[cfg(test)]
+    fail_next_worker_cleanup_attempts: usize,
+    #[cfg(test)]
+    disable_background_worker_cleanup_retry: bool,
 }
 
 impl AuthRuntimeInner {
@@ -1814,6 +1824,20 @@ impl AuthService {
     /// `@worker-id` conflict protection & single-use `dnx_t_` takeover tickets, increments
     /// `workers.conn_epoch += 1`, and installs the memory-only `dnx_c_` (revoking any superseded
     /// connection) in `post_commit` on the dedicated SQLite writer thread (`REQ-022 R1`).
+    ///
+    /// **Undelivered registration & takeover semantics (`REQ-024 R1`):**
+    /// - If the caller drops after SQLite commits but before receiving `WorkerSessionGrant`,
+    ///   `on_undelivered` immediately disconnects the undelivered `connection_id` in memory and
+    ///   reverts SQLite (`status='offline', connection_id=NULL WHERE worker_id=? AND connection_id=?`).
+    /// - If that compensating SQLite write fails transiently, the error is logged and
+    ///   `(worker_id, connection_id)` is retained in `pending_worker_cleanups` for both background
+    ///   retry and pre-conflict draining at the start of subsequent `establish_worker_session`
+    ///   transactions (strictly scoped to the stale `connection_id` so newer generations are never
+    ///   affected).
+    /// - For a committed takeover (`takeover_ticket`), revoking the superseded socket and consuming
+    ///   the one-time `dnx_t_` ticket are intentionally final to prevent split-brain; if delivery
+    ///   to the taking-over socket fails, the worker converges to `offline` and recovers cleanly
+    ///   on the next registration (or fresh ticket if needed).
     pub async fn establish_worker_session(
         &self,
         worker_id: &str,
@@ -1849,16 +1873,47 @@ impl AuthService {
         let runtime_tx = Arc::clone(&self.runtime);
         let runtime_post = Arc::clone(&self.runtime);
         let runtime_cleanup = Arc::clone(&self.runtime);
+        let store_cleanup = Arc::clone(&self.store);
+        let tokio_handle_cleanup = tokio::runtime::Handle::try_current().ok();
 
         struct EstablishedTx {
             conn_epoch: u64,
             consumed_ticket_key: Option<[u8; 32]>,
+            reconciled_cleanup_ids: Vec<String>,
         }
 
         let established = self
             .store
             .write_cancellable_delivery(
                 move |tx| -> Result<EstablishedTx, DomainError> {
+                    // Drain any pending undelivered cleanup for this worker inside the same
+                    // `BEGIN IMMEDIATE` transaction BEFORE conflict checks (`REQ-024 R1`).
+                    // Scoped strictly to each stale `connection_id` so newer live generations
+                    // are never touched.
+                    let pending_for_worker: Vec<(String, String)> = {
+                        let rt = runtime_tx
+                            .read()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        rt.pending_worker_cleanups
+                            .iter()
+                            .filter(|(_, (wid, _))| wid == &target_id)
+                            .map(|(cid, (_, ts))| (cid.clone(), ts.clone()))
+                            .collect()
+                    };
+                    let mut reconciled_cleanup_ids = Vec::with_capacity(pending_for_worker.len());
+                    for (stale_conn_id, stale_ts) in pending_for_worker {
+                        tx.execute(
+                            "UPDATE workers
+                             SET status = 'offline',
+                                 connection_id = NULL,
+                                 updated_at = ?1
+                             WHERE worker_id = ?2 AND connection_id = ?3",
+                            params![stale_ts, target_id, stale_conn_id],
+                        )
+                        .map_err(map_sqlite_err)?;
+                        reconciled_cleanup_ids.push(stale_conn_id);
+                    }
+
                     let existing_state: Option<(String, Option<String>, Option<String>)> = tx
                         .query_row(
                             "SELECT status, instance_id, worker_token_hash FROM workers WHERE worker_id = ?1",
@@ -1938,12 +1993,16 @@ impl AuthService {
                     Ok(EstablishedTx {
                         conn_epoch: u64::try_from(epoch).unwrap_or(1),
                         consumed_ticket_key,
+                        reconciled_cleanup_ids,
                     })
                 },
                 move |res| {
                     let mut rt = runtime_post
                         .write()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for stale_cid in &res.reconciled_cleanup_ids {
+                        rt.pending_worker_cleanups.remove(stale_cid);
+                    }
                     if let Some(ticket_key) = res.consumed_ticket_key {
                         rt.takeover_tickets.remove(&ticket_key);
                     }
@@ -1961,25 +2020,52 @@ impl AuthService {
                     );
                 },
                 move |conn, _undelivered| {
-                    // Caller dropped before receiving `WorkerSessionGrant`; immediately revert
-                    // ONLY this undelivered `connection_id` in SQLite and in-memory state (`REQ-023 R1`).
-                    let _ = (|| -> Result<(), rusqlite::Error> {
-                        let tx = conn
-                            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                        tx.execute(
-                            "UPDATE workers
-                             SET status = 'offline',
-                                 connection_id = NULL,
-                                 updated_at = ?1
-                             WHERE worker_id = ?2 AND connection_id = ?3",
-                            params![now_str_cleanup, target_cleanup, conn_id_cleanup],
-                        )?;
-                        tx.commit()
-                    })();
-                    let mut rt = runtime_cleanup
-                        .write()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    rt.disconnect_worker_connection(&conn_id_cleanup);
+                    // Caller dropped before receiving `WorkerSessionGrant`:
+                    // 1. Immediately revoke the undelivered in-memory connection and record it in
+                    //    `pending_worker_cleanups` BEFORE attempting the SQLite rollback (`REQ-024 R1`).
+                    {
+                        let mut rt = runtime_cleanup
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        rt.disconnect_worker_connection(&conn_id_cleanup);
+                        rt.pending_worker_cleanups.insert(
+                            conn_id_cleanup.clone(),
+                            (target_cleanup.clone(), now_str_cleanup.clone()),
+                        );
+                    }
+
+                    // 2. Attempt immediate SQLite rollback strictly scoped to `conn_id_cleanup`.
+                    //    If a transient SQLite error occurs, observe it, keep the entry queued for
+                    //    subsequent in-transaction draining, and trigger background retry.
+                    match execute_worker_cleanup_tx(
+                        conn,
+                        &runtime_cleanup,
+                        &target_cleanup,
+                        &conn_id_cleanup,
+                        &now_str_cleanup,
+                    ) {
+                        Ok(()) => {
+                            let mut rt = runtime_cleanup
+                                .write()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            rt.pending_worker_cleanups.remove(&conn_id_cleanup);
+                        }
+                        Err(err) => {
+                            tracing::error!(
+                                worker_id = %target_cleanup,
+                                connection_id = %conn_id_cleanup,
+                                error = %err,
+                                "failed to revert undelivered worker registration in SQLite; queued for retry and reconciliation"
+                            );
+                            if let Some(handle) = tokio_handle_cleanup {
+                                spawn_pending_worker_cleanup_retry(
+                                    handle,
+                                    store_cleanup,
+                                    runtime_cleanup,
+                                );
+                            }
+                        }
+                    }
                 },
             )
             .await?;
@@ -1990,6 +2076,12 @@ impl AuthService {
             conn_token: raw_conn_token,
             cancel_token,
         })
+    }
+
+    /// Reconciles any queued undelivered worker registration cleanups whose initial SQLite
+    /// compensating write failed transiently (`REQ-024 R1`). Returns the number of drained entries.
+    pub async fn reconcile_pending_worker_cleanups(&self) -> Result<usize, DomainError> {
+        reconcile_pending_worker_cleanups_once(&self.store, &self.runtime).await
     }
 
     /// Marks a specific worker connection disconnected in both SQLite (`status='offline'`,
@@ -2553,6 +2645,172 @@ fn verify_human_token_on_conn(
         }
         _ => Err(DomainError::unauthorized("Invalid or revoked Human token.")),
     }
+}
+
+fn execute_worker_cleanup_tx(
+    conn: &mut rusqlite::Connection,
+    runtime: &Arc<RwLock<AuthRuntimeInner>>,
+    worker_id: &str,
+    connection_id: &str,
+    updated_at: &str,
+) -> Result<(), rusqlite::Error> {
+    #[cfg(test)]
+    {
+        let mut rt = runtime
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if rt.fail_next_worker_cleanup_attempts > 0 {
+            rt.fail_next_worker_cleanup_attempts -= 1;
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some("injected transient worker cleanup failure".to_owned()),
+            ));
+        }
+    }
+    let _ = runtime;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute(
+        "UPDATE workers
+         SET status = 'offline',
+             connection_id = NULL,
+             updated_at = ?1
+         WHERE worker_id = ?2 AND connection_id = ?3",
+        params![updated_at, worker_id, connection_id],
+    )?;
+    tx.commit()
+}
+
+async fn reconcile_pending_worker_cleanups_once(
+    store: &Arc<HubStore>,
+    runtime: &Arc<RwLock<AuthRuntimeInner>>,
+) -> Result<usize, DomainError> {
+    let snapshot: Vec<(String, String, String)> = {
+        let rt = runtime
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        rt.pending_worker_cleanups
+            .iter()
+            .map(|(cid, (wid, ts))| (cid.clone(), wid.clone(), ts.clone()))
+            .collect()
+    };
+    if snapshot.is_empty() {
+        return Ok(0);
+    }
+
+    let drained_ids: Vec<String> = snapshot.iter().map(|(cid, _, _)| cid.clone()).collect();
+    let count = drained_ids.len();
+    let runtime_tx = Arc::clone(runtime);
+    let runtime_post = Arc::clone(runtime);
+
+    store
+        .write_with_post_commit(
+            move |tx| -> Result<(), DomainError> {
+                #[cfg(test)]
+                {
+                    let mut rt = runtime_tx
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if rt.fail_next_worker_cleanup_attempts > 0 {
+                        rt.fail_next_worker_cleanup_attempts -= 1;
+                        return Err(DomainError::new(
+                            ErrorCode::ErrInternal,
+                            "injected transient worker cleanup reconciliation failure",
+                        ));
+                    }
+                }
+                let _ = &runtime_tx;
+                for (cid, wid, ts) in &snapshot {
+                    tx.execute(
+                        "UPDATE workers
+                         SET status = 'offline',
+                             connection_id = NULL,
+                             updated_at = ?1
+                         WHERE worker_id = ?2 AND connection_id = ?3",
+                        params![ts, wid, cid],
+                    )
+                    .map_err(map_sqlite_err)?;
+                }
+                Ok(())
+            },
+            move |()| {
+                let mut rt = runtime_post
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for cid in &drained_ids {
+                    rt.pending_worker_cleanups.remove(cid);
+                }
+            },
+        )
+        .await?;
+
+    Ok(count)
+}
+
+fn spawn_pending_worker_cleanup_retry(
+    handle: tokio::runtime::Handle,
+    store: Arc<HubStore>,
+    runtime: Arc<RwLock<AuthRuntimeInner>>,
+) {
+    {
+        let mut rt = runtime
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        #[cfg(test)]
+        if rt.disable_background_worker_cleanup_retry {
+            return;
+        }
+        if rt.worker_cleanup_retry_running {
+            return;
+        }
+        rt.worker_cleanup_retry_running = true;
+    }
+
+    struct RetryRunningGuard {
+        runtime: Arc<RwLock<AuthRuntimeInner>>,
+        armed: bool,
+    }
+    impl Drop for RetryRunningGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let mut rt = self
+                    .runtime
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                rt.worker_cleanup_retry_running = false;
+            }
+        }
+    }
+
+    handle.spawn(async move {
+        let mut guard = RetryRunningGuard {
+            runtime: Arc::clone(&runtime),
+            armed: true,
+        };
+        let mut backoff_ms: u64 = 25;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+            match reconcile_pending_worker_cleanups_once(&store, &runtime).await {
+                Ok(_) => {
+                    let mut rt = runtime
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if rt.pending_worker_cleanups.is_empty() {
+                        rt.worker_cleanup_retry_running = false;
+                        guard.armed = false;
+                        return;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        backoff_ms,
+                        "retrying undelivered worker registration SQLite reconciliation"
+                    );
+                }
+            }
+            backoff_ms = (backoff_ms.saturating_mul(2)).min(500);
+        }
+    });
 }
 
 fn verify_worker_token_against_hash(
@@ -4076,5 +4334,231 @@ mod tests {
         )
         .await
         .expect("rescheduled WS must expire automatically at extended deadline without polling");
+    }
+
+    #[tokio::test]
+    async fn worker_cleanup_recovers_from_transient_sqlite_error_without_touching_new_generation_and_enforces_takeover_semantics()
+     {
+        let clock: Arc<dyn Clock> = Arc::new(crate::ports::SystemClock);
+        let store = Arc::new(HubStore::in_memory().expect("in-memory store"));
+        let svc = AuthService::new(
+            HubConfig {
+                auth_enabled: true,
+                is_up_mode: false,
+                save_tokens: true,
+                ..HubConfig::default()
+            },
+            Arc::clone(&store),
+            Arc::clone(&clock),
+            Arc::new(RecordingEventPublisher::default()),
+        );
+        let boot = svc.bootstrap().await.expect("bootstrap");
+        let admin_token = boot.initial_admin_token.expect("admin token");
+        let worker_token = boot.initial_worker_token.expect("worker token");
+        let admin_actor = ActorContext::Human {
+            human_id: "admin".to_owned(),
+            display_name: "Admin".to_owned(),
+            role: HumanRole::Admin,
+        };
+
+        seed_test_worker(&store, "w-recover", &format_utc_ts(clock.now_utc())).await;
+
+        // 1. Transient SQLite failure during `on_undelivered` with background retry paused:
+        //    cleanup error is retained in `pending_worker_cleanups`, and the very next
+        //    `establish_worker_session` from a different instance drains the stale `connection_id`
+        //    inside its `BEGIN IMMEDIATE` transaction BEFORE conflict checks (`REQ-024 R1`).
+        {
+            let mut rt = svc.runtime.write().expect("runtime write");
+            rt.disable_background_worker_cleanup_retry = true;
+            rt.fail_next_worker_cleanup_attempts = 1;
+        }
+        let (committed_tx, committed_rx) = tokio::sync::oneshot::channel::<()>();
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel::<()>();
+        store.set_before_cancellable_send_hook(move || {
+            let _ = committed_tx.send(());
+            let _ = dropped_rx.recv();
+        });
+        let svc_c1 = svc.clone();
+        let wt_c1 = worker_token.clone();
+        let cancel_task_1 = tokio::spawn(async move {
+            let _ = svc_c1
+                .establish_worker_session("w-recover", "inst-aborted-1", Some(&wt_c1), None)
+                .await;
+        });
+        committed_rx.await.expect("c1 committed");
+        cancel_task_1.abort();
+        let _ = cancel_task_1.await;
+        let _ = dropped_tx.send(());
+        store.write(|_| Ok(())).await.expect("drain writer");
+
+        // Verify transient cleanup failure left DB temporarily 'idle' AND queued the stale cid.
+        let (stale_status, stale_cid): (String, Option<String>) = store
+            .read(|conn| {
+                conn.query_row(
+                    "SELECT status, connection_id FROM workers WHERE worker_id = 'w-recover'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(super::map_sqlite_err)
+            })
+            .await
+            .expect("query stale db row");
+        assert_eq!(stale_status, "idle");
+        let stale_cid = stale_cid.expect("stale connection_id present before reconciliation");
+        {
+            let rt = svc.runtime.read().expect("runtime read");
+            assert!(
+                rt.pending_worker_cleanups.contains_key(&stale_cid),
+                "failed cleanup must be retained in pending_worker_cleanups"
+            );
+            assert!(
+                rt.active_worker_conns.is_empty(),
+                "undelivered dnx_c_ must still be disconnected in memory"
+            );
+        }
+
+        // Another instance immediately connects without `ERR_WORKER_ID_CONFLICT` because
+        // `establish_worker_session` drains the stale `connection_id` in the same transaction.
+        let live_grant = svc
+            .establish_worker_session("w-recover", "inst-live-2", Some(&worker_token), None)
+            .await
+            .expect("different instance must not be blocked by stale undelivered cleanup");
+        assert_eq!(live_grant.conn_epoch, 2);
+        {
+            let rt = svc.runtime.read().expect("runtime read");
+            assert!(
+                rt.pending_worker_cleanups.is_empty(),
+                "reconciled stale cleanup must be removed after commit"
+            );
+        }
+
+        // 2. New-generation immunity: a delayed cleanup entry targeting an OLD `connection_id`
+        //    must NEVER disturb the currently active `live_grant` in DB or memory (`REQ-024 R1`).
+        {
+            let mut rt = svc.runtime.write().expect("runtime write");
+            rt.pending_worker_cleanups.insert(
+                stale_cid.clone(),
+                ("w-recover".to_owned(), format_utc_ts(clock.now_utc())),
+            );
+        }
+        let drained = svc
+            .reconcile_pending_worker_cleanups()
+            .await
+            .expect("reconcile stale cid");
+        assert_eq!(drained, 1);
+        let (status_after_old, cid_after_old): (String, Option<String>) = store
+            .read(|conn| {
+                conn.query_row(
+                    "SELECT status, connection_id FROM workers WHERE worker_id = 'w-recover'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(super::map_sqlite_err)
+            })
+            .await
+            .expect("query live worker after stale reconciliation");
+        assert_eq!(status_after_old, "idle");
+        assert_eq!(
+            cid_after_old.as_deref(),
+            Some(live_grant.connection_id.as_str())
+        );
+        assert!(!live_grant.cancel_token.is_cancelled());
+
+        // 3. Undelivered takeover semantics + automatic background retry convergence (`REQ-024 R1`):
+        //    `inst-live-2` is currently active; issue a one-time takeover ticket for `inst-takeover`,
+        //    inject 1 transient cleanup failure with background retry ENABLED, and cancel `inst-takeover`
+        //    before delivery. Verify:
+        //    - old socket (`live_grant.cancel_token`) is revoked (no split-brain),
+        //    - one-time takeover ticket is consumed (cannot be replayed),
+        //    - background retry automatically converges SQLite to `offline` / `connection_id = NULL`
+        //      without any new registration call, and
+        //    - a subsequent `inst-after-takeover` connects cleanly without a takeover ticket!
+        let ticket = svc
+            .issue_takeover_ticket(&admin_actor, "w-recover")
+            .await
+            .expect("issue takeover ticket");
+        let ticket_secret = ticket.ticket;
+        {
+            let mut rt = svc.runtime.write().expect("runtime write");
+            rt.disable_background_worker_cleanup_retry = false;
+            rt.fail_next_worker_cleanup_attempts = 1;
+        }
+        let (tk_committed_tx, tk_committed_rx) = tokio::sync::oneshot::channel::<()>();
+        let (tk_dropped_tx, tk_dropped_rx) = std::sync::mpsc::channel::<()>();
+        store.set_before_cancellable_send_hook(move || {
+            let _ = tk_committed_tx.send(());
+            let _ = tk_dropped_rx.recv();
+        });
+        let svc_tk = svc.clone();
+        let wt_tk = worker_token.clone();
+        let tk_secret_cloned = ticket_secret.clone();
+        let tk_task = tokio::spawn(async move {
+            let _ = svc_tk
+                .establish_worker_session(
+                    "w-recover",
+                    "inst-takeover-aborted",
+                    Some(&wt_tk),
+                    Some(&tk_secret_cloned),
+                )
+                .await;
+        });
+        tk_committed_rx.await.expect("takeover committed");
+        tk_task.abort();
+        let _ = tk_task.await;
+        let _ = tk_dropped_tx.send(());
+
+        // Wait for background retry task to automatically converge SQLite and clear pending queue.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let empty = {
+                    let rt = svc.runtime.read().expect("runtime read");
+                    rt.pending_worker_cleanups.is_empty() && !rt.worker_cleanup_retry_running
+                };
+                if empty {
+                    let (st, cid): (String, Option<String>) = store
+                        .read(|conn| {
+                            conn.query_row(
+                                "SELECT status, connection_id FROM workers WHERE worker_id = 'w-recover'",
+                                [],
+                                |row| Ok((row.get(0)?, row.get(1)?)),
+                            )
+                            .map_err(super::map_sqlite_err)
+                        })
+                        .await
+                        .expect("poll converged worker row");
+                    if st == "offline" && cid.is_none() {
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("background retry must automatically converge DB to offline after transient failure");
+
+        assert!(
+            live_grant.cancel_token.is_cancelled(),
+            "committed takeover must keep superseded socket revoked to prevent split-brain"
+        );
+        {
+            let rt = svc.runtime.read().expect("runtime read");
+            assert!(
+                rt.takeover_tickets.is_empty(),
+                "committed takeover must keep one-time takeover ticket consumed"
+            );
+            assert!(rt.active_worker_conns.is_empty());
+        }
+        // Admin token still valid and a fresh instance connects cleanly without needing a ticket.
+        let _ = svc.login(&admin_token).await.expect("admin login works");
+        let after_takeover = svc
+            .establish_worker_session(
+                "w-recover",
+                "inst-after-takeover",
+                Some(&worker_token),
+                None,
+            )
+            .await
+            .expect("fresh instance connects cleanly after converged undelivered takeover");
+        assert_eq!(after_takeover.conn_epoch, 4);
     }
 }
