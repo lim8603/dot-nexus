@@ -110,7 +110,7 @@
 |---|---|---|---|
 | `/api/v1/rooms` | `GET` | `Human \| Worker` | 방 목록(`room_id`, `name`, `leader`, `turn_budget`, `auto_turn_count`, `kill_switch`, `ambient_worker_count`) — 기본 방 `#general` 포함 |
 | `/api/v1/rooms` | `POST` | `Human (Admin \| Member)` | `{ "name": "dot-probe", "description": "...", "turn_budget": 6 }` → `201 Room` (슬러그 검증; 워커 `403`) |
-| `/api/v1/rooms/:room_id/messages` | `GET` | `Human \| Worker` | Query: `after_seq?`, `before_seq?`, `thread_id?`, `limit?(default 50, max 200)` → `{ "messages": [...(sender_id, sender_display_name 포함)], "next_seq": ... }` (Worker 요청 시 `BlindGuard` 적용 `R8`, `thread_id` 동일 방 검증 `R9`) |
+| `/api/v1/rooms/:room_id/messages` | `GET` | `Human \| Worker` | Query: `after_seq?`, `before_seq?`, `thread_id?`, `limit?(default 50, max 200)` → `{ "messages": [...(sender_id, sender_display_name 포함, 항상 seq_id 오름차순)], "next_seq": ..., "has_more": bool }` (Worker 요청 시 SQL `LIMIT` 이전에 `BlindGuard` 적용 `R8`/`REQ-026 R3`, `thread_id` 동일 방 검증 `R9`; 정방향 `after_seq` 시 `next_seq = 마지막 seq_id`, 역방향 `before_seq`/초기 조회 시 과거 잔여(`has_more=true`)가 있으면 `next_seq = 최소 seq_id`·없으면 `null`) |
 | `/api/v1/rooms/:room_id/messages` | `POST` | `Human \| Worker` | `{ "body_md": "...", "thread_id": null, "attachment_ids": [...] }` → `201 Message` (`sender_id`는 서버 인증 주체에서 자동 파생, `thread_id`/`attachment_ids` 동일 방 검증 `400 ERR_CROSS_ROOM_REFERENCE`, 멘션·상시 청취·턴 예산 처리) |
 | `/api/v1/rooms/:room_id/files` | `POST` | `Human \| Worker` | `multipart/form-data` 스트리밍 업로드 → `201 Attachment` (단절/`ENOSPC` 시 임시 파일 자동 삭제) |
 | `/api/v1/files/:attachment_id` | `GET` | `Human \| Worker` | HTTP `Range` 스트리밍 다운로드 (`X-Content-Type-Options: nosniff`; `is_inline_safe=false`는 `Content-Disposition: attachment` + `Content-Security-Policy: sandbox` 강제) |
@@ -201,6 +201,7 @@
   - `worker.updated` / `worker_run.updated`
   - `lock.updated` (락 소유자 + FIFO 대기 목록 스냅샷)
   - `kill_switch.updated` / `skills.updated` / `handoff.updated`
+  - `resync.required` (`{ "skipped_events": number, "reason": "event_buffer_lagged" }` — 느린 수신자가 이벤트 버스 버퍼를 초과해 유실이 발생하면 즉시 발행 후 WS Close `4002`로 연결을 종료한다. 클라이언트는 재접속해 `snapshot.init`으로 방/워커/락/Presence 상태를 복원하고, 구독 중 방의 마지막 수신 `seq_id` 기준 `GET /api/v1/rooms/:room_id/messages?after_seq=<last_seq>&limit=200`을 `has_more=false`까지 반복 조회해 누락 메시지를 `seq_id` 중복 제거와 함께 완전 복구한다, `REQ-026 R4`)
 - **Client → Server 이벤트:**
   - `room.subscribe` (`{ "room_id": "..." }`)
 
