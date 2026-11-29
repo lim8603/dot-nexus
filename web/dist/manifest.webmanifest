@@ -1,0 +1,17 @@
+{
+  "name": "dot-nexus",
+  "short_name": "dot-nexus",
+  "description": "Local-first multi-AI agent collaboration hub",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0d1117",
+  "theme_color": "#0d1117",
+  "icons": [
+    {
+      "src": "/icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

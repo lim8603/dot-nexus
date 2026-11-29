@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks";
+import { useCallback, useEffect, useState } from "preact/hooks";
 import {
   ApiClientError,
   adminCreateHuman,
@@ -11,13 +11,13 @@ import { adminUsersModalOpen, me } from "../state/store";
 import type { HumanAccountDto, HumanRole } from "../types";
 
 /**
- * `SCR-004` Admin-only Human account management modal (`FR-019`, `ADR-002`):
+ * `SCR-004` Admin-only Human account management modal (`FR-019`, `ADR-002`, `REQ-030 R5`):
  * create accounts (one-time `dnx_h_` token display), edit display name/role,
  * rotate individual tokens, and revoke accounts (with `ERR_LAST_ADMIN_PROTECTED` surfacing).
  */
 export function AdminUsersModal() {
   const [humans, setHumans] = useState<HumanAccountDto[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
@@ -34,26 +34,44 @@ export function AdminUsersModal() {
   const [copied, setCopied] = useState(false);
 
   const currentMe = me.value;
-  if (!adminUsersModalOpen.value || currentMe?.role !== "admin") {
-    return null;
-  }
+  const isOpen = adminUsersModalOpen.value && currentMe?.role === "admin";
 
-  const refresh = async () => {
+  const refresh = useCallback(async (isCancelled?: () => boolean) => {
     setLoading(true);
     setError(null);
     try {
       const resp = await adminListHumans();
-      setHumans(resp.humans);
+      if (!isCancelled?.()) {
+        setHumans(resp.humans);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load Human accounts.");
+      if (!isCancelled?.()) {
+        setError(err instanceof Error ? err.message : "Failed to load Human accounts.");
+      }
     } finally {
-      setLoading(false);
+      if (!isCancelled?.()) {
+        setLoading(false);
+      }
     }
-  };
-
-  useEffect(() => {
-    void refresh();
   }, []);
+
+  // Always declare hooks unconditionally BEFORE any early return, and refresh on EVERY reopen (`REQ-030 R5`).
+  useEffect(() => {
+    if (!isOpen) {
+      setRevealedToken(null);
+      setError(null);
+      return;
+    }
+    let cancelled = false;
+    void refresh(() => cancelled);
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, currentMe?.human_id, currentMe?.role, refresh]);
+
+  if (!isOpen) {
+    return null;
+  }
 
   const onCreate = async (e: Event) => {
     e.preventDefault();

@@ -6,19 +6,28 @@ export type WsConnectionState =
   | "connected"
   | "resyncing";
 
+export type SessionProbeResult = "valid" | "revoked" | "network_error";
+
 export interface WsClientCallbacks {
   onStateChange: (state: WsConnectionState) => void;
   onFrame: (frame: UiServerFrame, isReconnect: boolean) => void;
   onSessionRevoked: (reason: string) => void;
+  /**
+   * Called before reconnecting after an abnormal/unexpected close (`code !== 4001`) so a session
+   * revoked or expired while offline (`GET /api/v1/auth/me` -> `401`) terminates the reconnect
+   * loop and returns the user to the login screen, whereas transient network errors keep retrying
+   * (`REQ-030 R4`).
+   */
+  verifySession?: () => Promise<SessionProbeResult>;
 }
 
 /**
- * Resilient `WS /ws/ui` transport client (`interface_contract.md` §3.1, `REQ-026 R4`, `REQ-027 R2`):
+ * Resilient `WS /ws/ui` transport client (`interface_contract.md` §3.1, `REQ-026 R4`, `REQ-027 R2`,
+ * `REQ-030 R4`):
  * - Uses same-origin `HttpOnly` session cookie (never passes credentials in URL query strings).
  * - Immediately halts reconnect on application close code `4001` (session revoked/expired).
- * - Reconnects with capped exponential backoff (`500ms..=5s`) on `resync.required` / close `4002`
- *   or transient network drops and flags `isReconnect = true` on `snapshot.init` so the store
- *   replays missed room+thread messages via REST `after_seq&include_threads=true`.
+ * - On abnormal close (`1006`, `4002`, etc.), probes `/api/v1/auth/me` under backoff before opening
+ *   the next socket: `401` forces sign-out, network failures continue capped exponential backoff.
  */
 export class UiWsClient {
   private ws: WebSocket | null = null;
@@ -28,6 +37,7 @@ export class UiWsClient {
   private hasConnectedOnce = false;
   private pendingReconnectResync = false;
   private subscribedRoomId: string | null = null;
+  private connectEpoch = 0;
   private readonly callbacks: WsClientCallbacks;
 
   constructor(callbacks: WsClientCallbacks) {
@@ -36,13 +46,17 @@ export class UiWsClient {
 
   start(initialRoomId: string | null): void {
     this.stopped = false;
+    this.connectEpoch += 1;
     this.subscribedRoomId = initialRoomId;
     this.backoffMs = 500;
-    this.connect();
+    this.hasConnectedOnce = false;
+    this.pendingReconnectResync = false;
+    this.openSocket(this.connectEpoch);
   }
 
   stop(): void {
     this.stopped = true;
+    this.connectEpoch += 1;
     this.clearReconnectTimer();
     if (this.ws) {
       const sock = this.ws;
@@ -70,8 +84,42 @@ export class UiWsClient {
     }
   }
 
-  private connect(): void {
-    if (this.stopped) return;
+  private async reconnectWithProbe(epoch: number): Promise<void> {
+    if (this.stopped || epoch !== this.connectEpoch) return;
+
+    if (this.callbacks.verifySession) {
+      this.callbacks.onStateChange("resyncing");
+      let probe: SessionProbeResult;
+      try {
+        probe = await this.callbacks.verifySession();
+      } catch {
+        probe = "network_error";
+      }
+
+      if (this.stopped || epoch !== this.connectEpoch) return;
+
+      if (probe === "revoked") {
+        this.stopped = true;
+        this.clearReconnectTimer();
+        this.callbacks.onStateChange("disconnected");
+        this.callbacks.onSessionRevoked(
+          "Session expired or revoked while disconnected. Please sign in again.",
+        );
+        return;
+      }
+
+      if (probe === "network_error") {
+        // Hub/network temporarily unreachable — never log out prematurely; continue backoff.
+        this.scheduleReconnect(epoch);
+        return;
+      }
+    }
+
+    this.openSocket(epoch);
+  }
+
+  private openSocket(epoch: number): void {
+    if (this.stopped || epoch !== this.connectEpoch) return;
     this.clearReconnectTimer();
 
     const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -84,7 +132,7 @@ export class UiWsClient {
     this.ws = sock;
 
     sock.onopen = () => {
-      if (this.ws !== sock) return;
+      if (this.ws !== sock || epoch !== this.connectEpoch) return;
       this.backoffMs = 500;
       this.callbacks.onStateChange(
         this.pendingReconnectResync ? "resyncing" : "connected",
@@ -98,7 +146,9 @@ export class UiWsClient {
     };
 
     sock.onmessage = (event) => {
-      if (this.ws !== sock || typeof event.data !== "string") return;
+      if (this.ws !== sock || epoch !== this.connectEpoch || typeof event.data !== "string") {
+        return;
+      }
       let frame: UiServerFrame;
       try {
         frame = JSON.parse(event.data) as UiServerFrame;
@@ -125,7 +175,7 @@ export class UiWsClient {
     };
 
     sock.onclose = (ev) => {
-      if (this.ws !== sock) return;
+      if (this.ws !== sock || epoch !== this.connectEpoch) return;
       this.ws = null;
 
       if (this.stopped) {
@@ -143,25 +193,26 @@ export class UiWsClient {
         return;
       }
 
-      // 4002 or unexpected disconnect: reconnect and resync missed messages via REST.
+      // 4002 or abnormal disconnect (including offline 401 handshake -> browser close 1006):
+      // schedule backoff reconnect which verifies `/api/v1/auth/me` before reopening WS.
       this.pendingReconnectResync = true;
       this.callbacks.onStateChange("resyncing");
-      this.scheduleReconnect();
+      this.scheduleReconnect(epoch);
     };
 
     sock.onerror = () => {
-      // Browser fires `onclose` immediately after `onerror`; let `onclose` handle backoff.
+      // Browser fires `onclose` immediately after `onerror`; let `onclose` handle backoff/probe.
     };
   }
 
-  private scheduleReconnect(): void {
-    if (this.stopped) return;
+  private scheduleReconnect(epoch: number): void {
+    if (this.stopped || epoch !== this.connectEpoch) return;
     this.clearReconnectTimer();
     const delay = this.backoffMs;
     this.backoffMs = Math.min(this.backoffMs * 2, 5000);
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
-      this.connect();
+      void this.reconnectWithProbe(epoch);
     }, delay);
   }
 

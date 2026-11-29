@@ -9,9 +9,12 @@ import {
   loginWithToken,
   logoutSession,
   postMessage,
+  uploadRoomFile,
+  type ListMessagesOptions,
 } from "../lib/api";
-import { UiWsClient, type WsConnectionState } from "../lib/ws";
+import { UiWsClient, type SessionProbeResult, type WsConnectionState } from "../lib/ws";
 import type {
+  AttachmentDto,
   AuthModeResponse,
   CreateRoomRequest,
   HumanIdentity,
@@ -19,6 +22,7 @@ import type {
   KillSwitchStateDto,
   LockWaiterDto,
   MessageDto,
+  MessageListResponse,
   ResourceLockDto,
   RoomSummary,
   UiServerFrame,
@@ -32,10 +36,36 @@ export interface RoomTimelineState {
   loadingOlder: boolean;
   hasMore: boolean;
   oldestCursor: number | null;
+  /** Highest known seq across all timelines of this room when fully synchronized. */
   lastRoomSeq: number;
+  /** `true` after a WS disconnect/lag until replay finishes with `has_more === false` (`REQ-030 R2`). */
+  stale: boolean;
+  /** Monotonic generation incremented on each disconnect/lag so in-flight resyncs re-check newer gaps. */
+  staleEpoch: number;
+  /** Frozen replay cursor isolated from live WS events arriving during catch-up (`REQ-030 R2`). */
+  resyncCursor: number | null;
+  resyncInProgress: boolean;
+  resyncError: string | null;
 }
 
-const EMPTY_TIMELINE: RoomTimelineState = {
+export interface ActiveUpload {
+  id: string;
+  roomId: string;
+  filename: string;
+  loaded: number;
+  total: number;
+  abort: AbortController;
+}
+
+export interface RoomComposerState {
+  draft: string;
+  stagedAttachments: AttachmentDto[];
+  activeUploads: ActiveUpload[];
+  sending: boolean;
+  error: string | null;
+}
+
+export const EMPTY_TIMELINE: RoomTimelineState = {
   messages: [],
   loaded: false,
   loading: false,
@@ -43,6 +73,19 @@ const EMPTY_TIMELINE: RoomTimelineState = {
   hasMore: false,
   oldestCursor: null,
   lastRoomSeq: 0,
+  stale: false,
+  staleEpoch: 0,
+  resyncCursor: null,
+  resyncInProgress: false,
+  resyncError: null,
+};
+
+export const EMPTY_COMPOSER: RoomComposerState = {
+  draft: "",
+  stagedAttachments: [],
+  activeUploads: [],
+  sending: false,
+  error: null,
 };
 
 /**
@@ -65,8 +108,7 @@ export function mergeMessagesAsc(
 }
 
 /**
- * Pure helper that computes the highest `seq_id` seen across all timelines of a room so WS lag
- * replay (`after_seq=<lastRoomSeq>&include_threads=true`) never skips messages.
+ * Pure helper that computes the highest `seq_id` seen across all timelines of a room.
  */
 export function computeMaxSeq(currentMax: number, items: readonly MessageDto[]): number {
   let maxSeq = currentMax;
@@ -74,6 +116,178 @@ export function computeMaxSeq(currentMax: number, items: readonly MessageDto[]):
     if (m.seq_id > maxSeq) maxSeq = m.seq_id;
   }
   return maxSeq;
+}
+
+/**
+ * Marks every previously loaded room timeline as `stale` on WS reconnect, freezing each room's
+ * `resyncCursor` at its pre-disconnect `lastRoomSeq` so concurrent live events never advance
+ * past an un-replayed gap (`REQ-030 R2`).
+ */
+export function markLoadedTimelinesStale(
+  current: Record<string, RoomTimelineState>,
+): Record<string, RoomTimelineState> {
+  const next: Record<string, RoomTimelineState> = {};
+  for (const [roomId, tl] of Object.entries(current)) {
+    if (tl.loaded) {
+      next[roomId] = {
+        ...tl,
+        stale: true,
+        staleEpoch: tl.staleEpoch + 1,
+        resyncCursor: tl.resyncCursor ?? tl.lastRoomSeq,
+        resyncError: null,
+      };
+    } else {
+      next[roomId] = tl;
+    }
+  }
+  return next;
+}
+
+/**
+ * Applies a live `message.created` WS event to a room timeline without ever overwriting an
+ * active `resyncCursor` while the room is still catching up (`REQ-030 R2`).
+ */
+export function applyLiveMessageToTimeline(
+  prev: RoomTimelineState,
+  msg: MessageDto,
+): RoomTimelineState {
+  const nextMessages =
+    msg.thread_id === null ? mergeMessagesAsc(prev.messages, [msg]) : prev.messages;
+  return {
+    ...prev,
+    messages: nextMessages,
+    // Keep `lastRoomSeq` synced with newest known seq; `resyncCursor` remains frozen while `stale`.
+    lastRoomSeq: computeMaxSeq(prev.lastRoomSeq, [msg]),
+  };
+}
+
+/**
+ * Pure composer helper binding a completed upload strictly to its originating `roomId` (`REQ-030 R3`).
+ */
+export function addStagedAttachmentForRoom(
+  map: Record<string, RoomComposerState>,
+  roomId: string,
+  att: AttachmentDto,
+): Record<string, RoomComposerState> {
+  const prev = map[roomId] ?? EMPTY_COMPOSER;
+  return {
+    ...map,
+    [roomId]: {
+      ...prev,
+      stagedAttachments: [...prev.stagedAttachments, att],
+    },
+  };
+}
+
+/**
+ * Pure composer helper clearing ONLY the originating room's sent draft & exact sent attachment IDs
+ * (preserving any newly uploaded attachments staged while the send request was in flight, `REQ-030 R3`).
+ */
+export function clearSentComposerStateForRoom(
+  map: Record<string, RoomComposerState>,
+  roomId: string,
+  sentAttachmentIds: readonly string[],
+): Record<string, RoomComposerState> {
+  const prev = map[roomId] ?? EMPTY_COMPOSER;
+  const sentSet = new Set(sentAttachmentIds);
+  return {
+    ...map,
+    [roomId]: {
+      ...prev,
+      draft: "",
+      stagedAttachments: prev.stagedAttachments.filter(
+        (a) => !sentSet.has(a.attachment_id),
+      ),
+      sending: false,
+      error: null,
+    },
+  };
+}
+
+export type FetchMessagesPageFn = (
+  roomId: string,
+  opts: ListMessagesOptions,
+) => Promise<MessageListResponse>;
+
+/**
+ * Replays ALL missed messages for `roomId` (main + all threads) from `resyncCursor` until
+ * `has_more === false` with NO arbitrary 5,000-message cap, advancing `resyncCursor` per page
+ * and leaving live WS events isolated (`REQ-030 R2`).
+ */
+export async function replayRoomUntilCaughtUp(
+  roomId: string,
+  getTimeline: (id: string) => RoomTimelineState,
+  setTimeline: (
+    id: string,
+    updater: (prev: RoomTimelineState) => RoomTimelineState,
+  ) => void,
+  fetchPage: FetchMessagesPageFn,
+): Promise<void> {
+  const initial = getTimeline(roomId);
+  if (!initial.loaded || initial.resyncInProgress) {
+    return;
+  }
+
+  let cursor = initial.resyncCursor ?? initial.lastRoomSeq;
+  let observedEpoch = initial.staleEpoch;
+  setTimeline(roomId, (prev) => ({
+    ...prev,
+    stale: true,
+    resyncCursor: cursor,
+    resyncInProgress: true,
+    resyncError: null,
+  }));
+
+  try {
+    while (true) {
+      observedEpoch = getTimeline(roomId).staleEpoch;
+      const page = await fetchPage(roomId, {
+        afterSeq: cursor,
+        includeThreads: true,
+        limit: 200,
+      });
+
+      const mainMsgs = page.messages.filter((m) => m.thread_id === null);
+      const nextCursor = page.next_seq;
+      const pageExhausted = !page.has_more || nextCursor === null || nextCursor <= cursor;
+      let latestEpoch = observedEpoch;
+
+      setTimeline(roomId, (prev) => {
+        latestEpoch = prev.staleEpoch;
+        const done = pageExhausted && latestEpoch === observedEpoch;
+        const updatedCursor =
+          nextCursor !== null && nextCursor > cursor ? nextCursor : cursor;
+        return {
+          ...prev,
+          messages: mergeMessagesAsc(prev.messages, mainMsgs),
+          lastRoomSeq: computeMaxSeq(prev.lastRoomSeq, page.messages),
+          resyncCursor: done ? null : updatedCursor,
+          stale: !done,
+          resyncInProgress: !done,
+          resyncError: null,
+        };
+      });
+
+      if (nextCursor !== null && nextCursor > cursor) {
+        cursor = nextCursor;
+      }
+
+      if (pageExhausted && latestEpoch === observedEpoch) {
+        break;
+      }
+    }
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : "Failed to resynchronize room messages.";
+    setTimeline(roomId, (prev) => ({
+      ...prev,
+      stale: true,
+      resyncCursor: cursor,
+      resyncInProgress: false,
+      resyncError: message,
+    }));
+    throw err;
+  }
 }
 
 // --- Core reactive signals ---
@@ -93,6 +307,7 @@ export const wsState = signal<WsConnectionState>("disconnected");
 export const rooms = signal<RoomSummary[]>([]);
 export const activeRoomId = signal<string>("general");
 export const timelines = signal<Record<string, RoomTimelineState>>({});
+export const composers = signal<Record<string, RoomComposerState>>({});
 export const humansOnline = signal<HumanPresenceDto[]>([]);
 export const workers = signal<WorkerSummary[]>([]);
 export const locks = signal<ResourceLockDto[]>([]);
@@ -111,6 +326,11 @@ export const activeRoom = computed<RoomSummary | null>(() => {
 export const activeTimeline = computed<RoomTimelineState>(() => {
   const id = activeRoomId.value;
   return timelines.value[id] ?? EMPTY_TIMELINE;
+});
+
+export const activeComposer = computed<RoomComposerState>(() => {
+  const id = activeRoomId.value;
+  return composers.value[id] ?? EMPTY_COMPOSER;
 });
 
 function loadInitialTheme(): "dark" | "light" {
@@ -138,6 +358,18 @@ export function toggleTheme(): void {
   }
 }
 
+export async function probeSessionStatus(): Promise<SessionProbeResult> {
+  try {
+    await getAuthMe();
+    return "valid";
+  } catch (err) {
+    if (err instanceof ApiClientError && err.status === 401) {
+      return "revoked";
+    }
+    return "network_error";
+  }
+}
+
 const wsClient = new UiWsClient({
   onStateChange(state) {
     wsState.value = state;
@@ -148,11 +380,28 @@ const wsClient = new UiWsClient({
   onSessionRevoked(reason) {
     handleForcedSignOut(reason);
   },
+  verifySession: probeSessionStatus,
 });
+
+function abortAllUploadsAndClearComposers(): void {
+  for (const comp of Object.values(composers.value)) {
+    for (const u of comp.activeUploads) {
+      u.abort.abort();
+    }
+  }
+  composers.value = {};
+}
 
 function handleForcedSignOut(reason: string): void {
   wsClient.stop();
+  abortAllUploadsAndClearComposers();
   me.value = null;
+  rooms.value = [];
+  timelines.value = {};
+  humansOnline.value = [];
+  workers.value = [];
+  locks.value = [];
+  waiters.value = [];
   adminUsersModalOpen.value = false;
   sessionNotice.value = reason;
 }
@@ -164,6 +413,18 @@ function updateTimeline(
   const prevMap = timelines.value;
   const prev = prevMap[roomId] ?? EMPTY_TIMELINE;
   timelines.value = {
+    ...prevMap,
+    [roomId]: updater(prev),
+  };
+}
+
+function updateComposer(
+  roomId: string,
+  updater: (prev: RoomComposerState) => RoomComposerState,
+): void {
+  const prevMap = composers.value;
+  const prev = prevMap[roomId] ?? EMPTY_COMPOSER;
+  composers.value = {
     ...prevMap,
     [roomId]: updater(prev),
   };
@@ -209,6 +470,8 @@ function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void {
       wsClient.subscribeRoom(validId);
 
       if (isReconnect) {
+        // Mark ALL cached rooms stale so switching back to any inactive room later replays its gap (`REQ-030 R2`).
+        timelines.value = markLoadedTimelinesStale(timelines.value);
         void resyncRoomAfterLag(validId);
       } else {
         void ensureRoomLoaded(validId);
@@ -235,15 +498,7 @@ function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void {
     }
     case "message.created": {
       const msg = frame.payload as MessageDto;
-      updateTimeline(msg.room_id, (prev) => ({
-        ...prev,
-        lastRoomSeq: computeMaxSeq(prev.lastRoomSeq, [msg]),
-        // Main room feed displays `thread_id === null`; thread messages still advance `lastRoomSeq`.
-        messages:
-          msg.thread_id === null
-            ? mergeMessagesAsc(prev.messages, [msg])
-            : prev.messages,
-      }));
+      updateTimeline(msg.room_id, (prev) => applyLiveMessageToTimeline(prev, msg));
       break;
     }
     case "worker.updated": {
@@ -273,7 +528,8 @@ function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void {
       break;
     }
     case "resync.required": {
-      // Server immediately closes with 4002; `UiWsClient` reconnects and triggers `resyncRoomAfterLag`.
+      // Freeze stale cursors immediately upon receiving `resync.required`.
+      timelines.value = markLoadedTimelinesStale(timelines.value);
       break;
     }
     default:
@@ -332,6 +588,7 @@ export async function signInWithHumanToken(rawToken: string): Promise<void> {
     const identity = await loginWithToken(trimmed);
     me.value = identity;
     timelines.value = {};
+    abortAllUploadsAndClearComposers();
     wsClient.start(activeRoomId.value);
   } catch (err) {
     if (err instanceof ApiClientError) {
@@ -344,6 +601,7 @@ export async function signInWithHumanToken(rawToken: string): Promise<void> {
 
 export async function signOut(): Promise<void> {
   wsClient.stop();
+  abortAllUploadsAndClearComposers();
   try {
     await logoutSession();
   } catch {
@@ -368,7 +626,14 @@ export async function selectRoom(roomId: string): Promise<void> {
 
 export async function ensureRoomLoaded(roomId: string): Promise<void> {
   const existing = timelines.value[roomId];
-  if (existing && (existing.loaded || existing.loading)) {
+  if (existing && existing.loaded) {
+    // If an inactive room became stale during a WS disconnect, replay its gap now (`REQ-030 R2`).
+    if (existing.stale && !existing.resyncInProgress) {
+      await resyncRoomAfterLag(roomId);
+    }
+    return;
+  }
+  if (existing && existing.loading) {
     return;
   }
 
@@ -385,6 +650,9 @@ export async function ensureRoomLoaded(roomId: string): Promise<void> {
         hasMore: page.has_more,
         oldestCursor: page.next_seq,
         lastRoomSeq: computeMaxSeq(prev.lastRoomSeq, page.messages),
+        stale: false,
+        resyncCursor: null,
+        resyncError: null,
       };
     });
   } catch (err) {
@@ -419,10 +687,6 @@ export async function loadOlderMessages(roomId: string): Promise<void> {
   }
 }
 
-/**
- * Replays missed messages across both the main timeline and all threads of `roomId` after a WS
- * lag / reconnect (`REQ-026 R4`, `REQ-027 R2`), deduplicating strictly by `seq_id`.
- */
 export async function resyncRoomAfterLag(roomId: string): Promise<void> {
   const current = timelines.value[roomId];
   if (!current || !current.loaded) {
@@ -430,30 +694,119 @@ export async function resyncRoomAfterLag(roomId: string): Promise<void> {
     return;
   }
 
-  let cursor = current.lastRoomSeq;
   try {
-    // Bounded safety cap (25 pages = 5,000 messages) prevents infinite loops on abnormal states.
-    for (let pageIdx = 0; pageIdx < 25; pageIdx += 1) {
-      const page = await listMessages(roomId, {
-        afterSeq: cursor,
-        includeThreads: true,
-        limit: 200,
-      });
-      if (page.messages.length > 0) {
-        const mainMsgs = page.messages.filter((m) => m.thread_id === null);
-        updateTimeline(roomId, (prev) => ({
-          ...prev,
-          messages: mergeMessagesAsc(prev.messages, mainMsgs),
-          lastRoomSeq: computeMaxSeq(prev.lastRoomSeq, page.messages),
-        }));
-      }
-      if (!page.has_more || page.next_seq === null) {
-        break;
-      }
-      cursor = page.next_seq;
-    }
+    await replayRoomUntilCaughtUp(
+      roomId,
+      (id) => timelines.value[id] ?? EMPTY_TIMELINE,
+      updateTimeline,
+      listMessages,
+    );
   } catch (err) {
     handleApiFailure(err);
+  }
+}
+
+// --- Per-room composer actions (`REQ-030 R3`) ---
+export function setRoomDraft(roomId: string, draft: string): void {
+  updateComposer(roomId, (prev) => ({ ...prev, draft }));
+}
+
+export function removeStagedAttachment(roomId: string, attachmentId: string): void {
+  updateComposer(roomId, (prev) => ({
+    ...prev,
+    stagedAttachments: prev.stagedAttachments.filter(
+      (a) => a.attachment_id !== attachmentId,
+    ),
+  }));
+}
+
+export function cancelRoomUpload(roomId: string, uploadId: string): void {
+  const comp = composers.value[roomId];
+  const target = comp?.activeUploads.find((u) => u.id === uploadId);
+  target?.abort.abort();
+}
+
+export async function uploadFilesForRoom(
+  roomId: string,
+  files: FileList | File[],
+): Promise<void> {
+  updateComposer(roomId, (prev) => ({ ...prev, error: null }));
+
+  for (const file of Array.from(files)) {
+    const uploadId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const abort = new AbortController();
+    updateComposer(roomId, (prev) => ({
+      ...prev,
+      activeUploads: [
+        ...prev.activeUploads,
+        { id: uploadId, roomId, filename: file.name, loaded: 0, total: file.size, abort },
+      ],
+    }));
+
+    try {
+      const uploaded = await uploadRoomFile(
+        roomId,
+        file,
+        (loaded, total) => {
+          updateComposer(roomId, (prev) => ({
+            ...prev,
+            activeUploads: prev.activeUploads.map((u) =>
+              u.id === uploadId ? { ...u, loaded, total } : u,
+            ),
+          }));
+        },
+        abort.signal,
+      );
+      // Strictly bind completed attachment to its originating `roomId`, NEVER `activeRoomId` (`REQ-030 R3`).
+      // Guard against an upload resolving right after cancellation or sign-out.
+      if (!abort.signal.aborted && me.value !== null) {
+        composers.value = addStagedAttachmentForRoom(composers.value, roomId, uploaded);
+      }
+    } catch (err) {
+      if (err instanceof ApiClientError && err.status === 401) {
+        handleForcedSignOut("Session expired or revoked. Please sign in again.");
+        return;
+      }
+      if (!(err instanceof ApiClientError && err.code === "ERR_CANCELLED")) {
+        const msg =
+          err instanceof Error ? err.message : `Failed to upload ${file.name}.`;
+        updateComposer(roomId, (prev) => ({ ...prev, error: msg }));
+      }
+    } finally {
+      updateComposer(roomId, (prev) => ({
+        ...prev,
+        activeUploads: prev.activeUploads.filter((u) => u.id !== uploadId),
+      }));
+    }
+  }
+}
+
+export async function sendComposerMessage(roomId: string): Promise<void> {
+  const current = composers.value[roomId] ?? EMPTY_COMPOSER;
+  if (current.sending || current.activeUploads.length > 0) return;
+
+  const body = current.draft;
+  const attIds = current.stagedAttachments.map((a) => a.attachment_id);
+  if (!body.trim() && attIds.length === 0) return;
+
+  updateComposer(roomId, (prev) => ({ ...prev, sending: true, error: null }));
+  try {
+    const msg = await postMessage(roomId, {
+      body_md: body,
+      thread_id: null,
+      attachment_ids: attIds,
+    });
+    updateTimeline(roomId, (prev) => applyLiveMessageToTimeline(prev, msg));
+    composers.value = clearSentComposerStateForRoom(composers.value, roomId, attIds);
+  } catch (err) {
+    updateComposer(roomId, (prev) => ({
+      ...prev,
+      sending: false,
+      error: err instanceof ApiClientError ? err.message : "Failed to send message.",
+    }));
+    if (err instanceof ApiClientError && err.status === 401) {
+      handleForcedSignOut("Session expired or revoked. Please sign in again.");
+    }
   }
 }
 
@@ -462,24 +815,6 @@ export async function createNewRoom(req: CreateRoomRequest): Promise<RoomSummary
   upsertRoom(room);
   await selectRoom(room.room_id);
   return room;
-}
-
-export async function sendRoomMessage(
-  roomId: string,
-  bodyMd: string,
-  attachmentIds: string[],
-): Promise<MessageDto> {
-  const msg = await postMessage(roomId, {
-    body_md: bodyMd,
-    thread_id: null,
-    attachment_ids: attachmentIds,
-  });
-  updateTimeline(roomId, (prev) => ({
-    ...prev,
-    messages: mergeMessagesAsc(prev.messages, [msg]),
-    lastRoomSeq: computeMaxSeq(prev.lastRoomSeq, [msg]),
-  }));
-  return msg;
 }
 
 function handleApiFailure(err: unknown): void {

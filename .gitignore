@@ -12,7 +12,8 @@
 # Local runtime state
 .nexus/
 
-# Embedded Web UI build artifacts
+# Embedded Web UI build dependencies (`web/dist/` is tracked so clean offline Rust clones
+# build default `embedded-ui` out of the box without requiring Node.js; `T2` `--no-default-features`
+# still builds independently without `web/dist`).
 web/node_modules/
-web/dist/
 

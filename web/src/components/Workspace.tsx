@@ -1,16 +1,18 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { ApiClientError, uploadRoomFile } from "../lib/api";
+import { ApiClientError } from "../lib/api";
 import {
   classifyAttachmentRenderKind,
   formatBytes,
   renderSafeMarkdown,
 } from "../lib/markdown";
 import {
+  activeComposer,
   activeRoom,
   activeRoomId,
   activeTimeline,
   adminUsersModalOpen,
   authMode,
+  cancelRoomUpload,
   createNewRoom,
   globalError,
   humansOnline,
@@ -18,12 +20,16 @@ import {
   loadOlderMessages,
   locks,
   me,
+  removeStagedAttachment,
+  resyncRoomAfterLag,
   rooms,
   selectRoom,
-  sendRoomMessage,
+  sendComposerMessage,
+  setRoomDraft,
   signOut,
   theme,
   toggleTheme,
+  uploadFilesForRoom,
   waiters,
   workers,
   wsState,
@@ -32,14 +38,6 @@ import type { AttachmentDto, MessageDto } from "../types";
 import { AdminUsersModal } from "./AdminUsersModal";
 
 type MobileTab = "rooms" | "chat" | "workers";
-
-interface ActiveUpload {
-  id: string;
-  filename: string;
-  loaded: number;
-  total: number;
-  abort: AbortController;
-}
 
 function formatTime(iso: string): string {
   const d = new Date(iso);
@@ -137,21 +135,17 @@ export function Workspace() {
   const [roomSlug, setRoomSlug] = useState("");
   const [roomDesc, setRoomDesc] = useState("");
   const [creatingRoom, setCreatingRoom] = useState(false);
-
-  const [draft, setDraft] = useState("");
-  const [stagedAttachments, setStagedAttachments] = useState<AttachmentDto[]>([]);
-  const [activeUploads, setActiveUploads] = useState<ActiveUpload[]>([]);
-  const [sending, setSending] = useState(false);
-  const [composerError, setComposerError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const feedEndRef = useRef<HTMLDivElement>(null);
   const lastRenderedSeqRef = useRef<number>(0);
 
+  const currentRoomId = activeRoomId.value;
   const currentMe = me.value;
   const currentRoom = activeRoom.value;
   const timeline = activeTimeline.value;
+  const composer = activeComposer.value;
   const mode = authMode.value;
   const ks = killSwitch.value;
   const isRoomKilled =
@@ -168,13 +162,11 @@ export function Workspace() {
       lastRenderedSeqRef.current = newest;
       feedEndRef.current?.scrollIntoView({ behavior: "smooth" });
     }
-  }, [timeline.messages.length, activeRoomId.value]);
+  }, [timeline.messages.length, currentRoomId]);
 
   useEffect(() => {
     lastRenderedSeqRef.current = 0;
-    setStagedAttachments([]);
-    setComposerError(null);
-  }, [activeRoomId.value]);
+  }, [currentRoomId]);
 
   const handleCreateRoom = async (e: Event) => {
     e.preventDefault();
@@ -199,65 +191,9 @@ export function Workspace() {
     }
   };
 
-  const uploadFiles = async (files: FileList | File[]) => {
-    const roomId = activeRoomId.value;
-    setComposerError(null);
-
-    for (const file of Array.from(files)) {
-      const uploadId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const abort = new AbortController();
-      setActiveUploads((prev) => [
-        ...prev,
-        { id: uploadId, filename: file.name, loaded: 0, total: file.size, abort },
-      ]);
-
-      try {
-        const uploaded = await uploadRoomFile(
-          roomId,
-          file,
-          (loaded, total) => {
-            setActiveUploads((prev) =>
-              prev.map((u) => (u.id === uploadId ? { ...u, loaded, total } : u)),
-            );
-          },
-          abort.signal,
-        );
-        setStagedAttachments((prev) => [...prev, uploaded]);
-      } catch (err) {
-        if (!(err instanceof ApiClientError && err.code === "ERR_CANCELLED")) {
-          setComposerError(
-            err instanceof Error ? err.message : `Failed to upload ${file.name}.`,
-          );
-        }
-      } finally {
-        setActiveUploads((prev) => prev.filter((u) => u.id !== uploadId));
-      }
-    }
-  };
-
   const handleSend = async (e?: Event) => {
     if (e) e.preventDefault();
-    if (sending) return;
-    const roomId = activeRoomId.value;
-    const body = draft;
-    const attIds = stagedAttachments.map((a) => a.attachment_id);
-    if (!body.trim() && attIds.length === 0) {
-      return;
-    }
-
-    setSending(true);
-    setComposerError(null);
-    try {
-      await sendRoomMessage(roomId, body, attIds);
-      setDraft("");
-      setStagedAttachments([]);
-    } catch (err) {
-      setComposerError(
-        err instanceof ApiClientError ? err.message : "Failed to send message.",
-      );
-    } finally {
-      setSending(false);
-    }
+    await sendComposerMessage(currentRoomId);
   };
 
   const onKeyDownComposer = (e: KeyboardEvent) => {
@@ -300,9 +236,7 @@ export function Workspace() {
         </div>
 
         <div class="topbar-right">
-          {!mode.auth_enabled && (
-            <span class="badge badge-warn">--no-auth Mode</span>
-          )}
+          {!mode.auth_enabled && <span class="badge badge-warn">--no-auth Mode</span>}
           {mode.is_up_mode && (
             <span
               class="badge badge-warn"
@@ -348,6 +282,23 @@ export function Workspace() {
         <div class="banner banner-warn" role="status">
           Autonomous turn budget reached ({currentRoom?.auto_turn_count}/{currentRoom?.turn_budget}
           ) — send a Human message to reset the counter.
+        </div>
+      )}
+
+      {timeline.resyncError && (
+        <div class="banner banner-warn" role="alert">
+          <span>
+            Message resync interrupted for #{currentRoom?.name ?? currentRoomId}:{" "}
+            {timeline.resyncError}
+          </span>
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs"
+            disabled={timeline.resyncInProgress}
+            onClick={() => void resyncRoomAfterLag(currentRoomId)}
+          >
+            {timeline.resyncInProgress ? "Retrying..." : "Retry Resync"}
+          </button>
         </div>
       )}
 
@@ -408,7 +359,7 @@ export function Workspace() {
 
             <ul class="room-list">
               {rooms.value.map((room) => {
-                const selected = room.room_id === activeRoomId.value;
+                const selected = room.room_id === currentRoomId;
                 return (
                   <li key={room.room_id}>
                     <button
@@ -475,7 +426,7 @@ export function Workspace() {
             e.preventDefault();
             setDragActive(false);
             if (e.dataTransfer?.files?.length) {
-              void uploadFiles(e.dataTransfer.files);
+              void uploadFilesForRoom(currentRoomId, e.dataTransfer.files);
             }
           }}
         >
@@ -486,7 +437,7 @@ export function Workspace() {
                   type="button"
                   class="btn btn-ghost btn-sm"
                   disabled={timeline.loadingOlder}
-                  onClick={() => void loadOlderMessages(activeRoomId.value)}
+                  onClick={() => void loadOlderMessages(currentRoomId)}
                 >
                   {timeline.loadingOlder ? "Loading..." : "Load older messages"}
                 </button>
@@ -497,8 +448,8 @@ export function Workspace() {
               <p class="muted empty-feed">Loading messages...</p>
             ) : timeline.messages.length === 0 ? (
               <p class="muted empty-feed">
-                No messages in #{currentRoom?.name ?? activeRoomId.value} yet. Start the
-                conversation below.
+                No messages in #{currentRoom?.name ?? currentRoomId} yet. Start the conversation
+                below.
               </p>
             ) : (
               timeline.messages.map((msg) => <MessageRow key={msg.message_id} msg={msg} />)
@@ -507,15 +458,15 @@ export function Workspace() {
           </div>
 
           <div class="composer">
-            {composerError && (
+            {composer.error && (
               <div class="alert alert-error" role="alert">
-                {composerError}
+                {composer.error}
               </div>
             )}
 
-            {activeUploads.length > 0 && (
+            {composer.activeUploads.length > 0 && (
               <div class="upload-progress-list">
-                {activeUploads.map((u) => {
+                {composer.activeUploads.map((u) => {
                   const pct =
                     u.total > 0 ? Math.min(100, Math.round((u.loaded / u.total) * 100)) : 0;
                   return (
@@ -526,7 +477,7 @@ export function Workspace() {
                       <button
                         type="button"
                         class="btn btn-ghost btn-xs"
-                        onClick={() => u.abort.abort()}
+                        onClick={() => cancelRoomUpload(currentRoomId, u.id)}
                       >
                         Cancel
                       </button>
@@ -536,19 +487,15 @@ export function Workspace() {
               </div>
             )}
 
-            {stagedAttachments.length > 0 && (
+            {composer.stagedAttachments.length > 0 && (
               <div class="staged-list">
-                {stagedAttachments.map((att) => (
+                {composer.stagedAttachments.map((att) => (
                   <span key={att.attachment_id} class="staged-chip">
                     {att.filename} ({formatBytes(att.byte_size)})
                     <button
                       type="button"
                       class="chip-remove"
-                      onClick={() =>
-                        setStagedAttachments((prev) =>
-                          prev.filter((a) => a.attachment_id !== att.attachment_id),
-                        )
-                      }
+                      onClick={() => removeStagedAttachment(currentRoomId, att.attachment_id)}
                       aria-label={`Remove ${att.filename}`}
                     >
                       ×
@@ -567,7 +514,7 @@ export function Workspace() {
                 onChange={(e) => {
                   const input = e.currentTarget as HTMLInputElement;
                   if (input.files && input.files.length > 0) {
-                    void uploadFiles(input.files);
+                    void uploadFilesForRoom(currentRoomId, input.files);
                     input.value = "";
                   }
                 }}
@@ -584,21 +531,23 @@ export function Workspace() {
                 class="composer-input"
                 rows={2}
                 placeholder={`Message #${currentRoom?.name ?? "general"} (Markdown supported, Enter to send)...`}
-                value={draft}
-                onInput={(e) => setDraft((e.currentTarget as HTMLTextAreaElement).value)}
+                value={composer.draft}
+                onInput={(e) =>
+                  setRoomDraft(currentRoomId, (e.currentTarget as HTMLTextAreaElement).value)
+                }
                 onKeyDown={onKeyDownComposer}
-                disabled={sending}
+                disabled={composer.sending}
               />
               <button
                 type="submit"
                 class="btn btn-primary"
                 disabled={
-                  sending ||
-                  activeUploads.length > 0 ||
-                  (!draft.trim() && stagedAttachments.length === 0)
+                  composer.sending ||
+                  composer.activeUploads.length > 0 ||
+                  (!composer.draft.trim() && composer.stagedAttachments.length === 0)
                 }
               >
-                {sending ? "Sending..." : "Send"}
+                {composer.sending ? "Sending..." : "Send"}
               </button>
             </form>
           </div>
@@ -620,7 +569,9 @@ export function Workspace() {
                   </span>
                   {h.active_room_id && (
                     <span class="muted presence-room">
-                      #{rooms.value.find((r) => r.room_id === h.active_room_id)?.name ?? h.active_room_id}
+                      #
+                      {rooms.value.find((r) => r.room_id === h.active_room_id)?.name ??
+                        h.active_room_id}
                     </span>
                   )}
                 </li>
@@ -646,7 +597,9 @@ export function Workspace() {
                         ? "dot-busy"
                         : "dot-offline";
                   const ctxPct =
-                    w.context_pct !== null ? Math.min(100, Math.max(0, Math.round(w.context_pct))) : null;
+                    w.context_pct !== null
+                      ? Math.min(100, Math.max(0, Math.round(w.context_pct)))
+                      : null;
                   return (
                     <li key={w.worker_id} class="worker-card">
                       <div class="worker-head">
