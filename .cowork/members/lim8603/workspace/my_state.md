@@ -21,7 +21,7 @@
 | Task ID | 제목 | 관련 Milestone | 상태 | 진행률 | 블로커 |
 |---|---|---|---|---|---|
 | `TASK-004` | 허브 HTTP/WS(`axum` + `tokio-rustls`) 방·메시지·스트리밍 파일·Human Presence·mDNS | `MS-1` | Done | 100% | 없음 (`REQ-029` 0/0/0 사인오프) |
-| `TASK-005` | 내장 Web UI(Preact + Signals + Vite → `rust-embed`, `T2` `embedded-ui` feature) | `MS-1` | Planned | 0% | Human 착수 지시 대기 |
+| `TASK-005` | 내장 Web UI(Preact + Signals + Vite → `rust-embed`, `T2` `embedded-ui` feature) | `MS-1` | Review | 100% | `REQ-030` 대기 |
 
 ---
 
@@ -42,11 +42,13 @@
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: **`TASK-005`**(내장 Preact Web UI + **이월 트리거 `T2` `embedded-ui` Cargo feature**) 착수 (Human 지시 대기).
+- 다음 순서: **`REQ-030` 리뷰 회신 확인·반입** → `TASK-005` `Done` (`MS-1` 완료) → **`MS-2` `TASK-006`**(공유 자원 락 · Fencing Token · FIFO 대기 큐) 착수.
 
 ---
 
 ## 최근 결정/작업 메모
+
+- 2026-11-29: `TASK-005` 구현 및 이월 트리거 `T2` 해소 완료(`web/` Preact 10 + `@preact/signals` + TypeScript + Vite + `marked` + `DOMPurify`, 45.9 KB gzip · 외부 요청 0건 · `npm audit --omit=dev` 0건 · Vitest 3/3 통과, `SCR-001` 로그인/`--no-auth` 자동 진입/`up` Tier 1 배지 · `SCR-002` 3단 워크스페이스+모바일 3탭 · `WS /ws/ui` 다중 Presence/`4001` 즉시 로그아웃/`resync.required`+`4002` 자동 재접속+`include_threads=true` 복구 · `SCR-004` `Admin` 전용 사용자 관리 모달, `rust-embed` + `default = ["embedded-ui"]` 및 `web/dist` 부재 시 `--no-default-features` 독립 빌드·테스트 검증, `fmt`/`clippy --locked` 양 feature 경고 0건 · **Rust 83/83 + Web 3/3 통과**) → `REQ-030` 발행 및 Orca 리뷰어 직접 요청.
 
 - 2026-11-29: `REQ-029` (`review_2026-11-29_005.md`, Critical 0 · Major 0 · Minor 0) 반입 및 최종 사인오프 수락 → **`TASK-004` `Done` 확정** (82/82 테스트 통과, `fmt`/`clippy --locked` MSRV 1.85 경고 0건). Human 지시에 따라 `TASK-005` 착수 전 대기.
 

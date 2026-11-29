@@ -95,7 +95,7 @@
 |---|---|---|---|
 | `/`, `/assets/*`, `/manifest.webmanifest`, `/sw.js`, `/icons/*` | `GET` | `Public` | 내장 Web UI 정적 자산 (`rust-embed`) |
 | `/api/v1/health` | `GET` | `Public` | 허브 생존·버전·프로토콜 버전·TLS 활성 여부 확인 |
-| `/api/v1/auth/mode` | `GET` | `Public` | `{ "auth_enabled": bool, "tls_enabled": bool }` 반환 |
+| `/api/v1/auth/mode` | `GET` | `Public` | `{ "auth_enabled": bool, "tls_enabled": bool, "is_up_mode": bool }` 반환 (`is_up_mode`는 `SCR-001` Tier 1 안내 배지용) |
 | `/api/v1/auth/login` | `POST` | `Public` | `{ "token": "dnx_h_<id>_..." }` 검증 후 세션 쿠키 발급 + `{ "human_id", "display_name", "role" }` 반환 (`FR-019`) |
 | `/api/v1/auth/no-auth-session` | `POST` | `Public (--no-auth only)` | `{ "display_name"?: "..." }` — `--no-auth` 모드에서 브라우저 Web UI(`Sec-Fetch-Site: same-origin` CSRF 확인, 워커 헤더 거부)에 `local-admin`(`role='admin'`) 세션 쿠키 발급 |
 | `/api/v1/auth/me` | `GET` | `Human (Admin \| Member)` | 현재 인증 사용자 `{ "human_id", "display_name", "role" }` 반환 (`FR-019`) |
