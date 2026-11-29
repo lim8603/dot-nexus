@@ -19,7 +19,7 @@
 | 현재 Phase | Build |
 | 활성 Intent | `INT-001` |
 | 활성 Milestone | `MS-1` |
-| 활성 Task | `TASK-005` (`Review` — 내장 Preact Web UI + `T2` `embedded-ui` 구현 및 `REQ-030`~`032` 전수 해소, `REQ-033` 최종 재검증 대기) |
+| 활성 Task | 없음 (`TASK-005` `Done` — `REQ-033` 0/0/0 사인오프, `MS-1` 완료 · 다음 `MS-2` `TASK-006`) |
 | 상태 | Green |
 | 대화 언어 | 한국어 |
 | 작업 문서 언어 | 한국어 |
@@ -29,10 +29,10 @@
 | 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-11-28_001.md` |
 
 ### 한 줄 상태
-- **`MS-1` `TASK-001`~`004` `Done` · `TASK-005`(내장 Web UI + `T2` `embedded-ui`) `REQ-032` R1 해소 및 `REQ-033` 최종 재검증 대기 (`2026-11-29`, Rust 83/83 + Web 15/15 통과)**.
+- **`MS-1` `TASK-001`~`005` 전부 `Done` (`2026-11-29`, `REQ-033` 0/0/0 사인오프, Rust 83/83 + Web 15/15 통과)**. 다음은 `MS-2` `TASK-006`.
 
 ### 현재 작업 스트림
-- **`MS-1` (`v0.1` 기반) 마무리 단계:** `TASK-001` 완료 → `TASK-002` 완료 → `TASK-003` 완료 → `TASK-004` 완료 → **`TASK-005`(내장 Preact Web UI + `T2` `embedded-ui`, `Review`)** → `MS-2`(`TASK-006`~`008`).
+- **`MS-1` (`v0.1` 기반) 마무리 단계:** `TASK-001` 완료 → `TASK-002` 완료 → `TASK-003` 완료 → `TASK-004` 완료 → **`TASK-005`(내장 Preact Web UI + `T2` `embedded-ui`) 완료 · `MS-1` 마감** → `MS-2`(`TASK-006`~`008`).
 - **운영 방식:** 1인(`lim8603`, `solo`) + `dot-probe`(`PROP-006`) 준용 메인 작업 AI 세션 및 독립 리뷰 AI 세션(`../dot-nexus-review`, `review.py`). **Task 단위 완료 시마다 분리 커밋·푸시 → `REQ-NNN` 발행 → Orca(`orca.exe orchestration send`)로 같은 프로젝트 리뷰어(`dot-nexus-review` / `Sage`)에게 직접 리뷰 요청·응답 수신 → `review.py pull` 반입 → 반영/재검증 사이클 적용.**
 
 ---
@@ -41,13 +41,13 @@
 
 | Task ID | 제목 | 담당 | 상태 | 마지막 갱신일 | 다음 액션 |
 |---|---|---|---|---|---|
-| `TASK-005` | 내장 Web UI(Preact + Signals + Vite → `rust-embed`, `embedded-ui` Cargo feature 분리) 개별 토큰 로그인 · 다중 Human Presence/사용자 관리 모달 · 3단 기본 워크스페이스 구현 | AI | Review | 2026-11-29 | `REQ-030`~`032` 전수 해소(`inFlightRoomLoads` 공유 대기 + 역전 재접속 자동 재생·재실패/로그아웃 취소 방어, Web **15/15** · 47.3 KB gzip · Rust **83/83** · 오프라인 기본/`--no-default-features` 양쪽 통과) → `REQ-033` 리뷰어(`Sage`) 최종 재검증 대기 |
+| `TASK-005` | 내장 Web UI(Preact + Signals + Vite → `rust-embed`, `embedded-ui` Cargo feature 분리) 개별 토큰 로그인 · 다중 Human Presence/사용자 관리 모달 · 3단 기본 워크스페이스 구현 | AI | Done | 2026-11-29 | `REQ-030`~`033` 전수 해소·사인오프(`inFlightRoomLoads` 공유 대기 + 역전 재접속 자동 재생·재실패/로그아웃 취소 방어, Web **15/15** · 47.3 KB gzip · Rust **83/83** · 오프라인 기본/`--no-default-features` 양쪽 통과) → `REQ-033` 0/0/0 사인오프 |
 
 ---
 
 ## 다음 시작점
 
-1. **`REQ-033` 최종 재검증 반입 및 `TASK-005` (`MS-1` 전체) 완료 확정:** Orca 리뷰어 회신 확인 후 `review.py pull`로 `REQ-033` 결과를 반입·처리하고 사인오프 시 `TASK-005`를 `Done`으로 전환(`MS-1` 완료).
+1. **[완료 — 2026-11-29] `REQ-033` 최종 재검증 반입 및 `TASK-005` (`MS-1` 전체) 완료 확정:** Orca 리뷰어 회신 확인 후 `review.py pull`로 `REQ-033` 결과를 반입·처리하고 사인오프 시 `TASK-005`를 `Done`으로 전환(`MS-1` 완료).
 2. **`MS-2` 착수 (`TASK-006` 공유 자원 락 · Fencing Token · FIFO 대기 큐):** `MS-1` 완료 후 착수.
 3. **리뷰 왕복 자동화(Orca):** `REQ-NNN` 커밋·푸시 후 `orca.exe agent list --json`으로 `dot-nexus-review`(`sage/reviews`) 세션을 찾아 `orca.exe orchestration send --to "orca_session_id:<id>" --type question --body-file <파일>`로 직접 리뷰를 요청하고 응답 수신 후 `review.py pull`로 반입한다.
 
@@ -163,7 +163,7 @@
 | User Story | `US-001`~`US-012` | 1차 제품 범위 사용자 스토리 12종 (`user_story_registry.md` 참조) | Approved | `MS-1`~`MS-6` 매핑 (`v0.1`~`v0.3`) |
 | ADR | `ADR-001`~`ADR-006` | 핵심 아키텍처 결정 6종 (`adr_registry.md` 참조) | Accepted | 2026-11-26 Human 확정 (`D1`~`D7`, `F1`~`F6`, `FR-019`~`020`, Hexagonal + `HubStore`) |
 | Design Docs | `tech_stack`, `domain_model`, `data_model`, `interface_contract`, `ui_spec` | Design 5대 기준 본문(`v1.9 Approved`) + `coding_convention.md` + `MS-1`~`6` / `TASK-001`~`22` | Approved | 2026-11-27 Human Design Gate 3 최종 승인 (`DEC-019`) |
-| Workspace | `Cargo.toml`, `crates/nexus-*`, `web/` | 5개 크레이트 워크스페이스 · 실용적 헥사고날 · SQLite WAL `HubStore`(20테이블) · 다중 Human RBAC/`dnx_c_`/자동 TLS · HTTP/WS 방·메시지·스트리밍 파일·Presence·mDNS · 내장 Preact Web UI(`embedded-ui` + `web/dist/`) | In Progress (`MS-1`) | `TASK-001`~`004` Done · `TASK-005` Review (`REQ-033` 대기, Rust 83/83 + Web 15/15 pass) |
+| Workspace | `Cargo.toml`, `crates/nexus-*`, `web/` | 5개 크레이트 워크스페이스 · 실용적 헥사고날 · SQLite WAL `HubStore`(20테이블) · 다중 Human RBAC/`dnx_c_`/자동 TLS · HTTP/WS 방·메시지·스트리밍 파일·Presence·mDNS · 내장 Preact Web UI(`embedded-ui` + `web/dist/`) | Done (`MS-1`) | `TASK-001`~`005` Done (`REQ-033` 0/0/0 사인오프, Rust 83/83 + Web 15/15 pass) |
 
 ---
 
