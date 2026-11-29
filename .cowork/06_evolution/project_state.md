@@ -19,7 +19,7 @@
 | 현재 Phase | Build |
 | 활성 Intent | `INT-001` |
 | 활성 Milestone | `MS-1` |
-| 활성 Task | `TASK-003` (`Review` — `REQ-025` 최종 재검증 대기) |
+| 활성 Task | `TASK-004` (`Planned` — `TASK-003` `Done` 확정, 착수 대기) |
 | 상태 | Green |
 | 대화 언어 | 한국어 |
 | 작업 문서 언어 | 한국어 |
@@ -29,11 +29,11 @@
 | 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-11-28_001.md` |
 
 ### 한 줄 상태
-- **`MS-1` `TASK-002` `Done` · `TASK-003` `REQ-024` R1~R4 전수 해소 및 `REQ-025` 최종 재검증 대기 (`2026-11-29`, 67/67 테스트 통과)**.
+- **`MS-1` `TASK-001`~`003` `Done` (`REQ-025` 0/0/0 최종 사인오프, 67/67 테스트 통과) · `TASK-004` 착수 준비 완료 (`2026-11-29`)**.
 
 ### 현재 작업 스트림
-- **`MS-1` (`v0.1` 기반) 구현 진행 중:** `TASK-001` 완료 → `TASK-002` 완료 → `TASK-003`(다중 Human RBAC/TLS, `Review`) → `TASK-004`(HTTP/WS 방·메시지·파일) → `TASK-005`(내장 Web UI).
-- **운영 방식:** 1인(`lim8603`, `solo`) + `dot-probe`(`PROP-006`) 준용 메인 작업 AI 세션 및 독립 리뷰 AI 세션(`../dot-nexus-review`, `review.py`). **Task 단위 완료 시마다 분리 커밋·푸시 → `REQ-NNN` 발행 → 리뷰 반영 → 재검증 사이클 적용.**
+- **`MS-1` (`v0.1` 기반) 구현 진행 중:** `TASK-001` 완료 → `TASK-002` 완료 → `TASK-003` 완료 → **`TASK-004`(HTTP/WS 방·메시지·파일·Human Presence·mDNS, 다음 착수)** → `TASK-005`(내장 Web UI).
+- **운영 방식:** 1인(`lim8603`, `solo`) + `dot-probe`(`PROP-006`) 준용 메인 작업 AI 세션 및 독립 리뷰 AI 세션(`../dot-nexus-review`, `review.py`). **Task 단위 완료 시마다 분리 커밋·푸시 → `REQ-NNN` 발행 → Orca(`orca.exe orchestration send`)로 같은 프로젝트 리뷰어(`dot-nexus-review` / `Sage`)에게 직접 리뷰 요청·응답 수신 → `review.py pull` 반입 → 반영/재검증 사이클 적용.**
 
 ---
 
@@ -41,15 +41,15 @@
 
 | Task ID | 제목 | 담당 | 상태 | 마지막 갱신일 | 다음 액션 |
 |---|---|---|---|---|---|
-| `TASK-003` | 다중 Human 개별 토큰(`dnx_h_<id>_`) · 실용 협업형 RBAC · 연결 전용 `dnx_c_` · `up` 메모리 토큰 · 로컬 복구 CLI · 자동 TLS 구현 | AI | Review | 2026-11-29 | `REQ-024` R1~R4 전수 해소(67/67 테스트 통과, clippy `--locked` MSRV 1.85 경고 0건) → `REQ-025` 최종 재검증 대기 |
+| `TASK-004` | 허브 HTTP/WS(`axum` + `tokio-rustls`) `up`/`hub` 리스너 · 방·메시지·스트리밍 파일 업/다운로드(Range, XSS/경로이탈 차단) · Human Presence · mDNS 구현 | AI | Planned | 2026-11-29 | `TASK-003` 사인오프(`REQ-025` 0/0/0) 완료 → `TASK-004` 설계 확인 및 구현 착수 |
 
 ---
 
 ## 다음 시작점
 
-1. **`REQ-025` 리뷰 반입 및 `TASK-003` 완료 확정 (`MS-1`):** 리뷰 클론에서 `REQ-025`([REQ-025_task003_final_reverification.md](file:///c:/Users/lim86/Sources/dot-nexus/.cowork/members/sage/requests/REQ-025_task003_final_reverification.md)) 결과 반입(`리뷰 반입` → `review.py pull`) 후 사인오프 시 `TASK-003`을 `Done`으로 전환한다.
-2. **`TASK-004` 착수 (`MS-1`):** 허브 HTTP/WS(`axum` + `tokio-rustls`) `up`/`hub` 리스너 기동 · 방·메시지·스트리밍 파일 업/다운로드(Range, XSS/경로이탈 차단) · Human Presence · mDNS 구현 및 테스트.
-3. **후속 순서:** `TASK-005`(내장 Preact Web UI — 착수 전 Node/pnpm 확인 및 이월 트리거 `T2` `embedded-ui` Cargo feature 적용).
+1. **`TASK-004` 착수 (`MS-1`):** 허브 HTTP/WS(`axum` + `tokio-rustls`) `up`/`hub` 리스너 기동 · 방·메시지·스트리밍 파일 업/다운로드(Range, XSS/경로이탈 차단) · Human Presence · mDNS 구현 및 테스트.
+2. **후속 순서:** `TASK-005`(내장 Preact Web UI — 착수 전 Node/pnpm 확인 및 이월 트리거 `T2` `embedded-ui` Cargo feature 적용).
+3. **리뷰 왕복 자동화(Orca):** `REQ-NNN` 커밋·푸시 후 `orca.exe agent list --json`으로 `dot-nexus-review`(`sage/reviews`) 세션을 찾아 `orca.exe orchestration send --to "orca_session_id:<id>" --type question --body-file <파일>`로 직접 리뷰를 요청하고 응답 수신 후 `review.py pull`로 반입한다.
 
 ### 이번 작업에서 다음에 읽을 문서
 
@@ -83,6 +83,7 @@
 - `D1`~`D7` 핵심 결정(`ADR-001`~`006`)과 1차 제품 범위 확장(`F1` 개별 응답 · `F2` 라운드테이블 토론 · `F3` 워커 업무 이력 · `F4` 스킬 공유/할당 · `F5` 자율 미션, `v0.1`→`v0.2`→`v0.3`)을 Define(`v0.3`)·Design(`v1.0 Review`)·WBS(`MS-1`~`6`, `TASK-001`~`20`) 전체에 반영 완료.
 - 셀프 리뷰 6건 보완 완료: `--no-auth` 위협 모델 명시, `max_turns(1..100)` 정렬, `threads`↔`messages` FK/쿼리 경계, MCP 의장 2종 툴(`upsert_mission_task`, `conclude_thread`) + 데몬 구조화 출력 폴백, 핸드오프 완료 멱등 커밋 및 재접속 `pending_handoff` 복구, 락 소유자 vs 대기자 단절 규칙 구분.
 - 공식 산출물(`docs/`, `README`)·소스코드·주석은 영어, 대화·`.cowork/` 작업 문서는 한국어.
+- **Orca 리뷰어 직접 소통 규약 (`2026-11-29` Human 지시):** 같은 프로젝트의 독립 리뷰어 세션(`../dot-nexus-review`, `Sage`)과 Orca CLI로 직접 요청·응답을 주고받을 수 있다. `REQ-NNN` 커밋·푸시 후 `orca.exe agent list --json`으로 `dot-nexus-review`(`sage/reviews`)의 `orcaSessionId`를 동적 조회하고(Windows에서는 반드시 `orca.exe` 사용, `orca.cmd` 금지; 멀티라인 본문은 `--body-file`), `orca.exe orchestration send --to "orca_session_id:<id>" --type question --subject "REQ-NNN 리뷰 요청" --body-file <파일> --json`으로 직접 리뷰를 요청한다. 리뷰어 응답 확인(`orca.exe orchestration check --peek --format --json` 또는 `orca.exe agent read <id> --json`) 후 `uv run --no-project python .cowork/tools/review.py pull`로 보고서를 반입한다.
 
 ---
 
@@ -135,7 +136,7 @@
 
 | 파일 | 변경 요약 | 관련 작업 |
 |---|---|---|
-| `Cargo.toml`, `Cargo.lock`, `crates/nexus-{protocol,core,cli}/*`, `data_model.md`, `interface_contract.md`, `US-001` | `TASK-003`: 다중 Human 개별 토큰(`dnx_h_<id>_`, SQLite `humans` 단일 권위 저장소 · `.nexus/auth.json` 워커 해시 전용), 3계층 RBAC + `Owner\|Admin`, `write_cancellable_delivery`+`DeliveryGuard`+`pending_worker_cleanups` 보정 재시도·선제 트랜잭션 수렴 및 인수 미전달 운영 의미 명시, 유휴 Human WS `watch` 자동 만료 감시, `dnx_c_` DB 교차 검증, `--no-auth` CSRF 출처 검증, `cap-std` 검증 스테이징 `Dir` 핸들 상대 `CreateFileAtW` 임시 생성·출생 시점 상속 DACL 선검증·`windows-permissions` 바이너리 `Sid`(`EqualSid`) 서비스 별칭 정규화, `if-addrs`+`x509-parser` 복수 NIC/`ca-key.pem` SPKI 선검증·기존 `key.pem` 재사용 단일 파일 원자 SAN 갱신, HTTP 슬라이딩 쿠키 갱신, 로컬 복구 CLI 출력 오류 전파, `US-001` AC-5 macOS 반영 및 **67/67 테스트 통과** (`REQ-024` R1~R4 해소 → `REQ-025` 대기) | `MS-1` · `TASK-003` |
+| `Cargo.toml`, `Cargo.lock`, `crates/nexus-{protocol,core,cli}/*`, `data_model.md`, `interface_contract.md`, `US-001` | `TASK-003`: 다중 Human 개별 토큰(`dnx_h_<id>_`, SQLite `humans` 단일 권위 저장소 · `.nexus/auth.json` 워커 해시 전용), 3계층 RBAC + `Owner\|Admin`, `write_cancellable_delivery`+`DeliveryGuard`+`pending_worker_cleanups` 보정 재시도·선제 트랜잭션 수렴 및 인수 미전달 운영 의미 명시, 유휴 Human WS `watch` 자동 만료 감시, `dnx_c_` DB 교차 검증, `--no-auth` CSRF 출처 검증, `cap-std` 검증 스테이징 `Dir` 핸들 상대 `CreateFileAtW` 임시 생성·출생 시점 상속 DACL 선검증·`windows-permissions` 바이너리 `Sid`(`EqualSid`) 서비스 별칭 정규화, `if-addrs`+`x509-parser` 복수 NIC/`ca-key.pem` SPKI 선검증·기존 `key.pem` 재사용 단일 파일 원자 SAN 갱신, HTTP 슬라이딩 쿠키 갱신, 로컬 복구 CLI 출력 오류 전파, `US-001` AC-5 macOS 반영 및 **67/67 테스트 통과** (`REQ-025` 0/0/0 사인오프 `Done`) | `MS-1` · `TASK-003` |
 | `Cargo.toml`, `Cargo.lock`, `crates/nexus-core/src/infra/{migrations/0001_initial_schema.sql,store.rs,fs.rs}`, `data_model.md` | `TASK-002`: `rusqlite(bundled)` 단일 쓰기(`BEGIN IMMEDIATE`) `HubStore`, 20개 테이블·복합 FK/트리거·안전 삭제·`pending_file_deletions` `v4` 아웃박스(`fs4` `.nexus.lock` 쓰기 스레드 소유 락·`SQLITE_OPEN_NOFOLLOW`+POSIX/Windows NTFS `cap-fs-ext` 하드 링크 차단·파일 백엔드 소유 루트 고정 스윕·OS 스레드 스윕·`INSERT`/`UPDATE` 재사용 차단 트리거·무패닉 `ValueRef`)·`cap-std`/`open_dir_nofollow` 핸들 삭제·부팅 복구 및 **47/47 테스트 통과** (`REQ-021` 0/0/0 사인오프 `Done`) | `MS-1` · `TASK-002` |
 | `Cargo.toml`, `Cargo.lock`, `.gitignore`, `crates/nexus-{protocol,core,agent,mcp,cli}/*` | `TASK-001`: Cargo 워크스페이스 5개 크레이트, 실용적 헥사고날 계층(`transport`/`service`/`domain`/`ports`/`infra::store`), `AppState`, Port 3종(`Clock`, `EventPublisher`, `AgentAdapter`), `nexus-protocol` 에러·DTO·WS·MCP 계약 초기화 및 12개 단위 테스트 통과 | `MS-1` · `TASK-001` |
 | `.cowork/03_design_artifacts/` (5대 문서 `Approved`), `deliverable_plan.md`, `milestone_registry.md`, `task_registry.md`, `project_state.md`, `my_state.md` | Human Design Gate 3 최종 승인(`DEC-019`) · `Build` (`MS-1`) 전환 및 `TASK-001` 완료 기록 | Gate 3 통과 · `MS-1` |
@@ -159,7 +160,7 @@
 | User Story | `US-001`~`US-012` | 1차 제품 범위 사용자 스토리 12종 (`user_story_registry.md` 참조) | Approved | `MS-1`~`MS-6` 매핑 (`v0.1`~`v0.3`) |
 | ADR | `ADR-001`~`ADR-006` | 핵심 아키텍처 결정 6종 (`adr_registry.md` 참조) | Accepted | 2026-11-26 Human 확정 (`D1`~`D7`, `F1`~`F6`, `FR-019`~`020`, Hexagonal + `HubStore`) |
 | Design Docs | `tech_stack`, `domain_model`, `data_model`, `interface_contract`, `ui_spec` | Design 5대 기준 본문(`v1.9 Approved`) + `coding_convention.md` + `MS-1`~`6` / `TASK-001`~`22` | Approved | 2026-11-27 Human Design Gate 3 최종 승인 (`DEC-019`) |
-| Workspace | `Cargo.toml`, `crates/nexus-*` | 5개 크레이트 워크스페이스 · 실용적 헥사고날 · SQLite WAL `HubStore`(20테이블) · 다중 Human RBAC/`dnx_c_`/자동 TLS/로컬 복구 CLI | In Progress (`MS-1`) | `TASK-001`~`002` Done · `TASK-003` Review (`REQ-025` 대기, 67/67 tests pass) |
+| Workspace | `Cargo.toml`, `crates/nexus-*` | 5개 크레이트 워크스페이스 · 실용적 헥사고날 · SQLite WAL `HubStore`(20테이블) · 다중 Human RBAC/`dnx_c_`/자동 TLS/로컬 복구 CLI | In Progress (`MS-1`) | `TASK-001`~`003` Done (`REQ-025` 0/0/0, 67/67 tests pass) · `TASK-004` Planned |
 
 ---
 

@@ -12,6 +12,7 @@
 - **기준점(선택):** 요청서에 `기준점` 커밋을 적으면 "그 커밋 앞의 변경은 모두 요청으로 보냈다"는 뜻이다. 해당 요청을 닫는 회차가 `review.py finish --advance <기준점>`으로 `refs/review/last`를 갱신한다.
 - 요청이 없으면 리뷰 클론은 기본 범위(`refs/review/last..main/main`)를 검토한다. Master가 리뷰 세션에서 직접 지시하면 그 지시가 우선하며, 보고서 머리에 실제로 본 범위를 적는다.
 - 보고서 반입: 주 클론(`main` 브랜치)에서 `uv run --no-project python .cowork/tools/review.py pull`을 실행하면 리뷰 클론의 새 보고서 커밋을 cherry-pick한다. 주 세션은 지적을 검증·반영한 뒤 보고서 하단에 `## 처리` 절(`> 처리 = ...` 시작 줄 포함)을 기록한다.
+- **Orca 직접 요청·응답 (`2026-11-29`):** 같은 Orca 호스트에서 `dot-nexus-review`(`sage/reviews`) 리뷰어 세션이 열려 있을 때, 주 세션은 `REQ-NNN` 커밋·푸시 후 `orca.exe agent list --json`으로 리뷰어의 `orcaSessionId`를 찾아 `orca.exe orchestration send --to "orca_session_id:<id>" --type question --subject "REQ-NNN 리뷰 요청" --body-file <파일> --json`으로 직접 리뷰를 요청하고(Windows는 `orca.exe` 사용, `orca.cmd` 금지), 리뷰어 회신 확인 후 `review.py pull`을 실행한다.
 
 ---
 

@@ -20,7 +20,7 @@
 
 | Task ID | 제목 | 관련 Milestone | 상태 | 진행률 | 블로커 |
 |---|---|---|---|---|---|
-| `TASK-003` | 다중 Human 개별 토큰 · 실용 협업형 RBAC · `dnx_c_` · `up` 메모리 토큰 · 로컬 복구 CLI · 자동 TLS | `MS-1` | Review | 100% | `REQ-025` 대기 |
+| `TASK-004` | 허브 HTTP/WS(`axum` + `tokio-rustls`) 방·메시지·스트리밍 파일·Human Presence·mDNS | `MS-1` | Planned | 0% | 없음 (`TASK-003` Done 확정) |
 
 ---
 
@@ -41,11 +41,13 @@
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: **`REQ-025` 리뷰 반입** → `TASK-003` 완료(`Done`) 확정 → **`TASK-004`**(허브 HTTP/WS 방·메시지·스트리밍 파일·Human Presence·mDNS) 착수.
+- 다음 순서: **`TASK-004`**(허브 HTTP/WS 방·메시지·스트리밍 파일·Human Presence·mDNS) 착수 → 완료 시 커밋·푸시 후 `REQ-026` 발행 및 **Orca(`orca.exe orchestration send`)로 `dot-nexus-review` 리뷰어와 직접 소통·반입**.
 
 ---
 
 ## 최근 결정/작업 메모
+
+- 2026-11-29: `REQ-025` (`review_2026-11-29_001.md`, Critical 0 · Major 0 · Minor 0) 반입 및 사인오프 수락 → **`TASK-003` `Done` 확정** (67/67 테스트 통과). 앞으로 `REQ-NNN` 발행 및 응답 수신은 Orca CLI(`orca.exe agent list --json` → `orca.exe orchestration send --to "orca_session_id:<id>" --type question --body-file <파일>` → 응답 확인 → `review.py pull`)로 `dot-nexus-review` 리뷰어와 직접 소통하도록 운영 메모리 기록(`project_state.md`, `members/sage/profile.md`, `members/sage/requests/README.md`).
 
 - 2026-11-29: `REQ-024` (`review_2026-11-28_004.md`, Critical 0 · Major 3 · Minor 1) 반입 및 R1~R4 전수 해소(`pending_worker_cleanups` 보정 재시도·선제 트랜잭션 수렴 및 인수 미전달 운영 의미 명시, Windows 검증 스테이징 `Dir` 핸들 상대 `CreateFileAtW` 임시 생성·출생 시점 상속 DACL 선검증, 바이너리 `Sid`(`EqualSid`) 서비스 별칭 정규화, `US-001` AC-5 macOS 반영, `fmt`/`clippy --locked` MSRV 1.85 경고 0건 · **67/67 테스트 통과**) → `REQ-025` 발행.
 
