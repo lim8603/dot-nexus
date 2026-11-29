@@ -19,7 +19,7 @@
 | 현재 Phase | Build |
 | 활성 Intent | `INT-001` |
 | 활성 Milestone | `MS-1` |
-| 활성 Task | `TASK-005` (`Review` — 내장 Preact Web UI + `T2` `embedded-ui` 구현 완료, `REQ-030` 독립 리뷰 대기) |
+| 활성 Task | `TASK-005` (`Review` — 내장 Preact Web UI + `T2` `embedded-ui` 구현 및 `REQ-030` R1~R5 전수 해소, `REQ-031` 최종 재검증 대기) |
 | 상태 | Green |
 | 대화 언어 | 한국어 |
 | 작업 문서 언어 | 한국어 |
@@ -29,7 +29,7 @@
 | 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-11-28_001.md` |
 
 ### 한 줄 상태
-- **`MS-1` `TASK-001`~`004` `Done` · `TASK-005`(내장 Web UI + `T2` `embedded-ui` 완료) 구현 완료 및 `REQ-030` 독립 리뷰 대기 (`2026-11-29`, Rust 83/83 + Web 3/3 통과)**.
+- **`MS-1` `TASK-001`~`004` `Done` · `TASK-005`(내장 Web UI + `T2` `embedded-ui`) `REQ-030` R1~R5 전수 해소 및 `REQ-031` 최종 재검증 대기 (`2026-11-29`, Rust 83/83 + Web 9/9 통과)**.
 
 ### 현재 작업 스트림
 - **`MS-1` (`v0.1` 기반) 마무리 단계:** `TASK-001` 완료 → `TASK-002` 완료 → `TASK-003` 완료 → `TASK-004` 완료 → **`TASK-005`(내장 Preact Web UI + `T2` `embedded-ui`, `Review`)** → `MS-2`(`TASK-006`~`008`).
@@ -41,13 +41,13 @@
 
 | Task ID | 제목 | 담당 | 상태 | 마지막 갱신일 | 다음 액션 |
 |---|---|---|---|---|---|
-| `TASK-005` | 내장 Web UI(Preact + Signals + Vite → `rust-embed`, `embedded-ui` Cargo feature 분리) 개별 토큰 로그인 · 다중 Human Presence/사용자 관리 모달 · 3단 기본 워크스페이스 구현 | AI | Review | 2026-11-29 | `web/`(45.9 KB gzip, Vitest 3/3, 외부 요청 0건) + `T2`(`default = ["embedded-ui"]`, `--no-default-features` 독립 빌드 검증, 83/83 Rust 테스트 통과) → `REQ-030` 리뷰어(`Sage`) Orca 직접 요청 및 사인오프 대기 |
+| `TASK-005` | 내장 Web UI(Preact + Signals + Vite → `rust-embed`, `embedded-ui` Cargo feature 분리) 개별 토큰 로그인 · 다중 Human Presence/사용자 관리 모달 · 3단 기본 워크스페이스 구현 | AI | Review | 2026-11-29 | `REQ-030` R1~R5 전수 해소(`web/dist` Git 추적+`build.rs`, 다중 방 `stale`·무제한 재동기화·커서 격리, 방별 작성창/업로드 격리, 오프라인 WS `401` 재검증, `AdminUsersModal` 재개방 갱신, Web **9/9** · 46.8 KB gzip · Rust **83/83** · 오프라인 기본/`--no-default-features` 양쪽 통과) → `REQ-031` 리뷰어(`Sage`) 최종 재검증 대기 |
 
 ---
 
 ## 다음 시작점
 
-1. **`REQ-030` 리뷰 반입 및 `TASK-005` (`MS-1` 전체) 완료 확정:** Orca 리뷰어 회신 확인 후 `review.py pull`로 `REQ-030` 결과를 반입·처리하고 사인오프 시 `TASK-005`를 `Done`으로 전환(`MS-1` 완료).
+1. **`REQ-031` 최종 재검증 반입 및 `TASK-005` (`MS-1` 전체) 완료 확정:** Orca 리뷰어 회신 확인 후 `review.py pull`로 `REQ-031` 결과를 반입·처리하고 사인오프 시 `TASK-005`를 `Done`으로 전환(`MS-1` 완료).
 2. **`MS-2` 착수 (`TASK-006` 공유 자원 락 · Fencing Token · FIFO 대기 큐):** `MS-1` 완료 후 착수.
 3. **리뷰 왕복 자동화(Orca):** `REQ-NNN` 커밋·푸시 후 `orca.exe agent list --json`으로 `dot-nexus-review`(`sage/reviews`) 세션을 찾아 `orca.exe orchestration send --to "orca_session_id:<id>" --type question --body-file <파일>`로 직접 리뷰를 요청하고 응답 수신 후 `review.py pull`로 반입한다.
 
@@ -137,7 +137,8 @@
 
 | 파일 | 변경 요약 | 관련 작업 |
 |---|---|---|
-| `Cargo.toml`, `Cargo.lock`, `crates/nexus-{protocol,core,cli}/*` | `TASK-004`: 방 생성/목록, 단조 `seq_id` 메시지(`BlindGuard`·`R9` 타방 참조 차단·서버 파생 발신자·Human 개입 시 `auto_turn_count` 초기화), 104 MiB 스트리밍 멀티파트 업로드(RAII 임시파일 정리·실패 시 쓰기 스레드 정리)·HTTP `Range`(200/206/416) 스트리밍 다운로드·XSS `sandbox`/위장 SVG·HTML 차단·하드링크/경로이탈 차단, `WS /ws/ui`(`snapshot.init`·다중 Human Presence·`room.subscribe`·CSWSH 방어·즉시 폐기), `BoundHubServer`(HTTP/HTTPS·WSS 자동 TLS), `mdns-sd` mDNS, `up`/`hub`/`status` CLI 배선 및 **75/75 테스트 통과** (`REQ-026` 대기) | `MS-1` · `TASK-004` |
+| `.gitignore`, `crates/nexus-core/{Cargo.toml,build.rs,src/transport/ui.rs}`, `crates/nexus-cli/Cargo.toml`, `web/*`, `web/dist/*` | `TASK-005` + `T2`: Preact 10 + `@preact/signals` + TypeScript + Vite 내장 Web UI(`46.8 KB gzip`, 외부 URL 0건, Vitest **9/9**) · `rust-embed` + `default = ["embedded-ui"]` · `web/dist/` Git 추적 + `build.rs` · `REQ-030` R1~R5 전수 해소 · **Rust 83/83 통과** (`REQ-031` 대기) | `MS-1` · `TASK-005` (`T2`) |
+| `Cargo.toml`, `Cargo.lock`, `crates/nexus-{protocol,core,cli}/*` | `TASK-004`: 방 생성/목록, 단조 `seq_id` 메시지(`BlindGuard`·`R9` 타방 참조 차단·서버 파생 발신자·Human 개입 시 `auto_turn_count` 초기화), 104 MiB 스트리밍 멀티파트 업로드(RAII 임시파일 정리·실패 시 쓰기 스레드 정리)·HTTP `Range`(200/206/416) 스트리밍 다운로드·XSS `sandbox`/위장 SVG·HTML 차단·하드링크/경로이탈 차단, `WS /ws/ui`(`snapshot.init`·다중 Human Presence·`room.subscribe`·CSWSH 방어·즉시 폐기), `BoundHubServer`(HTTP/HTTPS·WSS 자동 TLS), `mdns-sd` mDNS, `up`/`hub`/`status` CLI 배선 및 **82/82 테스트 통과** (`REQ-029` 0/0/0 사인오프 `Done`) | `MS-1` · `TASK-004` |
 | `Cargo.toml`, `Cargo.lock`, `crates/nexus-{protocol,core,cli}/*`, `data_model.md`, `interface_contract.md`, `US-001` | `TASK-003`: 다중 Human 개별 토큰(`dnx_h_<id>_`, SQLite `humans` 단일 권위 저장소 · `.nexus/auth.json` 워커 해시 전용), 3계층 RBAC + `Owner\|Admin`, `write_cancellable_delivery`+`DeliveryGuard`+`pending_worker_cleanups` 보정 재시도·선제 트랜잭션 수렴 및 인수 미전달 운영 의미 명시, 유휴 Human WS `watch` 자동 만료 감시, `dnx_c_` DB 교차 검증, `--no-auth` CSRF 출처 검증, `cap-std` 검증 스테이징 `Dir` 핸들 상대 `CreateFileAtW` 임시 생성·출생 시점 상속 DACL 선검증·`windows-permissions` 바이너리 `Sid`(`EqualSid`) 서비스 별칭 정규화, `if-addrs`+`x509-parser` 복수 NIC/`ca-key.pem` SPKI 선검증·기존 `key.pem` 재사용 단일 파일 원자 SAN 갱신, HTTP 슬라이딩 쿠키 갱신, 로컬 복구 CLI 출력 오류 전파, `US-001` AC-5 macOS 반영 및 **67/67 테스트 통과** (`REQ-025` 0/0/0 사인오프 `Done`) | `MS-1` · `TASK-003` |
 | `Cargo.toml`, `Cargo.lock`, `crates/nexus-core/src/infra/{migrations/0001_initial_schema.sql,store.rs,fs.rs}`, `data_model.md` | `TASK-002`: `rusqlite(bundled)` 단일 쓰기(`BEGIN IMMEDIATE`) `HubStore`, 20개 테이블·복합 FK/트리거·안전 삭제·`pending_file_deletions` `v4` 아웃박스(`fs4` `.nexus.lock` 쓰기 스레드 소유 락·`SQLITE_OPEN_NOFOLLOW`+POSIX/Windows NTFS `cap-fs-ext` 하드 링크 차단·파일 백엔드 소유 루트 고정 스윕·OS 스레드 스윕·`INSERT`/`UPDATE` 재사용 차단 트리거·무패닉 `ValueRef`)·`cap-std`/`open_dir_nofollow` 핸들 삭제·부팅 복구 및 **47/47 테스트 통과** (`REQ-021` 0/0/0 사인오프 `Done`) | `MS-1` · `TASK-002` |
 | `Cargo.toml`, `Cargo.lock`, `.gitignore`, `crates/nexus-{protocol,core,agent,mcp,cli}/*` | `TASK-001`: Cargo 워크스페이스 5개 크레이트, 실용적 헥사고날 계층(`transport`/`service`/`domain`/`ports`/`infra::store`), `AppState`, Port 3종(`Clock`, `EventPublisher`, `AgentAdapter`), `nexus-protocol` 에러·DTO·WS·MCP 계약 초기화 및 12개 단위 테스트 통과 | `MS-1` · `TASK-001` |
@@ -162,7 +163,7 @@
 | User Story | `US-001`~`US-012` | 1차 제품 범위 사용자 스토리 12종 (`user_story_registry.md` 참조) | Approved | `MS-1`~`MS-6` 매핑 (`v0.1`~`v0.3`) |
 | ADR | `ADR-001`~`ADR-006` | 핵심 아키텍처 결정 6종 (`adr_registry.md` 참조) | Accepted | 2026-11-26 Human 확정 (`D1`~`D7`, `F1`~`F6`, `FR-019`~`020`, Hexagonal + `HubStore`) |
 | Design Docs | `tech_stack`, `domain_model`, `data_model`, `interface_contract`, `ui_spec` | Design 5대 기준 본문(`v1.9 Approved`) + `coding_convention.md` + `MS-1`~`6` / `TASK-001`~`22` | Approved | 2026-11-27 Human Design Gate 3 최종 승인 (`DEC-019`) |
-| Workspace | `Cargo.toml`, `crates/nexus-*` | 5개 크레이트 워크스페이스 · 실용적 헥사고날 · SQLite WAL `HubStore`(20테이블) · 다중 Human RBAC/`dnx_c_`/자동 TLS · HTTP/WS 방·메시지·스트리밍 파일·Presence·mDNS | In Progress (`MS-1`) | `TASK-001`~`003` Done · `TASK-004` Review (`REQ-026` 대기, 75/75 tests pass) |
+| Workspace | `Cargo.toml`, `crates/nexus-*`, `web/` | 5개 크레이트 워크스페이스 · 실용적 헥사고날 · SQLite WAL `HubStore`(20테이블) · 다중 Human RBAC/`dnx_c_`/자동 TLS · HTTP/WS 방·메시지·스트리밍 파일·Presence·mDNS · 내장 Preact Web UI(`embedded-ui` + `web/dist/`) | In Progress (`MS-1`) | `TASK-001`~`004` Done · `TASK-005` Review (`REQ-031` 대기, Rust 83/83 + Web 9/9 pass) |
 
 ---
 
