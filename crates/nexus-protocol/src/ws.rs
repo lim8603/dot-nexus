@@ -95,6 +95,16 @@ pub enum UiServerFrame {
         /// Current status string.
         status: String,
     },
+    /// Slow WS consumer lagged behind the hub event bus and missed events; server immediately
+    /// follows this frame with WS Close `4002` so the client reconnects (`snapshot.init`) and
+    /// replays missed messages via `GET /api/v1/rooms/{room_id}/messages?after_seq=...` (`REQ-026 R4`).
+    #[serde(rename = "resync.required")]
+    ResyncRequired {
+        /// Number of broadcast events dropped for this slow consumer.
+        skipped_events: u64,
+        /// Machine-readable cause string (e.g., `"event_buffer_lagged"`).
+        reason: String,
+    },
 }
 
 /// Initial workspace snapshot payload for `WS /ws/ui`.

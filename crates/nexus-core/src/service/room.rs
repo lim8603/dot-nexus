@@ -2,8 +2,11 @@
 //! (`TASK-004`, `TASK-007`, `interface_contract.md` §2.2 & §3.1).
 
 use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
 use cap_std::fs::Dir;
 use chrono::{DateTime, Utc};
@@ -14,9 +17,10 @@ use nexus_protocol::{
     MessageListResponse, PostMessageRequest, ResourceLockDto, RoomSummary, SenderType, ThreadKind,
     ThreadStatus, WorkerMode, WorkerStatus, WorkerSummary, new_uuid_v7,
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{OptionalExtension, params, params_from_iter};
 
-use crate::domain::blind_guard::filter_blind_messages;
+use crate::domain::blind_guard::{filter_blind_messages, is_blind_active};
 use crate::domain::media::sanitize_original_filename;
 use crate::domain::mention::validate_slug;
 use crate::domain::model::{
@@ -80,6 +84,192 @@ pub struct OpenedAttachmentDownload {
     pub disk_byte_size: u64,
 }
 
+struct OrphanCleanupEntry {
+    room_dir: Arc<Dir>,
+    filename: String,
+    context: &'static str,
+    attempts: u32,
+}
+
+/// Retry queue for transient filesystem `remove_file` failures on orphaned upload staging or
+/// published files (`REQ-026 R1`, `REQ-026 R2`).
+#[derive(Default)]
+struct OrphanCleanupQueue {
+    pending: StdMutex<Vec<OrphanCleanupEntry>>,
+    retry_worker_active: AtomicBool,
+    #[cfg(test)]
+    fail_next_remove: AtomicBool,
+}
+
+impl OrphanCleanupQueue {
+    fn try_remove_file(&self, room_dir: &Dir, filename: &str) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.fail_next_remove.swap(false, Ordering::AcqRel) {
+            return Err(std::io::Error::other(
+                "injected transient orphan file removal failure",
+            ));
+        }
+        room_dir.remove_file(filename)
+    }
+
+    fn remove_or_enqueue(
+        self: &Arc<Self>,
+        room_dir: &Arc<Dir>,
+        filename: &str,
+        context: &'static str,
+    ) {
+        match self.try_remove_file(room_dir, filename) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::error!(
+                    filename,
+                    context,
+                    error = %err,
+                    "failed to remove orphan attachment file; retaining in retry queue"
+                );
+                {
+                    let mut queue = self
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    queue.push(OrphanCleanupEntry {
+                        room_dir: Arc::clone(room_dir),
+                        filename: filename.to_owned(),
+                        context,
+                        attempts: 1,
+                    });
+                }
+                self.ensure_retry_worker();
+            }
+        }
+    }
+
+    fn reconcile_once(&self) -> usize {
+        let batch = {
+            let mut queue = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *queue)
+        };
+        if batch.is_empty() {
+            return 0;
+        }
+
+        let mut remaining = Vec::new();
+        for mut entry in batch {
+            match self.try_remove_file(&entry.room_dir, &entry.filename) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => {
+                    entry.attempts = entry.attempts.saturating_add(1);
+                    tracing::error!(
+                        filename = %entry.filename,
+                        context = entry.context,
+                        attempts = entry.attempts,
+                        error = %err,
+                        "orphan attachment file removal retry failed"
+                    );
+                    remaining.push(entry);
+                }
+            }
+        }
+
+        let mut queue = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.extend(remaining);
+        queue.len()
+    }
+
+    fn pending_count(&self) -> usize {
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    fn ensure_retry_worker(self: &Arc<Self>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self
+            .retry_worker_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let queue = Arc::clone(self);
+        handle.spawn(async move {
+            let mut delay_ms: u64 = 50;
+            for _ in 0..8 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let q_clone = Arc::clone(&queue);
+                let remaining = tokio::task::spawn_blocking(move || q_clone.reconcile_once())
+                    .await
+                    .unwrap_or(1);
+                if remaining == 0 {
+                    break;
+                }
+                delay_ms = (delay_ms.saturating_mul(2)).min(2_000);
+            }
+            queue.retry_worker_active.store(false, Ordering::Release);
+        });
+    }
+}
+
+/// Armed ownership handle for a published attachment file (`<room_dir>/<attachment_id>`) awaiting
+/// durable SQLite metadata commit (`REQ-026 R1`, `REQ-026 R2`).
+///
+/// Dropping this handle while still armed deletes `<attachment_id>` via the verified capability
+/// `room_dir` handle (logging and enqueueing retry on transient OS errors). Only
+/// `RoomService::commit_uploaded_attachment` disarms it synchronously inside `post_commit`.
+pub struct PublishedAttachmentCleanup {
+    room_dir: Arc<Dir>,
+    attachment_id: String,
+    cleaner: Arc<OrphanCleanupQueue>,
+    armed: bool,
+}
+
+impl PublishedAttachmentCleanup {
+    fn new(room_dir: Arc<Dir>, attachment_id: String, cleaner: Arc<OrphanCleanupQueue>) -> Self {
+        Self {
+            room_dir,
+            attachment_id,
+            cleaner,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn cleanup_now(&mut self, context: &'static str) {
+        if self.armed {
+            self.armed = false;
+            self.cleaner
+                .remove_or_enqueue(&self.room_dir, &self.attachment_id, context);
+        }
+    }
+}
+
+impl Drop for PublishedAttachmentCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.cleaner.remove_or_enqueue(
+                &self.room_dir,
+                &self.attachment_id,
+                "published_attachment_commit_aborted",
+            );
+        }
+    }
+}
+
 /// Service coordinating rooms, monotonic message timelines, attachments, and UI snapshots.
 #[derive(Clone)]
 pub struct RoomService {
@@ -87,6 +277,7 @@ pub struct RoomService {
     clock: Arc<dyn Clock>,
     events: Arc<dyn EventPublisher>,
     data_dir: NexusDataDir,
+    orphan_cleanups: Arc<OrphanCleanupQueue>,
 }
 
 impl RoomService {
@@ -113,7 +304,51 @@ impl RoomService {
             clock,
             events,
             data_dir: NexusDataDir::new(data_dir),
+            orphan_cleanups: Arc::new(OrphanCleanupQueue::default()),
         }
+    }
+
+    /// Removes an orphaned staged or published upload file via the verified `room_dir` capability
+    /// handle, logging and retaining it in the retry queue if removal fails with a non-`NotFound`
+    /// OS error (`REQ-026 R1`, `REQ-026 R2`).
+    pub fn remove_orphan_upload_file(
+        &self,
+        room_dir: &Arc<Dir>,
+        filename: &str,
+        context: &'static str,
+    ) {
+        self.orphan_cleanups
+            .remove_or_enqueue(room_dir, filename, context);
+    }
+
+    /// Constructs an armed `PublishedAttachmentCleanup` ownership handle bound to this service's
+    /// orphan retry queue for handoff into `commit_uploaded_attachment` (`REQ-026 R1`, `R2`).
+    #[must_use]
+    pub fn new_published_attachment_cleanup(
+        &self,
+        room_dir: Arc<Dir>,
+        attachment_id: String,
+    ) -> PublishedAttachmentCleanup {
+        PublishedAttachmentCleanup::new(room_dir, attachment_id, Arc::clone(&self.orphan_cleanups))
+    }
+
+    /// Returns the number of failed orphan-file removals currently retained for retry.
+    #[must_use]
+    pub fn pending_orphan_file_cleanup_count(&self) -> usize {
+        self.orphan_cleanups.pending_count()
+    }
+
+    /// Synchronously runs one retry pass over any retained failed orphan-file removals and returns
+    /// the remaining count (`REQ-026 R2`).
+    pub fn reconcile_pending_orphan_files(&self) -> usize {
+        self.orphan_cleanups.reconcile_once()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_next_orphan_remove_failure(&self) {
+        self.orphan_cleanups
+            .fail_next_remove
+            .store(true, Ordering::Release);
     }
 
     /// Lists all rooms along with their enabled ambient listener worker counts (`GET /api/v1/rooms`).
@@ -288,16 +523,22 @@ impl RoomService {
                         None
                     };
 
+                let blind_active = thread_meta.is_some_and(|(kind, status, blind_mode)| {
+                    is_blind_active(actor_scope, kind, status, blind_mode)
+                });
                 let limit_i64 = i64::try_from(limit).unwrap_or(50);
-                let mut messages = query_messages_page(
+                let (mut messages, has_more) = query_messages_page(
                     conn,
                     &target_room,
                     target_thread.as_deref(),
                     after_seq,
                     before_seq,
                     limit_i64,
+                    blind_active,
+                    viewer_worker_id.as_deref(),
                 )?;
 
+                // Defense-in-depth domain filter (SQL already applied BlindGuard before LIMIT).
                 if let Some((kind, status, blind_mode)) = thread_meta {
                     messages = filter_blind_messages(
                         actor_scope,
@@ -309,8 +550,23 @@ impl RoomService {
                     );
                 }
 
-                let next_seq = messages.last().map(|m| m.seq_id);
-                Ok(MessageListResponse { messages, next_seq })
+                // Directional cursor semantics (`REQ-026 R3`):
+                // - Forward (`after_seq` present): `next_seq` is the newest `seq_id` on the page.
+                // - Backward / initial (`after_seq` absent): `next_seq` is the oldest `seq_id` on
+                //   the page when older rows remain (`has_more`), else `None`.
+                let next_seq = if after_seq.is_some() {
+                    messages.last().map(|m| m.seq_id)
+                } else if has_more {
+                    messages.first().map(|m| m.seq_id)
+                } else {
+                    None
+                };
+
+                Ok(MessageListResponse {
+                    messages,
+                    next_seq,
+                    has_more,
+                })
             })
             .await
     }
@@ -602,35 +858,42 @@ impl RoomService {
     }
 
     /// Commits metadata for an already-staged and atomically published attachment into SQLite
-    /// (`attachments` table). If the DB transaction fails (e.g., room deleted concurrently or
-    /// pending deletion), the published disk file is removed directly on the writer error path
-    /// (even if the HTTP caller cancelled mid-commit) so zero orphan files remain (`FR-003`).
+    /// (`attachments` table) using `HubStore::write_with_hooks` (`FR-003`, `REQ-026 R2`).
+    ///
+    /// Takes ownership of the armed `PublishedAttachmentCleanup` handle:
+    /// - Only a successful SQLite `COMMIT` disarms cleanup (synchronously in `post_commit`).
+    /// - Validation failure, unpolled cancellation, writer channel enqueue failure, `BEGIN IMMEDIATE`
+    ///   failure, SQL error, `COMMIT` failure, or writer thread termination all delete the published
+    ///   file via the verified `room_dir` handle (with structured error logging and retry queue on
+    ///   transient OS failures), even if the HTTP caller cancelled mid-commit.
     pub async fn commit_uploaded_attachment(
         &self,
         _actor: &ActorContext,
-        room_dir: Arc<Dir>,
+        cleanup: PublishedAttachmentCleanup,
         record: UploadedAttachmentCommit,
     ) -> Result<AttachmentDto, DomainError> {
         NexusDataDir::validate_single_segment(&record.room_id, "room_id")?;
         NexusDataDir::validate_single_segment(&record.attachment_id, "attachment_id")?;
+        if cleanup.attachment_id != record.attachment_id {
+            return Err(DomainError::validation(
+                "Published attachment cleanup handle does not match attachment_id.",
+            ));
+        }
 
         let sanitized_filename = sanitize_original_filename(&record.original_filename);
         let stored_rel_path = format!("files/{}/{}", record.room_id, record.attachment_id);
         let now_str = format_utc_ts(self.clock.now_utc());
-        let byte_size_i64 = match i64::try_from(record.byte_size) {
-            Ok(v) => v,
-            Err(_) => {
-                let _ = room_dir.remove_file(&record.attachment_id);
-                return Err(DomainError::validation(
-                    "Attachment byte size exceeds supported 64-bit signed range.",
-                ));
-            }
-        };
-        let att_for_cleanup = record.attachment_id.clone();
+        let byte_size_i64 = i64::try_from(record.byte_size).map_err(|_| {
+            DomainError::validation("Attachment byte size exceeds supported 64-bit signed range.")
+        })?;
+
+        let cleanup_slot = Arc::new(StdMutex::new(Some(cleanup)));
+        let cleanup_post_commit = Arc::clone(&cleanup_slot);
+        let cleanup_on_error = Arc::clone(&cleanup_slot);
 
         self.store
-            .write(move |tx| {
-                let tx_res = (|| -> Result<AttachmentDto, DomainError> {
+            .write_with_hooks(
+                move |tx| {
                     let room_exists: bool = tx
                         .query_row(
                             "SELECT EXISTS(SELECT 1 FROM rooms WHERE room_id = ?1)",
@@ -673,14 +936,26 @@ impl RoomService {
                         sha256: record.sha256,
                         is_inline_safe: record.is_inline_safe,
                     })
-                })();
-
-                if tx_res.is_err() {
-                    // Clean up relative to the verified room_dir handle even if caller cancelled.
-                    let _ = room_dir.remove_file(&att_for_cleanup);
-                }
-                tx_res
-            })
+                },
+                move |_| {
+                    if let Some(mut guard) = cleanup_post_commit
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take()
+                    {
+                        guard.disarm();
+                    }
+                },
+                move |_| {
+                    if let Some(mut guard) = cleanup_on_error
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take()
+                    {
+                        guard.cleanup_now("attachment_commit_failed");
+                    }
+                },
+            )
             .await
     }
 
@@ -947,6 +1222,7 @@ fn map_room_row(row: &rusqlite::Row<'_>) -> Result<RoomSummary, rusqlite::Error>
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn query_messages_page(
     conn: &rusqlite::Connection,
     room_id: &str,
@@ -954,149 +1230,87 @@ fn query_messages_page(
     after_seq: Option<i64>,
     before_seq: Option<i64>,
     limit: i64,
-) -> Result<Vec<MessageDto>, DomainError> {
+    blind_active: bool,
+    viewer_worker_id: Option<&str>,
+) -> Result<(Vec<MessageDto>, bool), DomainError> {
     let mut raw_messages = Vec::new();
     let reverse_after = after_seq.is_none();
 
-    let sql = match (
-        thread_id.is_some(),
-        after_seq.is_some(),
-        before_seq.is_some(),
-    ) {
-        (true, true, _) => {
-            "SELECT m.message_id, m.room_id, m.thread_id, m.seq_id, m.sender_type, m.sender_id,
-                    COALESCE(
-                        CASE m.sender_type
-                            WHEN 'human' THEN h.display_name
-                            WHEN 'worker' THEN w.display_name
-                            ELSE 'System'
-                        END,
-                        m.sender_id
-                    ) AS sender_display_name,
-                    m.body_md, m.created_at
-             FROM messages m
-             LEFT JOIN humans h ON m.sender_type = 'human' AND h.human_id = m.sender_id
-             LEFT JOIN workers w ON m.sender_type = 'worker' AND w.worker_id = m.sender_id
-             WHERE m.room_id = ?1 AND m.thread_id = ?2 AND m.seq_id > ?3
-             ORDER BY m.seq_id ASC
-             LIMIT ?4"
-        }
-        (true, false, true) => {
-            "SELECT m.message_id, m.room_id, m.thread_id, m.seq_id, m.sender_type, m.sender_id,
-                    COALESCE(
-                        CASE m.sender_type
-                            WHEN 'human' THEN h.display_name
-                            WHEN 'worker' THEN w.display_name
-                            ELSE 'System'
-                        END,
-                        m.sender_id
-                    ) AS sender_display_name,
-                    m.body_md, m.created_at
-             FROM messages m
-             LEFT JOIN humans h ON m.sender_type = 'human' AND h.human_id = m.sender_id
-             LEFT JOIN workers w ON m.sender_type = 'worker' AND w.worker_id = m.sender_id
-             WHERE m.room_id = ?1 AND m.thread_id = ?2 AND m.seq_id < ?3
-             ORDER BY m.seq_id DESC
-             LIMIT ?4"
-        }
-        (true, false, false) => {
-            "SELECT m.message_id, m.room_id, m.thread_id, m.seq_id, m.sender_type, m.sender_id,
-                    COALESCE(
-                        CASE m.sender_type
-                            WHEN 'human' THEN h.display_name
-                            WHEN 'worker' THEN w.display_name
-                            ELSE 'System'
-                        END,
-                        m.sender_id
-                    ) AS sender_display_name,
-                    m.body_md, m.created_at
-             FROM messages m
-             LEFT JOIN humans h ON m.sender_type = 'human' AND h.human_id = m.sender_id
-             LEFT JOIN workers w ON m.sender_type = 'worker' AND w.worker_id = m.sender_id
-             WHERE m.room_id = ?1 AND m.thread_id = ?2
-             ORDER BY m.seq_id DESC
-             LIMIT ?3"
-        }
-        (false, true, _) => {
-            "SELECT m.message_id, m.room_id, m.thread_id, m.seq_id, m.sender_type, m.sender_id,
-                    COALESCE(
-                        CASE m.sender_type
-                            WHEN 'human' THEN h.display_name
-                            WHEN 'worker' THEN w.display_name
-                            ELSE 'System'
-                        END,
-                        m.sender_id
-                    ) AS sender_display_name,
-                    m.body_md, m.created_at
-             FROM messages m
-             LEFT JOIN humans h ON m.sender_type = 'human' AND h.human_id = m.sender_id
-             LEFT JOIN workers w ON m.sender_type = 'worker' AND w.worker_id = m.sender_id
-             WHERE m.room_id = ?1 AND m.thread_id IS NULL AND m.seq_id > ?2
-             ORDER BY m.seq_id ASC
-             LIMIT ?3"
-        }
-        (false, false, true) => {
-            "SELECT m.message_id, m.room_id, m.thread_id, m.seq_id, m.sender_type, m.sender_id,
-                    COALESCE(
-                        CASE m.sender_type
-                            WHEN 'human' THEN h.display_name
-                            WHEN 'worker' THEN w.display_name
-                            ELSE 'System'
-                        END,
-                        m.sender_id
-                    ) AS sender_display_name,
-                    m.body_md, m.created_at
-             FROM messages m
-             LEFT JOIN humans h ON m.sender_type = 'human' AND h.human_id = m.sender_id
-             LEFT JOIN workers w ON m.sender_type = 'worker' AND w.worker_id = m.sender_id
-             WHERE m.room_id = ?1 AND m.thread_id IS NULL AND m.seq_id < ?2
-             ORDER BY m.seq_id DESC
-             LIMIT ?3"
-        }
-        (false, false, false) => {
-            "SELECT m.message_id, m.room_id, m.thread_id, m.seq_id, m.sender_type, m.sender_id,
-                    COALESCE(
-                        CASE m.sender_type
-                            WHEN 'human' THEN h.display_name
-                            WHEN 'worker' THEN w.display_name
-                            ELSE 'System'
-                        END,
-                        m.sender_id
-                    ) AS sender_display_name,
-                    m.body_md, m.created_at
-             FROM messages m
-             LEFT JOIN humans h ON m.sender_type = 'human' AND h.human_id = m.sender_id
-             LEFT JOIN workers w ON m.sender_type = 'worker' AND w.worker_id = m.sender_id
-             WHERE m.room_id = ?1 AND m.thread_id IS NULL
-             ORDER BY m.seq_id DESC
-             LIMIT ?2"
-        }
-    };
+    let mut sql = String::from(
+        "SELECT m.message_id, m.room_id, m.thread_id, m.seq_id, m.sender_type, m.sender_id,
+                COALESCE(
+                    CASE m.sender_type
+                        WHEN 'human' THEN h.display_name
+                        WHEN 'worker' THEN w.display_name
+                        ELSE 'System'
+                    END,
+                    m.sender_id
+                ) AS sender_display_name,
+                m.body_md, m.created_at
+         FROM messages m
+         LEFT JOIN humans h ON m.sender_type = 'human' AND h.human_id = m.sender_id
+         LEFT JOIN workers w ON m.sender_type = 'worker' AND w.worker_id = m.sender_id
+         WHERE m.room_id = ?1",
+    );
+    let mut values: Vec<SqlValue> = vec![SqlValue::Text(room_id.to_owned())];
+    let mut next_idx = 2_usize;
 
-    let mut stmt = conn.prepare(sql).map_err(map_sqlite_err)?;
-    let rows = match (thread_id, after_seq, before_seq) {
-        (Some(tid), Some(after), _) => stmt
-            .query_map(params![room_id, tid, after, limit], map_message_row)
-            .map_err(map_sqlite_err)?,
-        (Some(tid), None, Some(before)) => stmt
-            .query_map(params![room_id, tid, before, limit], map_message_row)
-            .map_err(map_sqlite_err)?,
-        (Some(tid), None, None) => stmt
-            .query_map(params![room_id, tid, limit], map_message_row)
-            .map_err(map_sqlite_err)?,
-        (None, Some(after), _) => stmt
-            .query_map(params![room_id, after, limit], map_message_row)
-            .map_err(map_sqlite_err)?,
-        (None, None, Some(before)) => stmt
-            .query_map(params![room_id, before, limit], map_message_row)
-            .map_err(map_sqlite_err)?,
-        (None, None, None) => stmt
-            .query_map(params![room_id, limit], map_message_row)
-            .map_err(map_sqlite_err)?,
-    };
+    if let Some(tid) = thread_id {
+        sql.push_str(&format!(" AND m.thread_id = ?{next_idx}"));
+        values.push(SqlValue::Text(tid.to_owned()));
+        next_idx += 1;
+    } else {
+        sql.push_str(" AND m.thread_id IS NULL");
+    }
+
+    // Apply `BlindGuard` BEFORE `LIMIT` so hidden peer-worker messages never starve pagination
+    // (`REQ-026 R3`, `FR-014`).
+    if blind_active {
+        if let Some(viewer_id) = viewer_worker_id {
+            sql.push_str(&format!(
+                " AND (m.sender_type != 'worker' OR m.sender_id = ?{next_idx})"
+            ));
+            values.push(SqlValue::Text(viewer_id.to_owned()));
+            next_idx += 1;
+        } else {
+            sql.push_str(" AND m.sender_type != 'worker'");
+        }
+    }
+
+    if let Some(after) = after_seq {
+        sql.push_str(&format!(
+            " AND m.seq_id > ?{next_idx} ORDER BY m.seq_id ASC"
+        ));
+        values.push(SqlValue::Integer(after));
+        next_idx += 1;
+    } else if let Some(before) = before_seq {
+        sql.push_str(&format!(
+            " AND m.seq_id < ?{next_idx} ORDER BY m.seq_id DESC"
+        ));
+        values.push(SqlValue::Integer(before));
+        next_idx += 1;
+    } else {
+        sql.push_str(" ORDER BY m.seq_id DESC");
+    }
+
+    // Fetch `limit + 1` rows to determine exact `has_more` without an extra COUNT query.
+    let fetch_limit = limit.saturating_add(1);
+    sql.push_str(&format!(" LIMIT ?{next_idx}"));
+    values.push(SqlValue::Integer(fetch_limit));
+
+    let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
+    let rows = stmt
+        .query_map(params_from_iter(values.iter()), map_message_row)
+        .map_err(map_sqlite_err)?;
 
     for row in rows {
         raw_messages.push(row.map_err(map_sqlite_err)?);
+    }
+
+    let limit_usize = usize::try_from(limit).unwrap_or(DEFAULT_MESSAGE_PAGE_LIMIT);
+    let has_more = raw_messages.len() > limit_usize;
+    if has_more {
+        raw_messages.truncate(limit_usize);
     }
 
     if reverse_after {
@@ -1141,7 +1355,7 @@ fn query_messages_page(
         }
     }
 
-    Ok(raw_messages)
+    Ok((raw_messages, has_more))
 }
 
 fn map_message_row(row: &rusqlite::Row<'_>) -> Result<MessageDto, rusqlite::Error> {
@@ -1375,4 +1589,228 @@ fn map_sqlite_err(err: rusqlite::Error) -> DomainError {
         ErrorCode::ErrInternal,
         format!("SQLite room operation failed: {err}"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::sync::Arc;
+
+    use nexus_protocol::{HumanRole, new_uuid_v7};
+
+    use super::{RoomService, UploadedAttachmentCommit};
+    use crate::domain::model::ActorContext;
+    use crate::infra::fs::NexusDataDir;
+    use crate::infra::store::{HubStore, WriteFaultKind};
+    use crate::ports::{BroadcastEventPublisher, SystemClock};
+
+    fn admin_actor() -> ActorContext {
+        ActorContext::Human {
+            human_id: "admin".to_owned(),
+            display_name: "Admin".to_owned(),
+            role: HumanRole::Admin,
+        }
+    }
+
+    fn stage_and_publish_file(room_dir: &Arc<cap_std::fs::Dir>, attachment_id: &str, bytes: &[u8]) {
+        let tmp_name = format!(".upload.{attachment_id}.tmp");
+        let mut f = NexusDataDir::create_attachment_temp_file(room_dir, &tmp_name)
+            .expect("create temp file");
+        f.write_all(bytes).expect("write temp file");
+        f.sync_all().expect("sync temp file");
+        drop(f);
+        NexusDataDir::publish_attachment_temp_file(room_dir, &tmp_name, attachment_id)
+            .expect("publish temp file");
+    }
+
+    fn sample_commit(attachment_id: String) -> UploadedAttachmentCommit {
+        UploadedAttachmentCommit {
+            attachment_id,
+            room_id: "general".to_owned(),
+            original_filename: "report.txt".to_owned(),
+            mime_type: "text/plain".to_owned(),
+            byte_size: 16,
+            sha256: "a".repeat(64),
+            is_inline_safe: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn commit_uploaded_attachment_cleans_up_on_enqueue_begin_commit_faults_and_retries() {
+        let base_tmp =
+            std::env::temp_dir().join(format!("nexus-r2-commit-faults-{}", new_uuid_v7()));
+        let data_dir = base_tmp.join(".nexus");
+        let layout = NexusDataDir::new(&data_dir);
+        let store = Arc::new(HubStore::open_file(layout.db_path()).expect("open db"));
+        let clock = Arc::new(SystemClock);
+        let events = Arc::new(BroadcastEventPublisher::new(64));
+        let room = RoomService::with_data_dir(Arc::clone(&store), clock, events, &data_dir);
+
+        let actor = admin_actor();
+        let room_dir = Arc::new(
+            room.prepare_room_attachment_upload(&actor, "general")
+                .await
+                .expect("prepare room dir"),
+        );
+        let room_files_path = data_dir.join("files").join("general");
+
+        // 1. Writer channel Enqueue failure -> published file must be deleted & zero DB rows.
+        {
+            let att_id = new_uuid_v7();
+            stage_and_publish_file(&room_dir, &att_id, b"enqueue-fault-16");
+            assert!(room_files_path.join(&att_id).exists());
+
+            store.set_next_write_fault(WriteFaultKind::Enqueue);
+            let cleanup =
+                room.new_published_attachment_cleanup(Arc::clone(&room_dir), att_id.clone());
+            let err = room
+                .commit_uploaded_attachment(&actor, cleanup, sample_commit(att_id.clone()))
+                .await
+                .expect_err("enqueue fault must fail commit");
+            assert_eq!(err.code, nexus_protocol::ErrorCode::ErrInternal);
+            assert!(
+                !room_files_path.join(&att_id).exists(),
+                "published file must be removed on Enqueue failure"
+            );
+        }
+
+        // 2. BEGIN IMMEDIATE failure WITH caller future cancelled mid-flight -> writer thread
+        //    must STILL clean up the published file and leave zero DB rows.
+        {
+            let att_id = new_uuid_v7();
+            stage_and_publish_file(&room_dir, &att_id, b"begin-fault-0016");
+            assert!(room_files_path.join(&att_id).exists());
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            store.set_before_write_run_hook(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            });
+            store.set_next_write_fault(WriteFaultKind::Begin);
+
+            let room_clone = room.clone();
+            let actor_clone = actor.clone();
+            let cleanup =
+                room.new_published_attachment_cleanup(Arc::clone(&room_dir), att_id.clone());
+            let commit_rec = sample_commit(att_id.clone());
+            let task = tokio::spawn(async move {
+                let _ = room_clone
+                    .commit_uploaded_attachment(&actor_clone, cleanup, commit_rec)
+                    .await;
+            });
+
+            tokio::task::spawn_blocking(move || entered_rx.recv())
+                .await
+                .expect("join")
+                .expect("writer reached pause before BEGIN");
+
+            // Cancel HTTP caller while writer is paused, then release writer thread.
+            task.abort();
+            let _ = task.await;
+            let _ = release_tx.send(());
+
+            // Drain writer FIFO via a follow-up no-op write so we deterministically wait until
+            // the previous job's `on_error` cleanup completed on the writer thread.
+            store.write(|_tx| Ok(())).await.expect("barrier write");
+            assert!(
+                !room_files_path.join(&att_id).exists(),
+                "published file must be removed on BEGIN failure even after caller cancellation"
+            );
+        }
+
+        // 3. COMMIT failure WITH caller future cancelled mid-flight -> DB rolls back, writer thread
+        //    cleans up the published file, zero DB rows remain.
+        {
+            let att_id = new_uuid_v7();
+            stage_and_publish_file(&room_dir, &att_id, b"commit-fault-016");
+            assert!(room_files_path.join(&att_id).exists());
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            store.set_before_write_run_hook(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            });
+            store.set_next_write_fault(WriteFaultKind::Commit);
+
+            let room_clone = room.clone();
+            let actor_clone = actor.clone();
+            let cleanup =
+                room.new_published_attachment_cleanup(Arc::clone(&room_dir), att_id.clone());
+            let commit_rec = sample_commit(att_id.clone());
+            let task = tokio::spawn(async move {
+                let _ = room_clone
+                    .commit_uploaded_attachment(&actor_clone, cleanup, commit_rec)
+                    .await;
+            });
+
+            tokio::task::spawn_blocking(move || entered_rx.recv())
+                .await
+                .expect("join")
+                .expect("writer reached pause before COMMIT");
+
+            task.abort();
+            let _ = task.await;
+            let _ = release_tx.send(());
+
+            store.write(|_tx| Ok(())).await.expect("barrier write");
+            assert!(
+                !room_files_path.join(&att_id).exists(),
+                "published file must be removed on COMMIT failure even after caller cancellation"
+            );
+        }
+
+        // 4. Transient `remove_file` failure is NOT silently swallowed: it is retained in the
+        //    retry queue and cleared on subsequent reconciliation.
+        {
+            let att_id = new_uuid_v7();
+            stage_and_publish_file(&room_dir, &att_id, b"retry-remove-016");
+            assert!(room_files_path.join(&att_id).exists());
+
+            room.inject_next_orphan_remove_failure();
+            store.set_next_write_fault(WriteFaultKind::Commit);
+
+            let cleanup =
+                room.new_published_attachment_cleanup(Arc::clone(&room_dir), att_id.clone());
+            let err = room
+                .commit_uploaded_attachment(&actor, cleanup, sample_commit(att_id.clone()))
+                .await
+                .expect_err("injected commit fault must fail");
+            assert_eq!(err.code, nexus_protocol::ErrorCode::ErrInsufficientStorage);
+
+            // Reconcile synchronously (or observe background retry completing cleanly).
+            let remaining = room.reconcile_pending_orphan_files();
+            assert_eq!(remaining, 0);
+            assert_eq!(room.pending_orphan_file_cleanup_count(), 0);
+            assert!(
+                !room_files_path.join(&att_id).exists(),
+                "orphan file must be removed once transient remove error clears"
+            );
+        }
+
+        // Confirm zero DB attachment rows and zero files on disk.
+        let att_count: i64 = store
+            .read(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM attachments", [], |r| r.get(0))
+                    .map_err(super::map_sqlite_err)
+            })
+            .await
+            .expect("count attachments");
+        assert_eq!(att_count, 0, "zero attachments should exist in SQLite");
+
+        let entries: Vec<_> = std::fs::read_dir(&room_files_path)
+            .expect("read room files dir")
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "zero orphan files should remain on disk, found {}",
+            entries.len()
+        );
+
+        drop(room_dir);
+        drop(room);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
 }

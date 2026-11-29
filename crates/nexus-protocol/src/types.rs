@@ -783,10 +783,20 @@ pub struct PostMessageRequest {
 }
 
 /// Response body for `GET /api/v1/rooms/{room_id}/messages` (`interface_contract.md` §2.2).
+///
+/// Messages are always returned in ascending `seq_id` order. Cursor direction follows the query
+/// (`REQ-026 R3`):
+/// - Forward (`after_seq` set): `next_seq` is the largest returned `seq_id` (pass to `?after_seq=`).
+/// - Backward / initial (`before_seq` set or neither set): `next_seq` is the smallest returned
+///   `seq_id` when older messages remain (`has_more == true`), or `None` once the oldest message
+///   has been reached (pass to `?before_seq=`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageListResponse {
-    /// Ordered messages (`seq_id ASC`), filtered through `BlindGuard` when applicable.
+    /// Ordered messages (`seq_id ASC`), filtered through `BlindGuard` before SQL `LIMIT`.
     pub messages: Vec<MessageDto>,
-    /// Sequence cursor of the last returned message, if any.
+    /// Directional pagination cursor for the next page in the requested direction, if any.
     pub next_seq: Option<i64>,
+    /// Whether additional messages exist beyond this page in the requested direction.
+    #[serde(default)]
+    pub has_more: bool,
 }

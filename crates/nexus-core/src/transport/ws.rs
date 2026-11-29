@@ -168,14 +168,21 @@ async fn serve_human_ui_socket(
                         tracing::warn!(
                             ws_conn_id = %registration.ws_conn_id,
                             skipped,
-                            "WS /ws/ui client lagged behind event broadcast; sending fresh presence snapshot"
+                            "WS /ws/ui client lagged behind event broadcast; sending resync.required and closing with 4002"
                         );
-                        let presence = UiServerFrame::HumanPresenceUpdated {
-                            humans_online: state.auth.online_humans(),
+                        let resync = UiServerFrame::ResyncRequired {
+                            skipped_events: skipped,
+                            reason: "event_buffer_lagged".to_owned(),
                         };
-                        if !send_ui_frame(&mut ws_tx, &presence).await {
-                            break;
-                        }
+                        let _ = send_ui_frame(&mut ws_tx, &resync).await;
+                        let _ = ws_tx
+                            .send(Message::Close(Some(CloseFrame {
+                                code: 4002,
+                                reason: "event buffer lagged; reconnect and resync via after_seq"
+                                    .into(),
+                            })))
+                            .await;
+                        break;
                     }
                     BroadcastStep::Closed => break,
                 }

@@ -13,12 +13,13 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use nexus_core::domain::auth::encode_hex_lower;
-use nexus_core::domain::model::HubConfig;
+use nexus_core::domain::model::{DomainEvent, HubConfig};
 use nexus_core::infra::fs::NexusDataDir;
 use nexus_core::infra::store::{HubStore, format_utc_ts};
 use nexus_core::infra::tls::{
     TlsConfig, build_client_config_with_ca_pem, prepare_tls_runtime_with_lan_ips,
 };
+use nexus_core::ports::{BroadcastEventPublisher, EventPublisher, SystemClock};
 use nexus_core::{AppState, BoundHubServer, build_router};
 use nexus_protocol::ws::{UiClientFrame, UiServerFrame};
 use nexus_protocol::{
@@ -989,6 +990,621 @@ async fn wss_ui_over_auto_tls_broadcasts_multi_human_presence_messages_and_insta
         presence_after_revoke,
         UiServerFrame::HumanPresenceUpdated { .. }
     ));
+
+    shutdown.cancel();
+    let _ = srv_handle.await;
+    drop(state);
+    let _ = std::fs::remove_dir_all(&base_tmp);
+}
+
+#[tokio::test]
+async fn message_pagination_directional_cursors_and_sql_blind_guard_before_limit() {
+    let base_tmp = make_temp_nexus_dir("dot-nexus-t4-r3-pagination");
+    let data_dir = base_tmp.join("nexus");
+    let store = HubStore::open_file(NexusDataDir::new(&data_dir).db_path()).expect("open db");
+    let config = HubConfig {
+        data_dir: data_dir.clone(),
+        bind_host: "127.0.0.1".to_owned(),
+        auth_enabled: true,
+        tls_enabled: false,
+        is_up_mode: true,
+        save_tokens: false,
+        allow_insecure_http: false,
+        ..HubConfig::default()
+    };
+    let (state, _bus) = AppState::with_defaults(config, store);
+    let state = Arc::new(state);
+    let boot = state.auth.bootstrap().await.expect("bootstrap");
+    let admin_tok = boot.initial_admin_token.expect("admin token");
+    let worker_tok = boot.initial_worker_token.expect("worker token");
+
+    let now_str = format_utc_ts(state.clock.now_utc());
+    state
+        .store
+        .write(move |tx| {
+            for (wid, name) in [("worker-a", "Worker Alpha"), ("worker-b", "Worker Beta")] {
+                tx.execute(
+                    "INSERT INTO workers (
+                        worker_id, display_name, mode, adapter_kind, model_id,
+                        supports_readonly_plan, host_name, os_arch, worktree_path,
+                        status, instance_id, connection_id, conn_epoch,
+                        active_generation, context_pct, context_metric_kind,
+                        turn_count_in_gen, handoff_requested, last_heartbeat_at, updated_at
+                    ) VALUES (
+                        ?1, ?2, 'daemon', 'claude_code', 'claude',
+                        1, 'host-1', 'windows/x86_64', 'C:/repo',
+                        'offline', NULL, NULL, 0,
+                        1, 0, 'estimated',
+                        0, 0, ?3, ?3
+                    )",
+                    rusqlite::params![wid, name, now_str],
+                )
+                .expect("seed worker");
+            }
+            Ok(())
+        })
+        .await
+        .expect("seed workers");
+
+    let worker_a_grant = state
+        .auth
+        .establish_worker_session("worker-a", "inst-r3-a", Some(&worker_tok), None)
+        .await
+        .expect("worker-a grant");
+
+    let server = BoundHubServer::bind("127.0.0.1", 0, build_router(Arc::clone(&state)), None)
+        .await
+        .expect("bind");
+    let base_url = format!("http://{}", server.local_addr());
+    let shutdown = CancellationToken::new();
+    let shutdown_srv = shutdown.clone();
+    let srv_handle = tokio::spawn(async move {
+        let _ = server.serve_until(shutdown_srv).await;
+    });
+
+    let client = reqwest::Client::new();
+    let mut seqs = Vec::new();
+    for i in 1..=5 {
+        let m: MessageDto = client
+            .post(format!("{base_url}/api/v1/rooms/general/messages"))
+            .bearer_auth(admin_tok.expose())
+            .json(&PostMessageRequest {
+                body_md: format!("msg-{i}"),
+                thread_id: None,
+                attachment_ids: vec![],
+            })
+            .send()
+            .await
+            .expect("post")
+            .error_for_status()
+            .expect("201")
+            .json()
+            .await
+            .expect("decode");
+        seqs.push(m.seq_id);
+    }
+
+    // Backward walk with `limit=2`:
+    // Initial -> [m4, m5], has_more=true, next_seq=Some(m4)
+    let p1: MessageListResponse = client
+        .get(format!("{base_url}/api/v1/rooms/general/messages?limit=2"))
+        .bearer_auth(admin_tok.expose())
+        .send()
+        .await
+        .expect("p1")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("decode p1");
+    assert_eq!(
+        p1.messages.iter().map(|m| m.seq_id).collect::<Vec<_>>(),
+        vec![seqs[3], seqs[4]]
+    );
+    assert!(p1.has_more);
+    assert_eq!(p1.next_seq, Some(seqs[3]));
+
+    // Next backward page (`before_seq=p1.next_seq`) -> [m2, m3], ZERO overlap with p1!
+    let p2: MessageListResponse = client
+        .get(format!(
+            "{base_url}/api/v1/rooms/general/messages?before_seq={}&limit=2",
+            p1.next_seq.expect("p1 cursor")
+        ))
+        .bearer_auth(admin_tok.expose())
+        .send()
+        .await
+        .expect("p2")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("decode p2");
+    assert_eq!(
+        p2.messages.iter().map(|m| m.seq_id).collect::<Vec<_>>(),
+        vec![seqs[1], seqs[2]]
+    );
+    assert!(p2.has_more);
+    assert_eq!(p2.next_seq, Some(seqs[1]));
+
+    // Final backward page -> [m1], has_more=false, next_seq=None.
+    let p3: MessageListResponse = client
+        .get(format!(
+            "{base_url}/api/v1/rooms/general/messages?before_seq={}&limit=2",
+            p2.next_seq.expect("p2 cursor")
+        ))
+        .bearer_auth(admin_tok.expose())
+        .send()
+        .await
+        .expect("p3")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("decode p3");
+    assert_eq!(
+        p3.messages.iter().map(|m| m.seq_id).collect::<Vec<_>>(),
+        vec![seqs[0]]
+    );
+    assert!(!p3.has_more);
+    assert_eq!(p3.next_seq, None);
+
+    // Forward catch-up (`after_seq=m1&limit=2`) -> [m2, m3] (has_more=true, next_seq=m3)
+    // -> [m4, m5] (has_more=false, next_seq=m5) -> [] (has_more=false, next_seq=None).
+    let f1: MessageListResponse = client
+        .get(format!(
+            "{base_url}/api/v1/rooms/general/messages?after_seq={}&limit=2",
+            seqs[0]
+        ))
+        .bearer_auth(admin_tok.expose())
+        .send()
+        .await
+        .expect("f1")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("decode f1");
+    assert_eq!(
+        f1.messages.iter().map(|m| m.seq_id).collect::<Vec<_>>(),
+        vec![seqs[1], seqs[2]]
+    );
+    assert!(f1.has_more);
+    assert_eq!(f1.next_seq, Some(seqs[2]));
+
+    let f2: MessageListResponse = client
+        .get(format!(
+            "{base_url}/api/v1/rooms/general/messages?after_seq={}&limit=2",
+            f1.next_seq.expect("f1 cursor")
+        ))
+        .bearer_auth(admin_tok.expose())
+        .send()
+        .await
+        .expect("f2")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("decode f2");
+    assert_eq!(
+        f2.messages.iter().map(|m| m.seq_id).collect::<Vec<_>>(),
+        vec![seqs[3], seqs[4]]
+    );
+    assert!(!f2.has_more);
+    assert_eq!(f2.next_seq, Some(seqs[4]));
+
+    let f3: MessageListResponse = client
+        .get(format!(
+            "{base_url}/api/v1/rooms/general/messages?after_seq={}&limit=2",
+            f2.next_seq.expect("f2 cursor")
+        ))
+        .bearer_auth(admin_tok.expose())
+        .send()
+        .await
+        .expect("f3")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("decode f3");
+    assert!(f3.messages.is_empty());
+    assert!(!f3.has_more);
+    assert_eq!(f3.next_seq, None);
+
+    // BlindGuard BEFORE SQL LIMIT check: seed open blind `parallel_ask` thread with
+    // [human prompt, worker-b #1, worker-b #2, worker-a answer].
+    let thread_id = new_uuid_v7();
+    let tid_seed = thread_id.clone();
+    let now_seed = format_utc_ts(state.clock.now_utc());
+    let (human_seq, worker_a_seq) = state
+        .store
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO threads (
+                    thread_id, room_id, root_message_id, kind, title, status,
+                    blind_mode, created_by, created_at, updated_at
+                 ) VALUES (?1, 'general', NULL, 'parallel_ask', 'Blind Page Test', 'open', 1, 'admin', ?2, ?2)",
+                rusqlite::params![tid_seed, now_seed],
+            )
+            .expect("insert thread");
+
+            tx.execute(
+                "INSERT INTO messages (
+                    message_id, room_id, thread_id, sender_type, sender_id,
+                    kind, body_md, mentions_json, auto_fanout_used, created_at
+                 ) VALUES (?1, 'general', ?2, 'human', 'admin', 'text', 'Prompt', '[]', 0, ?3)",
+                rusqlite::params![new_uuid_v7(), tid_seed, now_seed],
+            )
+            .expect("insert human");
+            let h_seq = tx.last_insert_rowid();
+
+            for body in ["Secret B1", "Secret B2"] {
+                tx.execute(
+                    "INSERT INTO messages (
+                        message_id, room_id, thread_id, sender_type, sender_id,
+                        kind, body_md, mentions_json, auto_fanout_used, created_at
+                     ) VALUES (?1, 'general', ?2, 'worker', 'worker-b', 'text', ?3, '[]', 0, ?4)",
+                    rusqlite::params![new_uuid_v7(), tid_seed, body, now_seed],
+                )
+                .expect("insert worker-b");
+            }
+
+            tx.execute(
+                "INSERT INTO messages (
+                    message_id, room_id, thread_id, sender_type, sender_id,
+                    kind, body_md, mentions_json, auto_fanout_used, created_at
+                 ) VALUES (?1, 'general', ?2, 'worker', 'worker-a', 'text', 'Visible A', '[]', 0, ?3)",
+                rusqlite::params![new_uuid_v7(), tid_seed, now_seed],
+            )
+            .expect("insert worker-a");
+            let a_seq = tx.last_insert_rowid();
+
+            Ok((h_seq, a_seq))
+        })
+        .await
+        .expect("seed blind messages");
+
+    // Forward `after_seq=human_seq&limit=1` as `worker-a` MUST skip the two hidden `worker-b`
+    // messages inside SQL and return `Visible A` (NOT empty page with `next_seq=None`!).
+    let blind_fwd: MessageListResponse = client
+        .get(format!(
+            "{base_url}/api/v1/rooms/general/messages?thread_id={thread_id}&after_seq={human_seq}&limit=1"
+        ))
+        .bearer_auth(worker_a_grant.conn_token.expose())
+        .send()
+        .await
+        .expect("blind fwd")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("decode blind fwd");
+    assert_eq!(blind_fwd.messages.len(), 1);
+    assert_eq!(blind_fwd.messages[0].seq_id, worker_a_seq);
+    assert_eq!(blind_fwd.messages[0].body_md, "Visible A");
+    assert!(!blind_fwd.has_more);
+    assert_eq!(blind_fwd.next_seq, Some(worker_a_seq));
+
+    // Backward walk as `worker-a` with `limit=1`:
+    // Page 1 -> [Visible A] (has_more=true, next_seq=worker_a_seq) -> Page 2 -> [Prompt] (has_more=false, next_seq=None).
+    let blind_b1: MessageListResponse = client
+        .get(format!(
+            "{base_url}/api/v1/rooms/general/messages?thread_id={thread_id}&limit=1"
+        ))
+        .bearer_auth(worker_a_grant.conn_token.expose())
+        .send()
+        .await
+        .expect("blind b1")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("decode blind b1");
+    assert_eq!(blind_b1.messages.len(), 1);
+    assert_eq!(blind_b1.messages[0].seq_id, worker_a_seq);
+    assert!(blind_b1.has_more);
+    assert_eq!(blind_b1.next_seq, Some(worker_a_seq));
+
+    let blind_b2: MessageListResponse = client
+        .get(format!(
+            "{base_url}/api/v1/rooms/general/messages?thread_id={thread_id}&before_seq={}&limit=1",
+            blind_b1.next_seq.expect("blind b1 cursor")
+        ))
+        .bearer_auth(worker_a_grant.conn_token.expose())
+        .send()
+        .await
+        .expect("blind b2")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("decode blind b2");
+    assert_eq!(blind_b2.messages.len(), 1);
+    assert_eq!(blind_b2.messages[0].seq_id, human_seq);
+    assert!(!blind_b2.has_more);
+    assert_eq!(blind_b2.next_seq, None);
+
+    shutdown.cancel();
+    let _ = srv_handle.await;
+    drop(state);
+    let _ = std::fs::remove_dir_all(&base_tmp);
+}
+
+#[tokio::test]
+async fn ws_ui_event_lag_emits_resync_required_closes_4002_and_recovers_via_snapshot_and_after_seq()
+{
+    let base_tmp = make_temp_nexus_dir("dot-nexus-t4-r4-ws-lag");
+    let data_dir = base_tmp.join("nexus");
+    let store = HubStore::open_file(NexusDataDir::new(&data_dir).db_path()).expect("open db");
+    let config = HubConfig {
+        data_dir: data_dir.clone(),
+        bind_host: "127.0.0.1".to_owned(),
+        auth_enabled: true,
+        tls_enabled: false,
+        is_up_mode: true,
+        save_tokens: false,
+        allow_insecure_http: false,
+        ..HubConfig::default()
+    };
+    // Small 8-slot broadcast bus to trigger `BroadcastStep::Lagged` deterministically.
+    let small_bus = Arc::new(BroadcastEventPublisher::new(8));
+    let state = Arc::new(AppState::new(
+        config,
+        Arc::new(store),
+        Arc::new(SystemClock),
+        Arc::clone(&small_bus) as Arc<dyn EventPublisher>,
+    ));
+    let boot = state.auth.bootstrap().await.expect("bootstrap");
+    let admin_tok = boot.initial_admin_token.expect("admin token");
+
+    let server = BoundHubServer::bind("127.0.0.1", 0, build_router(Arc::clone(&state)), None)
+        .await
+        .expect("bind");
+    let addr = server.local_addr();
+    let http_base = format!("http://{addr}");
+    let ws_url = format!("ws://{addr}/ws/ui");
+
+    let shutdown = CancellationToken::new();
+    let shutdown_srv = shutdown.clone();
+    let srv_handle = tokio::spawn(async move {
+        let _ = server.serve_until(shutdown_srv).await;
+    });
+
+    let client = reqwest::Client::new();
+
+    // Connect admin to WS /ws/ui and subscribe to `general`.
+    let mut req1 = ws_url.as_str().into_client_request().expect("ws req 1");
+    req1.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {}", admin_tok.expose()).parse().unwrap(),
+    );
+    let (mut admin_ws, _) = tokio_tungstenite::connect_async(req1)
+        .await
+        .expect("connect ws 1");
+    let init1 = next_ui_frame(&mut admin_ws).await;
+    assert!(matches!(init1, UiServerFrame::SnapshotInit(_)));
+
+    admin_ws
+        .send(WsMessage::Text(
+            serde_json::to_string(&UiClientFrame::RoomSubscribe {
+                room_id: "general".to_owned(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .expect("subscribe general");
+
+    // Post initial message #1 and confirm live WS receipt so we have a concrete `last_seen_seq`.
+    let m1: MessageDto = client
+        .post(format!("{http_base}/api/v1/rooms/general/messages"))
+        .bearer_auth(admin_tok.expose())
+        .json(&PostMessageRequest {
+            body_md: "lag-base-1".to_owned(),
+            thread_id: None,
+            attachment_ids: vec![],
+        })
+        .send()
+        .await
+        .expect("post m1")
+        .error_for_status()
+        .expect("201")
+        .json()
+        .await
+        .expect("decode m1");
+
+    let live_m1 = wait_for_frame(
+        &mut admin_ws,
+        |f| matches!(f, UiServerFrame::MessageCreated(message) if message.seq_id == m1.seq_id),
+    )
+    .await;
+    assert!(matches!(live_m1, UiServerFrame::MessageCreated(_)));
+    let mut last_seen_seq = m1.seq_id;
+
+    // Persist a new room and 20 messages atomically, then publish all 21 domain events
+    // synchronously inside `post_commit` without yielding so the 8-slot broadcast bus overflows
+    // BEFORE the WS task can drain it (`BroadcastStep::Lagged` guaranteed, non-vacuous recovery).
+    let new_room_id = new_uuid_v7();
+    let new_room_id_tx = new_room_id.clone();
+    let now_dt = state.clock.now_utc();
+    let now_str = format_utc_ts(now_dt);
+    let bus_burst = Arc::clone(&small_bus);
+
+    let expected_missed_seqs: Vec<i64> = state
+        .store
+        .write_with_post_commit(
+            move |tx| {
+                tx.execute(
+                    "INSERT INTO rooms (
+                        room_id, name, description, leader_type, leader_id,
+                        turn_budget, auto_turn_count, kill_switch, created_at, updated_at
+                     ) VALUES (?1, 'resync-room', 'Created during lag', 'none', NULL, 5, 0, 0, ?2, ?2)",
+                    rusqlite::params![new_room_id_tx, now_str],
+                )
+                .expect("insert resync room");
+                let room_summary = RoomSummary {
+                    room_id: new_room_id_tx,
+                    name: "resync-room".to_owned(),
+                    description: "Created during lag".to_owned(),
+                    leader_type: nexus_protocol::LeaderType::None,
+                    leader_id: None,
+                    turn_budget: 5,
+                    auto_turn_count: 0,
+                    kill_switch: false,
+                    ambient_worker_count: 0,
+                };
+
+                let mut msgs = Vec::with_capacity(20);
+                for idx in 2..=21 {
+                    let msg_id = new_uuid_v7();
+                    let body = format!("missed-{idx}");
+                    tx.execute(
+                        "INSERT INTO messages (
+                            message_id, room_id, thread_id, sender_type, sender_id,
+                            kind, body_md, mentions_json, auto_fanout_used, created_at
+                         ) VALUES (?1, 'general', NULL, 'human', 'admin', 'text', ?2, '[]', 0, ?3)",
+                        rusqlite::params![msg_id, body, now_str],
+                    )
+                    .expect("insert missed msg");
+                    let seq_id = tx.last_insert_rowid();
+                    msgs.push(MessageDto {
+                        message_id: msg_id,
+                        room_id: "general".to_owned(),
+                        thread_id: None,
+                        seq_id,
+                        sender_type: SenderType::Human,
+                        sender_id: "admin".to_owned(),
+                        sender_display_name: "Admin".to_owned(),
+                        body_md: body,
+                        attachments: vec![],
+                        created_at: now_dt,
+                    });
+                }
+                Ok((room_summary, msgs))
+            },
+            move |(room_summary, msgs)| {
+                bus_burst.publish(DomainEvent::RoomUpdated(room_summary.clone()));
+                for m in msgs {
+                    bus_burst.publish(DomainEvent::MessagePosted(m.clone()));
+                }
+            },
+        )
+        .await
+        .expect("persist and burst lag events")
+        .1
+        .into_iter()
+        .map(|m| m.seq_id)
+        .collect();
+
+    // Drain `admin_ws`: server MUST emit `resync.required` (with skipped_events > 0) and then
+    // immediately send WS CloseFrame `4002` so client never silently stays out of sync.
+    let mut saw_resync_required = false;
+    let mut close_code: Option<u16> = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(item) = admin_ws.next().await {
+            match item {
+                Ok(WsMessage::Text(txt)) => {
+                    let frame: UiServerFrame =
+                        serde_json::from_str(&txt).expect("decode lagged frame");
+                    match frame {
+                        UiServerFrame::MessageCreated(message) => {
+                            last_seen_seq = last_seen_seq.max(message.seq_id);
+                        }
+                        UiServerFrame::ResyncRequired {
+                            skipped_events,
+                            reason,
+                        } => {
+                            assert!(skipped_events > 0);
+                            assert_eq!(reason, "event_buffer_lagged");
+                            saw_resync_required = true;
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(WsMessage::Close(Some(cf))) => {
+                    close_code = Some(u16::from(cf.code));
+                    break;
+                }
+                Ok(WsMessage::Close(None)) | Err(_) => break,
+                Ok(WsMessage::Ping(_)) | Ok(WsMessage::Pong(_)) | Ok(WsMessage::Binary(_)) => {}
+                Ok(WsMessage::Frame(_)) => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for resync.required and close 4002");
+
+    assert!(
+        saw_resync_required,
+        "lagged WS client must receive resync.required frame before disconnect"
+    );
+    assert_eq!(
+        close_code,
+        Some(4002),
+        "lagged WS client must receive application close code 4002"
+    );
+
+    // Reconnect WS -> `snapshot.init` recovers the newly created `resync-room`.
+    let mut req2 = ws_url.as_str().into_client_request().expect("ws req 2");
+    req2.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {}", admin_tok.expose()).parse().unwrap(),
+    );
+    let (mut admin_ws2, _) = tokio_tungstenite::connect_async(req2)
+        .await
+        .expect("reconnect ws 2");
+    let init2 = next_ui_frame(&mut admin_ws2).await;
+    match init2 {
+        UiServerFrame::SnapshotInit(snap) => {
+            assert!(
+                snap.rooms.iter().any(|r| r.room_id == new_room_id),
+                "reconnected snapshot.init must recover room created during lag"
+            );
+        }
+        other => panic!("expected SnapshotInit on reconnect, got {other:?}"),
+    }
+
+    // Replay missed `general` messages via REST `after_seq` pagination until `!has_more`,
+    // verifying zero gaps and zero duplicates across the full missed sequence.
+    let mut recovered_seqs = Vec::new();
+    let mut cursor = last_seen_seq;
+    loop {
+        let page: MessageListResponse = client
+            .get(format!(
+                "{http_base}/api/v1/rooms/general/messages?after_seq={cursor}&limit=7"
+            ))
+            .bearer_auth(admin_tok.expose())
+            .send()
+            .await
+            .expect("replay page")
+            .error_for_status()
+            .expect("200")
+            .json()
+            .await
+            .expect("decode replay");
+        for m in &page.messages {
+            recovered_seqs.push(m.seq_id);
+        }
+        if !page.has_more {
+            break;
+        }
+        cursor = page
+            .next_seq
+            .expect("forward page with has_more must have next_seq");
+    }
+
+    let expected_remaining: Vec<i64> = expected_missed_seqs
+        .into_iter()
+        .filter(|&seq| seq > last_seen_seq)
+        .collect();
+    assert_eq!(
+        expected_remaining.len(),
+        20,
+        "all 20 burst messages should have been skipped before resync disconnect"
+    );
+    assert_eq!(
+        recovered_seqs, expected_remaining,
+        "REST after_seq replay after WS lag must recover every missed message in order with zero duplicates"
+    );
 
     shutdown.cancel();
     let _ = srv_handle.await;

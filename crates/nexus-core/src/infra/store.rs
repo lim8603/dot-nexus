@@ -578,6 +578,18 @@ fn ensure_db_and_sidecars_non_link(db_path: &Path) -> Result<(), DomainError> {
 
 type WriterJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
 
+/// Deterministic test-only fault injection points for `HubStore::write_with_hooks` (`REQ-026 R2`).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteFaultKind {
+    /// Fail while enqueueing the job onto the SQLite writer channel.
+    Enqueue,
+    /// Fail during `BEGIN IMMEDIATE` before the user transaction closure runs.
+    Begin,
+    /// Fail during `COMMIT` after the user transaction closure returns `Ok(...)` (rolling back DB).
+    Commit,
+}
+
 struct StoreInner {
     backend: StoreBackend,
     readonly_db_path: Option<PathBuf>,
@@ -588,6 +600,10 @@ struct StoreInner {
     writer_thread: StdMutex<Option<thread::JoinHandle<()>>>,
     #[cfg(test)]
     before_cancellable_send_hook: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    before_write_run_hook: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    next_write_fault: StdMutex<Option<WriteFaultKind>>,
 }
 
 impl Drop for StoreInner {
@@ -742,6 +758,10 @@ impl HubStore {
                 writer_thread: StdMutex::new(Some(writer_handle)),
                 #[cfg(test)]
                 before_cancellable_send_hook: StdMutex::new(None),
+                #[cfg(test)]
+                before_write_run_hook: StdMutex::new(None),
+                #[cfg(test)]
+                next_write_fault: StdMutex::new(None),
             }),
         })
     }
@@ -750,6 +770,29 @@ impl HubStore {
     #[must_use]
     pub fn backend(&self) -> &StoreBackend {
         &self.inner.backend
+    }
+
+    /// Test-only deterministic single-shot fault injection for `write_with_hooks` (`REQ-026 R2`).
+    #[cfg(test)]
+    pub(crate) fn set_next_write_fault(&self, fault: WriteFaultKind) {
+        let mut guard = self
+            .inner
+            .next_write_fault
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(fault);
+    }
+
+    /// Test-only deterministic pause hook invoked on the SQLite writer thread right before
+    /// `write_with_hooks` starts `BEGIN IMMEDIATE`, allowing caller cancellation tests (`REQ-026 R2`).
+    #[cfg(test)]
+    pub(crate) fn set_before_write_run_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        let mut guard = self
+            .inner
+            .before_write_run_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(Box::new(hook));
     }
 
     fn send_writer_job(&self, job: WriterJob) -> Result<(), DomainError> {
@@ -817,23 +860,154 @@ impl HubStore {
         F: FnOnce(&Transaction<'_>) -> Result<T, DomainError> + Send + 'static,
         P: FnOnce(&T) + Send + 'static,
     {
+        self.write_with_hooks(op, post_commit, |_| {}).await
+    }
+
+    /// Executes an atomic `BEGIN IMMEDIATE` write transaction on the dedicated writer thread with
+    /// mutually exclusive commit/failure hooks (`REQ-026 R2`):
+    /// - If `BEGIN IMMEDIATE`, `op`, and `COMMIT` all succeed, runs `post_commit(&value)`
+    ///   synchronously on the writer thread before the next write job can begin.
+    /// - If enqueueing onto the writer channel fails, `BEGIN IMMEDIATE` fails, `op` returns `Err`,
+    ///   `COMMIT` fails, or the writer thread terminates before completing the job, runs
+    ///   `on_error(&err)` **exactly once** (independent of whether the caller future was cancelled).
+    pub async fn write_with_hooks<T, F, P, E>(
+        &self,
+        op: F,
+        post_commit: P,
+        on_error: E,
+    ) -> Result<T, DomainError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>) -> Result<T, DomainError> + Send + 'static,
+        P: FnOnce(&T) + Send + 'static,
+        E: FnOnce(&DomainError) + Send + 'static,
+    {
+        struct OnErrorGuard<E: FnOnce(&DomainError)> {
+            on_error: Option<E>,
+        }
+
+        impl<E: FnOnce(&DomainError)> OnErrorGuard<E> {
+            fn new(on_error: E) -> Self {
+                Self {
+                    on_error: Some(on_error),
+                }
+            }
+
+            fn disarm(&mut self) {
+                self.on_error = None;
+            }
+
+            fn fire(&mut self, err: &DomainError) {
+                if let Some(cb) = self.on_error.take() {
+                    cb(err);
+                }
+            }
+        }
+
+        impl<E: FnOnce(&DomainError)> Drop for OnErrorGuard<E> {
+            fn drop(&mut self) {
+                if let Some(cb) = self.on_error.take() {
+                    let err = DomainError::new(
+                        ErrorCode::ErrInternal,
+                        "SQLite write transaction aborted before completion.",
+                    );
+                    cb(&err);
+                }
+            }
+        }
+
+        let error_guard = Arc::new(StdMutex::new(OnErrorGuard::new(on_error)));
+
+        #[cfg(test)]
+        {
+            let mut fault_slot = self
+                .inner
+                .next_write_fault
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if matches!(*fault_slot, Some(WriteFaultKind::Enqueue)) {
+                fault_slot.take();
+                drop(fault_slot);
+                let err = DomainError::new(
+                    ErrorCode::ErrInternal,
+                    "Injected SQLite writer enqueue failure.",
+                );
+                error_guard
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .fire(&err);
+                return Err(err);
+            }
+        }
+
         let (reply_tx, reply_rx) = oneshot::channel();
+        let error_guard_writer = Arc::clone(&error_guard);
+        #[cfg(test)]
+        let hook_inner = Arc::clone(&self.inner);
+
         let job: WriterJob = Box::new(move |conn: &mut Connection| {
+            #[cfg(test)]
+            if let Some(hook) = hook_inner
+                .before_write_run_hook
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+            {
+                hook();
+            }
+
+            #[cfg(test)]
+            let injected_fault = hook_inner
+                .next_write_fault
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+
+            #[cfg(test)]
+            let outcome = run_immediate_tx_with_fault(conn, op, injected_fault);
+            #[cfg(not(test))]
             let outcome = run_immediate_tx(conn, op);
-            if let Ok(ref value) = outcome {
-                post_commit(value);
+
+            match outcome {
+                Ok(ref value) => {
+                    error_guard_writer
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .disarm();
+                    post_commit(value);
+                }
+                Err(ref err) => {
+                    error_guard_writer
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .fire(err);
+                }
             }
             let _ = reply_tx.send(outcome);
         });
 
-        self.send_writer_job(job)?;
+        if let Err(err) = self.send_writer_job(job) {
+            error_guard
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .fire(&err);
+            return Err(err);
+        }
 
-        reply_rx.await.map_err(|_| {
-            DomainError::new(
-                ErrorCode::ErrInternal,
-                "SQLite writer thread terminated before replying.",
-            )
-        })?
+        match reply_rx.await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                let err = DomainError::new(
+                    ErrorCode::ErrInternal,
+                    "SQLite writer thread terminated before replying.",
+                );
+                error_guard
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .fire(&err);
+                Err(err)
+            }
+        }
     }
 
     /// Test-only deterministic synchronization hook invoked on the SQLite writer thread right
@@ -2380,6 +2554,37 @@ where
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(map_sqlite_error)?;
     let value = op(&tx)?;
+    tx.commit().map_err(map_sqlite_error)?;
+    Ok(value)
+}
+
+#[cfg(test)]
+fn run_immediate_tx_with_fault<T, F>(
+    conn: &mut Connection,
+    op: F,
+    fault: Option<WriteFaultKind>,
+) -> Result<T, DomainError>
+where
+    F: FnOnce(&Transaction<'_>) -> Result<T, DomainError>,
+{
+    if matches!(fault, Some(WriteFaultKind::Begin)) {
+        return Err(DomainError::new(
+            ErrorCode::ErrInternal,
+            "Injected SQLite BEGIN IMMEDIATE failure.",
+        ));
+    }
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_sqlite_error)?;
+    let value = op(&tx)?;
+    if matches!(fault, Some(WriteFaultKind::Commit)) {
+        // Explicit rollback simulates a failed COMMIT without leaving any committed DB rows.
+        let _ = tx.rollback();
+        return Err(DomainError::new(
+            ErrorCode::ErrInsufficientStorage,
+            "Injected SQLite COMMIT failure.",
+        ));
+    }
     tx.commit().map_err(map_sqlite_error)?;
     Ok(value)
 }

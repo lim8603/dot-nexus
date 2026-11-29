@@ -41,7 +41,9 @@ use crate::domain::media::{
 };
 use crate::infra::fs::NexusDataDir;
 use crate::service::auth::{AuthHeaders, AuthenticatedRequest, RouteAuthTier};
-use crate::service::room::{MessageListQuery, UploadedAttachmentCommit};
+use crate::service::room::{
+    MessageListQuery, PublishedAttachmentCleanup, RoomService, UploadedAttachmentCommit,
+};
 use crate::state::AppState;
 use crate::transport::ws::{WS_UI_PATH, ws_ui_handler};
 
@@ -436,18 +438,274 @@ async fn post_message_handler(
     Ok((StatusCode::CREATED, Json(message)))
 }
 
-/// RAII cleanup guard that deletes an unfinished staged upload temp file from the verified
-/// `room_dir` handle if the client disconnects, exceeds limits, hits `ENOSPC`, or cancels.
-struct StagedUploadGuard {
-    room_dir: Arc<Dir>,
-    tmp_name: String,
-    armed: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadStage {
+    Creating,
+    Staged,
+    Publishing,
+    Published,
+    HandedToCommit,
+    Cancelled,
 }
 
-impl Drop for StagedUploadGuard {
+struct UploadLifecycleState {
+    stage: UploadStage,
+    /// Holds a freshly created temp file handle across the `spawn_blocking` boundary so
+    /// cancellation closes the OS handle strictly BEFORE `remove_file` on Windows (`REQ-026 R1`).
+    pending_created_file: Option<std::fs::File>,
+}
+
+/// Cancel-safe RAII upload lifecycle guard coordinating `create_attachment_temp_file` and
+/// `publish_attachment_temp_file` `spawn_blocking` tasks with HTTP request cancellation and
+/// ownership handoff into `RoomService::commit_uploaded_attachment` (`REQ-026 R1`, `REQ-026 R2`).
+struct UploadLifecycleGuard {
+    room: RoomService,
+    room_dir: Arc<Dir>,
+    tmp_name: String,
+    attachment_id: String,
+    state: Arc<StdMutex<UploadLifecycleState>>,
+}
+
+impl UploadLifecycleGuard {
+    fn new(room: RoomService, room_dir: Arc<Dir>, tmp_name: String, attachment_id: String) -> Self {
+        Self {
+            room,
+            room_dir,
+            tmp_name,
+            attachment_id,
+            state: Arc::new(StdMutex::new(UploadLifecycleState {
+                stage: UploadStage::Creating,
+                pending_created_file: None,
+            })),
+        }
+    }
+
+    async fn create_staged_file(
+        &self,
+        #[cfg(test)] after_create_hook: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<tokio::fs::File, DomainError> {
+        let room = self.room.clone();
+        let room_dir = Arc::clone(&self.room_dir);
+        let tmp_name = self.tmp_name.clone();
+        let state = Arc::clone(&self.state);
+
+        tokio::task::spawn_blocking(move || {
+            let file = match NexusDataDir::create_attachment_temp_file(&room_dir, &tmp_name) {
+                Ok(f) => f,
+                Err(err) => {
+                    let mut st = state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if st.stage == UploadStage::Creating {
+                        st.stage = UploadStage::Cancelled;
+                    }
+                    return Err(err);
+                }
+            };
+
+            #[cfg(test)]
+            if let Some(hook) = after_create_hook {
+                hook();
+            }
+
+            let mut st = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if st.stage == UploadStage::Cancelled {
+                drop(st);
+                // Close OS handle strictly before unlinking (required on Windows).
+                drop(file);
+                room.remove_orphan_upload_file(
+                    &room_dir,
+                    &tmp_name,
+                    "cancelled_during_upload_create",
+                );
+                return Err(DomainError::new(
+                    ErrorCode::ErrInternal,
+                    "Upload cancelled during temp file staging.",
+                ));
+            }
+
+            st.pending_created_file = Some(file);
+            st.stage = UploadStage::Staged;
+            Ok(())
+        })
+        .await
+        .map_err(|_| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                "Upload staging task failed unexpectedly.",
+            )
+        })??;
+
+        let std_file = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.pending_created_file.take()
+        }
+        .ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                "Staged upload file handle missing after creation.",
+            )
+        })?;
+
+        Ok(tokio::fs::File::from_std(std_file))
+    }
+
+    async fn publish_staged_file(
+        &self,
+        #[cfg(test)] after_publish_hook: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(), DomainError> {
+        {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if st.stage != UploadStage::Staged {
+                return Err(DomainError::new(
+                    ErrorCode::ErrInternal,
+                    "Upload is not in staged state for publish.",
+                ));
+            }
+            st.stage = UploadStage::Publishing;
+        }
+
+        let room = self.room.clone();
+        let room_dir = Arc::clone(&self.room_dir);
+        let tmp_name = self.tmp_name.clone();
+        let attachment_id = self.attachment_id.clone();
+        let state = Arc::clone(&self.state);
+
+        tokio::task::spawn_blocking(move || {
+            {
+                let st = state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if st.stage == UploadStage::Cancelled {
+                    drop(st);
+                    room.remove_orphan_upload_file(
+                        &room_dir,
+                        &tmp_name,
+                        "cancelled_before_upload_publish",
+                    );
+                    return Err(DomainError::new(
+                        ErrorCode::ErrInternal,
+                        "Upload cancelled before publish.",
+                    ));
+                }
+            }
+
+            let res =
+                NexusDataDir::publish_attachment_temp_file(&room_dir, &tmp_name, &attachment_id);
+
+            #[cfg(test)]
+            if let Some(hook) = after_publish_hook {
+                hook();
+            }
+
+            let mut st = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if st.stage == UploadStage::Cancelled {
+                drop(st);
+                if res.is_ok() {
+                    room.remove_orphan_upload_file(
+                        &room_dir,
+                        &attachment_id,
+                        "cancelled_during_upload_publish",
+                    );
+                } else {
+                    room.remove_orphan_upload_file(
+                        &room_dir,
+                        &tmp_name,
+                        "cancelled_after_failed_upload_publish",
+                    );
+                }
+                return Err(DomainError::new(
+                    ErrorCode::ErrInternal,
+                    "Upload cancelled during publish.",
+                ));
+            }
+
+            if res.is_ok() {
+                st.stage = UploadStage::Published;
+            } else {
+                st.stage = UploadStage::Staged;
+            }
+            res
+        })
+        .await
+        .map_err(|_| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                "Upload publish task failed unexpectedly.",
+            )
+        })?
+    }
+
+    /// Atomically transfers cleanup ownership of the published `<attachment_id>` file to
+    /// `PublishedAttachmentCleanup` for `RoomService::commit_uploaded_attachment` (`REQ-026 R1`, `R2`).
+    fn into_published_cleanup(self) -> PublishedAttachmentCleanup {
+        {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.stage = UploadStage::HandedToCommit;
+        }
+        self.room.new_published_attachment_cleanup(
+            Arc::clone(&self.room_dir),
+            self.attachment_id.clone(),
+        )
+    }
+}
+
+impl Drop for UploadLifecycleGuard {
     fn drop(&mut self) {
-        if self.armed {
-            let _ = self.room_dir.remove_file(&self.tmp_name);
+        let (prev_stage, pending_file) = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let prev = st.stage;
+            let file = st.pending_created_file.take();
+            match prev {
+                UploadStage::Creating
+                | UploadStage::Staged
+                | UploadStage::Publishing
+                | UploadStage::Published => {
+                    st.stage = UploadStage::Cancelled;
+                }
+                UploadStage::HandedToCommit | UploadStage::Cancelled => {}
+            }
+            (prev, file)
+        };
+
+        // Close any pending OS file handle strictly before unlinking (required on Windows).
+        drop(pending_file);
+
+        match prev_stage {
+            UploadStage::Staged => {
+                self.room.remove_orphan_upload_file(
+                    &self.room_dir,
+                    &self.tmp_name,
+                    "aborted_staged_upload",
+                );
+            }
+            UploadStage::Published => {
+                self.room.remove_orphan_upload_file(
+                    &self.room_dir,
+                    &self.attachment_id,
+                    "aborted_published_upload",
+                );
+            }
+            UploadStage::Creating
+            | UploadStage::Publishing
+            | UploadStage::HandedToCommit
+            | UploadStage::Cancelled => {}
         }
     }
 }
@@ -479,26 +737,20 @@ async fn upload_room_file_handler(
         let attachment_id = new_uuid_v7();
         let tmp_name = format!(".upload.{attachment_id}.tmp");
 
-        let room_dir_create = Arc::clone(&room_dir);
-        let tmp_name_create = tmp_name.clone();
-        let std_file = tokio::task::spawn_blocking(move || {
-            NexusDataDir::create_attachment_temp_file(&room_dir_create, &tmp_name_create)
-        })
-        .await
-        .map_err(|_| {
-            ApiError(DomainError::new(
-                ErrorCode::ErrInternal,
-                "Upload staging task failed unexpectedly.",
-            ))
-        })??;
+        // Declare `guard` strictly BEFORE `async_file` so Rust drops `async_file` (closing the
+        // OS file handle on Windows) BEFORE `guard::drop` attempts `remove_file` (`REQ-026 R1`).
+        let guard = UploadLifecycleGuard::new(
+            state.room.clone(),
+            Arc::clone(&room_dir),
+            tmp_name,
+            attachment_id.clone(),
+        );
 
-        let mut guard = StagedUploadGuard {
-            room_dir: Arc::clone(&room_dir),
-            tmp_name: tmp_name.clone(),
-            armed: true,
-        };
+        #[cfg(test)]
+        let mut async_file = guard.create_staged_file(None).await?;
+        #[cfg(not(test))]
+        let mut async_file = guard.create_staged_file().await?;
 
-        let mut async_file = tokio::fs::File::from_std(std_file);
         let mut hasher = Sha256::new();
         let mut sniff_buf: Vec<u8> = Vec::with_capacity(4096);
         let mut total_bytes: u64 = 0;
@@ -533,20 +785,12 @@ async fn upload_room_file_handler(
         // Close the file handle before atomic rename (required on Windows).
         drop(async_file);
 
-        let room_dir_pub = Arc::clone(&room_dir);
-        let tmp_name_pub = tmp_name.clone();
-        let att_id_pub = attachment_id.clone();
-        tokio::task::spawn_blocking(move || {
-            NexusDataDir::publish_attachment_temp_file(&room_dir_pub, &tmp_name_pub, &att_id_pub)
-        })
-        .await
-        .map_err(|_| {
-            ApiError(DomainError::new(
-                ErrorCode::ErrInternal,
-                "Upload publish task failed unexpectedly.",
-            ))
-        })??;
-        guard.armed = false;
+        #[cfg(test)]
+        guard.publish_staged_file(None).await?;
+        #[cfg(not(test))]
+        guard.publish_staged_file().await?;
+
+        let published_cleanup = guard.into_published_cleanup();
 
         let sha256_hex = encode_hex_lower(&hasher.finalize());
         let (mime_type, is_inline_safe) = classify_media_mime_and_inline_safety(
@@ -559,7 +803,7 @@ async fn upload_room_file_handler(
             .room
             .commit_uploaded_attachment(
                 &auth.actor,
-                Arc::clone(&room_dir),
+                published_cleanup,
                 UploadedAttachmentCommit {
                     attachment_id,
                     room_id,
@@ -1437,5 +1681,182 @@ mod tests {
         assert_eq!(worker_shared_no_token.status(), StatusCode::UNAUTHORIZED);
         let env: ErrorEnvelope = read_json(worker_shared_no_token).await;
         assert_eq!(env.error.code, ErrorCode::ErrConnectionTokenRequired);
+    }
+
+    #[tokio::test]
+    async fn upload_lifecycle_guard_cleans_up_on_cancellation_during_create_and_publish() {
+        use super::UploadLifecycleGuard;
+        use tokio::io::AsyncWriteExt;
+        let base_tmp =
+            std::env::temp_dir().join(format!("nexus-r1-upload-cancel-{}", new_uuid_v7()));
+        let data_dir = base_tmp.join(".nexus");
+        let layout = NexusDataDir::new(&data_dir);
+        let store = HubStore::open_file(layout.db_path()).expect("open db");
+        let config = HubConfig {
+            data_dir: data_dir.clone(),
+            auth_enabled: true,
+            tls_enabled: false,
+            is_up_mode: false,
+            save_tokens: false,
+            allow_insecure_http: true,
+            ..HubConfig::default()
+        };
+        let (state, _bus) = AppState::with_defaults(config, store);
+        let _boot = state.auth.bootstrap().await.expect("bootstrap");
+
+        let admin_actor = crate::domain::model::ActorContext::Human {
+            human_id: "admin".to_owned(),
+            display_name: "Admin".to_owned(),
+            role: nexus_protocol::HumanRole::Admin,
+        };
+        let room_dir = Arc::new(
+            state
+                .room
+                .prepare_room_attachment_upload(&admin_actor, "general")
+                .await
+                .expect("prepare room dir"),
+        );
+        let room_files_path = data_dir.join("files").join("general");
+
+        // 1. Cancel while `create_attachment_temp_file` is inside `spawn_blocking` right AFTER
+        //    creating `.upload.<id>.tmp` on disk -> blocking thread must close handle & unlink it.
+        {
+            let att_id = new_uuid_v7();
+            let tmp_name = format!(".upload.{att_id}.tmp");
+            let guard = UploadLifecycleGuard::new(
+                state.room.clone(),
+                Arc::clone(&room_dir),
+                tmp_name.clone(),
+                att_id,
+            );
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+            let task = tokio::spawn(async move {
+                let _ = guard
+                    .create_staged_file(Some(Box::new(move || {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv();
+                    })))
+                    .await;
+            });
+
+            tokio::task::spawn_blocking(move || entered_rx.recv())
+                .await
+                .expect("join")
+                .expect("blocking create reached pause");
+            assert!(
+                room_files_path.join(&tmp_name).exists(),
+                "staged temp file should exist while paused in create_staged_file"
+            );
+
+            // Cancel HTTP task while blocking thread is paused, then release blocking thread.
+            task.abort();
+            let _ = task.await;
+            let _ = release_tx.send(());
+
+            // Wait briefly for the detached blocking thread to finish unlinking.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while room_files_path.join(&tmp_name).exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "orphan temp file was not deleted after cancellation during create"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+
+        // 2. Cancel while `publish_attachment_temp_file` is inside `spawn_blocking` right AFTER
+        //    renaming `.upload.<id>.tmp` -> `<id>` -> blocking thread must unlink `<id>`.
+        {
+            let att_id = new_uuid_v7();
+            let tmp_name = format!(".upload.{att_id}.tmp");
+            let guard = UploadLifecycleGuard::new(
+                state.room.clone(),
+                Arc::clone(&room_dir),
+                tmp_name,
+                att_id.clone(),
+            );
+            let mut async_file = guard.create_staged_file(None).await.expect("create staged");
+            async_file
+                .write_all(b"cancel-during-publish-payload")
+                .await
+                .expect("write");
+            async_file.flush().await.expect("flush");
+            drop(async_file);
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let task = tokio::spawn(async move {
+                let _ = guard
+                    .publish_staged_file(Some(Box::new(move || {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv();
+                    })))
+                    .await;
+            });
+
+            tokio::task::spawn_blocking(move || entered_rx.recv())
+                .await
+                .expect("join")
+                .expect("blocking publish reached pause");
+            assert!(
+                room_files_path.join(&att_id).exists(),
+                "published file should exist right after rename while paused"
+            );
+
+            task.abort();
+            let _ = task.await;
+            let _ = release_tx.send(());
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while room_files_path.join(&att_id).exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "orphan published file was not deleted after cancellation during publish"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+
+        // 3. Cancel AFTER `publish_staged_file` succeeds, BEFORE DB commit handoff -> drop cleans `<id>`.
+        {
+            let att_id = new_uuid_v7();
+            let tmp_name = format!(".upload.{att_id}.tmp");
+            let guard = UploadLifecycleGuard::new(
+                state.room.clone(),
+                Arc::clone(&room_dir),
+                tmp_name,
+                att_id.clone(),
+            );
+            let mut async_file = guard.create_staged_file(None).await.expect("create staged");
+            async_file
+                .write_all(b"cancel-after-publish")
+                .await
+                .expect("write");
+            drop(async_file);
+            guard.publish_staged_file(None).await.expect("publish");
+            assert!(room_files_path.join(&att_id).exists());
+            drop(guard);
+            assert!(
+                !room_files_path.join(&att_id).exists(),
+                "dropping UploadLifecycleGuard in Published state must delete published file"
+            );
+        }
+
+        // Verify zero leftover files in `files/general`.
+        let entries: Vec<_> = std::fs::read_dir(&room_files_path)
+            .expect("read room files dir")
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "expected zero orphan files in files/general, found {}",
+            entries.len()
+        );
+        assert_eq!(state.room.pending_orphan_file_cleanup_count(), 0);
+
+        drop(room_dir);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }
