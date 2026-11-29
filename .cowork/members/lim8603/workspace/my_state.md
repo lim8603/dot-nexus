@@ -20,7 +20,7 @@
 
 | Task ID | 제목 | 관련 Milestone | 상태 | 진행률 | 블로커 |
 |---|---|---|---|---|---|
-| `TASK-004` | 허브 HTTP/WS(`axum` + `tokio-rustls`) 방·메시지·스트리밍 파일·Human Presence·mDNS | `MS-1` | Review | 100% | `REQ-027` 대기 |
+| `TASK-004` | 허브 HTTP/WS(`axum` + `tokio-rustls`) 방·메시지·스트리밍 파일·Human Presence·mDNS | `MS-1` | Review | 100% | `REQ-028` 대기 |
 
 ---
 
@@ -41,11 +41,13 @@
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: **`REQ-027` 재검증 회신 확인·반입** → `TASK-004` `Done` 확정 → **`TASK-005`**(내장 Preact Web UI + 이월 트리거 `T2` `embedded-ui` feature) 착수.
+- 다음 순서: **`REQ-028` 최종 재검증 회신 확인·반입** → `TASK-004` `Done` 확정 → **`TASK-005`**(내장 Preact Web UI + 이월 트리거 `T2` `embedded-ui` feature) 착수.
 
 ---
 
 ## 최근 결정/작업 메모
+
+- 2026-11-29: `REQ-027` (`review_2026-11-29_003.md`, Critical 0 · Major 3 · Minor 0) 반입 및 R1~R3 전수 해소(OS 스레드 `Condvar` 고아 파일 자동 재시도·종료 경합 제거·무제한 상한 백오프 + `recover_on_boot` 크래시 잔여 업로드 스윕, `GET /rooms/:id/messages?include_threads=true` 메인+스레드 통합 `BlindGuard` 선필터 재생 및 타임라인별 커서 계약 동기화, `WS /ws/ui` 유한 큐(`64`)·전용 송신 태스크·유한 타임아웃·즉시 취소/드롭, `fmt`/`clippy --locked` MSRV 1.85 경고 0건 · **81/81 테스트 통과**) → `REQ-028` 발행 및 Orca 리뷰어 직접 요청.
 
 - 2026-11-29: `REQ-026` (`review_2026-11-29_002.md`, Critical 0 · Major 4 · Minor 0) 반입 및 R1~R4 전수 해소(`UploadLifecycleGuard` 취소 안전 생성·게시·Windows 핸들 순서 정리, `HubStore::write_with_hooks` + `PublishedAttachmentCleanup` + `OrphanCleanupQueue` 재시도 큐, `MessageListResponse.has_more` + 방향성 `next_seq` + SQL `LIMIT` 전 `BlindGuard` 선필터, WS `BroadcastStep::Lagged` → `resync.required` + Close `4002` + `snapshot.init`/`after_seq` 복구, `interface_contract.md` §2.2/§3.1 동기화, `fmt`/`clippy --locked` MSRV 1.85 경고 0건 · **79/79 테스트 통과**) → `REQ-027` 발행 및 Orca 리뷰어 직접 요청.
 
