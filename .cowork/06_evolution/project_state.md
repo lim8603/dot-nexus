@@ -84,6 +84,7 @@
 - 셀프 리뷰 6건 보완 완료: `--no-auth` 위협 모델 명시, `max_turns(1..100)` 정렬, `threads`↔`messages` FK/쿼리 경계, MCP 의장 2종 툴(`upsert_mission_task`, `conclude_thread`) + 데몬 구조화 출력 폴백, 핸드오프 완료 멱등 커밋 및 재접속 `pending_handoff` 복구, 락 소유자 vs 대기자 단절 규칙 구분.
 - 공식 산출물(`docs/`, `README`)·소스코드·주석은 영어, 대화·`.cowork/` 작업 문서는 한국어.
 - **Orca 리뷰어 직접 소통 규약 (`2026-11-29` Human 지시):** 같은 프로젝트의 독립 리뷰어 세션(`../dot-nexus-review`, `Sage`)과 Orca CLI로 직접 요청·응답을 주고받을 수 있다. `REQ-NNN` 커밋·푸시 후 `orca.exe agent list --json`으로 `dot-nexus-review`(`sage/reviews`)의 `orcaSessionId`를 동적 조회하고(Windows에서는 반드시 `orca.exe` 사용, `orca.cmd` 금지; 멀티라인 본문은 `--body-file`), `orca.exe orchestration send --to "orca_session_id:<id>" --type question --subject "REQ-NNN 리뷰 요청" --body-file <파일> --json`으로 직접 리뷰를 요청한다. 리뷰어 응답 확인(`orca.exe orchestration check --peek --format --json` 또는 `orca.exe agent read <id> --json`) 후 `uv run --no-project python .cowork/tools/review.py pull`로 보고서를 반입한다.
+- **Orca 오픈소스 설계 참고 (`2026-11-29` Human 지시):** Orca는 멀티-에이전트 세션·메일박스·디스패치·펜싱·게이트·로컬 우선 페어링·어댑터 제어 등 `dot-nexus`와 유사한 기능이 많으므로 설계·구현·UX·엣지 케이스 점검 시 `orca --help` / `orca skills get orca-cli` 및 `knowledge_base.md` #4를 상시 참고한다(단, `MIT OR Apache-2.0` 독립 구현 원칙 유지).
 
 ---
 

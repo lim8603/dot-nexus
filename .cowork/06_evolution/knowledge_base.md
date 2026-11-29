@@ -31,6 +31,7 @@
 | 1 | Claude Code CLI (`2.1.330`) 비대화형·`resume`·컨텍스트 실측 | `INT-001` | 없음 | `claude -p --output-format stream-json --verbose` (또는 `json`) + `--resume <session_id>`로 비대화형 세션 이어받기와 실시간 진행·토큰 추적이 동작한다. 현재 컨텍스트 점유율은 `usage.iterations[-1]`의 `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`를 `modelUsage.<model>.contextWindow`로 나누어 계산한다. | `session_2026-11-25_001.md` (`B1`) | 2026-11-25 |
 | 2 | Codex / Gemini / Antigravity(`agy`) CLI 공통 추상화 계약 | `INT-001` | 없음 | 4종 CLI 모두 `비대화형 실행 + NDJSON(stream-json/json) + 세션 ID resume` 공통 패턴을 갖는다(`codex exec --json` / `exec resume <ID>`, `gemini -p --output-format stream-json --resume <ID>`, `agy -p --output-format stream-json --conversation <ID>`). 공통 어댑터 트레이트는 `spawn(prompt, session_id?) -> Stream<AdapterEvent> + UsageSnapshot`으로 단일화할 수 있다(미설치 3종은 설치 환경 확보 시 실측 보완). | `session_2026-11-25_001.md` (`B1`) | 2026-11-25 |
 | 3 | 로컬 LLM(Qwen/DeepSeek) 폐쇄망 1급 연동 경로 | `INT-001` | 없음 | Ollama·vLLM·llama-server·LM Studio 등 로컬 LLM 엔진 대부분이 OpenAI-Compatible HTTP(`/v1/chat/completions`)를 제공한다. `OpenAiCompatibleAdapter`를 공통 어댑터 트레이트 아래 두면 Qwen/DeepSeek를 외부 CLI 없이 URL+모델명만으로 연동하고 `usage.prompt_tokens / context_window` 및 `.nexus/` 히스토리로 결정론적 핸드오프와 Mock HTTP 자동 테스트가 가능하다(`DeepSeek-R1`/`Qwen3` `<think>`·`reasoning_content` 분리 파싱 고려). | `session_2026-11-25_001.md` (`B1`) | 2026-11-25 |
+| 4 | Orca 오픈소스 멀티-에이전트 오케스트레이션 벤치마크 참고 | `INT-001` | `MS-1`~`MS-6` | 로컬 Orca CLI(`orca --help`, `orca skills get orca-cli`)는 멀티 에이전트 세션 생명주기(`agent list/show/read`), 메일박스·디스패치·펜싱·게이트(`orchestration send/check/reply/worker-stop/gate-create`), 멱등 재시도(`--retry-request`), Windows 멀티라인 안전 전달(`--body-file`, `orca.exe` 직호출), 로컬 우선 원격 페어링(`orca serve`) 등 `dot-nexus`와 매우 유사한 설계 패턴을 제공한다. 구현·UX·프로토콜 설계 시 개념과 엣지 케이스를 상시 참고하되, `dot-nexus`(`MIT OR Apache-2.0`)는 코드 복사 없이 독립 구현한다. | 2026-11-29 Human 지시 | 2026-11-29 |
 
 ---
 
@@ -58,5 +59,6 @@
 |---|---|---|---|
 | 1 | AWS AI-DLC | [link](https://prod.d13rzhkk8cj2z0.amplifyapp.com/) | AI-Driven Development Lifecycle 방법론 |
 | 2 | Antigravity CLI Reference | [link](https://antigravity.google/docs/cli/reference) | `agy` 비대화형(`-p`, `--output-format stream-json`), `--conversation <id>`, `/context` 사양 |
+| 3 | Orca (오픈소스 멀티-에이전트 워크스페이스·오케스트레이션) | 로컬 설치 CLI (`orca --help`, `orca skills get orca-cli`) | 에이전트 세션 관리, 메일박스/디스패치/펜싱/게이트, 멱등 재시도, 원격 페어링, Windows CLI 전달 패턴 참고 (`dot-nexus` 핵심 기능 설계 시 상시 참고, 코드는 독립 구현) |
 
 ---
