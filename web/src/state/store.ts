@@ -162,6 +162,26 @@ export function applyLiveMessageToTimeline(
 }
 
 /**
+ * Applies a REST `POST /messages` response to a room timeline for immediate local rendering
+ * WITHOUT advancing `lastRoomSeq` or `resyncCursor` (`REQ-031 R1`).
+ *
+ * Contiguous sequence progress is ONLY confirmed by ordered WS events or authoritative replay
+ * pages, so a REST post sent while WS is disconnected (or half-open) can never skip an earlier
+ * missed `seq_id`.
+ */
+export function applyRestPostedMessageToTimeline(
+  prev: RoomTimelineState,
+  msg: MessageDto,
+): RoomTimelineState {
+  const nextMessages =
+    msg.thread_id === null ? mergeMessagesAsc(prev.messages, [msg]) : prev.messages;
+  return {
+    ...prev,
+    messages: nextMessages,
+  };
+}
+
+/**
  * Pure composer helper binding a completed upload strictly to its originating `roomId` (`REQ-030 R3`).
  */
 export function addStagedAttachmentForRoom(
@@ -222,9 +242,10 @@ export async function replayRoomUntilCaughtUp(
     updater: (prev: RoomTimelineState) => RoomTimelineState,
   ) => void,
   fetchPage: FetchMessagesPageFn,
+  isCancelled?: () => boolean,
 ): Promise<void> {
   const initial = getTimeline(roomId);
-  if (!initial.loaded || initial.resyncInProgress) {
+  if (!initial.loaded || initial.resyncInProgress || isCancelled?.()) {
     return;
   }
 
@@ -240,12 +261,19 @@ export async function replayRoomUntilCaughtUp(
 
   try {
     while (true) {
+      if (isCancelled?.()) {
+        return;
+      }
       observedEpoch = getTimeline(roomId).staleEpoch;
       const page = await fetchPage(roomId, {
         afterSeq: cursor,
         includeThreads: true,
         limit: 200,
       });
+
+      if (isCancelled?.()) {
+        return;
+      }
 
       const mainMsgs = page.messages.filter((m) => m.thread_id === null);
       const nextCursor = page.next_seq;
@@ -277,6 +305,9 @@ export async function replayRoomUntilCaughtUp(
       }
     }
   } catch (err) {
+    if (isCancelled?.()) {
+      return;
+    }
     const message =
       err instanceof Error ? err.message : "Failed to resynchronize room messages.";
     setTimeline(roomId, (prev) => ({
@@ -370,6 +401,24 @@ export async function probeSessionStatus(): Promise<SessionProbeResult> {
   }
 }
 
+/** Monotonic auth session generation used to invalidate in-flight async batches on logout/re-login (`REQ-031 R2`). */
+let authGeneration = 0;
+/** Monotonic WS connection generation incremented on every disconnect so in-flight room loads know they crossed a gap (`REQ-031 R1`). */
+let wsConnectionGeneration = 0;
+/** Batch-level AbortControllers for every active multi-file upload loop (`REQ-031 R2`). */
+const activeUploadBatchAborts = new Set<AbortController>();
+/** Pending logout HTTP request awaited before a rapid re-login to prevent cookie clobbering (`REQ-031 R2`). */
+let pendingLogoutPromise: Promise<void> | null = null;
+
+/**
+ * Immediately freezes all loaded room resync cursors upon WS disconnect (`REQ-031 R1`).
+ * Exported for deterministic unit/regression testing.
+ */
+export function handleWsDisconnect(): void {
+  wsConnectionGeneration += 1;
+  timelines.value = markLoadedTimelinesStale(timelines.value);
+}
+
 const wsClient = new UiWsClient({
   onStateChange(state) {
     wsState.value = state;
@@ -377,13 +426,22 @@ const wsClient = new UiWsClient({
   onFrame(frame, isReconnect) {
     handleWsFrame(frame, isReconnect);
   },
+  onDisconnect() {
+    handleWsDisconnect();
+  },
   onSessionRevoked(reason) {
     handleForcedSignOut(reason);
   },
   verifySession: probeSessionStatus,
 });
 
-function abortAllUploadsAndClearComposers(): void {
+function invalidateAuthSessionState(): void {
+  authGeneration += 1;
+  wsConnectionGeneration += 1;
+  for (const batchAbort of activeUploadBatchAborts) {
+    batchAbort.abort();
+  }
+  activeUploadBatchAborts.clear();
   for (const comp of Object.values(composers.value)) {
     for (const u of comp.activeUploads) {
       u.abort.abort();
@@ -392,9 +450,7 @@ function abortAllUploadsAndClearComposers(): void {
   composers.value = {};
 }
 
-function handleForcedSignOut(reason: string): void {
-  wsClient.stop();
-  abortAllUploadsAndClearComposers();
+function clearSessionSignals(notice: string | null): void {
   me.value = null;
   rooms.value = [];
   timelines.value = {};
@@ -403,7 +459,13 @@ function handleForcedSignOut(reason: string): void {
   locks.value = [];
   waiters.value = [];
   adminUsersModalOpen.value = false;
-  sessionNotice.value = reason;
+  sessionNotice.value = notice;
+}
+
+function handleForcedSignOut(reason: string): void {
+  wsClient.stop();
+  invalidateAuthSessionState();
+  clearSessionSignals(reason);
 }
 
 function updateTimeline(
@@ -529,7 +591,7 @@ function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void {
     }
     case "resync.required": {
       // Freeze stale cursors immediately upon receiving `resync.required`.
-      timelines.value = markLoadedTimelinesStale(timelines.value);
+      handleWsDisconnect();
       break;
     }
     default:
@@ -569,7 +631,10 @@ export async function bootstrapApp(): Promise<void> {
   }
 }
 
-export async function signInWithHumanToken(rawToken: string): Promise<void> {
+export async function signInWithHumanToken(
+  rawToken: string,
+  loginFn: typeof loginWithToken = loginWithToken,
+): Promise<void> {
   const trimmed = rawToken.trim();
   authError.value = null;
   sessionNotice.value = null;
@@ -584,13 +649,24 @@ export async function signInWithHumanToken(rawToken: string): Promise<void> {
     return;
   }
 
+  if (pendingLogoutPromise !== null) {
+    await pendingLogoutPromise;
+  }
+  const attemptGen = authGeneration;
+
   try {
-    const identity = await loginWithToken(trimmed);
+    const identity = await loginFn(trimmed);
+    if (authGeneration !== attemptGen) {
+      return;
+    }
+    invalidateAuthSessionState();
     me.value = identity;
     timelines.value = {};
-    abortAllUploadsAndClearComposers();
     wsClient.start(activeRoomId.value);
   } catch (err) {
+    if (authGeneration !== attemptGen) {
+      return;
+    }
     if (err instanceof ApiClientError) {
       authError.value = err.message;
     } else {
@@ -599,23 +675,30 @@ export async function signInWithHumanToken(rawToken: string): Promise<void> {
   }
 }
 
-export async function signOut(): Promise<void> {
+export async function signOut(
+  logoutFn: () => Promise<unknown> = logoutSession,
+): Promise<void> {
+  // Synchronously stop WS, increment authGeneration, abort every multi-file upload batch, and
+  // clear local session signals BEFORE awaiting the logout HTTP request (`REQ-031 R2`).
   wsClient.stop();
-  abortAllUploadsAndClearComposers();
+  invalidateAuthSessionState();
+  clearSessionSignals(null);
+
+  const req = (async () => {
+    try {
+      await logoutFn();
+    } catch {
+      // Even if session already expired, local state is already cleared cleanly.
+    }
+  })();
+  pendingLogoutPromise = req;
   try {
-    await logoutSession();
-  } catch {
-    // Even if session already expired, clear local state cleanly.
+    await req;
+  } finally {
+    if (pendingLogoutPromise === req) {
+      pendingLogoutPromise = null;
+    }
   }
-  me.value = null;
-  rooms.value = [];
-  timelines.value = {};
-  humansOnline.value = [];
-  workers.value = [];
-  locks.value = [];
-  waiters.value = [];
-  adminUsersModalOpen.value = false;
-  sessionNotice.value = null;
 }
 
 export async function selectRoom(roomId: string): Promise<void> {
@@ -624,12 +707,15 @@ export async function selectRoom(roomId: string): Promise<void> {
   await ensureRoomLoaded(roomId);
 }
 
-export async function ensureRoomLoaded(roomId: string): Promise<void> {
+export async function ensureRoomLoaded(
+  roomId: string,
+  fetchPage: FetchMessagesPageFn = listMessages,
+): Promise<void> {
   const existing = timelines.value[roomId];
   if (existing && existing.loaded) {
     // If an inactive room became stale during a WS disconnect, replay its gap now (`REQ-030 R2`).
     if (existing.stale && !existing.resyncInProgress) {
-      await resyncRoomAfterLag(roomId);
+      await resyncRoomAfterLag(roomId, fetchPage);
     }
     return;
   }
@@ -637,9 +723,18 @@ export async function ensureRoomLoaded(roomId: string): Promise<void> {
     return;
   }
 
+  const startAuthGen = authGeneration;
+  const startWsGen = wsConnectionGeneration;
   updateTimeline(roomId, (prev) => ({ ...prev, loading: true }));
   try {
-    const page = await listMessages(roomId, { limit: 50 });
+    const page = await fetchPage(roomId, { limit: 50 });
+    if (authGeneration !== startAuthGen) {
+      return;
+    }
+    const disconnectedDuringLoad =
+      wsConnectionGeneration !== startWsGen || wsState.value !== "connected";
+    const fetchedMaxSeq = computeMaxSeq(0, page.messages);
+
     updateTimeline(roomId, (prev) => {
       const merged = mergeMessagesAsc(prev.messages, page.messages);
       return {
@@ -650,14 +745,20 @@ export async function ensureRoomLoaded(roomId: string): Promise<void> {
         hasMore: page.has_more,
         oldestCursor: page.next_seq,
         lastRoomSeq: computeMaxSeq(prev.lastRoomSeq, page.messages),
-        stale: false,
-        resyncCursor: null,
+        stale: disconnectedDuringLoad,
+        staleEpoch: disconnectedDuringLoad ? prev.staleEpoch + 1 : prev.staleEpoch,
+        resyncCursor: disconnectedDuringLoad
+          ? (prev.resyncCursor ?? fetchedMaxSeq)
+          : null,
         resyncError: null,
       };
     });
   } catch (err) {
+    if (authGeneration !== startAuthGen) {
+      return;
+    }
     updateTimeline(roomId, (prev) => ({ ...prev, loading: false }));
-    handleApiFailure(err);
+    handleApiFailure(err, startAuthGen);
   }
 }
 
@@ -667,12 +768,16 @@ export async function loadOlderMessages(roomId: string): Promise<void> {
     return;
   }
 
+  const startAuthGen = authGeneration;
   updateTimeline(roomId, (prev) => ({ ...prev, loadingOlder: true }));
   try {
     const page = await listMessages(roomId, {
       beforeSeq: current.oldestCursor,
       limit: 50,
     });
+    if (authGeneration !== startAuthGen) {
+      return;
+    }
     updateTimeline(roomId, (prev) => ({
       ...prev,
       messages: mergeMessagesAsc(prev.messages, page.messages),
@@ -682,31 +787,39 @@ export async function loadOlderMessages(roomId: string): Promise<void> {
       lastRoomSeq: computeMaxSeq(prev.lastRoomSeq, page.messages),
     }));
   } catch (err) {
+    if (authGeneration !== startAuthGen) {
+      return;
+    }
     updateTimeline(roomId, (prev) => ({ ...prev, loadingOlder: false }));
-    handleApiFailure(err);
+    handleApiFailure(err, startAuthGen);
   }
 }
 
-export async function resyncRoomAfterLag(roomId: string): Promise<void> {
+export async function resyncRoomAfterLag(
+  roomId: string,
+  fetchPage: FetchMessagesPageFn = listMessages,
+): Promise<void> {
   const current = timelines.value[roomId];
   if (!current || !current.loaded) {
-    await ensureRoomLoaded(roomId);
+    await ensureRoomLoaded(roomId, fetchPage);
     return;
   }
 
+  const startAuthGen = authGeneration;
   try {
     await replayRoomUntilCaughtUp(
       roomId,
       (id) => timelines.value[id] ?? EMPTY_TIMELINE,
       updateTimeline,
-      listMessages,
+      fetchPage,
+      () => authGeneration !== startAuthGen,
     );
   } catch (err) {
-    handleApiFailure(err);
+    handleApiFailure(err, startAuthGen);
   }
 }
 
-// --- Per-room composer actions (`REQ-030 R3`) ---
+// --- Per-room composer actions (`REQ-030 R3`, `REQ-031 R2`) ---
 export function setRoomDraft(roomId: string, draft: string): void {
   updateComposer(roomId, (prev) => ({ ...prev, draft }));
 }
@@ -726,62 +839,107 @@ export function cancelRoomUpload(roomId: string, uploadId: string): void {
   target?.abort.abort();
 }
 
+export type UploadRoomFileFn = (
+  roomId: string,
+  file: File,
+  onProgress?: (loaded: number, total: number) => void,
+  signal?: AbortSignal,
+) => Promise<AttachmentDto>;
+
 export async function uploadFilesForRoom(
   roomId: string,
   files: FileList | File[],
+  uploadFn: UploadRoomFileFn = uploadRoomFile,
 ): Promise<void> {
+  if (me.value === null) {
+    return;
+  }
+  const startAuthGen = authGeneration;
+  const batchAbort = new AbortController();
+  activeUploadBatchAborts.add(batchAbort);
+
   updateComposer(roomId, (prev) => ({ ...prev, error: null }));
 
-  for (const file of Array.from(files)) {
-    const uploadId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const abort = new AbortController();
-    updateComposer(roomId, (prev) => ({
-      ...prev,
-      activeUploads: [
-        ...prev.activeUploads,
-        { id: uploadId, roomId, filename: file.name, loaded: 0, total: file.size, abort },
-      ],
-    }));
+  try {
+    for (const file of Array.from(files)) {
+      // Stop the entire multi-file batch immediately on logout, session revocation, or re-login (`REQ-031 R2`).
+      if (batchAbort.signal.aborted || authGeneration !== startAuthGen || me.value === null) {
+        break;
+      }
 
-    try {
-      const uploaded = await uploadRoomFile(
-        roomId,
-        file,
-        (loaded, total) => {
-          updateComposer(roomId, (prev) => ({
-            ...prev,
-            activeUploads: prev.activeUploads.map((u) =>
-              u.id === uploadId ? { ...u, loaded, total } : u,
-            ),
-          }));
-        },
-        abort.signal,
-      );
-      // Strictly bind completed attachment to its originating `roomId`, NEVER `activeRoomId` (`REQ-030 R3`).
-      // Guard against an upload resolving right after cancellation or sign-out.
-      if (!abort.signal.aborted && me.value !== null) {
-        composers.value = addStagedAttachmentForRoom(composers.value, roomId, uploaded);
-      }
-    } catch (err) {
-      if (err instanceof ApiClientError && err.status === 401) {
-        handleForcedSignOut("Session expired or revoked. Please sign in again.");
-        return;
-      }
-      if (!(err instanceof ApiClientError && err.code === "ERR_CANCELLED")) {
-        const msg =
-          err instanceof Error ? err.message : `Failed to upload ${file.name}.`;
-        updateComposer(roomId, (prev) => ({ ...prev, error: msg }));
-      }
-    } finally {
+      const uploadId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const fileAbort = new AbortController();
+      const onBatchAbort = () => fileAbort.abort();
+      batchAbort.signal.addEventListener("abort", onBatchAbort, { once: true });
+
       updateComposer(roomId, (prev) => ({
         ...prev,
-        activeUploads: prev.activeUploads.filter((u) => u.id !== uploadId),
+        activeUploads: [
+          ...prev.activeUploads,
+          { id: uploadId, roomId, filename: file.name, loaded: 0, total: file.size, abort: fileAbort },
+        ],
       }));
+
+      try {
+        const uploaded = await uploadFn(
+          roomId,
+          file,
+          (loaded, total) => {
+            if (batchAbort.signal.aborted || authGeneration !== startAuthGen) {
+              return;
+            }
+            updateComposer(roomId, (prev) => ({
+              ...prev,
+              activeUploads: prev.activeUploads.map((u) =>
+                u.id === uploadId ? { ...u, loaded, total } : u,
+              ),
+            }));
+          },
+          fileAbort.signal,
+        );
+
+        if (batchAbort.signal.aborted || authGeneration !== startAuthGen || me.value === null) {
+          break;
+        }
+        if (!fileAbort.signal.aborted) {
+          // Strictly bind completed attachment to its originating `roomId`, NEVER `activeRoomId` (`REQ-030 R3`).
+          composers.value = addStagedAttachmentForRoom(composers.value, roomId, uploaded);
+        }
+      } catch (err) {
+        if (batchAbort.signal.aborted || authGeneration !== startAuthGen) {
+          break;
+        }
+        if (err instanceof ApiClientError && err.status === 401) {
+          handleForcedSignOut("Session expired or revoked. Please sign in again.");
+          break;
+        }
+        if (!(err instanceof ApiClientError && err.code === "ERR_CANCELLED")) {
+          const msg =
+            err instanceof Error ? err.message : `Failed to upload ${file.name}.`;
+          updateComposer(roomId, (prev) => ({ ...prev, error: msg }));
+        }
+      } finally {
+        batchAbort.signal.removeEventListener("abort", onBatchAbort);
+        if (authGeneration === startAuthGen) {
+          updateComposer(roomId, (prev) => ({
+            ...prev,
+            activeUploads: prev.activeUploads.filter((u) => u.id !== uploadId),
+          }));
+        }
+      }
     }
+  } finally {
+    activeUploadBatchAborts.delete(batchAbort);
   }
 }
 
-export async function sendComposerMessage(roomId: string): Promise<void> {
+export type PostMessageFn = typeof postMessage;
+
+export async function sendComposerMessage(
+  roomId: string,
+  postFn: PostMessageFn = postMessage,
+): Promise<void> {
+  if (me.value === null) return;
   const current = composers.value[roomId] ?? EMPTY_COMPOSER;
   if (current.sending || current.activeUploads.length > 0) return;
 
@@ -789,16 +947,24 @@ export async function sendComposerMessage(roomId: string): Promise<void> {
   const attIds = current.stagedAttachments.map((a) => a.attachment_id);
   if (!body.trim() && attIds.length === 0) return;
 
+  const startAuthGen = authGeneration;
   updateComposer(roomId, (prev) => ({ ...prev, sending: true, error: null }));
   try {
-    const msg = await postMessage(roomId, {
+    const msg = await postFn(roomId, {
       body_md: body,
       thread_id: null,
       attachment_ids: attIds,
     });
-    updateTimeline(roomId, (prev) => applyLiveMessageToTimeline(prev, msg));
+    if (authGeneration !== startAuthGen) {
+      return;
+    }
+    // Render the newly posted message immediately WITHOUT advancing `lastRoomSeq` or `resyncCursor` (`REQ-031 R1`).
+    updateTimeline(roomId, (prev) => applyRestPostedMessageToTimeline(prev, msg));
     composers.value = clearSentComposerStateForRoom(composers.value, roomId, attIds);
   } catch (err) {
+    if (authGeneration !== startAuthGen) {
+      return;
+    }
     updateComposer(roomId, (prev) => ({
       ...prev,
       sending: false,
@@ -811,13 +977,20 @@ export async function sendComposerMessage(roomId: string): Promise<void> {
 }
 
 export async function createNewRoom(req: CreateRoomRequest): Promise<RoomSummary> {
+  const startAuthGen = authGeneration;
   const room = await createRoom(req);
+  if (authGeneration !== startAuthGen) {
+    return room;
+  }
   upsertRoom(room);
   await selectRoom(room.room_id);
   return room;
 }
 
-function handleApiFailure(err: unknown): void {
+function handleApiFailure(err: unknown, expectedAuthGen?: number): void {
+  if (expectedAuthGen !== undefined && authGeneration !== expectedAuthGen) {
+    return;
+  }
   if (err instanceof ApiClientError && err.status === 401) {
     handleForcedSignOut("Session expired or revoked. Please sign in again.");
     return;

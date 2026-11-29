@@ -13,6 +13,12 @@ export interface WsClientCallbacks {
   onFrame: (frame: UiServerFrame, isReconnect: boolean) => void;
   onSessionRevoked: (reason: string) => void;
   /**
+   * Called immediately when an active/connecting socket drops unexpectedly (`code !== 4001`) so
+   * the store can freeze every loaded room's `resyncCursor` BEFORE any offline REST post or
+   * reconnect snapshot arrives (`REQ-031 R1`).
+   */
+  onDisconnect?: () => void;
+  /**
    * Called before reconnecting after an abnormal/unexpected close (`code !== 4001`) so a session
    * revoked or expired while offline (`GET /api/v1/auth/me` -> `401`) terminates the reconnect
    * loop and returns the user to the login screen, whereas transient network errors keep retrying
@@ -194,9 +200,10 @@ export class UiWsClient {
       }
 
       // 4002 or abnormal disconnect (including offline 401 handshake -> browser close 1006):
-      // schedule backoff reconnect which verifies `/api/v1/auth/me` before reopening WS.
+      // freeze room resync cursors IMMEDIATELY before scheduling backoff reconnect (`REQ-031 R1`).
       this.pendingReconnectResync = true;
       this.callbacks.onStateChange("resyncing");
+      this.callbacks.onDisconnect?.();
       this.scheduleReconnect(epoch);
     };
 

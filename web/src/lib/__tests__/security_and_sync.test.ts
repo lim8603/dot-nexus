@@ -2,6 +2,7 @@
 import { h, render } from "preact";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AdminUsersModal } from "../../components/AdminUsersModal";
+import { ApiClientError } from "../api";
 import {
   classifyAttachmentRenderKind,
   formatBytes,
@@ -15,11 +16,22 @@ import {
   adminUsersModalOpen,
   applyLiveMessageToTimeline,
   clearSentComposerStateForRoom,
+  composers,
   computeMaxSeq,
+  ensureRoomLoaded,
+  handleWsDisconnect,
   markLoadedTimelinesStale,
   me,
   mergeMessagesAsc,
   replayRoomUntilCaughtUp,
+  resyncRoomAfterLag,
+  sendComposerMessage,
+  setRoomDraft,
+  signInWithHumanToken,
+  signOut,
+  timelines,
+  uploadFilesForRoom,
+  wsState,
   type RoomComposerState,
   type RoomTimelineState,
 } from "../../state/store";
@@ -469,5 +481,247 @@ describe("AdminUsersModal refresh on reopen (REQ-030 R5)", () => {
     expect(host.textContent).toContain("alice");
 
     render(null, host);
+  });
+});
+
+describe("WS disconnect immediate cursor freeze and initial-load/nested-reconnect resync (REQ-031 R1)", () => {
+  const originalWebSocket = globalThis.WebSocket;
+
+  afterEach(() => {
+    globalThis.WebSocket = originalWebSocket;
+    MockWebSocket.instances = [];
+    me.value = null;
+    timelines.value = {};
+    composers.value = {};
+    wsState.value = "disconnected";
+  });
+
+  it("invokes onDisconnect immediately on abnormal WS close and prevents offline REST post from skipping missed seq", async () => {
+    MockWebSocket.instances = [];
+    globalThis.WebSocket = MockWebSocket as unknown as typeof WebSocket;
+
+    const onDisconnect = vi.fn(() => handleWsDisconnect());
+    const client = new UiWsClient({
+      onStateChange: (s) => {
+        wsState.value = s;
+      },
+      onFrame: () => {},
+      onDisconnect,
+      onSessionRevoked: () => {},
+      verifySession: async () => "network_error",
+    });
+
+    me.value = { human_id: "admin", display_name: "Admin", role: "admin" };
+    timelines.value = {
+      general: {
+        ...EMPTY_TIMELINE,
+        loaded: true,
+        messages: [sampleMessage(10)],
+        lastRoomSeq: 10,
+      },
+    };
+    wsState.value = "connected";
+    client.start("general");
+
+    // 1. WS disconnects abnormally (no resync.required frame). Cursor MUST freeze at 10 immediately.
+    MockWebSocket.instances[0]!.onclose?.({ code: 1006, reason: "" });
+    expect(onDisconnect).toHaveBeenCalledTimes(1);
+    expect(timelines.value.general?.stale).toBe(true);
+    expect(timelines.value.general?.resyncCursor).toBe(10);
+
+    // 2. While WS is disconnected, another user posts seq 11 on server, and current user posts seq 12 via REST.
+    setRoomDraft("general", "My offline REST post");
+    await sendComposerMessage("general", async () => sampleMessage(12));
+
+    // Seq 12 renders immediately, while resyncCursor stays frozen at 10 (and lastRoomSeq is NOT bumped to 12).
+    expect(timelines.value.general?.messages.map((m) => m.seq_id)).toEqual([10, 12]);
+    expect(timelines.value.general?.resyncCursor).toBe(10);
+    expect(timelines.value.general?.lastRoomSeq).toBe(10);
+
+    // 3. On reconnect, resync replays from cursor 10 and recovers missed seq 11 without duplicating seq 12.
+    const seenAfterSeqs: number[] = [];
+    await resyncRoomAfterLag("general", async (_roomId, opts) => {
+      seenAfterSeqs.push(opts.afterSeq ?? -1);
+      return {
+        messages: [sampleMessage(11), sampleMessage(12)],
+        has_more: false,
+        next_seq: 12,
+      };
+    });
+
+    expect(seenAfterSeqs).toEqual([10]);
+    expect(timelines.value.general?.messages.map((m) => m.seq_id)).toEqual([10, 11, 12]);
+    expect(timelines.value.general?.stale).toBe(false);
+    expect(timelines.value.general?.resyncCursor).toBeNull();
+    expect(timelines.value.general?.lastRoomSeq).toBe(12);
+
+    client.stop();
+  });
+
+  it("marks a room stale if WS disconnects during initial load and re-checks on nested reconnect during replay", async () => {
+    me.value = { human_id: "admin", display_name: "Admin", role: "admin" };
+    wsState.value = "connected";
+    timelines.value = {};
+
+    let resolveInitial!: (resp: MessageListResponse) => void;
+    const loadPromise = ensureRoomLoaded(
+      "room-init",
+      () =>
+        new Promise<MessageListResponse>((resolve) => {
+          resolveInitial = resolve;
+        }),
+    );
+
+    // WS disconnects while initial listMessages is still in flight.
+    wsState.value = "resyncing";
+    handleWsDisconnect();
+
+    resolveInitial({
+      messages: [{ ...sampleMessage(5), room_id: "room-init" }],
+      has_more: false,
+      next_seq: 5,
+    });
+    await loadPromise;
+
+    // Room MUST be marked stale with cursor frozen at 5 so reconnect replays any gap > 5.
+    expect(timelines.value["room-init"]?.loaded).toBe(true);
+    expect(timelines.value["room-init"]?.stale).toBe(true);
+    expect(timelines.value["room-init"]?.resyncCursor).toBe(5);
+
+    // Nested reconnect during active replay: staleEpoch bumps mid-page-1 -> forces a confirmation page.
+    let callNum = 0;
+    await resyncRoomAfterLag("room-init", async (_roomId, opts) => {
+      callNum += 1;
+      if (callNum === 1) {
+        expect(opts.afterSeq).toBe(5);
+        // Second disconnect happens while page 1 is in flight!
+        handleWsDisconnect();
+        return {
+          messages: [{ ...sampleMessage(6), room_id: "room-init" }],
+          has_more: false,
+          next_seq: 6,
+        };
+      }
+      expect(opts.afterSeq).toBe(6);
+      return {
+        messages: [{ ...sampleMessage(7), room_id: "room-init" }],
+        has_more: false,
+        next_seq: 7,
+      };
+    });
+
+    expect(callNum).toBe(2);
+    expect(timelines.value["room-init"]?.stale).toBe(false);
+    expect(timelines.value["room-init"]?.resyncCursor).toBeNull();
+    expect(timelines.value["room-init"]?.messages.map((m) => m.seq_id)).toEqual([5, 6, 7]);
+  });
+});
+
+describe("Multi-file upload batch cancellation across signOut and rapid re-login (REQ-031 R2)", () => {
+  const originalWebSocket = globalThis.WebSocket;
+
+  afterEach(() => {
+    globalThis.WebSocket = originalWebSocket;
+    MockWebSocket.instances = [];
+    me.value = null;
+    timelines.value = {};
+    composers.value = {};
+    wsState.value = "disconnected";
+  });
+
+  it("halts a multi-file upload batch immediately on signOut without starting file #2, even during delayed logout and rapid re-login", async () => {
+    MockWebSocket.instances = [];
+    globalThis.WebSocket = MockWebSocket as unknown as typeof WebSocket;
+
+    me.value = { human_id: "alice", display_name: "Alice", role: "member" };
+    const file1 = new File(["one"], "file1.txt", { type: "text/plain" });
+    const file2 = new File(["two"], "file2.txt", { type: "text/plain" });
+
+    const startedFiles: string[] = [];
+    const uploadMock = vi.fn(
+      (
+        _roomId: string,
+        file: File,
+        _onProgress?: (loaded: number, total: number) => void,
+        signal?: AbortSignal,
+      ) =>
+        new Promise<AttachmentDto>((_resolve, reject) => {
+          startedFiles.push(file.name);
+          signal?.addEventListener(
+            "abort",
+            () => reject(new ApiClientError(0, "ERR_CANCELLED", "Upload cancelled.")),
+            { once: true },
+          );
+        }),
+    );
+
+    const uploadPromise = uploadFilesForRoom("general", [file1, file2], uploadMock);
+    expect(startedFiles).toEqual(["file1.txt"]);
+
+    // Delay the server logout HTTP response, and immediately attempt to sign in as Bob.
+    const events: string[] = [];
+    let finishLogout!: () => void;
+    const signOutPromise = signOut(
+      () =>
+        new Promise<void>((resolve) => {
+          finishLogout = () => {
+            events.push("logout_done");
+            resolve();
+          };
+        }),
+    );
+
+    const reLoginPromise = signInWithHumanToken("dnx_h_bob_token", async () => {
+      events.push("login_called");
+      return { human_id: "bob", display_name: "Bob", role: "member" };
+    });
+
+    // Finish delayed logout and let both promises + upload batch settle.
+    finishLogout();
+    await Promise.all([signOutPromise, reLoginPromise, uploadPromise]);
+
+    // File #2 MUST NEVER have started, login waited for logout, and Bob's composer is spotless.
+    expect(startedFiles).toEqual(["file1.txt"]);
+    expect(uploadMock).toHaveBeenCalledTimes(1);
+    expect(events).toEqual(["logout_done", "login_called"]);
+    expect(me.value?.human_id).toBe("bob");
+    expect(composers.value.general?.stagedAttachments ?? []).toEqual([]);
+    expect(composers.value.general?.activeUploads ?? []).toEqual([]);
+    expect(composers.value.general?.error ?? null).toBeNull();
+  });
+
+  it("discards a late-resolving upload from a signed-out session so it never pollutes a newly logged-in session", async () => {
+    MockWebSocket.instances = [];
+    globalThis.WebSocket = MockWebSocket as unknown as typeof WebSocket;
+
+    me.value = { human_id: "alice", display_name: "Alice", role: "member" };
+    const file1 = new File(["late"], "late.txt", { type: "text/plain" });
+    const file2 = new File(["next"], "next.txt", { type: "text/plain" });
+
+    let resolveLateUpload!: (att: AttachmentDto) => void;
+    const uploadMock = vi.fn(
+      () =>
+        new Promise<AttachmentDto>((resolve) => {
+          resolveLateUpload = resolve;
+        }),
+    );
+
+    const uploadPromise = uploadFilesForRoom("general", [file1, file2], uploadMock);
+    await signOut(async () => {});
+    await signInWithHumanToken("dnx_h_bob_token", async () => ({
+      human_id: "bob",
+      display_name: "Bob",
+      role: "member",
+    }));
+    setRoomDraft("general", "Bob's new draft");
+
+    // Simulate XHR onload racing past abort and resolving AFTER Bob already signed in.
+    resolveLateUpload(sampleAttachment({ attachment_id: "att-alice-stale", room_id: "general" }));
+    await uploadPromise;
+
+    expect(uploadMock).toHaveBeenCalledTimes(1);
+    expect(composers.value.general?.draft).toBe("Bob's new draft");
+    expect(composers.value.general?.stagedAttachments ?? []).toEqual([]);
+    expect(composers.value.general?.activeUploads ?? []).toEqual([]);
   });
 });
