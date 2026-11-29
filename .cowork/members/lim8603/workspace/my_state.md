@@ -21,7 +21,7 @@
 | Task ID | 제목 | 관련 Milestone | 상태 | 진행률 | 블로커 |
 |---|---|---|---|---|---|
 | `TASK-004` | 허브 HTTP/WS(`axum` + `tokio-rustls`) 방·메시지·스트리밍 파일·Human Presence·mDNS | `MS-1` | Done | 100% | 없음 (`REQ-029` 0/0/0 사인오프) |
-| `TASK-005` | 내장 Web UI(Preact + Signals + Vite → `rust-embed`, `T2` `embedded-ui` feature) | `MS-1` | Review | 100% | `REQ-032` 대기 |
+| `TASK-005` | 내장 Web UI(Preact + Signals + Vite → `rust-embed`, `T2` `embedded-ui` feature) | `MS-1` | Review | 100% | `REQ-033` 대기 |
 
 ---
 
@@ -42,11 +42,13 @@
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: **`REQ-032` 최종 재검증 회신 확인·반입** → `TASK-005` `Done` (`MS-1` 완료) → **`MS-2` `TASK-006`**(공유 자원 락 · Fencing Token · FIFO 대기 큐) 착수.
+- 다음 순서: **`REQ-033` 최종 재검증 회신 확인·반입** → `TASK-005` `Done` (`MS-1` 완료) → **`MS-2` `TASK-006`**(공유 자원 락 · Fencing Token · FIFO 대기 큐) 착수.
 
 ---
 
 ## 최근 결정/작업 메모
+
+- 2026-11-29: `REQ-032` (`review_2026-11-29_008.md`, Critical 0 · Major 1 · Minor 0) 반입 및 R1 해소(`inFlightRoomLoads` 공유 Promise 대기 + 초기 로드 완료 후 역전 재접속 자동 `resyncRoomAfterLag` 기동 + 재실패/로그아웃 취소 방어, Web Vitest **15/15** · 47.3 KB gzip · `fmt`/`clippy --locked` 양 feature 경고 0건 · 오프라인 `cargo check` · **Rust 83/83 통과**) → `REQ-033` 최종 재검증 발행 및 Orca 리뷰어 직접 요청.
 
 - 2026-11-29: `REQ-031` (`review_2026-11-29_007.md`, Critical 0 · Major 2 · Minor 0) 반입 및 R1~R2 전수 해소(WS `onDisconnect` 즉시 커서 동결 · `applyRestPostedMessageToTimeline` `lastRoomSeq` 비갱신 · 초기 로드 중 단절/중첩 재접속 방어, 다중 파일 업로드 배치 `AbortController` + `authGeneration` + `signOut` 동기 초기화 + `pendingLogoutPromise` 직렬화, Web Vitest **13/13** · 47.2 KB gzip · `fmt`/`clippy --locked` 양 feature 경고 0건 · 오프라인 `cargo check` · **Rust 83/83 통과**) → `REQ-032` 최종 재검증 발행 및 Orca 리뷰어 직접 요청.
 
