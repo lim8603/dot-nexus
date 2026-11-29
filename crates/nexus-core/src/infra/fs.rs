@@ -317,6 +317,90 @@ pub(crate) fn open_root_dir_handle(root: &Path) -> Result<Option<Dir>, DomainErr
     }
 }
 
+/// Removes orphaned `.upload.*.tmp` staging files and unreferenced published attachment files
+/// inside live rooms' `files/<room_id>/` directories during crash/restart boot recovery
+/// (`REQ-027 R1`, `NFR-006`).
+///
+/// Strictly uses capability handles (`open_child_dir_no_link`) and never touches live DB
+/// attachments, files tracked in `pending_file_deletions`, or symlinks/reparse points.
+pub(crate) fn sweep_orphaned_upload_files_from_root(
+    root_handle: &Dir,
+    live_rooms: &std::collections::HashSet<String>,
+    live_attachments_by_room: &std::collections::HashMap<String, std::collections::HashSet<String>>,
+    pending_paths: &std::collections::HashSet<String>,
+) -> usize {
+    let Ok(Some(files_dir)) = open_child_dir_no_link(root_handle, "files") else {
+        return 0;
+    };
+    let Ok(room_entries) = files_dir.entries() else {
+        return 0;
+    };
+
+    let mut removed = 0_usize;
+    for entry_res in room_entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let Ok(room_id) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !live_rooms.contains(&room_id) {
+            continue;
+        }
+        let room_rel = format!("files/{room_id}");
+        if pending_paths.contains(&room_rel) {
+            continue;
+        }
+        let Ok(Some(room_dir)) = open_child_dir_no_link(&files_dir, &room_id) else {
+            continue;
+        };
+        let Ok(file_entries) = room_dir.entries() else {
+            continue;
+        };
+
+        for f_res in file_entries {
+            let Ok(f_entry) = f_res else {
+                continue;
+            };
+            let Ok(name) = f_entry.file_name().into_string() else {
+                continue;
+            };
+            let Ok(meta) = room_dir.symlink_metadata(&name) else {
+                continue;
+            };
+            if is_cap_link_or_reparse(&meta) || !meta.file_type().is_file() {
+                continue;
+            }
+
+            let is_tmp = name.starts_with(".upload.") && name.ends_with(".tmp");
+            let is_live = live_attachments_by_room
+                .get(&room_id)
+                .is_some_and(|set| set.contains(&name));
+            let file_rel = format!("files/{room_id}/{name}");
+            let is_pending = pending_paths.contains(&file_rel);
+
+            if is_tmp || (!is_live && !is_pending) {
+                match room_dir.remove_file(&name) {
+                    Ok(()) => {
+                        removed += 1;
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            room_id = %room_id,
+                            filename = %name,
+                            error = %err,
+                            "boot recovery failed to remove orphaned upload file"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    removed
+}
+
 /// Deletes a single room attachment file (`files/<room_id>/<attachment_id>`) strictly relative to
 /// an already-opened data directory `root_handle` (`REQ-018 R1`).
 pub(crate) fn delete_attachment_file_from_root(

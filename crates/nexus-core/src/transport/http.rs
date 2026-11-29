@@ -403,6 +403,8 @@ struct ListMessagesQueryParams {
     after_seq: Option<i64>,
     before_seq: Option<i64>,
     thread_id: Option<String>,
+    #[serde(default)]
+    include_threads: bool,
     limit: Option<usize>,
 }
 
@@ -421,6 +423,7 @@ async fn list_messages_handler(
                 after_seq: params.after_seq,
                 before_seq: params.before_seq,
                 thread_id: params.thread_id,
+                include_threads: params.include_threads,
                 limit: params.limit,
             },
         )

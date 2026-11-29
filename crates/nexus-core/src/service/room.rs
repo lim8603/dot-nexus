@@ -4,18 +4,20 @@
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+#[cfg(test)]
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
+use std::thread;
 use std::time::Duration;
 
 use cap_std::fs::Dir;
 use chrono::{DateTime, Utc};
 use nexus_protocol::ws::UiSnapshotInit;
 use nexus_protocol::{
-    AdapterKind, AttachmentDto, ContextMetricKind, CreateRoomRequest, DomainError, ErrorCode,
-    HumanIdentity, HumanPresenceDto, KillSwitchStateDto, LeaderType, LockWaiterDto, MessageDto,
-    MessageListResponse, PostMessageRequest, ResourceLockDto, RoomSummary, SenderType, ThreadKind,
-    ThreadStatus, WorkerMode, WorkerStatus, WorkerSummary, new_uuid_v7,
+    ActorScope, AdapterKind, AttachmentDto, ContextMetricKind, CreateRoomRequest, DomainError,
+    ErrorCode, HumanIdentity, HumanPresenceDto, KillSwitchStateDto, LeaderType, LockWaiterDto,
+    MessageDto, MessageListResponse, PostMessageRequest, ResourceLockDto, RoomSummary, SenderType,
+    ThreadKind, ThreadStatus, WorkerMode, WorkerStatus, WorkerSummary, new_uuid_v7,
 };
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{OptionalExtension, params, params_from_iter};
@@ -49,8 +51,13 @@ pub struct MessageListQuery {
     pub after_seq: Option<i64>,
     /// Return latest `limit` messages strictly before this `seq_id` (returned ascending).
     pub before_seq: Option<i64>,
-    /// Optional thread filter (`None` returns main room timeline where `thread_id IS NULL`).
+    /// Optional thread filter (`None` returns main room timeline where `thread_id IS NULL`
+    /// unless `include_threads` is `true`).
     pub thread_id: Option<String>,
+    /// When `true` (mutually exclusive with `thread_id`), returns messages across both the main
+    /// room timeline and all threads in the room ordered by monotonic `seq_id`, still enforcing
+    /// per-thread `BlindGuard` before SQL `LIMIT` (`REQ-027 R2`).
+    pub include_threads: bool,
     /// Page size (`1..=200`, default `50`).
     pub limit: Option<usize>,
 }
@@ -84,6 +91,9 @@ pub struct OpenedAttachmentDownload {
     pub disk_byte_size: u64,
 }
 
+const DEFAULT_ORPHAN_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
+const DEFAULT_ORPHAN_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(5);
+
 struct OrphanCleanupEntry {
     room_dir: Arc<Dir>,
     filename: String,
@@ -91,72 +101,75 @@ struct OrphanCleanupEntry {
     attempts: u32,
 }
 
-/// Retry queue for transient filesystem `remove_file` failures on orphaned upload staging or
-/// published files (`REQ-026 R1`, `REQ-026 R2`).
-#[derive(Default)]
-struct OrphanCleanupQueue {
-    pending: StdMutex<Vec<OrphanCleanupEntry>>,
-    retry_worker_active: AtomicBool,
-    #[cfg(test)]
-    fail_next_remove: AtomicBool,
+struct OrphanQueueState {
+    pending: Vec<OrphanCleanupEntry>,
+    worker_running: bool,
+    shutdown: bool,
+    initial_backoff: Duration,
+    max_backoff: Duration,
 }
 
-impl OrphanCleanupQueue {
+impl Default for OrphanQueueState {
+    fn default() -> Self {
+        Self {
+            pending: Vec::new(),
+            worker_running: false,
+            shutdown: false,
+            initial_backoff: DEFAULT_ORPHAN_RETRY_INITIAL_BACKOFF,
+            max_backoff: DEFAULT_ORPHAN_RETRY_MAX_BACKOFF,
+        }
+    }
+}
+
+/// Shared synchronization state for the runtime-independent OS-thread orphan cleanup retry worker
+/// (`REQ-026 R1`, `REQ-026 R2`, `REQ-027 R1`).
+struct OrphanCleanupInner {
+    state: StdMutex<OrphanQueueState>,
+    condvar: Condvar,
+    #[cfg(test)]
+    fail_remaining_removes: AtomicU32,
+    #[cfg(test)]
+    after_batch_hook: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Default for OrphanCleanupInner {
+    fn default() -> Self {
+        Self {
+            state: StdMutex::new(OrphanQueueState::default()),
+            condvar: Condvar::new(),
+            #[cfg(test)]
+            fail_remaining_removes: AtomicU32::new(0),
+            #[cfg(test)]
+            after_batch_hook: StdMutex::new(None),
+        }
+    }
+}
+
+impl OrphanCleanupInner {
     fn try_remove_file(&self, room_dir: &Dir, filename: &str) -> std::io::Result<()> {
         #[cfg(test)]
-        if self.fail_next_remove.swap(false, Ordering::AcqRel) {
-            return Err(std::io::Error::other(
-                "injected transient orphan file removal failure",
-            ));
+        {
+            let mut cur = self.fail_remaining_removes.load(Ordering::Acquire);
+            while cur > 0 {
+                match self.fail_remaining_removes.compare_exchange_weak(
+                    cur,
+                    cur - 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        return Err(std::io::Error::other(
+                            "injected transient orphan file removal failure",
+                        ));
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
         }
         room_dir.remove_file(filename)
     }
 
-    fn remove_or_enqueue(
-        self: &Arc<Self>,
-        room_dir: &Arc<Dir>,
-        filename: &str,
-        context: &'static str,
-    ) {
-        match self.try_remove_file(room_dir, filename) {
-            Ok(()) => {}
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => {
-                tracing::error!(
-                    filename,
-                    context,
-                    error = %err,
-                    "failed to remove orphan attachment file; retaining in retry queue"
-                );
-                {
-                    let mut queue = self
-                        .pending
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    queue.push(OrphanCleanupEntry {
-                        room_dir: Arc::clone(room_dir),
-                        filename: filename.to_owned(),
-                        context,
-                        attempts: 1,
-                    });
-                }
-                self.ensure_retry_worker();
-            }
-        }
-    }
-
-    fn reconcile_once(&self) -> usize {
-        let batch = {
-            let mut queue = self
-                .pending
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            std::mem::take(&mut *queue)
-        };
-        if batch.is_empty() {
-            return 0;
-        }
-
+    fn process_batch(&self, batch: Vec<OrphanCleanupEntry>) -> Vec<OrphanCleanupEntry> {
         let mut remaining = Vec::new();
         for mut entry in batch {
             match self.try_remove_file(&entry.room_dir, &entry.filename) {
@@ -175,57 +188,230 @@ impl OrphanCleanupQueue {
                 }
             }
         }
+        remaining
+    }
+}
 
-        let mut queue = self
-            .pending
+/// Owned handle to the runtime-independent OS-thread orphan cleanup worker (`REQ-027 R1`).
+///
+/// Works identically regardless of caller thread (SQLite OS writer thread, `spawn_blocking`,
+/// Tokio worker, or synchronous `Drop`), synchronizes worker exit atomically with queue
+/// emptiness under a single mutex, retries indefinitely with capped exponential backoff while
+/// the hub is alive, and cleanly joins its OS thread on `Drop`. Any files left over a hard crash
+/// are additionally swept on next boot by `HubStore::recover_on_boot`.
+struct OrphanCleanupQueue {
+    inner: Arc<OrphanCleanupInner>,
+    worker_thread: StdMutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl Default for OrphanCleanupQueue {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(OrphanCleanupInner::default()),
+            worker_thread: StdMutex::new(None),
+        }
+    }
+}
+
+impl Drop for OrphanCleanupQueue {
+    fn drop(&mut self) {
+        {
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.shutdown = true;
+            self.inner.condvar.notify_all();
+        }
+        if let Ok(mut guard) = self.worker_thread.lock() {
+            if let Some(handle) = guard.take() {
+                if handle.thread().id() != thread::current().id() {
+                    let _ = handle.join();
+                }
+            }
+        }
+    }
+}
+
+impl OrphanCleanupQueue {
+    fn remove_or_enqueue(&self, room_dir: &Arc<Dir>, filename: &str, context: &'static str) {
+        match self.inner.try_remove_file(room_dir, filename) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::error!(
+                    filename,
+                    context,
+                    error = %err,
+                    "failed to remove orphan attachment file; retaining in OS-thread retry queue"
+                );
+                let should_spawn = {
+                    let mut st = self
+                        .inner
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    st.pending.push(OrphanCleanupEntry {
+                        room_dir: Arc::clone(room_dir),
+                        filename: filename.to_owned(),
+                        context,
+                        attempts: 1,
+                    });
+                    if !st.worker_running && !st.shutdown {
+                        st.worker_running = true;
+                        true
+                    } else {
+                        // Wake an already-running worker immediately when new work arrives.
+                        self.inner.condvar.notify_one();
+                        false
+                    }
+                };
+
+                if should_spawn {
+                    self.spawn_retry_thread();
+                }
+            }
+        }
+    }
+
+    fn spawn_retry_thread(&self) {
+        let mut thread_slot = self
+            .worker_thread
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        queue.extend(remaining);
-        queue.len()
+        if let Some(prev) = thread_slot.take() {
+            if prev.thread().id() != thread::current().id() {
+                let _ = prev.join();
+            }
+        }
+        let inner = Arc::clone(&self.inner);
+        match thread::Builder::new()
+            .name("nexus-orphan-cleanup".to_owned())
+            .spawn(move || run_orphan_retry_loop(inner))
+        {
+            Ok(handle) => {
+                *thread_slot = Some(handle);
+            }
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "failed to spawn OS orphan cleanup retry thread"
+                );
+                let mut st = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                st.worker_running = false;
+            }
+        }
+    }
+
+    fn reconcile_once(&self) -> usize {
+        let batch = {
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut st.pending)
+        };
+        if batch.is_empty() {
+            return 0;
+        }
+
+        let remaining = self.inner.process_batch(batch);
+        let mut st = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.pending.extend(remaining);
+        st.pending.len()
     }
 
     fn pending_count(&self) -> usize {
-        self.pending
+        self.inner
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pending
             .len()
     }
+}
 
-    fn ensure_retry_worker(self: &Arc<Self>) {
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
+fn run_orphan_retry_loop(inner: Arc<OrphanCleanupInner>) {
+    let mut delay = {
+        let st = inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.initial_backoff
+    };
+
+    loop {
+        let batch = {
+            let mut st = inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if st.shutdown || st.pending.is_empty() {
+                st.worker_running = false;
+                return;
+            }
+            let (mut waited_st, _) = inner
+                .condvar
+                .wait_timeout(st, delay)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if waited_st.shutdown {
+                waited_st.worker_running = false;
+                return;
+            }
+            if waited_st.pending.is_empty() {
+                waited_st.worker_running = false;
+                return;
+            }
+            std::mem::take(&mut waited_st.pending)
         };
-        if self
-            .retry_worker_active
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
+
+        let remaining = inner.process_batch(batch);
+        let had_failures = !remaining.is_empty();
+
+        #[cfg(test)]
+        if let Some(hook) = inner
+            .after_batch_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
         {
+            hook();
+        }
+
+        // Re-check queue emptiness and update `worker_running` atomically under the same mutex so
+        // concurrent enqueues can NEVER be stranded during worker exit (`REQ-027 R1`).
+        let mut st = inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.pending.extend(remaining);
+        if st.shutdown || st.pending.is_empty() {
+            st.worker_running = false;
             return;
         }
-        let queue = Arc::clone(self);
-        handle.spawn(async move {
-            let mut delay_ms: u64 = 50;
-            for _ in 0..8 {
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                let q_clone = Arc::clone(&queue);
-                let remaining = tokio::task::spawn_blocking(move || q_clone.reconcile_once())
-                    .await
-                    .unwrap_or(1);
-                if remaining == 0 {
-                    break;
-                }
-                delay_ms = (delay_ms.saturating_mul(2)).min(2_000);
-            }
-            queue.retry_worker_active.store(false, Ordering::Release);
-        });
+        if had_failures {
+            delay = delay.saturating_mul(2).min(st.max_backoff);
+        } else {
+            delay = st.initial_backoff;
+        }
     }
 }
 
 /// Armed ownership handle for a published attachment file (`<room_dir>/<attachment_id>`) awaiting
-/// durable SQLite metadata commit (`REQ-026 R1`, `REQ-026 R2`).
+/// durable SQLite metadata commit (`REQ-026 R1`, `REQ-026 R2`, `REQ-027 R1`).
 ///
 /// Dropping this handle while still armed deletes `<attachment_id>` via the verified capability
-/// `room_dir` handle (logging and enqueueing retry on transient OS errors). Only
+/// `room_dir` handle (logging and enqueueing OS-thread retry on transient OS errors). Only
 /// `RoomService::commit_uploaded_attachment` disarms it synchronously inside `post_commit`.
 pub struct PublishedAttachmentCleanup {
     room_dir: Arc<Dir>,
@@ -309,8 +495,8 @@ impl RoomService {
     }
 
     /// Removes an orphaned staged or published upload file via the verified `room_dir` capability
-    /// handle, logging and retaining it in the retry queue if removal fails with a non-`NotFound`
-    /// OS error (`REQ-026 R1`, `REQ-026 R2`).
+    /// handle, logging and retaining it in the OS-thread retry queue if removal fails with a
+    /// non-`NotFound` OS error (`REQ-026 R1`, `REQ-026 R2`, `REQ-027 R1`).
     pub fn remove_orphan_upload_file(
         &self,
         room_dir: &Arc<Dir>,
@@ -345,10 +531,37 @@ impl RoomService {
     }
 
     #[cfg(test)]
-    pub(crate) fn inject_next_orphan_remove_failure(&self) {
+    pub(crate) fn inject_orphan_remove_failures(&self, count: u32) {
         self.orphan_cleanups
-            .fail_next_remove
-            .store(true, Ordering::Release);
+            .inner
+            .fail_remaining_removes
+            .store(count, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_orphan_retry_backoff_for_test(&self, initial: Duration, max: Duration) {
+        let mut st = self
+            .orphan_cleanups
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.initial_backoff = initial;
+        st.max_backoff = max;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_orphan_after_batch_hook_for_test(
+        &self,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        let mut slot = self
+            .orphan_cleanups
+            .inner
+            .after_batch_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(Box::new(hook));
     }
 
     /// Lists all rooms along with their enabled ambient listener worker counts (`GET /api/v1/rooms`).
@@ -453,6 +666,11 @@ impl RoomService {
         NexusDataDir::validate_single_segment(room_id, "room_id")?;
         if let Some(tid) = query.thread_id.as_deref() {
             NexusDataDir::validate_single_segment(tid, "thread_id")?;
+            if query.include_threads {
+                return Err(DomainError::validation(
+                    "thread_id and include_threads=true cannot be specified simultaneously.",
+                ));
+            }
         }
         if query.after_seq.is_some() && query.before_seq.is_some() {
             return Err(DomainError::validation(
@@ -468,6 +686,7 @@ impl RoomService {
 
         let target_room = room_id.to_owned();
         let target_thread = query.thread_id.clone();
+        let include_threads = query.include_threads;
         let after_seq = query.after_seq;
         let before_seq = query.before_seq;
         let actor_scope = actor.scope();
@@ -526,15 +745,18 @@ impl RoomService {
                 let blind_active = thread_meta.is_some_and(|(kind, status, blind_mode)| {
                     is_blind_active(actor_scope, kind, status, blind_mode)
                 });
+                let worker_scope_blind =
+                    include_threads && matches!(actor_scope, ActorScope::Worker);
                 let limit_i64 = i64::try_from(limit).unwrap_or(50);
                 let (mut messages, has_more) = query_messages_page(
                     conn,
                     &target_room,
                     target_thread.as_deref(),
+                    include_threads,
                     after_seq,
                     before_seq,
                     limit_i64,
-                    blind_active,
+                    blind_active || worker_scope_blind,
                     viewer_worker_id.as_deref(),
                 )?;
 
@@ -1227,6 +1449,7 @@ fn query_messages_page(
     conn: &rusqlite::Connection,
     room_id: &str,
     thread_id: Option<&str>,
+    include_threads: bool,
     after_seq: Option<i64>,
     before_seq: Option<i64>,
     limit: i64,
@@ -1249,9 +1472,13 @@ fn query_messages_page(
                 m.body_md, m.created_at
          FROM messages m
          LEFT JOIN humans h ON m.sender_type = 'human' AND h.human_id = m.sender_id
-         LEFT JOIN workers w ON m.sender_type = 'worker' AND w.worker_id = m.sender_id
-         WHERE m.room_id = ?1",
+         LEFT JOIN workers w ON m.sender_type = 'worker' AND w.worker_id = m.sender_id",
     );
+    if include_threads && blind_active {
+        sql.push_str(" LEFT JOIN threads t ON t.thread_id = m.thread_id");
+    }
+    sql.push_str(" WHERE m.room_id = ?1");
+
     let mut values: Vec<SqlValue> = vec![SqlValue::Text(room_id.to_owned())];
     let mut next_idx = 2_usize;
 
@@ -1259,14 +1486,39 @@ fn query_messages_page(
         sql.push_str(&format!(" AND m.thread_id = ?{next_idx}"));
         values.push(SqlValue::Text(tid.to_owned()));
         next_idx += 1;
-    } else {
+    } else if !include_threads {
         sql.push_str(" AND m.thread_id IS NULL");
     }
 
     // Apply `BlindGuard` BEFORE `LIMIT` so hidden peer-worker messages never starve pagination
-    // (`REQ-026 R3`, `FR-014`).
+    // (`REQ-026 R3`, `REQ-027 R2`, `FR-014`).
     if blind_active {
-        if let Some(viewer_id) = viewer_worker_id {
+        if include_threads {
+            if let Some(viewer_id) = viewer_worker_id {
+                sql.push_str(&format!(
+                    " AND (
+                        m.thread_id IS NULL
+                        OR t.kind != 'parallel_ask'
+                        OR t.status != 'open'
+                        OR t.blind_mode = 0
+                        OR m.sender_type != 'worker'
+                        OR m.sender_id = ?{next_idx}
+                    )"
+                ));
+                values.push(SqlValue::Text(viewer_id.to_owned()));
+                next_idx += 1;
+            } else {
+                sql.push_str(
+                    " AND (
+                        m.thread_id IS NULL
+                        OR t.kind != 'parallel_ask'
+                        OR t.status != 'open'
+                        OR t.blind_mode = 0
+                        OR m.sender_type != 'worker'
+                    )",
+                );
+            }
+        } else if let Some(viewer_id) = viewer_worker_id {
             sql.push_str(&format!(
                 " AND (m.sender_type != 'worker' OR m.sender_id = ?{next_idx})"
             ));
@@ -1761,14 +2013,22 @@ mod tests {
             );
         }
 
-        // 4. Transient `remove_file` failure is NOT silently swallowed: it is retained in the
-        //    retry queue and cleared on subsequent reconciliation.
+        // 4. Transient `remove_file` failure on the SQLite OS writer thread (which has NO Tokio
+        //    runtime context) MUST automatically start the OS-thread retry worker AND recover
+        //    past >8 consecutive failures WITHOUT any manual `reconcile_pending_orphan_files()`
+        //    call (`REQ-027 R1`).
         {
+            room.set_orphan_retry_backoff_for_test(
+                std::time::Duration::from_millis(5),
+                std::time::Duration::from_millis(10),
+            );
             let att_id = new_uuid_v7();
             stage_and_publish_file(&room_dir, &att_id, b"retry-remove-016");
             assert!(room_files_path.join(&att_id).exists());
 
-            room.inject_next_orphan_remove_failure();
+            // 12 consecutive failures: 1 initial failure on SQLite writer thread + 11 retry
+            // failures (exceeding any fixed 8-attempt cap), then 13th attempt succeeds!
+            room.inject_orphan_remove_failures(12);
             store.set_next_write_fault(WriteFaultKind::Commit);
 
             let cleanup =
@@ -1779,14 +2039,63 @@ mod tests {
                 .expect_err("injected commit fault must fail");
             assert_eq!(err.code, nexus_protocol::ErrorCode::ErrInsufficientStorage);
 
-            // Reconcile synchronously (or observe background retry completing cleanly).
-            let remaining = room.reconcile_pending_orphan_files();
-            assert_eq!(remaining, 0);
-            assert_eq!(room.pending_orphan_file_cleanup_count(), 0);
-            assert!(
-                !room_files_path.join(&att_id).exists(),
-                "orphan file must be removed once transient remove error clears"
-            );
+            // Wait for automatic OS-thread retry worker to remove file & empty queue (NO manual reconcile).
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while room_files_path.join(&att_id).exists()
+                || room.pending_orphan_file_cleanup_count() > 0
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "OS-thread auto-retry failed to clean up orphan file after 12 transient errors (pending={})",
+                    room.pending_orphan_file_cleanup_count()
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+
+        // 5. Worker-exit vs concurrent-enqueue race (`REQ-027 R1`): enqueueing a second orphan
+        //    file right after the retry worker drains the first batch (before it checks empty &
+        //    clears `worker_running`) must NOT strand the second item.
+        {
+            let att_a = new_uuid_v7();
+            let att_b = new_uuid_v7();
+            stage_and_publish_file(&room_dir, &att_a, b"race-orphan-aaaa");
+            stage_and_publish_file(&room_dir, &att_b, b"race-orphan-bbbb");
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            room.set_orphan_after_batch_hook_for_test(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            });
+
+            // Trigger 1 initial failure on `att_a` so worker thread processes `att_a` and hits hook.
+            room.inject_orphan_remove_failures(1);
+            room.remove_orphan_upload_file(&room_dir, &att_a, "test_race_a");
+
+            tokio::task::spawn_blocking(move || entered_rx.recv())
+                .await
+                .expect("join")
+                .expect("worker reached after_batch_hook");
+
+            // While worker is paused right before exit check, enqueue `att_b` with 1 transient failure.
+            room.inject_orphan_remove_failures(1);
+            room.remove_orphan_upload_file(&room_dir, &att_b, "test_race_b");
+
+            // Release worker: it must observe `att_b` atomically under mutex and clean it up too.
+            let _ = release_tx.send(());
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while room_files_path.join(&att_a).exists()
+                || room_files_path.join(&att_b).exists()
+                || room.pending_orphan_file_cleanup_count() > 0
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "concurrently enqueued orphan file was stranded during worker exit"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
         }
 
         // Confirm zero DB attachment rows and zero files on disk.
@@ -1808,9 +2117,43 @@ mod tests {
             entries.len()
         );
 
+        // 6. Restart durability (`REQ-027 R1`): orphaned `.upload.*.tmp` and unreferenced published
+        //    files left across a hard crash are swept by `HubStore::recover_on_boot` while live
+        //    DB-backed attachments are preserved intact.
+        let live_id = new_uuid_v7();
+        stage_and_publish_file(&room_dir, &live_id, b"live-attachment!");
+        let live_cleanup =
+            room.new_published_attachment_cleanup(Arc::clone(&room_dir), live_id.clone());
+        room.commit_uploaded_attachment(&actor, live_cleanup, sample_commit(live_id.clone()))
+            .await
+            .expect("commit live attachment");
+
+        let crash_tmp = format!(".upload.{}.tmp", new_uuid_v7());
+        let crash_orphan_id = new_uuid_v7();
+        std::fs::write(room_files_path.join(&crash_tmp), b"partial-tmp").expect("write tmp");
+        std::fs::write(room_files_path.join(&crash_orphan_id), b"orphan-pub").expect("write pub");
+
         drop(room_dir);
         drop(room);
         drop(store);
+
+        let reopened = HubStore::open_file(layout.db_path()).expect("reopen db after restart");
+        let boot_report = reopened
+            .recover_on_boot(chrono::Utc::now())
+            .await
+            .expect("recover_on_boot");
+        assert_eq!(
+            boot_report.orphaned_upload_files_removed, 2,
+            "boot recovery must sweep both .upload.*.tmp and unreferenced published upload files"
+        );
+        assert!(!room_files_path.join(&crash_tmp).exists());
+        assert!(!room_files_path.join(&crash_orphan_id).exists());
+        assert!(
+            room_files_path.join(&live_id).exists(),
+            "boot recovery must never remove live DB-backed attachment files"
+        );
+
+        drop(reopened);
         let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }

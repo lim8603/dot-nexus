@@ -19,7 +19,8 @@ use rusqlite::{
 use tokio::sync::oneshot;
 
 use crate::infra::fs::{
-    NexusDataDir, delete_attachment_file_from_root, delete_room_dir_from_root, open_root_dir_handle,
+    NexusDataDir, delete_attachment_file_from_root, delete_room_dir_from_root,
+    open_root_dir_handle, sweep_orphaned_upload_files_from_root,
 };
 
 /// Embedded forward-only SQL schema baseline migration v1 (`data_model.md` §4).
@@ -252,6 +253,8 @@ pub struct BootRecoveryReport {
     pub pending_file_deletions: usize,
     /// Quarantined corrupt outbox rows preserved for operator inspection (`REQ-014 R2`).
     pub quarantined_file_deletions: usize,
+    /// Orphaned `.upload.*.tmp` or unreferenced published upload files swept on boot (`REQ-027 R1`).
+    pub orphaned_upload_files_removed: usize,
 }
 
 /// Outcome of an idempotent outbox file deletion sweep (`data_model.md` §1.18–§1.19).
@@ -1240,78 +1243,141 @@ impl HubStore {
     ) -> Result<BootRecoveryReport, DomainError> {
         let now_str = format_utc_ts(now);
         let restart_reason = InternalReasonCode::ErrHubRestarted.as_str();
+        let has_owner_root = self.inner.owner_root.is_some();
 
-        self.write_blocking(move |tx| {
-            let cancelled_runs = tx
-                .execute(
-                    "UPDATE worker_runs
-                     SET status = 'cancelled',
-                         finished_at = ?1,
-                         error_message = CASE
-                             WHEN error_message IS NULL OR TRIM(error_message) = '' THEN ?2
-                             WHEN error_message = ?2
-                                  OR substr(error_message, 1, length(?2) + 1) = (?2 || ':')
-                                  THEN error_message
-                             ELSE ?2 || ': ' || error_message
-                         END
-                     WHERE status IN ('queued', 'running')",
-                    params![now_str, restart_reason],
-                )
-                .map_err(map_sqlite_error)?;
+        let (mut report, live_rooms, live_attachments_by_room, pending_paths) =
+            self.write_blocking(move |tx| {
+                let cancelled_runs = tx
+                    .execute(
+                        "UPDATE worker_runs
+                         SET status = 'cancelled',
+                             finished_at = ?1,
+                             error_message = CASE
+                                 WHEN error_message IS NULL OR TRIM(error_message) = '' THEN ?2
+                                 WHEN error_message = ?2
+                                      OR substr(error_message, 1, length(?2) + 1) = (?2 || ':')
+                                      THEN error_message
+                                 ELSE ?2 || ': ' || error_message
+                             END
+                         WHERE status IN ('queued', 'running')",
+                        params![now_str, restart_reason],
+                    )
+                    .map_err(map_sqlite_error)?;
 
-            let offlined_workers = tx
-                .execute(
-                    "UPDATE workers
-                     SET status = 'offline',
-                         connection_id = NULL,
-                         updated_at = ?1
-                     WHERE status != 'offline' OR connection_id IS NOT NULL",
-                    params![now_str],
-                )
-                .map_err(map_sqlite_error)?;
+                let offlined_workers = tx
+                    .execute(
+                        "UPDATE workers
+                         SET status = 'offline',
+                             connection_id = NULL,
+                             updated_at = ?1
+                         WHERE status != 'offline' OR connection_id IS NOT NULL",
+                        params![now_str],
+                    )
+                    .map_err(map_sqlite_error)?;
 
-            let cleared_waiters = tx
-                .execute("DELETE FROM lock_waiters", [])
-                .map_err(map_sqlite_error)?;
+                let cleared_waiters = tx
+                    .execute("DELETE FROM lock_waiters", [])
+                    .map_err(map_sqlite_error)?;
 
-            let expired_locks = tx
-                .execute("DELETE FROM locks WHERE expires_at <= ?1", params![now_str])
-                .map_err(map_sqlite_error)?;
+                let expired_locks = tx
+                    .execute("DELETE FROM locks WHERE expires_at <= ?1", params![now_str])
+                    .map_err(map_sqlite_error)?;
 
-            tx.execute(
-                "UPDATE pending_file_deletions
-                 SET claim_token = NULL, lease_expires_at = NULL
-                 WHERE claim_token IS NOT NULL",
-                [],
-            )
-            .map_err(map_sqlite_error)?;
-
-            let pending_file_deletions: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM pending_file_deletions WHERE target_kind != 'quarantined'",
+                tx.execute(
+                    "UPDATE pending_file_deletions
+                     SET claim_token = NULL, lease_expires_at = NULL
+                     WHERE claim_token IS NOT NULL",
                     [],
-                    |row| row.get(0),
                 )
                 .map_err(map_sqlite_error)?;
 
-            let quarantined_file_deletions: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM pending_file_deletions WHERE target_kind = 'quarantined'",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(map_sqlite_error)?;
+                let pending_file_deletions: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM pending_file_deletions WHERE target_kind != 'quarantined'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(map_sqlite_error)?;
 
-            Ok(BootRecoveryReport {
-                cancelled_runs,
-                offlined_workers,
-                cleared_waiters,
-                expired_locks,
-                pending_file_deletions: usize::try_from(pending_file_deletions).unwrap_or(0),
-                quarantined_file_deletions: usize::try_from(quarantined_file_deletions)
-                    .unwrap_or(0),
-            })
-        })
+                let quarantined_file_deletions: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM pending_file_deletions WHERE target_kind = 'quarantined'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(map_sqlite_error)?;
+
+                let mut live_rooms: HashSet<String> = HashSet::new();
+                let mut live_attachments_by_room: HashMap<String, HashSet<String>> = HashMap::new();
+                let mut pending_paths: HashSet<String> = HashSet::new();
+
+                if has_owner_root {
+                    {
+                        let mut stmt = tx
+                            .prepare("SELECT room_id FROM rooms")
+                            .map_err(map_sqlite_error)?;
+                        let rows = stmt
+                            .query_map([], |row| row.get::<_, String>(0))
+                            .map_err(map_sqlite_error)?;
+                        for row in rows {
+                            live_rooms.insert(row.map_err(map_sqlite_error)?);
+                        }
+                    }
+                    {
+                        let mut stmt = tx
+                            .prepare("SELECT room_id, attachment_id FROM attachments")
+                            .map_err(map_sqlite_error)?;
+                        let rows = stmt
+                            .query_map([], |row| {
+                                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                            })
+                            .map_err(map_sqlite_error)?;
+                        for row in rows {
+                            let (room_id, att_id) = row.map_err(map_sqlite_error)?;
+                            live_attachments_by_room
+                                .entry(room_id)
+                                .or_default()
+                                .insert(att_id);
+                        }
+                    }
+                    {
+                        let mut stmt = tx
+                            .prepare("SELECT path_rel FROM pending_file_deletions")
+                            .map_err(map_sqlite_error)?;
+                        let rows = stmt
+                            .query_map([], |row| row.get::<_, String>(0))
+                            .map_err(map_sqlite_error)?;
+                        for path_rel in rows.flatten() {
+                            pending_paths.insert(path_rel);
+                        }
+                    }
+                }
+
+                let report = BootRecoveryReport {
+                    cancelled_runs,
+                    offlined_workers,
+                    cleared_waiters,
+                    expired_locks,
+                    pending_file_deletions: usize::try_from(pending_file_deletions).unwrap_or(0),
+                    quarantined_file_deletions: usize::try_from(quarantined_file_deletions)
+                        .unwrap_or(0),
+                    orphaned_upload_files_removed: 0,
+                };
+                Ok((report, live_rooms, live_attachments_by_room, pending_paths))
+            })?;
+
+        if let Some((_, canonical_root)) = &self.inner.owner_root {
+            if let Ok(Some(root_handle)) = open_root_dir_handle(canonical_root) {
+                report.orphaned_upload_files_removed = sweep_orphaned_upload_files_from_root(
+                    &root_handle,
+                    &live_rooms,
+                    &live_attachments_by_room,
+                    &pending_paths,
+                );
+            }
+        }
+
+        Ok(report)
     }
 
     /// Deletes a single message while safely detaching composite-FK `attachments` and thread

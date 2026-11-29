@@ -1355,6 +1355,41 @@ async fn ws_ui_event_lag_emits_resync_required_closes_4002_and_recovers_via_snap
     ));
     let boot = state.auth.bootstrap().await.expect("bootstrap");
     let admin_tok = boot.initial_admin_token.expect("admin token");
+    let worker_tok = boot.initial_worker_token.expect("worker token");
+
+    let now_seed_w = format_utc_ts(state.clock.now_utc());
+    state
+        .store
+        .write(move |tx| {
+            for (wid, name) in [("worker-a", "Worker Alpha"), ("worker-b", "Worker Beta")] {
+                tx.execute(
+                    "INSERT INTO workers (
+                        worker_id, display_name, mode, adapter_kind, model_id,
+                        supports_readonly_plan, host_name, os_arch, worktree_path,
+                        status, instance_id, connection_id, conn_epoch,
+                        active_generation, context_pct, context_metric_kind,
+                        turn_count_in_gen, handoff_requested, last_heartbeat_at, updated_at
+                    ) VALUES (
+                        ?1, ?2, 'daemon', 'claude_code', 'claude',
+                        1, 'host-1', 'windows/x86_64', 'C:/repo',
+                        'offline', NULL, NULL, 0,
+                        1, 0, 'estimated',
+                        0, 0, ?3, ?3
+                    )",
+                    rusqlite::params![wid, name, now_seed_w],
+                )
+                .expect("seed worker");
+            }
+            Ok(())
+        })
+        .await
+        .expect("seed workers");
+
+    let worker_a_grant = state
+        .auth
+        .establish_worker_session("worker-a", "inst-r2-a", Some(&worker_tok), None)
+        .await
+        .expect("worker-a session");
 
     let server = BoundHubServer::bind("127.0.0.1", 0, build_router(Arc::clone(&state)), None)
         .await
@@ -1420,16 +1455,21 @@ async fn ws_ui_event_lag_emits_resync_required_closes_4002_and_recovers_via_snap
     assert!(matches!(live_m1, UiServerFrame::MessageCreated(_)));
     let mut last_seen_seq = m1.seq_id;
 
-    // Persist a new room and 20 messages atomically, then publish all 21 domain events
-    // synchronously inside `post_commit` without yielding so the 8-slot broadcast bus overflows
-    // BEFORE the WS task can drain it (`BroadcastStep::Lagged` guaranteed, non-vacuous recovery).
+    // Persist a new room, two threads (`chat` + open blind `parallel_ask`), and 20 interleaved
+    // main/thread messages atomically, then publish all 21 domain events synchronously inside
+    // `post_commit` without yielding so the 8-slot broadcast bus overflows BEFORE the WS task
+    // drains it (`REQ-026 R4`, `REQ-027 R2`).
     let new_room_id = new_uuid_v7();
     let new_room_id_tx = new_room_id.clone();
+    let chat_thread_id = new_uuid_v7();
+    let chat_tid_tx = chat_thread_id.clone();
+    let blind_thread_id = new_uuid_v7();
+    let blind_tid_tx = blind_thread_id.clone();
     let now_dt = state.clock.now_utc();
     let now_str = format_utc_ts(now_dt);
     let bus_burst = Arc::clone(&small_bus);
 
-    let expected_missed_seqs: Vec<i64> = state
+    let persisted_msgs: Vec<MessageDto> = state
         .store
         .write_with_post_commit(
             move |tx| {
@@ -1453,27 +1493,76 @@ async fn ws_ui_event_lag_emits_resync_required_closes_4002_and_recovers_via_snap
                     ambient_worker_count: 0,
                 };
 
+                tx.execute(
+                    "INSERT INTO threads (
+                        thread_id, room_id, root_message_id, kind, title, status,
+                        blind_mode, created_by, created_at, updated_at
+                     ) VALUES (?1, 'general', NULL, 'chat', 'Side Thread', 'open', 0, 'admin', ?2, ?2)",
+                    rusqlite::params![chat_tid_tx, now_str],
+                )
+                .expect("insert chat thread");
+                tx.execute(
+                    "INSERT INTO threads (
+                        thread_id, room_id, root_message_id, kind, title, status,
+                        blind_mode, created_by, created_at, updated_at
+                     ) VALUES (?1, 'general', NULL, 'parallel_ask', 'Blind Thread', 'open', 1, 'admin', ?2, ?2)",
+                    rusqlite::params![blind_tid_tx, now_str],
+                )
+                .expect("insert blind thread");
+
                 let mut msgs = Vec::with_capacity(20);
-                for idx in 2..=21 {
+                for idx in 2..=21_usize {
                     let msg_id = new_uuid_v7();
                     let body = format!("missed-{idx}");
+                    let (tid_opt, sender_type_sql, sender_type, sender_id, display_name) =
+                        match idx % 4 {
+                            0 => (
+                                Some(chat_tid_tx.clone()),
+                                "human",
+                                SenderType::Human,
+                                "admin",
+                                "Admin",
+                            ),
+                            1 => (
+                                Some(blind_tid_tx.clone()),
+                                "worker",
+                                SenderType::Worker,
+                                "worker-b",
+                                "Worker Beta",
+                            ),
+                            2 => (
+                                Some(blind_tid_tx.clone()),
+                                "worker",
+                                SenderType::Worker,
+                                "worker-a",
+                                "Worker Alpha",
+                            ),
+                            _ => (None, "human", SenderType::Human, "admin", "Admin"),
+                        };
                     tx.execute(
                         "INSERT INTO messages (
                             message_id, room_id, thread_id, sender_type, sender_id,
                             kind, body_md, mentions_json, auto_fanout_used, created_at
-                         ) VALUES (?1, 'general', NULL, 'human', 'admin', 'text', ?2, '[]', 0, ?3)",
-                        rusqlite::params![msg_id, body, now_str],
+                         ) VALUES (?1, 'general', ?2, ?3, ?4, 'text', ?5, '[]', 0, ?6)",
+                        rusqlite::params![
+                            msg_id,
+                            tid_opt,
+                            sender_type_sql,
+                            sender_id,
+                            body,
+                            now_str
+                        ],
                     )
                     .expect("insert missed msg");
                     let seq_id = tx.last_insert_rowid();
                     msgs.push(MessageDto {
                         message_id: msg_id,
                         room_id: "general".to_owned(),
-                        thread_id: None,
+                        thread_id: tid_opt,
                         seq_id,
-                        sender_type: SenderType::Human,
-                        sender_id: "admin".to_owned(),
-                        sender_display_name: "Admin".to_owned(),
+                        sender_type,
+                        sender_id: sender_id.to_owned(),
+                        sender_display_name: display_name.to_owned(),
                         body_md: body,
                         attachments: vec![],
                         created_at: now_dt,
@@ -1490,8 +1579,18 @@ async fn ws_ui_event_lag_emits_resync_required_closes_4002_and_recovers_via_snap
         )
         .await
         .expect("persist and burst lag events")
-        .1
-        .into_iter()
+        .1;
+    let expected_missed_seqs: Vec<i64> = persisted_msgs.iter().map(|m| m.seq_id).collect();
+    let expected_worker_a_seqs: Vec<i64> = persisted_msgs
+        .iter()
+        .filter(|m| {
+            !(m.thread_id.as_deref() == Some(blind_thread_id.as_str()) && m.sender_id == "worker-b")
+        })
+        .map(|m| m.seq_id)
+        .collect();
+    let expected_chat_thread_seqs: Vec<i64> = persisted_msgs
+        .iter()
+        .filter(|m| m.thread_id.as_deref() == Some(chat_thread_id.as_str()))
         .map(|m| m.seq_id)
         .collect();
 
@@ -1563,14 +1662,14 @@ async fn ws_ui_event_lag_emits_resync_required_closes_4002_and_recovers_via_snap
         other => panic!("expected SnapshotInit on reconnect, got {other:?}"),
     }
 
-    // Replay missed `general` messages via REST `after_seq` pagination until `!has_more`,
-    // verifying zero gaps and zero duplicates across the full missed sequence.
+    // 1. Replay ALL missed `general` messages (main + chat thread + blind thread) via unified
+    //    `include_threads=true&after_seq=...` pagination until `!has_more` (`REQ-027 R2`).
     let mut recovered_seqs = Vec::new();
     let mut cursor = last_seen_seq;
     loop {
         let page: MessageListResponse = client
             .get(format!(
-                "{http_base}/api/v1/rooms/general/messages?after_seq={cursor}&limit=7"
+                "{http_base}/api/v1/rooms/general/messages?after_seq={cursor}&include_threads=true&limit=7"
             ))
             .bearer_auth(admin_tok.expose())
             .send()
@@ -1599,12 +1698,208 @@ async fn ws_ui_event_lag_emits_resync_required_closes_4002_and_recovers_via_snap
     assert_eq!(
         expected_remaining.len(),
         20,
-        "all 20 burst messages should have been skipped before resync disconnect"
+        "all 20 interleaved main+thread burst messages should have been skipped before resync disconnect"
     );
     assert_eq!(
         recovered_seqs, expected_remaining,
-        "REST after_seq replay after WS lag must recover every missed message in order with zero duplicates"
+        "REST after_seq + include_threads=true replay must recover main AND thread messages with zero gaps/duplicates"
     );
+
+    // 2. Worker calling `include_threads=true` MUST still have `BlindGuard` applied BEFORE SQL LIMIT
+    //    for open blind `parallel_ask` threads while receiving main + chat thread + own replies.
+    let mut worker_recovered = Vec::new();
+    let mut w_cursor = last_seen_seq;
+    loop {
+        let page: MessageListResponse = client
+            .get(format!(
+                "{http_base}/api/v1/rooms/general/messages?after_seq={w_cursor}&include_threads=true&limit=5"
+            ))
+            .bearer_auth(worker_a_grant.conn_token.expose())
+            .send()
+            .await
+            .expect("worker replay page")
+            .error_for_status()
+            .expect("200")
+            .json()
+            .await
+            .expect("decode worker replay");
+        for m in &page.messages {
+            assert!(
+                !(m.thread_id.as_deref() == Some(blind_thread_id.as_str())
+                    && m.sender_id == "worker-b"),
+                "BlindGuard must hide peer worker-b messages during include_threads=true replay"
+            );
+            worker_recovered.push(m.seq_id);
+        }
+        if !page.has_more {
+            break;
+        }
+        w_cursor = page
+            .next_seq
+            .expect("forward page with has_more must have next_seq");
+    }
+    assert_eq!(worker_recovered, expected_worker_a_seqs);
+
+    // 3. Per-thread independent cursor recovery (`thread_id=<chat_thread_id>&after_seq=0`) works
+    //    independently without being skipped by higher main-room seq_ids, and combining
+    //    `thread_id` + `include_threads=true` is rejected with `400 ERR_VALIDATION`.
+    let thread_only: MessageListResponse = client
+        .get(format!(
+            "{http_base}/api/v1/rooms/general/messages?thread_id={chat_thread_id}&after_seq=0&limit=50"
+        ))
+        .bearer_auth(admin_tok.expose())
+        .send()
+        .await
+        .expect("thread only replay")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("decode thread only");
+    assert_eq!(
+        thread_only
+            .messages
+            .iter()
+            .map(|m| m.seq_id)
+            .collect::<Vec<_>>(),
+        expected_chat_thread_seqs
+    );
+
+    let conflict_resp = client
+        .get(format!(
+            "{http_base}/api/v1/rooms/general/messages?thread_id={chat_thread_id}&include_threads=true"
+        ))
+        .bearer_auth(admin_tok.expose())
+        .send()
+        .await
+        .expect("conflict req");
+    assert_eq!(conflict_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let conflict_env: ErrorEnvelope = conflict_resp.json().await.expect("decode conflict");
+    assert_eq!(conflict_env.error.code, ErrorCode::ErrValidation);
+
+    shutdown.cancel();
+    let _ = srv_handle.await;
+    drop(state);
+    let _ = std::fs::remove_dir_all(&base_tmp);
+}
+
+#[tokio::test]
+async fn ws_ui_stalled_reader_still_disconnects_and_clears_presence_on_revoke() {
+    let base_tmp = make_temp_nexus_dir("dot-nexus-t4-r3-ws-backpressure");
+    let data_dir = base_tmp.join("nexus");
+    let store = HubStore::open_file(NexusDataDir::new(&data_dir).db_path()).expect("open db");
+    let config = HubConfig {
+        data_dir: data_dir.clone(),
+        bind_host: "127.0.0.1".to_owned(),
+        auth_enabled: true,
+        tls_enabled: false,
+        is_up_mode: true,
+        save_tokens: false,
+        allow_insecure_http: false,
+        ..HubConfig::default()
+    };
+    let (state, _bus) = AppState::with_defaults(config, store);
+    let state = Arc::new(state);
+    let boot = state.auth.bootstrap().await.expect("bootstrap");
+    let admin_tok = boot.initial_admin_token.expect("admin token");
+
+    let server = BoundHubServer::bind("127.0.0.1", 0, build_router(Arc::clone(&state)), None)
+        .await
+        .expect("bind");
+    let addr = server.local_addr();
+    let http_base = format!("http://{addr}");
+    let ws_url = format!("ws://{addr}/ws/ui");
+
+    let shutdown = CancellationToken::new();
+    let shutdown_srv = shutdown.clone();
+    let srv_handle = tokio::spawn(async move {
+        let _ = server.serve_until(shutdown_srv).await;
+    });
+
+    let client = reqwest::Client::new();
+    let alice: HumanWithTokenResponse = client
+        .post(format!("{http_base}/api/v1/admin/humans"))
+        .bearer_auth(admin_tok.expose())
+        .json(&CreateHumanRequest {
+            human_id: "alice".to_owned(),
+            display_name: "Alice Stalled".to_owned(),
+            role: HumanRole::Member,
+        })
+        .send()
+        .await
+        .expect("create alice")
+        .error_for_status()
+        .expect("201")
+        .json()
+        .await
+        .expect("decode alice");
+
+    // Connect admin (active reader) and alice (will stop reading to build backpressure).
+    let mut admin_req = ws_url.as_str().into_client_request().expect("admin req");
+    admin_req.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {}", admin_tok.expose()).parse().unwrap(),
+    );
+    let (mut admin_ws, _) = tokio_tungstenite::connect_async(admin_req)
+        .await
+        .expect("admin ws");
+    let _ = next_ui_frame(&mut admin_ws).await;
+
+    let mut alice_req = ws_url.as_str().into_client_request().expect("alice req");
+    alice_req.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {}", alice.token.expose()).parse().unwrap(),
+    );
+    let (_alice_ws_unread, _) = tokio_tungstenite::connect_async(alice_req)
+        .await
+        .expect("alice ws");
+
+    // Wait until admin sees both admin and alice online.
+    let _ = wait_for_frame(&mut admin_ws, |f| {
+        matches!(f, UiServerFrame::HumanPresenceUpdated { humans_online } if humans_online.len() == 2)
+    })
+    .await;
+
+    // Flood large messages (`32 KiB` each x 30 = ~960 KiB) while `_alice_ws_unread` never reads
+    // a single byte, pushing real TCP backpressure onto alice's server-side outbound writer.
+    let big_payload = "X".repeat(32 * 1024);
+    for _ in 0..30 {
+        let _ = client
+            .post(format!("{http_base}/api/v1/rooms/general/messages"))
+            .bearer_auth(admin_tok.expose())
+            .json(&PostMessageRequest {
+                body_md: big_payload.clone(),
+                thread_id: None,
+                attachment_ids: vec![],
+            })
+            .send()
+            .await
+            .expect("flood msg");
+    }
+
+    // Revoke alice while her socket is unread/backpressured: server must cancel the outbound
+    // writer promptly and clean up Presence without waiting for alice to drain the TCP buffer.
+    client
+        .post(format!("{http_base}/api/v1/admin/humans/alice/revoke"))
+        .bearer_auth(admin_tok.expose())
+        .send()
+        .await
+        .expect("revoke alice")
+        .error_for_status()
+        .expect("200");
+
+    let presence_cleared = wait_for_frame(&mut admin_ws, |f| {
+        matches!(
+            f,
+            UiServerFrame::HumanPresenceUpdated { humans_online }
+                if humans_online.len() == 1 && humans_online[0].human_id == "admin"
+        )
+    })
+    .await;
+    assert!(matches!(
+        presence_cleared,
+        UiServerFrame::HumanPresenceUpdated { .. }
+    ));
 
     shutdown.cancel();
     let _ = srv_handle.await;
