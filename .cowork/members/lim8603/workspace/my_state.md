@@ -11,7 +11,7 @@
 | 이름 | lim8603 |
 | 역할 (Role ID) | 프로젝트 오너 (Master) |
 | 활성 Milestone | `MS-1` (`project_state.md` 기준) |
-| 마지막 갱신일 | 2026-11-28 |
+| 마지막 갱신일 | 2026-11-29 |
 | 참조 세션 로그 | `session_2026-11-28_001.md` |
 
 ---
@@ -20,7 +20,7 @@
 
 | Task ID | 제목 | 관련 Milestone | 상태 | 진행률 | 블로커 |
 |---|---|---|---|---|---|
-| `TASK-003` | 다중 Human 개별 토큰 · 실용 협업형 RBAC · `dnx_c_` · `up` 메모리 토큰 · 로컬 복구 CLI · 자동 TLS | `MS-1` | Review | 100% | `REQ-024` 대기 |
+| `TASK-003` | 다중 Human 개별 토큰 · 실용 협업형 RBAC · `dnx_c_` · `up` 메모리 토큰 · 로컬 복구 CLI · 자동 TLS | `MS-1` | Review | 100% | `REQ-025` 대기 |
 
 ---
 
@@ -41,11 +41,13 @@
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: **`REQ-024` 리뷰 반입** → `TASK-003` 완료(`Done`) 확정 → **`TASK-004`**(허브 HTTP/WS 방·메시지·스트리밍 파일·Human Presence·mDNS) 착수.
+- 다음 순서: **`REQ-025` 리뷰 반입** → `TASK-003` 완료(`Done`) 확정 → **`TASK-004`**(허브 HTTP/WS 방·메시지·스트리밍 파일·Human Presence·mDNS) 착수.
 
 ---
 
 ## 최근 결정/작업 메모
+
+- 2026-11-29: `REQ-024` (`review_2026-11-28_004.md`, Critical 0 · Major 3 · Minor 1) 반입 및 R1~R4 전수 해소(`pending_worker_cleanups` 보정 재시도·선제 트랜잭션 수렴 및 인수 미전달 운영 의미 명시, Windows 검증 스테이징 `Dir` 핸들 상대 `CreateFileAtW` 임시 생성·출생 시점 상속 DACL 선검증, 바이너리 `Sid`(`EqualSid`) 서비스 별칭 정규화, `US-001` AC-5 macOS 반영, `fmt`/`clippy --locked` MSRV 1.85 경고 0건 · **67/67 테스트 통과**) → `REQ-025` 발행.
 
 - 2026-11-28: `REQ-023` (`review_2026-11-28_003.md`, Critical 0 · Major 4 · Minor 0) 반입 및 R1~R4 전수 해소(`write_cancellable_delivery`+`DeliveryGuard` 등록 취소 정리, 유휴 Human WS `watch` 자동 만료 감시, `windows-permissions` 열린 핸들 `GetSecurityInfo`/`SetSecurityInfo`·`.nexus-private-staging` 생성 시점 소유자 전용 ACL, `ca-key.pem` SPKI 선검증·기존 `key.pem` 재사용 단일 파일 원자 SAN 갱신, `fmt`/`clippy --locked` MSRV 1.85 경고 0건 · **66/66 테스트 통과**) → `REQ-024` 발행.
 
