@@ -5,7 +5,9 @@
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak, mpsc};
+#[cfg(test)]
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex as StdMutex, OnceLock, Weak, mpsc};
 use std::thread;
 
 use cap_std::fs::Dir;
@@ -19,8 +21,8 @@ use rusqlite::{
 use tokio::sync::oneshot;
 
 use crate::infra::fs::{
-    NexusDataDir, delete_attachment_file_from_root, delete_room_dir_from_root,
-    open_root_dir_handle, sweep_orphaned_upload_files_from_root,
+    NexusDataDir, collect_boot_orphan_candidates_from_root, delete_attachment_file_from_root,
+    delete_room_dir_from_root, open_root_dir_handle, remove_boot_orphan_files_from_root,
 };
 
 /// Embedded forward-only SQL schema baseline migration v1 (`data_model.md` §4).
@@ -255,6 +257,9 @@ pub struct BootRecoveryReport {
     pub quarantined_file_deletions: usize,
     /// Orphaned `.upload.*.tmp` or unreferenced published upload files swept on boot (`REQ-027 R1`).
     pub orphaned_upload_files_removed: usize,
+    /// Boot orphan sweep items (failed file unlinks or failed directory scans) retained in
+    /// `HubStore`'s OS-thread background retry queue (`REQ-028 R1`).
+    pub orphaned_upload_files_pending: usize,
 }
 
 /// Outcome of an idempotent outbox file deletion sweep (`data_model.md` §1.18–§1.19).
@@ -593,6 +598,199 @@ pub(crate) enum WriteFaultKind {
     Commit,
 }
 
+const DEFAULT_BOOT_ORPHAN_RETRY_INITIAL_BACKOFF: std::time::Duration =
+    std::time::Duration::from_millis(50);
+const DEFAULT_BOOT_ORPHAN_RETRY_MAX_BACKOFF: std::time::Duration =
+    std::time::Duration::from_secs(5);
+
+struct BootOrphanRetryState {
+    rescan_all_rooms: bool,
+    failed_room_scans: HashSet<String>,
+    failed_files: HashSet<(String, String)>,
+    worker_running: bool,
+    shutdown: bool,
+    initial_backoff: std::time::Duration,
+    max_backoff: std::time::Duration,
+}
+
+impl Default for BootOrphanRetryState {
+    fn default() -> Self {
+        Self {
+            rescan_all_rooms: false,
+            failed_room_scans: HashSet::new(),
+            failed_files: HashSet::new(),
+            worker_running: false,
+            shutdown: false,
+            initial_backoff: DEFAULT_BOOT_ORPHAN_RETRY_INITIAL_BACKOFF,
+            max_backoff: DEFAULT_BOOT_ORPHAN_RETRY_MAX_BACKOFF,
+        }
+    }
+}
+
+impl BootOrphanRetryState {
+    fn pending_units(&self) -> usize {
+        usize::from(self.rescan_all_rooms) + self.failed_room_scans.len() + self.failed_files.len()
+    }
+}
+
+struct BootOrphanRetryInner {
+    state: StdMutex<BootOrphanRetryState>,
+    condvar: Condvar,
+    #[cfg(test)]
+    fail_files_scan_remaining: AtomicU32,
+    #[cfg(test)]
+    fail_room_scan_remaining: StdMutex<Option<(String, u32)>>,
+    #[cfg(test)]
+    fail_remove_remaining: AtomicU32,
+}
+
+impl Default for BootOrphanRetryInner {
+    fn default() -> Self {
+        Self {
+            state: StdMutex::new(BootOrphanRetryState::default()),
+            condvar: Condvar::new(),
+            #[cfg(test)]
+            fail_files_scan_remaining: AtomicU32::new(0),
+            #[cfg(test)]
+            fail_room_scan_remaining: StdMutex::new(None),
+            #[cfg(test)]
+            fail_remove_remaining: AtomicU32::new(0),
+        }
+    }
+}
+
+struct LiveAttachmentSnapshot {
+    live_rooms: HashSet<String>,
+    live_attachments_by_room: HashMap<String, HashSet<String>>,
+    pending_paths: HashSet<String>,
+}
+
+#[derive(Default)]
+struct BootOrphanPassResult {
+    removed: usize,
+    rescan_all_rooms: bool,
+    failed_room_scans: HashSet<String>,
+    failed_files: HashSet<(String, String)>,
+}
+
+fn run_boot_orphan_retry_loop(
+    weak_inner: Weak<StoreInner>,
+    retry_inner: Arc<BootOrphanRetryInner>,
+) {
+    let mut delay = {
+        let st = retry_inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.initial_backoff
+    };
+
+    loop {
+        let (rescan_all, room_scans, failed_files) = {
+            let st = retry_inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if st.shutdown || st.pending_units() == 0 {
+                let mut st = st;
+                st.worker_running = false;
+                return;
+            }
+            let (mut waited, _) = retry_inner
+                .condvar
+                .wait_timeout(st, delay)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if waited.shutdown || waited.pending_units() == 0 {
+                waited.worker_running = false;
+                return;
+            }
+            let all = waited.rescan_all_rooms;
+            waited.rescan_all_rooms = false;
+            let rooms = std::mem::take(&mut waited.failed_room_scans);
+            let files = std::mem::take(&mut waited.failed_files);
+            (all, rooms, files)
+        };
+
+        let Some(store_inner) = weak_inner.upgrade() else {
+            let mut st = retry_inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.worker_running = false;
+            return;
+        };
+
+        let store = HubStore { inner: store_inner };
+        let owner_key = store
+            .inner
+            .owner_root
+            .as_ref()
+            .map(|(root_key, _)| root_key.clone());
+        let sweep_lock = owner_key.as_deref().map(sweep_lock_for_key);
+        let _locked = sweep_lock
+            .as_ref()
+            .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        let pass = store.run_boot_orphan_sweep_pass(rescan_all, room_scans, failed_files);
+        drop(_locked);
+        drop(store);
+
+        let had_failures = pass.rescan_all_rooms
+            || !pass.failed_room_scans.is_empty()
+            || !pass.failed_files.is_empty();
+
+        // Atomically merge remaining failures and decide exit under the same mutex so concurrent
+        // enqueues can never be stranded (`REQ-028 R1`).
+        let mut st = retry_inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.rescan_all_rooms |= pass.rescan_all_rooms;
+        st.failed_room_scans.extend(pass.failed_room_scans);
+        st.failed_files.extend(pass.failed_files);
+        if st.shutdown || st.pending_units() == 0 {
+            st.worker_running = false;
+            return;
+        }
+        if had_failures {
+            delay = delay.saturating_mul(2).min(st.max_backoff);
+        } else {
+            delay = st.initial_backoff;
+        }
+    }
+}
+
+/// RAII registration keeping `(room_id, tmp_name)` and `(room_id, attachment_id)` protected from
+/// post-boot background orphan rescans while an HTTP upload is actively streaming, publishing, or
+/// committing (`REQ-028 R1`).
+pub struct InFlightUploadGuard {
+    inner: Arc<StoreInner>,
+    room_id: String,
+    tmp_name: String,
+    attachment_id: String,
+}
+
+impl Drop for InFlightUploadGuard {
+    fn drop(&mut self) {
+        let mut active = self
+            .inner
+            .in_flight_uploads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for key in [
+            (self.room_id.clone(), self.tmp_name.clone()),
+            (self.room_id.clone(), self.attachment_id.clone()),
+        ] {
+            if let Some(count) = active.get_mut(&key) {
+                if *count <= 1 {
+                    active.remove(&key);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+}
+
 struct StoreInner {
     backend: StoreBackend,
     readonly_db_path: Option<PathBuf>,
@@ -601,6 +799,12 @@ struct StoreInner {
     owner_root: Option<(PathBuf, PathBuf)>,
     writer_tx: StdMutex<Option<mpsc::Sender<WriterJob>>>,
     writer_thread: StdMutex<Option<thread::JoinHandle<()>>>,
+    /// Active in-flight HTTP uploads `(room_id, filename) -> refcount` excluded from post-boot
+    /// background orphan rescans (`REQ-028 R1`).
+    in_flight_uploads: StdMutex<HashMap<(String, String), usize>>,
+    /// Runtime-independent OS-thread retry state for failed boot orphan scans/removals (`REQ-028 R1`).
+    boot_orphan_retry: Arc<BootOrphanRetryInner>,
+    boot_orphan_thread: StdMutex<Option<thread::JoinHandle<()>>>,
     #[cfg(test)]
     before_cancellable_send_hook: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
@@ -611,11 +815,28 @@ struct StoreInner {
 
 impl Drop for StoreInner {
     fn drop(&mut self) {
-        // 1. Close writer channel so the SQLite writer thread drains its current job and exits.
+        // 1. Signal and join the boot-orphan retry thread FIRST while SQLite writer is still alive.
+        {
+            let mut st = self
+                .boot_orphan_retry
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.shutdown = true;
+            self.boot_orphan_retry.condvar.notify_all();
+        }
+        if let Ok(mut retry_th) = self.boot_orphan_thread.lock() {
+            if let Some(handle) = retry_th.take() {
+                if handle.thread().id() != thread::current().id() {
+                    let _ = handle.join();
+                }
+            }
+        }
+        // 2. Close writer channel so the SQLite writer thread drains its current job and exits.
         if let Ok(mut tx_guard) = self.writer_tx.lock() {
             tx_guard.take();
         }
-        // 2. Join the writer thread only when dropping outside the writer thread itself so a
+        // 3. Join the writer thread only when dropping outside the writer thread itself so a
         //    `write` callback capturing the last `HubStore` clone never self-joins (`REQ-019 R3`).
         //    Because `DataDirOwnerLock` lives on the writer thread stack and drops strictly AFTER
         //    `Connection`, SQLite is always closed before OS ownership is released either way.
@@ -759,6 +980,9 @@ impl HubStore {
                 owner_root,
                 writer_tx: StdMutex::new(Some(writer_tx)),
                 writer_thread: StdMutex::new(Some(writer_handle)),
+                in_flight_uploads: StdMutex::new(HashMap::new()),
+                boot_orphan_retry: Arc::new(BootOrphanRetryInner::default()),
+                boot_orphan_thread: StdMutex::new(None),
                 #[cfg(test)]
                 before_cancellable_send_hook: StdMutex::new(None),
                 #[cfg(test)]
@@ -773,6 +997,105 @@ impl HubStore {
     #[must_use]
     pub fn backend(&self) -> &StoreBackend {
         &self.inner.backend
+    }
+
+    /// Registers an active in-flight upload (`tmp_name` and `attachment_id`) under `room_id` so
+    /// post-boot background orphan rescans can never touch files belonging to concurrent live HTTP
+    /// uploads (`REQ-028 R1`).
+    #[must_use]
+    pub fn register_in_flight_upload(
+        &self,
+        room_id: impl Into<String>,
+        tmp_name: impl Into<String>,
+        attachment_id: impl Into<String>,
+    ) -> InFlightUploadGuard {
+        let room_id = room_id.into();
+        let tmp_name = tmp_name.into();
+        let attachment_id = attachment_id.into();
+        {
+            let mut active = self
+                .inner
+                .in_flight_uploads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *active
+                .entry((room_id.clone(), tmp_name.clone()))
+                .or_insert(0) += 1;
+            *active
+                .entry((room_id.clone(), attachment_id.clone()))
+                .or_insert(0) += 1;
+        }
+        InFlightUploadGuard {
+            inner: Arc::clone(&self.inner),
+            room_id,
+            tmp_name,
+            attachment_id,
+        }
+    }
+
+    fn snapshot_in_flight_uploads(&self) -> HashSet<(String, String)> {
+        self.inner
+            .in_flight_uploads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// Returns the number of boot-time orphan upload cleanup work units (failed file removals plus
+    /// failed directory scans) currently retained for background retry (`REQ-028 R1`).
+    #[must_use]
+    pub fn pending_boot_orphan_retry_count(&self) -> usize {
+        self.inner
+            .boot_orphan_retry
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pending_units()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_boot_orphan_retry_backoff_for_test(
+        &self,
+        initial: std::time::Duration,
+        max: std::time::Duration,
+    ) {
+        let mut st = self
+            .inner
+            .boot_orphan_retry
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.initial_backoff = initial;
+        st.max_backoff = max;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_boot_orphan_files_scan_failures(&self, count: u32) {
+        self.inner
+            .boot_orphan_retry
+            .fail_files_scan_remaining
+            .store(count, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_boot_orphan_room_scan_failures(&self, room_id: &str, count: u32) {
+        let mut slot = self
+            .inner
+            .boot_orphan_retry
+            .fail_room_scan_remaining
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some((room_id.to_owned(), count));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_boot_orphan_remove_failures(&self, count: u32) {
+        self.inner
+            .boot_orphan_retry
+            .fail_remove_remaining
+            .store(count, Ordering::Release);
     }
 
     /// Test-only deterministic single-shot fault injection for `write_with_hooks` (`REQ-026 R2`).
@@ -1243,141 +1566,407 @@ impl HubStore {
     ) -> Result<BootRecoveryReport, DomainError> {
         let now_str = format_utc_ts(now);
         let restart_reason = InternalReasonCode::ErrHubRestarted.as_str();
-        let has_owner_root = self.inner.owner_root.is_some();
 
-        let (mut report, live_rooms, live_attachments_by_room, pending_paths) =
-            self.write_blocking(move |tx| {
-                let cancelled_runs = tx
-                    .execute(
-                        "UPDATE worker_runs
-                         SET status = 'cancelled',
-                             finished_at = ?1,
-                             error_message = CASE
-                                 WHEN error_message IS NULL OR TRIM(error_message) = '' THEN ?2
-                                 WHEN error_message = ?2
-                                      OR substr(error_message, 1, length(?2) + 1) = (?2 || ':')
-                                      THEN error_message
-                                 ELSE ?2 || ': ' || error_message
-                             END
-                         WHERE status IN ('queued', 'running')",
-                        params![now_str, restart_reason],
-                    )
-                    .map_err(map_sqlite_error)?;
-
-                let offlined_workers = tx
-                    .execute(
-                        "UPDATE workers
-                         SET status = 'offline',
-                             connection_id = NULL,
-                             updated_at = ?1
-                         WHERE status != 'offline' OR connection_id IS NOT NULL",
-                        params![now_str],
-                    )
-                    .map_err(map_sqlite_error)?;
-
-                let cleared_waiters = tx
-                    .execute("DELETE FROM lock_waiters", [])
-                    .map_err(map_sqlite_error)?;
-
-                let expired_locks = tx
-                    .execute("DELETE FROM locks WHERE expires_at <= ?1", params![now_str])
-                    .map_err(map_sqlite_error)?;
-
-                tx.execute(
-                    "UPDATE pending_file_deletions
-                     SET claim_token = NULL, lease_expires_at = NULL
-                     WHERE claim_token IS NOT NULL",
-                    [],
+        let mut report = self.write_blocking(move |tx| {
+            let cancelled_runs = tx
+                .execute(
+                    "UPDATE worker_runs
+                     SET status = 'cancelled',
+                         finished_at = ?1,
+                         error_message = CASE
+                             WHEN error_message IS NULL OR TRIM(error_message) = '' THEN ?2
+                             WHEN error_message = ?2
+                                  OR substr(error_message, 1, length(?2) + 1) = (?2 || ':')
+                                  THEN error_message
+                             ELSE ?2 || ': ' || error_message
+                         END
+                     WHERE status IN ('queued', 'running')",
+                    params![now_str, restart_reason],
                 )
                 .map_err(map_sqlite_error)?;
 
-                let pending_file_deletions: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(*) FROM pending_file_deletions WHERE target_kind != 'quarantined'",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .map_err(map_sqlite_error)?;
+            let offlined_workers = tx
+                .execute(
+                    "UPDATE workers
+                     SET status = 'offline',
+                         connection_id = NULL,
+                         updated_at = ?1
+                     WHERE status != 'offline' OR connection_id IS NOT NULL",
+                    params![now_str],
+                )
+                .map_err(map_sqlite_error)?;
 
-                let quarantined_file_deletions: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(*) FROM pending_file_deletions WHERE target_kind = 'quarantined'",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .map_err(map_sqlite_error)?;
+            let cleared_waiters = tx
+                .execute("DELETE FROM lock_waiters", [])
+                .map_err(map_sqlite_error)?;
 
-                let mut live_rooms: HashSet<String> = HashSet::new();
-                let mut live_attachments_by_room: HashMap<String, HashSet<String>> = HashMap::new();
-                let mut pending_paths: HashSet<String> = HashSet::new();
+            let expired_locks = tx
+                .execute("DELETE FROM locks WHERE expires_at <= ?1", params![now_str])
+                .map_err(map_sqlite_error)?;
 
-                if has_owner_root {
-                    {
-                        let mut stmt = tx
-                            .prepare("SELECT room_id FROM rooms")
-                            .map_err(map_sqlite_error)?;
-                        let rows = stmt
-                            .query_map([], |row| row.get::<_, String>(0))
-                            .map_err(map_sqlite_error)?;
-                        for row in rows {
-                            live_rooms.insert(row.map_err(map_sqlite_error)?);
-                        }
-                    }
-                    {
-                        let mut stmt = tx
-                            .prepare("SELECT room_id, attachment_id FROM attachments")
-                            .map_err(map_sqlite_error)?;
-                        let rows = stmt
-                            .query_map([], |row| {
-                                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                            })
-                            .map_err(map_sqlite_error)?;
-                        for row in rows {
-                            let (room_id, att_id) = row.map_err(map_sqlite_error)?;
-                            live_attachments_by_room
-                                .entry(room_id)
-                                .or_default()
-                                .insert(att_id);
-                        }
-                    }
-                    {
-                        let mut stmt = tx
-                            .prepare("SELECT path_rel FROM pending_file_deletions")
-                            .map_err(map_sqlite_error)?;
-                        let rows = stmt
-                            .query_map([], |row| row.get::<_, String>(0))
-                            .map_err(map_sqlite_error)?;
-                        for path_rel in rows.flatten() {
-                            pending_paths.insert(path_rel);
-                        }
-                    }
-                }
+            tx.execute(
+                "UPDATE pending_file_deletions
+                 SET claim_token = NULL, lease_expires_at = NULL
+                 WHERE claim_token IS NOT NULL",
+                [],
+            )
+            .map_err(map_sqlite_error)?;
 
-                let report = BootRecoveryReport {
-                    cancelled_runs,
-                    offlined_workers,
-                    cleared_waiters,
-                    expired_locks,
-                    pending_file_deletions: usize::try_from(pending_file_deletions).unwrap_or(0),
-                    quarantined_file_deletions: usize::try_from(quarantined_file_deletions)
-                        .unwrap_or(0),
-                    orphaned_upload_files_removed: 0,
-                };
-                Ok((report, live_rooms, live_attachments_by_room, pending_paths))
-            })?;
+            let pending_file_deletions: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM pending_file_deletions WHERE target_kind != 'quarantined'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(map_sqlite_error)?;
 
-        if let Some((_, canonical_root)) = &self.inner.owner_root {
-            if let Ok(Some(root_handle)) = open_root_dir_handle(canonical_root) {
-                report.orphaned_upload_files_removed = sweep_orphaned_upload_files_from_root(
-                    &root_handle,
-                    &live_rooms,
-                    &live_attachments_by_room,
-                    &pending_paths,
+            let quarantined_file_deletions: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM pending_file_deletions WHERE target_kind = 'quarantined'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(map_sqlite_error)?;
+
+            Ok(BootRecoveryReport {
+                cancelled_runs,
+                offlined_workers,
+                cleared_waiters,
+                expired_locks,
+                pending_file_deletions: usize::try_from(pending_file_deletions).unwrap_or(0),
+                quarantined_file_deletions: usize::try_from(quarantined_file_deletions)
+                    .unwrap_or(0),
+                orphaned_upload_files_removed: 0,
+                orphaned_upload_files_pending: 0,
+            })
+        })?;
+
+        if self.inner.owner_root.is_some() {
+            let pass = self.run_boot_orphan_sweep_pass(true, HashSet::new(), HashSet::new());
+            report.orphaned_upload_files_removed = pass.removed;
+            if pass.rescan_all_rooms
+                || !pass.failed_room_scans.is_empty()
+                || !pass.failed_files.is_empty()
+            {
+                report.orphaned_upload_files_pending = self.enqueue_boot_orphan_retry(
+                    pass.rescan_all_rooms,
+                    pass.failed_room_scans,
+                    pass.failed_files,
                 );
             }
         }
 
         Ok(report)
+    }
+
+    fn query_live_attachment_snapshot_blocking(
+        &self,
+    ) -> Result<LiveAttachmentSnapshot, DomainError> {
+        self.write_blocking(|tx| {
+            let mut live_rooms: HashSet<String> = HashSet::new();
+            let mut live_attachments_by_room: HashMap<String, HashSet<String>> = HashMap::new();
+            let mut pending_paths: HashSet<String> = HashSet::new();
+
+            {
+                let mut stmt = tx
+                    .prepare("SELECT room_id FROM rooms")
+                    .map_err(map_sqlite_error)?;
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(map_sqlite_error)?;
+                for row in rows {
+                    live_rooms.insert(row.map_err(map_sqlite_error)?);
+                }
+            }
+            {
+                let mut stmt = tx
+                    .prepare("SELECT room_id, attachment_id FROM attachments")
+                    .map_err(map_sqlite_error)?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .map_err(map_sqlite_error)?;
+                for row in rows {
+                    let (room_id, att_id) = row.map_err(map_sqlite_error)?;
+                    live_attachments_by_room
+                        .entry(room_id)
+                        .or_default()
+                        .insert(att_id);
+                }
+            }
+            {
+                let mut stmt = tx
+                    .prepare("SELECT path_rel FROM pending_file_deletions")
+                    .map_err(map_sqlite_error)?;
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(map_sqlite_error)?;
+                for path_rel in rows.flatten() {
+                    pending_paths.insert(path_rel);
+                }
+            }
+
+            Ok(LiveAttachmentSnapshot {
+                live_rooms,
+                live_attachments_by_room,
+                pending_paths,
+            })
+        })
+    }
+
+    /// Executes one safe boot/post-boot orphan upload sweep pass under the store's owned root
+    /// handle (`REQ-028 R1`):
+    /// - Captures `pre_in_flight` BEFORE disk scan and `post_in_flight` + fresh SQLite snapshot
+    ///   AFTER disk scan so concurrent live HTTP uploads can NEVER be mistaken for crashed orphans.
+    /// - Preserves every non-`NotFound` root/files/room scan error and every non-`NotFound`
+    ///   `remove_file` failure for background retry.
+    fn run_boot_orphan_sweep_pass(
+        &self,
+        rescan_all_rooms: bool,
+        room_scans: HashSet<String>,
+        prior_failed_files: HashSet<(String, String)>,
+    ) -> BootOrphanPassResult {
+        let Some((_, canonical_root)) = &self.inner.owner_root else {
+            return BootOrphanPassResult::default();
+        };
+
+        let mut next_rescan_all = false;
+        let mut next_failed_rooms: HashSet<String> = HashSet::new();
+        let mut next_failed_files: HashSet<(String, String)> = HashSet::new();
+
+        let root_handle = match open_root_dir_handle(canonical_root) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => return BootOrphanPassResult::default(),
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "boot orphan sweep failed to open owned root directory; retaining work for retry"
+                );
+                return BootOrphanPassResult {
+                    removed: 0,
+                    rescan_all_rooms: rescan_all_rooms || !room_scans.is_empty(),
+                    failed_room_scans: room_scans,
+                    failed_files: prior_failed_files,
+                };
+            }
+        };
+
+        // 1. Snapshot active in-flight uploads BEFORE scanning disk.
+        let pre_in_flight = self.snapshot_in_flight_uploads();
+
+        // 2. Scan disk for candidate files when full or targeted room scan is requested.
+        let mut candidate_set: HashSet<(String, String)> = prior_failed_files;
+        if rescan_all_rooms || !room_scans.is_empty() {
+            #[cfg(test)]
+            let injected_files_fail = {
+                let counter = &self.inner.boot_orphan_retry.fail_files_scan_remaining;
+                let mut cur = counter.load(Ordering::Acquire);
+                let mut hit = false;
+                while cur > 0 {
+                    match counter.compare_exchange_weak(
+                        cur,
+                        cur - 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            hit = true;
+                            break;
+                        }
+                        Err(actual) => cur = actual,
+                    }
+                }
+                hit
+            };
+            #[cfg(not(test))]
+            let injected_files_fail = false;
+
+            if injected_files_fail {
+                tracing::error!(
+                    "injected boot orphan files/ scan failure; retaining full rescan for retry"
+                );
+                next_rescan_all = true;
+            } else {
+                let target_rooms_opt = if rescan_all_rooms {
+                    None
+                } else {
+                    Some(&room_scans)
+                };
+                let scan = collect_boot_orphan_candidates_from_root(&root_handle, target_rooms_opt);
+                if scan.rescan_all_rooms {
+                    next_rescan_all = true;
+                }
+                for rid in scan.failed_room_scans {
+                    next_failed_rooms.insert(rid);
+                }
+
+                #[cfg(test)]
+                let injected_failed_room: Option<String> = {
+                    let mut slot = self
+                        .inner
+                        .boot_orphan_retry
+                        .fail_room_scan_remaining
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match slot.as_mut() {
+                        Some((rid, rem)) if *rem > 0 => {
+                            *rem -= 1;
+                            Some(rid.clone())
+                        }
+                        _ => None,
+                    }
+                };
+                #[cfg(not(test))]
+                let injected_failed_room: Option<String> = None;
+
+                if let Some(ref bad_room) = injected_failed_room {
+                    tracing::error!(
+                        room_id = %bad_room,
+                        "injected boot orphan room dir scan failure; retaining room rescan for retry"
+                    );
+                    next_failed_rooms.insert(bad_room.clone());
+                }
+
+                for (room_id, name) in scan.files {
+                    if injected_failed_room.as_deref() == Some(room_id.as_str()) {
+                        continue;
+                    }
+                    candidate_set.insert((room_id, name));
+                }
+            }
+        }
+
+        // 3. Snapshot post-scan in-flight uploads AND fresh SQLite state AFTER scanning disk.
+        let post_in_flight = self.snapshot_in_flight_uploads();
+        let db_snap = match self.query_live_attachment_snapshot_blocking() {
+            Ok(snap) => snap,
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "boot orphan sweep failed to read live SQLite attachments; retaining work for retry"
+                );
+                return BootOrphanPassResult {
+                    removed: 0,
+                    rescan_all_rooms: rescan_all_rooms || next_rescan_all,
+                    failed_room_scans: room_scans.union(&next_failed_rooms).cloned().collect(),
+                    failed_files: candidate_set,
+                };
+            }
+        };
+
+        // 4. Filter to strictly verified orphaned upload files (excluding live DB attachments,
+        //    pending_file_deletions outbox entries, and any concurrent live HTTP uploads).
+        let mut verified_targets: Vec<(String, String)> = Vec::new();
+        for (room_id, name) in candidate_set {
+            if !db_snap.live_rooms.contains(&room_id) {
+                continue;
+            }
+            if db_snap.pending_paths.contains(&format!("files/{room_id}"))
+                || db_snap
+                    .pending_paths
+                    .contains(&format!("files/{room_id}/{name}"))
+            {
+                continue;
+            }
+            let key = (room_id.clone(), name.clone());
+            if pre_in_flight.contains(&key) || post_in_flight.contains(&key) {
+                continue;
+            }
+            let is_tmp = name.starts_with(".upload.") && name.ends_with(".tmp");
+            let is_live = db_snap
+                .live_attachments_by_room
+                .get(&room_id)
+                .is_some_and(|set| set.contains(&name));
+            if is_tmp || !is_live {
+                verified_targets.push(key);
+            }
+        }
+
+        // 5. Delete verified targets relative to `root_handle` and preserve any non-NotFound errors.
+        #[cfg(test)]
+        let removal = remove_boot_orphan_files_from_root(
+            &root_handle,
+            &verified_targets,
+            &self.inner.boot_orphan_retry.fail_remove_remaining,
+        );
+        #[cfg(not(test))]
+        let removal = remove_boot_orphan_files_from_root(&root_handle, &verified_targets);
+
+        for item in removal.failed_files {
+            next_failed_files.insert(item);
+        }
+
+        BootOrphanPassResult {
+            removed: removal.removed,
+            rescan_all_rooms: next_rescan_all,
+            failed_room_scans: next_failed_rooms,
+            failed_files: next_failed_files,
+        }
+    }
+
+    fn enqueue_boot_orphan_retry(
+        &self,
+        rescan_all_rooms: bool,
+        failed_room_scans: HashSet<String>,
+        failed_files: HashSet<(String, String)>,
+    ) -> usize {
+        let retry_inner = Arc::clone(&self.inner.boot_orphan_retry);
+        let (pending_units, should_spawn) = {
+            let mut st = retry_inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.rescan_all_rooms |= rescan_all_rooms;
+            st.failed_room_scans.extend(failed_room_scans);
+            st.failed_files.extend(failed_files);
+            let units = st.pending_units();
+            if units > 0 && !st.worker_running && !st.shutdown {
+                st.worker_running = true;
+                (units, true)
+            } else {
+                if units > 0 {
+                    retry_inner.condvar.notify_one();
+                }
+                (units, false)
+            }
+        };
+
+        if should_spawn {
+            let mut th_slot = self
+                .inner
+                .boot_orphan_thread
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(prev) = th_slot.take() {
+                if prev.thread().id() != thread::current().id() {
+                    let _ = prev.join();
+                }
+            }
+            let weak_store = Arc::downgrade(&self.inner);
+            let retry_for_thread = Arc::clone(&retry_inner);
+            match thread::Builder::new()
+                .name("nexus-boot-orphan-retry".to_owned())
+                .spawn(move || run_boot_orphan_retry_loop(weak_store, retry_for_thread))
+            {
+                Ok(handle) => {
+                    *th_slot = Some(handle);
+                }
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        "failed to spawn OS boot-orphan retry thread"
+                    );
+                    let mut st = retry_inner
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    st.worker_running = false;
+                }
+            }
+        }
+
+        pending_units
     }
 
     /// Deletes a single message while safely detaching composite-FK `attachments` and thread

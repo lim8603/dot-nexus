@@ -29,7 +29,7 @@ use crate::domain::model::{
     ActorContext, DEFAULT_ROOM_TURN_BUDGET, DomainEvent, MAX_MESSAGE_BYTES, MAX_ROOM_TURN_BUDGET,
 };
 use crate::infra::fs::NexusDataDir;
-use crate::infra::store::{HubStore, format_utc_ts};
+use crate::infra::store::{HubStore, InFlightUploadGuard, format_utc_ts};
 use crate::ports::{Clock, EventPublisher};
 
 /// Maximum number of messages returned in a single `GET /api/v1/rooms/{room_id}/messages` query.
@@ -417,15 +417,22 @@ pub struct PublishedAttachmentCleanup {
     room_dir: Arc<Dir>,
     attachment_id: String,
     cleaner: Arc<OrphanCleanupQueue>,
+    _in_flight: Option<InFlightUploadGuard>,
     armed: bool,
 }
 
 impl PublishedAttachmentCleanup {
-    fn new(room_dir: Arc<Dir>, attachment_id: String, cleaner: Arc<OrphanCleanupQueue>) -> Self {
+    fn new(
+        room_dir: Arc<Dir>,
+        attachment_id: String,
+        cleaner: Arc<OrphanCleanupQueue>,
+        in_flight: Option<InFlightUploadGuard>,
+    ) -> Self {
         Self {
             room_dir,
             attachment_id,
             cleaner,
+            _in_flight: in_flight,
             armed: true,
         }
     }
@@ -508,14 +515,21 @@ impl RoomService {
     }
 
     /// Constructs an armed `PublishedAttachmentCleanup` ownership handle bound to this service's
-    /// orphan retry queue for handoff into `commit_uploaded_attachment` (`REQ-026 R1`, `R2`).
+    /// orphan retry queue for handoff into `commit_uploaded_attachment` (`REQ-026 R1`, `R2`,
+    /// `REQ-028 R1`).
     #[must_use]
     pub fn new_published_attachment_cleanup(
         &self,
         room_dir: Arc<Dir>,
         attachment_id: String,
+        in_flight: Option<InFlightUploadGuard>,
     ) -> PublishedAttachmentCleanup {
-        PublishedAttachmentCleanup::new(room_dir, attachment_id, Arc::clone(&self.orphan_cleanups))
+        PublishedAttachmentCleanup::new(
+            room_dir,
+            attachment_id,
+            Arc::clone(&self.orphan_cleanups),
+            in_flight,
+        )
     }
 
     /// Returns the number of failed orphan-file removals currently retained for retry.
@@ -1914,7 +1928,7 @@ mod tests {
 
             store.set_next_write_fault(WriteFaultKind::Enqueue);
             let cleanup =
-                room.new_published_attachment_cleanup(Arc::clone(&room_dir), att_id.clone());
+                room.new_published_attachment_cleanup(Arc::clone(&room_dir), att_id.clone(), None);
             let err = room
                 .commit_uploaded_attachment(&actor, cleanup, sample_commit(att_id.clone()))
                 .await
@@ -1944,7 +1958,7 @@ mod tests {
             let room_clone = room.clone();
             let actor_clone = actor.clone();
             let cleanup =
-                room.new_published_attachment_cleanup(Arc::clone(&room_dir), att_id.clone());
+                room.new_published_attachment_cleanup(Arc::clone(&room_dir), att_id.clone(), None);
             let commit_rec = sample_commit(att_id.clone());
             let task = tokio::spawn(async move {
                 let _ = room_clone
@@ -1989,7 +2003,7 @@ mod tests {
             let room_clone = room.clone();
             let actor_clone = actor.clone();
             let cleanup =
-                room.new_published_attachment_cleanup(Arc::clone(&room_dir), att_id.clone());
+                room.new_published_attachment_cleanup(Arc::clone(&room_dir), att_id.clone(), None);
             let commit_rec = sample_commit(att_id.clone());
             let task = tokio::spawn(async move {
                 let _ = room_clone
@@ -2032,7 +2046,7 @@ mod tests {
             store.set_next_write_fault(WriteFaultKind::Commit);
 
             let cleanup =
-                room.new_published_attachment_cleanup(Arc::clone(&room_dir), att_id.clone());
+                room.new_published_attachment_cleanup(Arc::clone(&room_dir), att_id.clone(), None);
             let err = room
                 .commit_uploaded_attachment(&actor, cleanup, sample_commit(att_id.clone()))
                 .await
@@ -2123,7 +2137,7 @@ mod tests {
         let live_id = new_uuid_v7();
         stage_and_publish_file(&room_dir, &live_id, b"live-attachment!");
         let live_cleanup =
-            room.new_published_attachment_cleanup(Arc::clone(&room_dir), live_id.clone());
+            room.new_published_attachment_cleanup(Arc::clone(&room_dir), live_id.clone(), None);
         room.commit_uploaded_attachment(&actor, live_cleanup, sample_commit(live_id.clone()))
             .await
             .expect("commit live attachment");
@@ -2152,8 +2166,165 @@ mod tests {
             room_files_path.join(&live_id).exists(),
             "boot recovery must never remove live DB-backed attachment files"
         );
+        assert_eq!(boot_report.orphaned_upload_files_pending, 0);
 
         drop(reopened);
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[tokio::test]
+    async fn boot_orphan_sweep_retains_and_auto_retries_scan_and_remove_failures_safely() {
+        let base_tmp =
+            std::env::temp_dir().join(format!("nexus-req028-boot-orphan-retry-{}", new_uuid_v7()));
+        let data_dir = base_tmp.join(".nexus");
+        let layout = NexusDataDir::new(&data_dir);
+        let room_files_path = data_dir.join("files").join("general");
+        let live_id = new_uuid_v7();
+
+        // Seed a live committed attachment in `general` and close the store to simulate restart.
+        {
+            let store = Arc::new(HubStore::open_file(layout.db_path()).expect("open db"));
+            let clock = Arc::new(SystemClock);
+            let events = Arc::new(BroadcastEventPublisher::new(16));
+            let room = RoomService::with_data_dir(Arc::clone(&store), clock, events, &data_dir);
+            let actor = admin_actor();
+            let room_dir = Arc::new(
+                room.prepare_room_attachment_upload(&actor, "general")
+                    .await
+                    .expect("prepare room dir"),
+            );
+            stage_and_publish_file(&room_dir, &live_id, b"live-attachment!");
+            let cleanup =
+                room.new_published_attachment_cleanup(Arc::clone(&room_dir), live_id.clone(), None);
+            room.commit_uploaded_attachment(&actor, cleanup, sample_commit(live_id.clone()))
+                .await
+                .expect("commit live attachment");
+        }
+
+        // Case 1: Transient `remove_file` failures on boot (3 consecutive failures) -> retained in
+        // `HubStore`'s OS-thread retry queue and automatically deleted WITHOUT manual sweep/restart.
+        {
+            let orphan_pub = new_uuid_v7();
+            std::fs::write(room_files_path.join(&orphan_pub), b"orphan-remove-fail")
+                .expect("write orphan");
+
+            let store = HubStore::open_file(layout.db_path()).expect("reopen 1");
+            store.set_boot_orphan_retry_backoff_for_test(
+                std::time::Duration::from_millis(5),
+                std::time::Duration::from_millis(10),
+            );
+            store.inject_boot_orphan_remove_failures(3);
+
+            let boot = store
+                .recover_on_boot(chrono::Utc::now())
+                .await
+                .expect("boot 1");
+            assert_eq!(boot.orphaned_upload_files_removed, 0);
+            assert!(
+                boot.orphaned_upload_files_pending >= 1,
+                "failed boot remove_file must be preserved in pending retry state"
+            );
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while room_files_path.join(&orphan_pub).exists()
+                || store.pending_boot_orphan_retry_count() > 0
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "boot orphan retry worker did not clear failed remove_file automatically"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(room_files_path.join(&live_id).exists());
+        }
+
+        // Case 2: Transient `files/` directory scan failure on boot + concurrent live in-flight
+        // upload registered right after boot -> background full rescan removes crashed orphan
+        // automatically while NEVER deleting the active live in-flight upload temp file!
+        {
+            let orphan_tmp = format!(".upload.{}.tmp", new_uuid_v7());
+            let live_inflight_id = new_uuid_v7();
+            let live_inflight_tmp = format!(".upload.{live_inflight_id}.tmp");
+            std::fs::write(room_files_path.join(&orphan_tmp), b"crashed-tmp")
+                .expect("write crashed tmp");
+
+            let store = HubStore::open_file(layout.db_path()).expect("reopen 2");
+            store.set_boot_orphan_retry_backoff_for_test(
+                std::time::Duration::from_millis(10),
+                std::time::Duration::from_millis(20),
+            );
+            // Register an active in-flight upload before boot rescan succeeds.
+            let _inflight_guard =
+                store.register_in_flight_upload("general", &live_inflight_tmp, &live_inflight_id);
+            std::fs::write(room_files_path.join(&live_inflight_tmp), b"live-streaming")
+                .expect("write live inflight tmp");
+
+            store.inject_boot_orphan_files_scan_failures(2);
+            let boot = store
+                .recover_on_boot(chrono::Utc::now())
+                .await
+                .expect("boot 2");
+            assert_eq!(boot.orphaned_upload_files_removed, 0);
+            assert!(
+                boot.orphaned_upload_files_pending >= 1,
+                "failed files/ scan must be preserved for full rescan retry"
+            );
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while room_files_path.join(&orphan_tmp).exists()
+                || store.pending_boot_orphan_retry_count() > 0
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "boot orphan retry worker did not complete files/ rescan automatically"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(
+                room_files_path.join(&live_inflight_tmp).exists(),
+                "post-boot rescan must NEVER delete an active in-flight HTTP upload"
+            );
+            assert!(room_files_path.join(&live_id).exists());
+            let _ = std::fs::remove_file(room_files_path.join(&live_inflight_tmp));
+        }
+
+        // Case 3: Transient room directory scan failure (`general`) on boot -> retained for
+        // targeted room rescan and automatically clears orphan once directory becomes readable.
+        {
+            let orphan_room_scan = new_uuid_v7();
+            std::fs::write(room_files_path.join(&orphan_room_scan), b"room-scan-orphan")
+                .expect("write room scan orphan");
+
+            let store = HubStore::open_file(layout.db_path()).expect("reopen 3");
+            store.set_boot_orphan_retry_backoff_for_test(
+                std::time::Duration::from_millis(5),
+                std::time::Duration::from_millis(10),
+            );
+            store.inject_boot_orphan_room_scan_failures("general", 2);
+
+            let boot = store
+                .recover_on_boot(chrono::Utc::now())
+                .await
+                .expect("boot 3");
+            assert_eq!(boot.orphaned_upload_files_removed, 0);
+            assert!(
+                boot.orphaned_upload_files_pending >= 1,
+                "failed room dir scan must be preserved for targeted room rescan retry"
+            );
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while room_files_path.join(&orphan_room_scan).exists()
+                || store.pending_boot_orphan_retry_count() > 0
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "boot orphan retry worker did not complete room dir rescan automatically"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(room_files_path.join(&live_id).exists());
+        }
+
         let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }

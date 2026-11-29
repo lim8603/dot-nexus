@@ -40,6 +40,7 @@ use crate::domain::media::{
     parse_http_range_header, sanitize_original_filename,
 };
 use crate::infra::fs::NexusDataDir;
+use crate::infra::store::InFlightUploadGuard;
 use crate::service::auth::{AuthHeaders, AuthenticatedRequest, RouteAuthTier};
 use crate::service::room::{
     MessageListQuery, PublishedAttachmentCleanup, RoomService, UploadedAttachmentCommit,
@@ -467,10 +468,22 @@ struct UploadLifecycleGuard {
     tmp_name: String,
     attachment_id: String,
     state: Arc<StdMutex<UploadLifecycleState>>,
+    in_flight: Option<InFlightUploadGuard>,
 }
 
 impl UploadLifecycleGuard {
-    fn new(room: RoomService, room_dir: Arc<Dir>, tmp_name: String, attachment_id: String) -> Self {
+    fn new(
+        room: RoomService,
+        room_id: &str,
+        room_dir: Arc<Dir>,
+        tmp_name: String,
+        attachment_id: String,
+    ) -> Self {
+        let in_flight = Some(room.store().register_in_flight_upload(
+            room_id,
+            tmp_name.clone(),
+            attachment_id.clone(),
+        ));
         Self {
             room,
             room_dir,
@@ -480,6 +493,7 @@ impl UploadLifecycleGuard {
                 stage: UploadStage::Creating,
                 pending_created_file: None,
             })),
+            in_flight,
         }
     }
 
@@ -649,9 +663,10 @@ impl UploadLifecycleGuard {
         })?
     }
 
-    /// Atomically transfers cleanup ownership of the published `<attachment_id>` file to
-    /// `PublishedAttachmentCleanup` for `RoomService::commit_uploaded_attachment` (`REQ-026 R1`, `R2`).
-    fn into_published_cleanup(self) -> PublishedAttachmentCleanup {
+    /// Atomically transfers cleanup ownership (and active in-flight upload protection) of the
+    /// published `<attachment_id>` file to `PublishedAttachmentCleanup` for
+    /// `RoomService::commit_uploaded_attachment` (`REQ-026 R1`, `R2`, `REQ-028 R1`).
+    fn into_published_cleanup(mut self) -> PublishedAttachmentCleanup {
         {
             let mut st = self
                 .state
@@ -659,9 +674,11 @@ impl UploadLifecycleGuard {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             st.stage = UploadStage::HandedToCommit;
         }
+        let in_flight = self.in_flight.take();
         self.room.new_published_attachment_cleanup(
             Arc::clone(&self.room_dir),
             self.attachment_id.clone(),
+            in_flight,
         )
     }
 }
@@ -744,6 +761,7 @@ async fn upload_room_file_handler(
         // OS file handle on Windows) BEFORE `guard::drop` attempts `remove_file` (`REQ-026 R1`).
         let guard = UploadLifecycleGuard::new(
             state.room.clone(),
+            &room_id,
             Arc::clone(&room_dir),
             tmp_name,
             attachment_id.clone(),
@@ -1728,6 +1746,7 @@ mod tests {
             let tmp_name = format!(".upload.{att_id}.tmp");
             let guard = UploadLifecycleGuard::new(
                 state.room.clone(),
+                "general",
                 Arc::clone(&room_dir),
                 tmp_name.clone(),
                 att_id,
@@ -1776,6 +1795,7 @@ mod tests {
             let tmp_name = format!(".upload.{att_id}.tmp");
             let guard = UploadLifecycleGuard::new(
                 state.room.clone(),
+                "general",
                 Arc::clone(&room_dir),
                 tmp_name,
                 att_id.clone(),
@@ -1828,6 +1848,7 @@ mod tests {
             let tmp_name = format!(".upload.{att_id}.tmp");
             let guard = UploadLifecycleGuard::new(
                 state.room.clone(),
+                "general",
                 Arc::clone(&room_dir),
                 tmp_name,
                 att_id.clone(),

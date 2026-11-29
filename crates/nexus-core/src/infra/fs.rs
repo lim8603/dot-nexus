@@ -317,88 +317,277 @@ pub(crate) fn open_root_dir_handle(root: &Path) -> Result<Option<Dir>, DomainErr
     }
 }
 
-/// Removes orphaned `.upload.*.tmp` staging files and unreferenced published attachment files
-/// inside live rooms' `files/<room_id>/` directories during crash/restart boot recovery
-/// (`REQ-027 R1`, `NFR-006`).
-///
-/// Strictly uses capability handles (`open_child_dir_no_link`) and never touches live DB
-/// attachments, files tracked in `pending_file_deletions`, or symlinks/reparse points.
-pub(crate) fn sweep_orphaned_upload_files_from_root(
+/// Candidate orphaned upload files and scan failures observed while inspecting `files/` during
+/// boot recovery or post-boot background rescan (`REQ-028 R1`).
+#[derive(Debug, Default)]
+pub(crate) struct OrphanScanCandidates {
+    /// Regular non-symlink files discovered on disk as `(room_id, filename)`.
+    pub(crate) files: Vec<(String, String)>,
+    /// `true` when `files/` itself could not be opened or enumerated (requires full rescan).
+    pub(crate) rescan_all_rooms: bool,
+    /// Specific `room_id`s whose directory could not be opened, enumerated, or stat'd.
+    pub(crate) failed_room_scans: Vec<String>,
+}
+
+/// Outcome of deleting verified orphaned upload files relative to an open root handle (`REQ-028 R1`).
+#[derive(Debug, Default)]
+pub(crate) struct OrphanRemovalOutcome {
+    /// Number of orphaned files successfully unlinked in this pass.
+    pub(crate) removed: usize,
+    /// Files that could not be unlinked due to non-`NotFound` OS errors and must be retried.
+    pub(crate) failed_files: Vec<(String, String)>,
+}
+
+/// Scans `files/` (or a targeted subset of `room_id`s) strictly through capability handles
+/// (`open_child_dir_no_link`) to collect regular non-symlink candidate files while preserving
+/// every non-`NotFound` directory open, enumeration, or stat error for retry (`REQ-028 R1`).
+pub(crate) fn collect_boot_orphan_candidates_from_root(
     root_handle: &Dir,
-    live_rooms: &std::collections::HashSet<String>,
-    live_attachments_by_room: &std::collections::HashMap<String, std::collections::HashSet<String>>,
-    pending_paths: &std::collections::HashSet<String>,
-) -> usize {
-    let Ok(Some(files_dir)) = open_child_dir_no_link(root_handle, "files") else {
-        return 0;
-    };
-    let Ok(room_entries) = files_dir.entries() else {
-        return 0;
+    target_rooms: Option<&std::collections::HashSet<String>>,
+) -> OrphanScanCandidates {
+    let mut out = OrphanScanCandidates::default();
+
+    let files_dir = match open_child_dir_no_link(root_handle, "files") {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return out,
+        Err(err) => {
+            tracing::error!(
+                error = %err,
+                "boot orphan sweep failed to open files directory; scheduling full rescan"
+            );
+            out.rescan_all_rooms = true;
+            return out;
+        }
     };
 
-    let mut removed = 0_usize;
-    for entry_res in room_entries {
-        let Ok(entry) = entry_res else {
-            continue;
+    let room_ids_to_scan: Vec<String> = if let Some(targets) = target_rooms {
+        targets.iter().cloned().collect()
+    } else {
+        let entries = match files_dir.entries() {
+            Ok(entries) => entries,
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "boot orphan sweep failed to enumerate files directory; scheduling full rescan"
+                );
+                out.rescan_all_rooms = true;
+                return out;
+            }
         };
-        let Ok(room_id) = entry.file_name().into_string() else {
-            continue;
-        };
-        if !live_rooms.contains(&room_id) {
-            continue;
+        let mut ids = Vec::new();
+        for entry_res in entries {
+            match entry_res {
+                Ok(entry) => {
+                    if let Ok(room_id) = entry.file_name().into_string() {
+                        ids.push(room_id);
+                    }
+                }
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        "boot orphan sweep encountered entry error in files directory; scheduling full rescan"
+                    );
+                    out.rescan_all_rooms = true;
+                }
+            }
         }
-        let room_rel = format!("files/{room_id}");
-        if pending_paths.contains(&room_rel) {
-            continue;
-        }
-        let Ok(Some(room_dir)) = open_child_dir_no_link(&files_dir, &room_id) else {
-            continue;
-        };
-        let Ok(file_entries) = room_dir.entries() else {
-            continue;
-        };
+        ids
+    };
 
-        for f_res in file_entries {
-            let Ok(f_entry) = f_res else {
+    for room_id in room_ids_to_scan {
+        if NexusDataDir::validate_single_segment(&room_id, "room_id").is_err() {
+            continue;
+        }
+        let room_dir = match open_child_dir_no_link(&files_dir, &room_id) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => continue,
+            Err(err) => {
+                tracing::error!(
+                    room_id = %room_id,
+                    error = %err,
+                    "boot orphan sweep failed to open room files directory; scheduling room rescan"
+                );
+                out.failed_room_scans.push(room_id);
                 continue;
+            }
+        };
+
+        let file_entries = match room_dir.entries() {
+            Ok(entries) => entries,
+            Err(err) => {
+                tracing::error!(
+                    room_id = %room_id,
+                    error = %err,
+                    "boot orphan sweep failed to enumerate room files directory; scheduling room rescan"
+                );
+                out.failed_room_scans.push(room_id);
+                continue;
+            }
+        };
+
+        let mut room_scan_failed = false;
+        for f_res in file_entries {
+            let f_entry = match f_res {
+                Ok(entry) => entry,
+                Err(err) => {
+                    tracing::error!(
+                        room_id = %room_id,
+                        error = %err,
+                        "boot orphan sweep encountered entry error in room directory; scheduling room rescan"
+                    );
+                    room_scan_failed = true;
+                    continue;
+                }
             };
             let Ok(name) = f_entry.file_name().into_string() else {
                 continue;
             };
-            let Ok(meta) = room_dir.symlink_metadata(&name) else {
+            let meta = match room_dir.symlink_metadata(&name) {
+                Ok(m) => m,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => {
+                    tracing::error!(
+                        room_id = %room_id,
+                        filename = %name,
+                        error = %err,
+                        "boot orphan sweep failed to stat room file; scheduling room rescan"
+                    );
+                    room_scan_failed = true;
+                    continue;
+                }
+            };
+            if is_cap_link_or_reparse(&meta) || !meta.file_type().is_file() {
                 continue;
+            }
+            out.files.push((room_id.clone(), name));
+        }
+        if room_scan_failed {
+            out.failed_room_scans.push(room_id);
+        }
+    }
+
+    out
+}
+
+/// Removes verified orphaned upload files relative to `root_handle` strictly via capability
+/// handles (`open_child_dir_no_link`) and returns all non-`NotFound` failures for retry
+/// (`REQ-028 R1`).
+pub(crate) fn remove_boot_orphan_files_from_root(
+    root_handle: &Dir,
+    targets: &[(String, String)],
+    #[cfg(test)] fail_remove_counter: &std::sync::atomic::AtomicU32,
+) -> OrphanRemovalOutcome {
+    let mut out = OrphanRemovalOutcome::default();
+    if targets.is_empty() {
+        return out;
+    }
+
+    let files_dir = match open_child_dir_no_link(root_handle, "files") {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return out,
+        Err(err) => {
+            tracing::error!(
+                error = %err,
+                "boot orphan removal failed to open files directory; retaining targets for retry"
+            );
+            out.failed_files.extend(targets.iter().cloned());
+            return out;
+        }
+    };
+
+    let mut by_room: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+    for (room_id, name) in targets {
+        by_room
+            .entry(room_id.as_str())
+            .or_default()
+            .push(name.as_str());
+    }
+
+    for (room_id, filenames) in by_room {
+        let room_dir = match open_child_dir_no_link(&files_dir, room_id) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => continue,
+            Err(err) => {
+                tracing::error!(
+                    room_id = %room_id,
+                    error = %err,
+                    "boot orphan removal failed to open room directory; retaining files for retry"
+                );
+                for name in filenames {
+                    out.failed_files.push((room_id.to_owned(), name.to_owned()));
+                }
+                continue;
+            }
+        };
+
+        for name in filenames {
+            let meta = match room_dir.symlink_metadata(name) {
+                Ok(m) => m,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => {
+                    tracing::error!(
+                        room_id = %room_id,
+                        filename = %name,
+                        error = %err,
+                        "boot orphan removal failed to stat file; retaining for retry"
+                    );
+                    out.failed_files.push((room_id.to_owned(), name.to_owned()));
+                    continue;
+                }
             };
             if is_cap_link_or_reparse(&meta) || !meta.file_type().is_file() {
                 continue;
             }
 
-            let is_tmp = name.starts_with(".upload.") && name.ends_with(".tmp");
-            let is_live = live_attachments_by_room
-                .get(&room_id)
-                .is_some_and(|set| set.contains(&name));
-            let file_rel = format!("files/{room_id}/{name}");
-            let is_pending = pending_paths.contains(&file_rel);
+            #[cfg(test)]
+            {
+                use std::sync::atomic::Ordering;
+                let mut cur = fail_remove_counter.load(Ordering::Acquire);
+                let mut injected = false;
+                while cur > 0 {
+                    match fail_remove_counter.compare_exchange_weak(
+                        cur,
+                        cur - 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            injected = true;
+                            break;
+                        }
+                        Err(actual) => cur = actual,
+                    }
+                }
+                if injected {
+                    tracing::error!(
+                        room_id = %room_id,
+                        filename = %name,
+                        "injected boot orphan remove_file failure; retaining for retry"
+                    );
+                    out.failed_files.push((room_id.to_owned(), name.to_owned()));
+                    continue;
+                }
+            }
 
-            if is_tmp || (!is_live && !is_pending) {
-                match room_dir.remove_file(&name) {
-                    Ok(()) => {
-                        removed += 1;
-                    }
-                    Err(err) if err.kind() == ErrorKind::NotFound => {}
-                    Err(err) => {
-                        tracing::warn!(
-                            room_id = %room_id,
-                            filename = %name,
-                            error = %err,
-                            "boot recovery failed to remove orphaned upload file"
-                        );
-                    }
+            match room_dir.remove_file(name) {
+                Ok(()) => {
+                    out.removed += 1;
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => {
+                    tracing::error!(
+                        room_id = %room_id,
+                        filename = %name,
+                        error = %err,
+                        "boot orphan removal failed to unlink file; retaining for retry"
+                    );
+                    out.failed_files.push((room_id.to_owned(), name.to_owned()));
                 }
             }
         }
     }
 
-    removed
+    out
 }
 
 /// Deletes a single room attachment file (`files/<room_id>/<attachment_id>`) strictly relative to

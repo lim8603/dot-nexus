@@ -519,11 +519,18 @@ async fn run_hub_server<W: Write>(
     let store = HubStore::open_file(layout.db_path())?;
     let clock = SystemClock;
     let recovery = store.recover_on_boot(clock.now_utc()).await?;
-    if recovery.offlined_workers > 0 || recovery.cancelled_runs > 0 || recovery.expired_locks > 0 {
+    if recovery.offlined_workers > 0
+        || recovery.cancelled_runs > 0
+        || recovery.expired_locks > 0
+        || recovery.orphaned_upload_files_removed > 0
+        || recovery.orphaned_upload_files_pending > 0
+    {
         tracing::info!(
             workers_offline = recovery.offlined_workers,
             runs_cancelled = recovery.cancelled_runs,
             expired_locks = recovery.expired_locks,
+            orphaned_uploads_removed = recovery.orphaned_upload_files_removed,
+            orphaned_uploads_pending_retry = recovery.orphaned_upload_files_pending,
             "completed SQLite boot recovery"
         );
     }
