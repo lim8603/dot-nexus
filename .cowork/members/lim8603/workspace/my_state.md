@@ -21,7 +21,7 @@
 | Task ID | 제목 | 관련 Milestone | 상태 | 진행률 | 블로커 |
 |---|---|---|---|---|---|
 | `TASK-004` | 허브 HTTP/WS(`axum` + `tokio-rustls`) 방·메시지·스트리밍 파일·Human Presence·mDNS | `MS-1` | Done | 100% | 없음 (`REQ-029` 0/0/0 사인오프) |
-| `TASK-005` | 내장 Web UI(Preact + Signals + Vite → `rust-embed`, `T2` `embedded-ui` feature) | `MS-1` | Review | 100% | `REQ-031` 대기 |
+| `TASK-005` | 내장 Web UI(Preact + Signals + Vite → `rust-embed`, `T2` `embedded-ui` feature) | `MS-1` | Review | 100% | `REQ-032` 대기 |
 
 ---
 
@@ -42,11 +42,13 @@
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: **`REQ-031` 최종 재검증 회신 확인·반입** → `TASK-005` `Done` (`MS-1` 완료) → **`MS-2` `TASK-006`**(공유 자원 락 · Fencing Token · FIFO 대기 큐) 착수.
+- 다음 순서: **`REQ-032` 최종 재검증 회신 확인·반입** → `TASK-005` `Done` (`MS-1` 완료) → **`MS-2` `TASK-006`**(공유 자원 락 · Fencing Token · FIFO 대기 큐) 착수.
 
 ---
 
 ## 최근 결정/작업 메모
+
+- 2026-11-29: `REQ-031` (`review_2026-11-29_007.md`, Critical 0 · Major 2 · Minor 0) 반입 및 R1~R2 전수 해소(WS `onDisconnect` 즉시 커서 동결 · `applyRestPostedMessageToTimeline` `lastRoomSeq` 비갱신 · 초기 로드 중 단절/중첩 재접속 방어, 다중 파일 업로드 배치 `AbortController` + `authGeneration` + `signOut` 동기 초기화 + `pendingLogoutPromise` 직렬화, Web Vitest **13/13** · 47.2 KB gzip · `fmt`/`clippy --locked` 양 feature 경고 0건 · 오프라인 `cargo check` · **Rust 83/83 통과**) → `REQ-032` 최종 재검증 발행 및 Orca 리뷰어 직접 요청.
 
 - 2026-11-29: `REQ-030` (`review_2026-11-29_006.md`, Critical 0 · Major 4 · Minor 1) 반입 및 R1~R5 전수 해소(`web/dist/` Git 추적 + `crates/nexus-core/build.rs` + `web/README.md`, 전 로드 방 `stale`/`staleEpoch`·무제한 `has_more=false` 재동기화·`resyncCursor` 실시간 WS 격리·재시도 배너, `composers` 방별 초안/첨부/업로드 격리 및 취소/로그아웃 레이스 차단, `UiWsClient` 비정상 종료 백오프 `/api/v1/auth/me` 세션 프로브 `401` 로그아웃/네트워크 오류 재시도, `AdminUsersModal` 훅 순서 정규화 및 재개방마다 목록 갱신, Web Vitest **9/9** · 46.8 KB gzip · `fmt`/`clippy --locked` 양 feature 경고 0건 · 오프라인 기본/`--no-default-features` 양쪽 빌드 · **Rust 83/83 통과**) → `REQ-031` 최종 재검증 발행 및 Orca 리뷰어 직접 요청.
 
