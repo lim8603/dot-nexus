@@ -1,22 +1,33 @@
 //! Single binary entrypoint for `dot-nexus` (`interface_contract.md` §6).
 
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use nexus_agent::{AgentDaemon, AgentDaemonConfig};
-use nexus_core::domain::auth::DEFAULT_ADMIN_HUMAN_ID;
-use nexus_core::domain::model::DEFAULT_DISCONNECT_GRACE_SEC;
+use nexus_core::domain::auth::{DEFAULT_ADMIN_HUMAN_ID, is_loopback_host};
+use nexus_core::domain::media::DEFAULT_MAX_UPLOAD_BYTES;
+use nexus_core::domain::model::{DEFAULT_DISCONNECT_GRACE_SEC, HubConfig};
 use nexus_core::infra::fs::NexusDataDir;
+use nexus_core::infra::mdns::{MdnsAdvertiser, MdnsConfig};
 use nexus_core::infra::store::HubStore;
-use nexus_core::infra::tls::{ExportedCaInfo, export_ca_pem};
-use nexus_core::ports::SystemClock;
-use nexus_core::service::auth::AuthService;
+use nexus_core::infra::tls::{
+    ExportedCaInfo, TlsCertSource, TlsConfig, TlsRuntimeBundle, export_ca_pem, prepare_tls_runtime,
+};
+use nexus_core::ports::{Clock, SystemClock};
+use nexus_core::service::auth::{AuthService, BootstrapOutcome};
+use nexus_core::{AppState, BoundHubServer, build_router};
 use nexus_mcp::{McpServerConfig, McpToolRegistry};
 use nexus_protocol::mcp::McpMilestoneGate;
-use nexus_protocol::{AdapterKind, DomainError, ErrorCode, HumanWithTokenResponse, SecretToken};
+use nexus_protocol::{
+    AdapterKind, AuthModeResponse, DomainError, ErrorCode, HealthResponse, HumanWithTokenResponse,
+    RoomListResponse, SecretToken,
+};
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 /// Local-first, air-gapped multi-agent collaboration hub (`dot-nexus`).
@@ -348,12 +359,66 @@ impl From<CliAdapterKind> for AdapterKind {
 
 async fn execute(command: Command) -> Result<(), DomainError> {
     match command {
-        Command::Up { host, port, .. } => Err(DomainError::feature_not_enabled(format!(
-            "dot-nexus up ({host}:{port}) runtime listener will be wired in TASK-004 (SQLite TASK-002 and Auth/TLS TASK-003 ready)."
-        ))),
-        Command::Hub { host, port, .. } => Err(DomainError::feature_not_enabled(format!(
-            "dot-nexus hub ({host}:{port}) runtime listener will be wired in TASK-004 (SQLite TASK-002 and Auth/TLS TASK-003 ready)."
-        ))),
+        Command::Up {
+            host,
+            port,
+            data_dir,
+            save_tokens,
+            no_auth,
+            allow_insecure_http,
+            no_mdns,
+            worker_config: _,
+        } => {
+            let shutdown = spawn_ctrl_c_shutdown();
+            run_hub_server(
+                HubLaunchOptions {
+                    host,
+                    port,
+                    data_dir,
+                    is_up_mode: true,
+                    save_tokens,
+                    no_auth,
+                    tls_cert: None,
+                    tls_key: None,
+                    allow_insecure_http,
+                    no_mdns,
+                },
+                shutdown,
+                None,
+                &mut std::io::stdout().lock(),
+            )
+            .await
+        }
+        Command::Hub {
+            host,
+            port,
+            data_dir,
+            tls_cert,
+            tls_key,
+            allow_insecure_http,
+            no_auth,
+            no_mdns,
+        } => {
+            let shutdown = spawn_ctrl_c_shutdown();
+            run_hub_server(
+                HubLaunchOptions {
+                    host,
+                    port,
+                    data_dir,
+                    is_up_mode: false,
+                    save_tokens: true,
+                    no_auth,
+                    tls_cert,
+                    tls_key,
+                    allow_insecure_http,
+                    no_mdns,
+                },
+                shutdown,
+                None,
+                &mut std::io::stdout().lock(),
+            )
+            .await
+        }
         Command::Agent {
             hub,
             token,
@@ -395,10 +460,361 @@ async fn execute(command: Command) -> Result<(), DomainError> {
             )))
         }
         Command::Admin { action } => execute_admin(action).await,
-        Command::Status { hub, .. } => Err(DomainError::feature_not_enabled(format!(
-            "dot-nexus status ({hub}) client check will be wired in TASK-004."
-        ))),
+        Command::Status {
+            hub,
+            token,
+            tls_ca,
+            tls_pin,
+        } => {
+            if tls_pin.is_some() {
+                return Err(DomainError::feature_not_enabled(
+                    "Certificate pin verification (--tls-pin) for `dot-nexus status` is not yet wired; pass --tls-ca <ca.pem>.",
+                ));
+            }
+            execute_status(&hub, token.as_ref(), tls_ca.as_deref()).await
+        }
     }
+}
+
+struct HubLaunchOptions {
+    host: String,
+    port: u16,
+    data_dir: PathBuf,
+    is_up_mode: bool,
+    save_tokens: bool,
+    no_auth: bool,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    allow_insecure_http: bool,
+    no_mdns: bool,
+}
+
+fn spawn_ctrl_c_shutdown() -> CancellationToken {
+    let token = CancellationToken::new();
+    let cloned = token.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            tracing::info!("received Ctrl+C; shutting down dot-nexus hub cleanly");
+            cloned.cancel();
+        }
+    });
+    token
+}
+
+async fn run_hub_server<W: Write>(
+    opts: HubLaunchOptions,
+    shutdown: CancellationToken,
+    ready_tx: Option<tokio::sync::oneshot::Sender<SocketAddr>>,
+    banner_writer: &mut W,
+) -> Result<(), DomainError> {
+    let layout = NexusDataDir::new(&opts.data_dir);
+    let tls_cfg = TlsConfig::resolve(
+        &opts.host,
+        opts.tls_cert,
+        opts.tls_key,
+        opts.allow_insecure_http,
+    )?;
+    let tls_bundle = prepare_tls_runtime(&layout, &tls_cfg, &opts.host)?;
+
+    let store = HubStore::open_file(layout.db_path())?;
+    let clock = SystemClock;
+    let recovery = store.recover_on_boot(clock.now_utc()).await?;
+    if recovery.offlined_workers > 0 || recovery.cancelled_runs > 0 || recovery.expired_locks > 0 {
+        tracing::info!(
+            workers_offline = recovery.offlined_workers,
+            runs_cancelled = recovery.cancelled_runs,
+            expired_locks = recovery.expired_locks,
+            "completed SQLite boot recovery"
+        );
+    }
+    if let Err(err) = store.sweep_pending_file_deletions(&layout).await {
+        tracing::warn!(error = %err, "boot pending file deletion sweep reported an error");
+    }
+
+    let hub_config = HubConfig {
+        data_dir: opts.data_dir.clone(),
+        bind_host: opts.host.clone(),
+        auth_enabled: !opts.no_auth,
+        tls_enabled: tls_cfg.enabled,
+        is_up_mode: opts.is_up_mode,
+        save_tokens: opts.save_tokens,
+        allow_insecure_http: opts.allow_insecure_http,
+        max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
+    };
+
+    let (state, _bus) = AppState::with_defaults(hub_config.clone(), store);
+    let boot = state.auth.bootstrap().await?;
+    let router = build_router(Arc::new(state));
+
+    let server = BoundHubServer::bind(
+        &opts.host,
+        opts.port,
+        router,
+        tls_bundle.as_ref().map(|b| Arc::clone(&b.server_config)),
+    )
+    .await?;
+    let local_addr = server.local_addr();
+
+    let mdns = MdnsAdvertiser::start(
+        &MdnsConfig {
+            enabled: !opts.no_mdns,
+            port: local_addr.port(),
+            instance_name: None,
+        },
+        &opts.host,
+        tls_cfg.enabled,
+    );
+
+    write_hub_startup_banner(
+        banner_writer,
+        &hub_config,
+        local_addr,
+        &boot,
+        tls_bundle.as_ref(),
+        mdns.is_some(),
+    )?;
+
+    if let Some(tx) = ready_tx {
+        let _ = tx.send(local_addr);
+    }
+
+    let serve_res = server.serve_until(shutdown).await;
+    drop(mdns);
+    serve_res
+}
+
+fn write_hub_startup_banner<W: Write>(
+    writer: &mut W,
+    config: &HubConfig,
+    local_addr: SocketAddr,
+    boot: &BootstrapOutcome,
+    tls_bundle: Option<&TlsRuntimeBundle>,
+    mdns_active: bool,
+) -> Result<(), DomainError> {
+    let scheme = if config.tls_enabled { "https" } else { "http" };
+    let mode_label = if config.is_up_mode {
+        "up (Tier 1 local-user)"
+    } else {
+        "hub (Tier 2 server)"
+    };
+    let io_res = (|| -> std::io::Result<()> {
+        writeln!(
+            writer,
+            "dot-nexus {mode_label} listening on {scheme}://{local_addr}"
+        )?;
+        if config.is_up_mode && !is_loopback_host(&config.bind_host) {
+            writeln!(
+                writer,
+                "NOTICE: `up --host {}` encrypts LAN transport but remains Tier 1 (same-OS-user) isolation.",
+                config.bind_host
+            )?;
+        }
+        if config.allow_insecure_http && !config.tls_enabled && !is_loopback_host(&config.bind_host)
+        {
+            writeln!(
+                writer,
+                "WARNING: Plaintext HTTP/WS enabled on non-loopback bind (--allow-insecure-http)."
+            )?;
+        }
+        if !config.auth_enabled {
+            writeln!(
+                writer,
+                "WARNING: Authentication disabled (--no-auth); Worker channel isolation remains active."
+            )?;
+        }
+        if let Some(bundle) = tls_bundle {
+            writeln!(
+                writer,
+                "TLS SHA-256 (--tls-pin): {}",
+                bundle.fingerprint_sha256
+            )?;
+            if matches!(bundle.source, TlsCertSource::AutoLocalCa { .. }) {
+                writeln!(
+                    writer,
+                    "Export local CA for remote browsers/agents: dot-nexus admin tls export-ca --data-dir {} --out ca.pem",
+                    config.data_dir.display()
+                )?;
+            }
+        }
+        if mdns_active {
+            writeln!(
+                writer,
+                "mDNS LAN discovery: enabled (_dot-nexus._tcp.local.)"
+            )?;
+        }
+        if let Some(admin_tok) = &boot.initial_admin_token {
+            let scope_note = if boot.admin_token_ephemeral {
+                "memory-only for this `up` session"
+            } else {
+                "persisted hash; shown once"
+            };
+            writeln!(writer, "Initial Admin token ({scope_note}):")?;
+            writeln!(writer, "{}", admin_tok.expose())?;
+        }
+        if let Some(worker_tok) = &boot.initial_worker_token {
+            writeln!(writer, "Cluster Worker registration token (shown once):")?;
+            writeln!(writer, "{}", worker_tok.expose())?;
+        }
+        writer.flush()?;
+        Ok(())
+    })();
+
+    io_res.map_err(|err| {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            format!("Failed to write or flush hub startup banner/credentials to stdout: {err}"),
+        )
+    })
+}
+
+async fn execute_status(
+    hub_url: &str,
+    token: Option<&SecretToken>,
+    tls_ca: Option<&Path>,
+) -> Result<(), DomainError> {
+    let mut builder = reqwest::Client::builder()
+        .use_rustls_tls()
+        .timeout(Duration::from_secs(10));
+    if let Some(ca_path) = tls_ca {
+        let ca_bytes = std::fs::read(ca_path).map_err(|err| {
+            DomainError::validation(format!(
+                "Failed to read --tls-ca file '{}': {err}",
+                ca_path.display()
+            ))
+        })?;
+        let cert = reqwest::Certificate::from_pem(&ca_bytes).map_err(|err| {
+            DomainError::validation(format!(
+                "Failed to parse PEM CA certificate '{}': {err}",
+                ca_path.display()
+            ))
+        })?;
+        builder = builder.add_root_certificate(cert);
+    }
+    let client = builder.build().map_err(|err| {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            format!("Failed to construct HTTP status client: {err}"),
+        )
+    })?;
+
+    let base = hub_url.trim_end_matches('/');
+    let health: HealthResponse = client
+        .get(format!("{base}/api/v1/health"))
+        .send()
+        .await
+        .map_err(|err| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                format!("Failed to reach hub at '{base}': {err}"),
+            )
+        })?
+        .error_for_status()
+        .map_err(|err| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                format!("Hub health check returned error status: {err}"),
+            )
+        })?
+        .json()
+        .await
+        .map_err(|err| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                format!("Failed to decode hub health response: {err}"),
+            )
+        })?;
+
+    let mode: AuthModeResponse = client
+        .get(format!("{base}/api/v1/auth/mode"))
+        .send()
+        .await
+        .map_err(|err| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                format!("Failed to query hub auth mode: {err}"),
+            )
+        })?
+        .error_for_status()
+        .map_err(|err| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                format!("Hub auth mode returned error status: {err}"),
+            )
+        })?
+        .json()
+        .await
+        .map_err(|err| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                format!("Failed to decode hub auth mode response: {err}"),
+            )
+        })?;
+
+    let rooms_count = if let Some(tok) = token {
+        let rooms: RoomListResponse = client
+            .get(format!("{base}/api/v1/rooms"))
+            .bearer_auth(tok.expose())
+            .send()
+            .await
+            .map_err(|err| {
+                DomainError::new(
+                    ErrorCode::ErrInternal,
+                    format!("Failed to query hub rooms: {err}"),
+                )
+            })?
+            .error_for_status()
+            .map_err(|err| {
+                DomainError::unauthorized(format!(
+                    "Hub rejected status credential when listing rooms: {err}"
+                ))
+            })?
+            .json()
+            .await
+            .map_err(|err| {
+                DomainError::new(
+                    ErrorCode::ErrInternal,
+                    format!("Failed to decode hub rooms response: {err}"),
+                )
+            })?;
+        Some(rooms.rooms.len())
+    } else {
+        None
+    };
+
+    let mut stdout = std::io::stdout().lock();
+    let io_res = (|| -> std::io::Result<()> {
+        writeln!(stdout, "Hub: {base}")?;
+        writeln!(
+            stdout,
+            "Status: {} (version {}, protocol v{})",
+            health.status, health.version, health.protocol_version
+        )?;
+        writeln!(
+            stdout,
+            "Auth: {} | TLS: {}",
+            if mode.auth_enabled {
+                "enabled"
+            } else {
+                "disabled (--no-auth)"
+            },
+            if mode.tls_enabled {
+                "enabled"
+            } else {
+                "disabled"
+            }
+        )?;
+        if let Some(count) = rooms_count {
+            writeln!(stdout, "Rooms: {count}")?;
+        }
+        stdout.flush()?;
+        Ok(())
+    })();
+    io_res.map_err(|err| {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            format!("Failed to write status output: {err}"),
+        )
+    })
 }
 
 async fn execute_admin(action: AdminCommand) -> Result<(), DomainError> {
@@ -799,5 +1215,60 @@ mod tests {
         .expect_err("flush failure must return error");
         assert!(err_flush.message.contains("reset-admin-token"));
         assert!(!err_flush.message.contains("dnx_h_admin_secret_test_value"));
+    }
+
+    #[tokio::test]
+    async fn cli_up_server_starts_serves_status_and_shuts_down_cleanly() {
+        let base_tmp = std::env::temp_dir().join(format!(
+            "dot-nexus-cli-up-test-{}",
+            nexus_protocol::new_uuid_v7()
+        ));
+        let data_dir = base_tmp.join("nexus");
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let shutdown_srv = shutdown.clone();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let data_dir_srv = data_dir.clone();
+
+        let srv_task = tokio::spawn(async move {
+            let mut banner_buf = Vec::new();
+            let res = super::run_hub_server(
+                super::HubLaunchOptions {
+                    host: "127.0.0.1".to_owned(),
+                    port: 0,
+                    data_dir: data_dir_srv,
+                    is_up_mode: true,
+                    save_tokens: false,
+                    no_auth: false,
+                    tls_cert: None,
+                    tls_key: None,
+                    allow_insecure_http: false,
+                    no_mdns: true,
+                },
+                shutdown_srv,
+                Some(ready_tx),
+                &mut banner_buf,
+            )
+            .await;
+            (res, String::from_utf8_lossy(&banner_buf).into_owned())
+        });
+
+        let bound_addr = tokio::time::timeout(std::time::Duration::from_secs(10), ready_rx)
+            .await
+            .expect("hub bound in time")
+            .expect("ready addr");
+
+        let base_url = format!("http://{bound_addr}");
+        super::execute_status(&base_url, None, None)
+            .await
+            .expect("status succeeds against running up server");
+
+        shutdown.cancel();
+        let (srv_res, banner) = srv_task.await.expect("server task joined");
+        srv_res.expect("server exited cleanly");
+        assert!(banner.contains("dot-nexus up (Tier 1 local-user) listening on http://"));
+        assert!(banner.contains("Initial Admin token (memory-only for this `up` session):"));
+        assert!(banner.contains("dnx_h_admin_"));
+
+        let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }

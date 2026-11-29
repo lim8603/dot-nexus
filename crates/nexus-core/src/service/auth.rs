@@ -28,7 +28,7 @@ use crate::domain::auth::{
     is_same_origin_fetch_site, is_worker_client_header, no_active_admin_credential_error,
     validate_creatable_human_id, validate_display_name, validate_worker_id,
 };
-use crate::domain::model::{ActorContext, BootstrapMode, HubConfig};
+use crate::domain::model::{ActorContext, BootstrapMode, DomainEvent, HubConfig};
 use crate::infra::fs::{AuthJsonFile, NexusDataDir};
 use crate::infra::store::{HubStore, StoreBackend, format_utc_ts};
 use crate::infra::tls::{ExportedCaInfo, export_ca_pem};
@@ -290,13 +290,41 @@ impl AuthRuntimeInner {
         }
     }
 
-    fn update_human_ws_profile(&mut self, human_id: &str, display_name: &str, role: HumanRole) {
+    fn update_human_ws_profile(
+        &mut self,
+        human_id: &str,
+        display_name: &str,
+        role: HumanRole,
+    ) -> usize {
+        let mut updated = 0usize;
         for ws in self.human_ws_conns.values_mut() {
             if ws.human_id == human_id {
                 ws.display_name = display_name.to_owned();
                 ws.role = role;
+                updated += 1;
             }
         }
+        updated
+    }
+
+    fn snapshot_online_humans(&self) -> Vec<HumanPresenceDto> {
+        let mut out: Vec<HumanPresenceDto> = self
+            .human_ws_conns
+            .values()
+            .map(|ws| HumanPresenceDto {
+                human_id: ws.human_id.clone(),
+                display_name: ws.display_name.clone(),
+                role: ws.role,
+                active_room_id: ws.active_room_id.clone(),
+                connected_at: ws.connected_at,
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.connected_at
+                .cmp(&b.connected_at)
+                .then_with(|| a.human_id.cmp(&b.human_id))
+        });
+        out
     }
 }
 
@@ -1015,6 +1043,7 @@ impl AuthService {
             let owned_tx = hash.to_owned();
             let owned_post = hash.to_owned();
             let runtime_arc = Arc::clone(&self.runtime);
+            let events_post = Arc::clone(&self.events);
             self.store
                 .write_with_post_commit(
                     move |tx| {
@@ -1026,10 +1055,16 @@ impl AuthService {
                         Ok(())
                     },
                     move |_| {
-                        let mut rt = runtime_arc
-                            .write()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        rt.disconnect_session_ws(&owned_post);
+                        let maybe_snapshot = {
+                            let mut rt = runtime_arc
+                                .write()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            let removed = rt.disconnect_session_ws(&owned_post);
+                            (removed > 0).then(|| rt.snapshot_online_humans())
+                        };
+                        if let Some(snapshot) = maybe_snapshot {
+                            events_post.publish(DomainEvent::HumanPresenceUpdated(snapshot));
+                        }
                     },
                 )
                 .await?;
@@ -1083,6 +1118,12 @@ impl AuthService {
                 }
             }
         } else if let Some(cookie) = &headers.session_cookie {
+            if self.has_explicit_cross_origin_header(headers) {
+                return Err(DomainError::new(
+                    ErrorCode::ErrHumanPrivilegeRequired,
+                    "Cross-origin browser WebSocket upgrade rejected.",
+                ));
+            }
             if !self.config.auth_enabled {
                 self.verify_no_auth_browser_origin(headers, RouteAuthTier::Human)?;
             }
@@ -1102,6 +1143,8 @@ impl AuthService {
         let runtime_tx = Arc::clone(&self.runtime);
         let runtime_post = Arc::clone(&self.runtime);
         let runtime_cleanup = Arc::clone(&self.runtime);
+        let events_post = Arc::clone(&self.events);
+        let events_cleanup = Arc::clone(&self.events);
         let ws_id_post = ws_conn_id.clone();
         let ws_id_cleanup = ws_conn_id.clone();
         let cancel_post = cancel_token.clone();
@@ -1163,33 +1206,45 @@ impl AuthService {
                     if outcome.expires_at.is_some() {
                         let _ = expiry_watch_tx.send(outcome.expires_at);
                     }
-                    let mut rt = runtime_post
-                        .write()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    rt.sweep_expired_human_ws(now);
-                    rt.human_ws_conns.insert(
-                        ws_id_post,
-                        ActiveHumanWs {
-                            human_id: outcome.identity.human_id.clone(),
-                            display_name: outcome.identity.display_name.clone(),
-                            role: outcome.identity.role,
-                            session_id_hash: outcome.session_id_hash.clone(),
-                            expires_at: outcome.expires_at,
-                            active_room_id,
-                            connected_at: now,
-                            cancel_token: cancel_post,
-                            expiry_watch_tx: outcome.expires_at.map(|_| expiry_watch_tx),
-                        },
-                    );
+                    let snapshot = {
+                        let mut rt = runtime_post
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        rt.sweep_expired_human_ws(now);
+                        rt.human_ws_conns.insert(
+                            ws_id_post,
+                            ActiveHumanWs {
+                                human_id: outcome.identity.human_id.clone(),
+                                display_name: outcome.identity.display_name.clone(),
+                                role: outcome.identity.role,
+                                session_id_hash: outcome.session_id_hash.clone(),
+                                expires_at: outcome.expires_at,
+                                active_room_id,
+                                connected_at: now,
+                                cancel_token: cancel_post,
+                                expiry_watch_tx: outcome.expires_at.map(|_| expiry_watch_tx),
+                            },
+                        );
+                        rt.snapshot_online_humans()
+                    };
+                    events_post.publish(DomainEvent::HumanPresenceUpdated(snapshot));
                 },
                 move |_conn, _undelivered| {
                     // Caller cancelled before receiving `HumanWsRegistration`; immediately remove
                     // and cancel ONLY this undelivered `ws_conn_id` (`REQ-023 R1`).
-                    let mut rt = runtime_cleanup
-                        .write()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if let Some(ws) = rt.human_ws_conns.remove(&ws_id_cleanup) {
-                        ws.cancel_token.cancel();
+                    let maybe_snapshot = {
+                        let mut rt = runtime_cleanup
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if let Some(ws) = rt.human_ws_conns.remove(&ws_id_cleanup) {
+                            ws.cancel_token.cancel();
+                            Some(rt.snapshot_online_humans())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(snapshot) = maybe_snapshot {
+                        events_cleanup.publish(DomainEvent::HumanPresenceUpdated(snapshot));
                     }
                 },
             )
@@ -1204,6 +1259,7 @@ impl AuthService {
                 expiry_watch_rx,
                 Arc::clone(&self.clock),
                 Arc::clone(&self.runtime),
+                Arc::clone(&self.events),
             ));
         }
 
@@ -1214,27 +1270,74 @@ impl AuthService {
         })
     }
 
-    /// Removes a closed `WS /ws/ui` Human connection from presence tracking and cancels its
-    /// token so any active expiry watcher task exits immediately (`REQ-023 R2`).
+    /// Removes a closed `WS /ws/ui` Human connection from presence tracking, cancels its token
+    /// so any active expiry watcher exits immediately, and broadcasts updated Human presence.
     pub fn unregister_human_ws(&self, ws_conn_id: &str) {
-        let mut rt = self
-            .runtime
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(ws) = rt.human_ws_conns.remove(ws_conn_id) {
-            ws.cancel_token.cancel();
+        let maybe_snapshot = {
+            let mut rt = self
+                .runtime
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(ws) = rt.human_ws_conns.remove(ws_conn_id) {
+                ws.cancel_token.cancel();
+                Some(rt.snapshot_online_humans())
+            } else {
+                None
+            }
+        };
+        if let Some(snapshot) = maybe_snapshot {
+            self.events
+                .publish(DomainEvent::HumanPresenceUpdated(snapshot));
         }
+    }
+
+    /// Updates the subscribed room (`room.subscribe`) for an active `WS /ws/ui` Human connection
+    /// and broadcasts `human.presence_updated` (`FR-019`, `interface_contract.md` §3.1).
+    pub fn update_human_ws_active_room(
+        &self,
+        ws_conn_id: &str,
+        active_room_id: Option<String>,
+    ) -> bool {
+        let maybe_snapshot = {
+            let mut rt = self
+                .runtime
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(ws) = rt.human_ws_conns.get_mut(ws_conn_id) {
+                if ws.active_room_id != active_room_id {
+                    ws.active_room_id = active_room_id;
+                    Some(rt.snapshot_online_humans())
+                } else {
+                    None
+                }
+            } else {
+                return false;
+            }
+        };
+        if let Some(snapshot) = maybe_snapshot {
+            self.events
+                .publish(DomainEvent::HumanPresenceUpdated(snapshot));
+        }
+        true
     }
 
     /// Cancels and removes any `WS /ws/ui` connections whose backing session has expired (`REQ-022 R2`).
     #[must_use]
     pub fn sweep_expired_human_ws(&self) -> usize {
         let now = self.clock.now_utc();
-        let mut rt = self
-            .runtime
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        rt.sweep_expired_human_ws(now)
+        let (removed, snapshot) = {
+            let mut rt = self
+                .runtime
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let removed = rt.sweep_expired_human_ws(now);
+            let snap = (removed > 0).then(|| rt.snapshot_online_humans());
+            (removed, snap)
+        };
+        if let Some(snap) = snapshot {
+            self.events.publish(DomainEvent::HumanPresenceUpdated(snap));
+        }
+        removed
     }
 
     /// Returns currently online Human accounts (`GET /api/v1/humans/presence`, `FR-019`),
@@ -1242,27 +1345,18 @@ impl AuthService {
     #[must_use]
     pub fn online_humans(&self) -> Vec<HumanPresenceDto> {
         let now = self.clock.now_utc();
-        let mut rt = self
-            .runtime
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        rt.sweep_expired_human_ws(now);
-        let mut out: Vec<HumanPresenceDto> = rt
-            .human_ws_conns
-            .values()
-            .map(|ws| HumanPresenceDto {
-                human_id: ws.human_id.clone(),
-                display_name: ws.display_name.clone(),
-                role: ws.role,
-                active_room_id: ws.active_room_id.clone(),
-                connected_at: ws.connected_at,
-            })
-            .collect();
-        out.sort_by(|a, b| {
-            a.connected_at
-                .cmp(&b.connected_at)
-                .then_with(|| a.human_id.cmp(&b.human_id))
-        });
+        let (out, changed) = {
+            let mut rt = self
+                .runtime
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let removed = rt.sweep_expired_human_ws(now);
+            (rt.snapshot_online_humans(), removed > 0)
+        };
+        if changed {
+            self.events
+                .publish(DomainEvent::HumanPresenceUpdated(out.clone()));
+        }
         out
     }
 
@@ -1401,6 +1495,7 @@ impl AuthService {
         let now_str = format_utc_ts(self.clock.now_utc());
         let runtime_tx = Arc::clone(&self.runtime);
         let runtime_post = Arc::clone(&self.runtime);
+        let events_post = Arc::clone(&self.events);
 
         self.store
             .write_with_post_commit(
@@ -1443,19 +1538,25 @@ impl AuthService {
                     })
                 },
                 move |updated| {
-                    let mut rt = runtime_post
-                        .write()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if updated.human_id == DEFAULT_ADMIN_HUMAN_ID
-                        && updated.role != HumanRole::Admin
-                    {
-                        rt.ephemeral_admin_token_hash = None;
+                    let maybe_snapshot = {
+                        let mut rt = runtime_post
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if updated.human_id == DEFAULT_ADMIN_HUMAN_ID
+                            && updated.role != HumanRole::Admin
+                        {
+                            rt.ephemeral_admin_token_hash = None;
+                        }
+                        let changed = rt.update_human_ws_profile(
+                            &updated.human_id,
+                            &updated.display_name,
+                            updated.role,
+                        );
+                        (changed > 0).then(|| rt.snapshot_online_humans())
+                    };
+                    if let Some(snapshot) = maybe_snapshot {
+                        events_post.publish(DomainEvent::HumanPresenceUpdated(snapshot));
                     }
-                    rt.update_human_ws_profile(
-                        &updated.human_id,
-                        &updated.display_name,
-                        updated.role,
-                    );
                 },
             )
             .await
@@ -1478,6 +1579,7 @@ impl AuthService {
         let new_hash_hex = sha256_hex(new_token.expose().as_bytes());
         let now_str = format_utc_ts(self.clock.now_utc());
         let runtime_post = Arc::clone(&self.runtime);
+        let events_post = Arc::clone(&self.events);
 
         let human = self
             .store
@@ -1510,13 +1612,19 @@ impl AuthService {
                     })
                 },
                 move |_| {
-                    let mut rt = runtime_post
-                        .write()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if target_post == DEFAULT_ADMIN_HUMAN_ID {
-                        rt.ephemeral_admin_token_hash = None;
+                    let maybe_snapshot = {
+                        let mut rt = runtime_post
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if target_post == DEFAULT_ADMIN_HUMAN_ID {
+                            rt.ephemeral_admin_token_hash = None;
+                        }
+                        let removed = rt.disconnect_human_ws(&target_post);
+                        (removed > 0).then(|| rt.snapshot_online_humans())
+                    };
+                    if let Some(snapshot) = maybe_snapshot {
+                        events_post.publish(DomainEvent::HumanPresenceUpdated(snapshot));
                     }
-                    rt.disconnect_human_ws(&target_post);
                 },
             )
             .await?;
@@ -1544,6 +1652,7 @@ impl AuthService {
         let now_str = format_utc_ts(self.clock.now_utc());
         let runtime_tx = Arc::clone(&self.runtime);
         let runtime_post = Arc::clone(&self.runtime);
+        let events_post = Arc::clone(&self.events);
 
         self.store
             .write_with_post_commit(
@@ -1593,13 +1702,19 @@ impl AuthService {
                     })
                 },
                 move |_| {
-                    let mut rt = runtime_post
-                        .write()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if target_post == DEFAULT_ADMIN_HUMAN_ID {
-                        rt.ephemeral_admin_token_hash = None;
+                    let maybe_snapshot = {
+                        let mut rt = runtime_post
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if target_post == DEFAULT_ADMIN_HUMAN_ID {
+                            rt.ephemeral_admin_token_hash = None;
+                        }
+                        let removed = rt.disconnect_human_ws(&target_post);
+                        (removed > 0).then(|| rt.snapshot_online_humans())
+                    };
+                    if let Some(snapshot) = maybe_snapshot {
+                        events_post.publish(DomainEvent::HumanPresenceUpdated(snapshot));
                     }
-                    rt.disconnect_human_ws(&target_post);
                 },
             )
             .await
@@ -2418,6 +2533,7 @@ async fn run_human_ws_expiry_watcher(
     mut expiry_rx: tokio::sync::watch::Receiver<Option<DateTime<Utc>>>,
     clock: Arc<dyn Clock>,
     runtime: Arc<RwLock<AuthRuntimeInner>>,
+    events: Arc<dyn EventPublisher>,
 ) {
     loop {
         let deadline = *expiry_rx.borrow_and_update();
@@ -2435,22 +2551,29 @@ async fn run_human_ws_expiry_watcher(
 
         let remaining = exp.signed_duration_since(clock.now_utc());
         if remaining <= Duration::zero() {
-            let mut rt = runtime
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // Re-verify against the latest stored deadline under write lock in case a sliding
-            // refresh committed right as the timer fired.
-            if let Some(ws) = rt.human_ws_conns.get(&ws_conn_id) {
-                if let Some(latest_exp) = ws.expires_at {
-                    if latest_exp > clock.now_utc() {
-                        continue;
+            let maybe_snapshot = {
+                let mut rt = runtime
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                // Re-verify against the latest stored deadline under write lock in case a sliding
+                // refresh committed right as the timer fired.
+                if let Some(ws) = rt.human_ws_conns.get(&ws_conn_id) {
+                    if let Some(latest_exp) = ws.expires_at {
+                        if latest_exp > clock.now_utc() {
+                            continue;
+                        }
                     }
                 }
-            }
-            if let Some(ws) = rt.human_ws_conns.remove(&ws_conn_id) {
-                ws.cancel_token.cancel();
-            } else {
-                cancel_token.cancel();
+                if let Some(ws) = rt.human_ws_conns.remove(&ws_conn_id) {
+                    ws.cancel_token.cancel();
+                    Some(rt.snapshot_online_humans())
+                } else {
+                    cancel_token.cancel();
+                    None
+                }
+            };
+            if let Some(snapshot) = maybe_snapshot {
+                events.publish(DomainEvent::HumanPresenceUpdated(snapshot));
             }
             return;
         }

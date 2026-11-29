@@ -4,6 +4,7 @@
 
 pub mod auth;
 pub mod blind_guard;
+pub mod media;
 pub mod mention;
 pub mod model;
 pub mod state_machine;

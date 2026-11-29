@@ -18,7 +18,12 @@ nexus-agent.workspace = true
 nexus-core.workspace = true
 nexus-mcp.workspace = true
 nexus-protocol.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]

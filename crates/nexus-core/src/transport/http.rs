@@ -5,9 +5,11 @@
 //! Strictly obeys the Pragmatic Hexagonal boundary (`REQ-006 R5`): zero SQL and zero domain
 //! invariants are written in handlers; all auth/RBAC/storage logic delegates to `service`.
 
+use std::io::SeekFrom;
 use std::sync::{Arc, Mutex as StdMutex};
 
-use axum::extract::{FromRequestParts, Path, Request, State};
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Multipart, Path, Query, Request, State};
 use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
@@ -15,18 +17,33 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, patch, post};
 use axum::{Json, Router};
+use cap_std::fs::Dir;
 use nexus_protocol::{
-    AuthModeResponse, CreateHumanRequest, DomainError, ErrorCode, HealthResponse, HumanAccountDto,
-    HumanIdentity, HumanListResponse, HumanWithTokenResponse, HumansPresenceResponse, LoginRequest,
-    LogoutResponse, NoAuthSessionRequest, RevokeHumanResponse, RoomListResponse, SecretToken,
-    TakeoverTicketResponse, UpdateHumanRequest, WorkerKickResponse, WorkerTokenResponse,
+    AttachmentDto, AuthModeResponse, CreateHumanRequest, CreateRoomRequest, DomainError, ErrorCode,
+    HealthResponse, HumanAccountDto, HumanIdentity, HumanListResponse, HumanWithTokenResponse,
+    HumansPresenceResponse, LoginRequest, LogoutResponse, MessageDto, MessageListResponse,
+    NoAuthSessionRequest, PostMessageRequest, RevokeHumanResponse, RoomListResponse, RoomSummary,
+    SecretToken, TakeoverTicketResponse, UpdateHumanRequest, WorkerKickResponse,
+    WorkerTokenResponse, new_uuid_v7,
 };
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio_util::io::ReaderStream;
 
 use crate::domain::auth::{
-    SESSION_TTL_DAYS, extract_session_cookie, format_clear_session_cookie, format_session_cookie,
+    SESSION_TTL_DAYS, encode_hex_lower, extract_session_cookie, format_clear_session_cookie,
+    format_session_cookie,
 };
+use crate::domain::media::{
+    RangeParseResult, classify_media_mime_and_inline_safety, format_content_disposition,
+    parse_http_range_header, sanitize_original_filename,
+};
+use crate::infra::fs::NexusDataDir;
 use crate::service::auth::{AuthHeaders, AuthenticatedRequest, RouteAuthTier};
+use crate::service::room::{MessageListQuery, UploadedAttachmentCommit};
 use crate::state::AppState;
+use crate::transport::ws::{WS_UI_PATH, ws_ui_handler};
 
 /// HTTP transport adapter mapping `DomainError` 1:1 to HTTP status code and `ErrorEnvelope`.
 #[derive(Debug)]
@@ -150,8 +167,22 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/auth/me", get(auth_me_handler))
         .route("/api/v1/auth/logout", post(logout_handler))
         .route("/api/v1/humans/presence", get(humans_presence_handler))
-        // Shared Worker (`dnx_c_`) + Human routes
-        .route("/api/v1/rooms", get(list_rooms_handler))
+        // Human-only WebSocket (`WS /ws/ui`, `interface_contract.md` §3.1)
+        .route(WS_UI_PATH, get(ws_ui_handler))
+        // Shared Worker (`dnx_c_`) + Human routes (`interface_contract.md` §2.2)
+        .route(
+            "/api/v1/rooms",
+            get(list_rooms_handler).post(create_room_handler),
+        )
+        .route(
+            "/api/v1/rooms/{room_id}/messages",
+            get(list_messages_handler).post(post_message_handler),
+        )
+        .route(
+            "/api/v1/rooms/{room_id}/files",
+            post(upload_room_file_handler).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/api/v1/files/{attachment_id}", get(download_file_handler))
         // Admin-only routes (`/api/v1/admin/*`)
         .route(
             "/api/v1/admin/humans",
@@ -219,7 +250,7 @@ async fn session_cookie_refresh_middleware(
     response
 }
 
-fn extract_auth_headers(headers: &HeaderMap, method: &Method) -> AuthHeaders {
+pub(crate) fn extract_auth_headers(headers: &HeaderMap, method: &Method) -> AuthHeaders {
     let bearer_token = headers
         .get(header::AUTHORIZATION)
         .and_then(|val| val.to_str().ok())
@@ -354,6 +385,319 @@ async fn list_rooms_handler(
 ) -> Result<Json<RoomListResponse>, ApiError> {
     let rooms = state.room.list_rooms(&auth.actor).await?;
     Ok(Json(RoomListResponse { rooms }))
+}
+
+async fn create_room_handler(
+    State(state): State<Arc<AppState>>,
+    HumanActor(auth): HumanActor,
+    Json(req): Json<CreateRoomRequest>,
+) -> Result<(StatusCode, Json<RoomSummary>), ApiError> {
+    let room = state.room.create_room(&auth.actor, req).await?;
+    Ok((StatusCode::CREATED, Json(room)))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ListMessagesQueryParams {
+    after_seq: Option<i64>,
+    before_seq: Option<i64>,
+    thread_id: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn list_messages_handler(
+    State(state): State<Arc<AppState>>,
+    SharedActor(auth): SharedActor,
+    Path(room_id): Path<String>,
+    Query(params): Query<ListMessagesQueryParams>,
+) -> Result<Json<MessageListResponse>, ApiError> {
+    let response = state
+        .room
+        .list_messages(
+            &auth.actor,
+            &room_id,
+            MessageListQuery {
+                after_seq: params.after_seq,
+                before_seq: params.before_seq,
+                thread_id: params.thread_id,
+                limit: params.limit,
+            },
+        )
+        .await?;
+    Ok(Json(response))
+}
+
+async fn post_message_handler(
+    State(state): State<Arc<AppState>>,
+    SharedActor(auth): SharedActor,
+    Path(room_id): Path<String>,
+    Json(req): Json<PostMessageRequest>,
+) -> Result<(StatusCode, Json<MessageDto>), ApiError> {
+    let message = state.room.post_message(&auth.actor, &room_id, req).await?;
+    Ok((StatusCode::CREATED, Json(message)))
+}
+
+/// RAII cleanup guard that deletes an unfinished staged upload temp file from the verified
+/// `room_dir` handle if the client disconnects, exceeds limits, hits `ENOSPC`, or cancels.
+struct StagedUploadGuard {
+    room_dir: Arc<Dir>,
+    tmp_name: String,
+    armed: bool,
+}
+
+impl Drop for StagedUploadGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.room_dir.remove_file(&self.tmp_name);
+        }
+    }
+}
+
+async fn upload_room_file_handler(
+    State(state): State<Arc<AppState>>,
+    SharedActor(auth): SharedActor,
+    Path(room_id): Path<String>,
+    mut multipart: Multipart,
+) -> Result<(StatusCode, Json<AttachmentDto>), ApiError> {
+    let room_dir = Arc::new(
+        state
+            .room
+            .prepare_room_attachment_upload(&auth.actor, &room_id)
+            .await?,
+    );
+
+    // Locate and stream the first multipart file part directly without borrowing `multipart` across iterations.
+    while let Some(mut field) = multipart.next_field().await.map_err(map_multipart_err)? {
+        let is_file_field = field.name() == Some("file") || field.file_name().is_some();
+        if !is_file_field {
+            continue;
+        }
+
+        let raw_filename = field.file_name().unwrap_or("unnamed").to_owned();
+        let sanitized_filename = sanitize_original_filename(&raw_filename);
+        let declared_ct = field.content_type().map(str::to_owned);
+
+        let attachment_id = new_uuid_v7();
+        let tmp_name = format!(".upload.{attachment_id}.tmp");
+
+        let room_dir_create = Arc::clone(&room_dir);
+        let tmp_name_create = tmp_name.clone();
+        let std_file = tokio::task::spawn_blocking(move || {
+            NexusDataDir::create_attachment_temp_file(&room_dir_create, &tmp_name_create)
+        })
+        .await
+        .map_err(|_| {
+            ApiError(DomainError::new(
+                ErrorCode::ErrInternal,
+                "Upload staging task failed unexpectedly.",
+            ))
+        })??;
+
+        let mut guard = StagedUploadGuard {
+            room_dir: Arc::clone(&room_dir),
+            tmp_name: tmp_name.clone(),
+            armed: true,
+        };
+
+        let mut async_file = tokio::fs::File::from_std(std_file);
+        let mut hasher = Sha256::new();
+        let mut sniff_buf: Vec<u8> = Vec::with_capacity(4096);
+        let mut total_bytes: u64 = 0;
+        let max_bytes = state.config.max_upload_bytes;
+
+        while let Some(chunk) = field.chunk().await.map_err(map_multipart_err)? {
+            let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+            total_bytes = total_bytes.saturating_add(chunk_len);
+            if total_bytes > max_bytes {
+                return Err(ApiError(DomainError::validation(format!(
+                    "Uploaded attachment exceeds maximum allowed size of {max_bytes} bytes."
+                ))));
+            }
+
+            hasher.update(&chunk);
+            if sniff_buf.len() < 4096 {
+                let take = (4096 - sniff_buf.len()).min(chunk.len());
+                sniff_buf.extend_from_slice(&chunk[..take]);
+            }
+
+            if let Err(err) = async_file.write_all(&chunk).await {
+                return Err(ApiError(map_upload_io_err(err)));
+            }
+        }
+
+        if let Err(err) = async_file.flush().await {
+            return Err(ApiError(map_upload_io_err(err)));
+        }
+        if let Err(err) = async_file.sync_all().await {
+            return Err(ApiError(map_upload_io_err(err)));
+        }
+        // Close the file handle before atomic rename (required on Windows).
+        drop(async_file);
+
+        let room_dir_pub = Arc::clone(&room_dir);
+        let tmp_name_pub = tmp_name.clone();
+        let att_id_pub = attachment_id.clone();
+        tokio::task::spawn_blocking(move || {
+            NexusDataDir::publish_attachment_temp_file(&room_dir_pub, &tmp_name_pub, &att_id_pub)
+        })
+        .await
+        .map_err(|_| {
+            ApiError(DomainError::new(
+                ErrorCode::ErrInternal,
+                "Upload publish task failed unexpectedly.",
+            ))
+        })??;
+        guard.armed = false;
+
+        let sha256_hex = encode_hex_lower(&hasher.finalize());
+        let (mime_type, is_inline_safe) = classify_media_mime_and_inline_safety(
+            &sniff_buf,
+            &sanitized_filename,
+            declared_ct.as_deref(),
+        );
+
+        let committed = state
+            .room
+            .commit_uploaded_attachment(
+                &auth.actor,
+                Arc::clone(&room_dir),
+                UploadedAttachmentCommit {
+                    attachment_id,
+                    room_id,
+                    original_filename: sanitized_filename,
+                    mime_type,
+                    byte_size: total_bytes,
+                    sha256: sha256_hex,
+                    is_inline_safe,
+                },
+            )
+            .await?;
+
+        return Ok((StatusCode::CREATED, Json(committed)));
+    }
+
+    Err(ApiError(DomainError::validation(
+        "Multipart upload must contain a file part.",
+    )))
+}
+
+async fn download_file_handler(
+    State(state): State<Arc<AppState>>,
+    SharedActor(auth): SharedActor,
+    Path(attachment_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let opened = state
+        .room
+        .open_attachment_for_download(&auth.actor, &attachment_id)
+        .await?;
+
+    let total = opened.disk_byte_size;
+    let range_result = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|raw| parse_http_range_header(raw, total))
+        .unwrap_or(RangeParseResult::Full);
+
+    let mut async_file = tokio::fs::File::from_std(opened.file);
+    let (status, content_len, content_range, body) = match range_result {
+        RangeParseResult::Unsatisfiable => {
+            let mut resp = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total}")) {
+                resp.headers_mut().insert(header::CONTENT_RANGE, val);
+            }
+            resp.headers_mut().insert(
+                HeaderName::from_static("x-content-type-options"),
+                HeaderValue::from_static("nosniff"),
+            );
+            return Ok(resp);
+        }
+        RangeParseResult::Partial { start, end } => {
+            async_file.seek(SeekFrom::Start(start)).await.map_err(|_| {
+                ApiError(DomainError::new(
+                    ErrorCode::ErrInternal,
+                    "Failed to seek attachment stream for Range request.",
+                ))
+            })?;
+            let len = end - start + 1;
+            let limited = async_file.take(len);
+            let stream = ReaderStream::with_capacity(limited, 64 * 1024);
+            (
+                StatusCode::PARTIAL_CONTENT,
+                len,
+                Some(format!("bytes {start}-{end}/{total}")),
+                Body::from_stream(stream),
+            )
+        }
+        RangeParseResult::Full => {
+            let stream = ReaderStream::with_capacity(async_file, 64 * 1024);
+            (StatusCode::OK, total, None, Body::from_stream(stream))
+        }
+    };
+
+    let mut response = (status, body).into_response();
+    let hdrs = response.headers_mut();
+    hdrs.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    hdrs.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    hdrs.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    if let Ok(len_val) = HeaderValue::from_str(&content_len.to_string()) {
+        hdrs.insert(header::CONTENT_LENGTH, len_val);
+    }
+    if let Some(cr) = content_range {
+        if let Ok(cr_val) = HeaderValue::from_str(&cr) {
+            hdrs.insert(header::CONTENT_RANGE, cr_val);
+        }
+    }
+
+    let content_type_str = if opened.metadata.is_inline_safe {
+        if opened.metadata.mime_type == "text/plain" {
+            "text/plain; charset=utf-8".to_owned()
+        } else {
+            opened.metadata.mime_type.clone()
+        }
+    } else {
+        // Force non-executable download + CSP sandbox for active/scriptable content (`NFR-005`).
+        hdrs.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("sandbox"),
+        );
+        "application/octet-stream".to_owned()
+    };
+    if let Ok(ct_val) = HeaderValue::from_str(&content_type_str) {
+        hdrs.insert(header::CONTENT_TYPE, ct_val);
+    }
+
+    let cd = format_content_disposition(opened.metadata.is_inline_safe, &opened.metadata.filename);
+    if let Ok(cd_val) = HeaderValue::from_str(&cd) {
+        hdrs.insert(header::CONTENT_DISPOSITION, cd_val);
+    }
+
+    Ok(response)
+}
+
+fn map_multipart_err(err: axum::extract::multipart::MultipartError) -> ApiError {
+    ApiError(DomainError::validation(format!(
+        "Invalid or aborted multipart upload stream: {err}"
+    )))
+}
+
+fn map_upload_io_err(err: std::io::Error) -> DomainError {
+    if err.raw_os_error() == Some(28) || err.raw_os_error() == Some(112) {
+        DomainError::new(
+            ErrorCode::ErrInsufficientStorage,
+            "Local disk space exhausted while streaming attachment upload.",
+        )
+    } else {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            "Failed to persist uploaded attachment bytes.",
+        )
+    }
 }
 
 async fn admin_list_humans_handler(
@@ -595,6 +939,7 @@ mod tests {
             is_up_mode: false,
             save_tokens: true,
             allow_insecure_http: false,
+            ..HubConfig::default()
         };
         let store = Arc::new(HubStore::in_memory().expect("in-memory store"));
         let state = Arc::new(AppState::new(

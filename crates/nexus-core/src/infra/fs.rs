@@ -182,6 +182,130 @@ impl NexusDataDir {
         };
         open_child_dir_no_link(&root_handle, "files")
     }
+
+    /// Ensures `<root>/files/<room_id>` exists as a non-link directory chain and returns the
+    /// verified capability handle for `<root>/files/<room_id>` (`FR-003`, `NFR-005`).
+    pub fn open_or_create_room_files_dir(&self, room_id: &str) -> Result<Dir, DomainError> {
+        Self::validate_single_segment(room_id, "room_id")?;
+
+        std::fs::create_dir_all(&self.root).map_err(map_cap_dir_error)?;
+        ensure_dir_not_link(&self.root)?;
+        let Some(root_handle) = open_root_dir_handle(&self.root)? else {
+            return Err(DomainError::new(
+                ErrorCode::ErrInternal,
+                "Hub data directory disappeared while preparing attachment directory.",
+            ));
+        };
+
+        match root_handle.create_dir("files") {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(map_cap_dir_error(err)),
+        }
+        let Some(files_handle) = open_child_dir_no_link(&root_handle, "files")? else {
+            return Err(DomainError::new(
+                ErrorCode::ErrInternal,
+                "Hub files directory disappeared while preparing attachment directory.",
+            ));
+        };
+
+        match files_handle.create_dir(room_id) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(map_cap_dir_error(err)),
+        }
+        open_child_dir_no_link(&files_handle, room_id)?.ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                "Room attachment directory disappeared immediately after creation.",
+            )
+        })
+    }
+
+    /// Creates a brand-new temporary attachment upload file strictly relative to a verified
+    /// `room_dir` capability handle (`create_new`, `FollowSymlinks::No`, non-link check).
+    pub fn create_attachment_temp_file(
+        room_dir: &Dir,
+        tmp_name: &str,
+    ) -> Result<std::fs::File, DomainError> {
+        Self::validate_single_segment(tmp_name, "tmp_name")?;
+
+        let mut opts = CapOpenOptions::new();
+        opts.read(true)
+            .write(true)
+            .create_new(true)
+            .follow(FollowSymlinks::No);
+        let file = room_dir
+            .open_with(tmp_name, &opts)
+            .map_err(map_cap_dir_error)?
+            .into_std();
+        if let Err(err) = ensure_opened_file_non_link(&file) {
+            drop(file);
+            let _ = room_dir.remove_file(tmp_name);
+            return Err(err);
+        }
+        Ok(file)
+    }
+
+    /// Atomically publishes a staged upload temp file to `<attachment_id>` inside the same verified
+    /// `room_dir` capability handle (`NFR-005`).
+    pub fn publish_attachment_temp_file(
+        room_dir: &Dir,
+        tmp_name: &str,
+        attachment_id: &str,
+    ) -> Result<(), DomainError> {
+        Self::validate_single_segment(tmp_name, "tmp_name")?;
+        Self::validate_single_segment(attachment_id, "attachment_id")?;
+
+        // Refuse overwriting an existing entry or symlink/reparse point at the destination.
+        match room_dir.symlink_metadata(attachment_id) {
+            Ok(_) => {
+                return Err(DomainError::new(
+                    ErrorCode::ErrPathTraversal,
+                    "Attachment destination entry already exists.",
+                ));
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(map_cap_dir_error(err)),
+        }
+
+        room_dir
+            .rename(tmp_name, room_dir, attachment_id)
+            .map_err(map_cap_dir_error)
+    }
+
+    /// Opens an existing attachment (`files/<room_id>/<attachment_id>`) read-only strictly via
+    /// capability handles (`open_dir_nofollow` + `FollowSymlinks::No` + single-link regular file
+    /// verification), blocking all symlink, NTFS junction, hard-link, and path-traversal escapes.
+    pub fn open_attachment_file_no_link(
+        &self,
+        room_id: &str,
+        attachment_id: &str,
+    ) -> Result<Option<std::fs::File>, DomainError> {
+        Self::validate_single_segment(room_id, "room_id")?;
+        Self::validate_single_segment(attachment_id, "attachment_id")?;
+
+        let Some(root_handle) = open_root_dir_handle(&self.root)? else {
+            return Ok(None);
+        };
+        let Some(files_handle) = open_child_dir_no_link(&root_handle, "files")? else {
+            return Ok(None);
+        };
+        let Some(room_handle) = open_child_dir_no_link(&files_handle, room_id)? else {
+            return Ok(None);
+        };
+
+        let mut opts = CapOpenOptions::new();
+        opts.read(true).follow(FollowSymlinks::No);
+        let file = match room_handle.open_with(attachment_id, &opts) {
+            Ok(f) => f.into_std(),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(map_cap_dir_error(err)),
+        };
+
+        ensure_opened_file_non_link(&file)?;
+        Ok(Some(file))
+    }
 }
 
 /// Opens a data directory root as a capability handle, returning `Ok(None)` if it does not exist.

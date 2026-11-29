@@ -423,6 +423,9 @@ pub struct MessageDto {
     pub sender_display_name: String,
     /// Markdown body.
     pub body_md: String,
+    /// Linked file/media attachments committed with this message.
+    #[serde(default)]
+    pub attachments: Vec<AttachmentDto>,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
 }
@@ -750,4 +753,40 @@ pub struct TakeoverTicketResponse {
 pub struct RoomListResponse {
     /// Rooms available on the hub (including `#general`).
     pub rooms: Vec<RoomSummary>,
+}
+
+/// Request body for `POST /api/v1/rooms` (`interface_contract.md` §2.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateRoomRequest {
+    /// Unique lowercase room slug (e.g., `dot-probe`).
+    pub name: String,
+    /// Optional human-readable room description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional autonomous turn budget (`0..=50`, default `6`).
+    #[serde(default)]
+    pub turn_budget: Option<u32>,
+}
+
+/// Request body for `POST /api/v1/rooms/{room_id}/messages` (`interface_contract.md` §2.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostMessageRequest {
+    /// Markdown message body (`<= 256 KiB`; may be empty only when `attachment_ids` is non-empty).
+    #[serde(default)]
+    pub body_md: String,
+    /// Optional thread identifier belonging to the same room (`None` for main room timeline).
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    /// Optional uploaded attachment IDs belonging to the same room to link atomically.
+    #[serde(default)]
+    pub attachment_ids: Vec<String>,
+}
+
+/// Response body for `GET /api/v1/rooms/{room_id}/messages` (`interface_contract.md` §2.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageListResponse {
+    /// Ordered messages (`seq_id ASC`), filtered through `BlindGuard` when applicable.
+    pub messages: Vec<MessageDto>,
+    /// Sequence cursor of the last returned message, if any.
+    pub next_seq: Option<i64>,
 }

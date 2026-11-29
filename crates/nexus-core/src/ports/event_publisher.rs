@@ -10,6 +10,11 @@ use crate::domain::model::DomainEvent;
 pub trait EventPublisher: Send + Sync {
     /// Publishes a committed domain event to downstream subscribers.
     fn publish(&self, event: DomainEvent);
+
+    /// Subscribes to future domain events when backed by a broadcast channel.
+    fn subscribe_events(&self) -> Option<broadcast::Receiver<DomainEvent>> {
+        None
+    }
 }
 
 /// Production `EventPublisher` backed by a bounded `tokio::sync::broadcast` channel.
@@ -37,6 +42,10 @@ impl EventPublisher for BroadcastEventPublisher {
     fn publish(&self, event: DomainEvent) {
         // Ignore `SendError` when no WebSocket clients are currently subscribed.
         let _ = self.sender.send(event);
+    }
+
+    fn subscribe_events(&self) -> Option<broadcast::Receiver<DomainEvent>> {
+        Some(self.subscribe())
     }
 }
 

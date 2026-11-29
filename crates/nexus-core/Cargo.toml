@@ -16,8 +16,11 @@ cap-primitives.workspace = true
 cap-std.workspace = true
 chrono.workspace = true
 fs4.workspace = true
+futures-util.workspace = true
+hyper-util.workspace = true
 if-addrs.workspace = true
 io-lifetimes.workspace = true
+mdns-sd.workspace = true
 nexus-protocol.workspace = true
 rand.workspace = true
 rcgen.workspace = true
@@ -39,6 +42,8 @@ x509-parser.workspace = true
 windows-permissions.workspace = true
 
 [dev-dependencies]
+reqwest.workspace = true
+tokio-tungstenite.workspace = true
 tower = { version = "0.5", features = ["util"] }
 
 [lints]

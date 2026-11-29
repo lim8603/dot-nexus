@@ -55,7 +55,12 @@ impl AppState {
             Arc::clone(&clock),
             Arc::clone(&events),
         );
-        let room = RoomService::new(Arc::clone(&store), Arc::clone(&clock), Arc::clone(&events));
+        let room = RoomService::with_data_dir(
+            Arc::clone(&store),
+            Arc::clone(&clock),
+            Arc::clone(&events),
+            config.data_dir.clone(),
+        );
         let orchestrator =
             OrchestratorService::new(Arc::clone(&store), Arc::clone(&clock), Arc::clone(&events));
         let lock = LockService::new(Arc::clone(&store), Arc::clone(&clock), Arc::clone(&events));

@@ -4,9 +4,11 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use nexus_protocol::{
-    ActorScope, DomainError, ErrorCode, HumanIdentity, HumanRole, KillSwitchStateDto, MessageDto,
-    RoomSummary, ThreadSummary, WorkerRunDto, WorkerSummary,
+    ActorScope, DomainError, ErrorCode, HumanIdentity, HumanPresenceDto, HumanRole,
+    KillSwitchStateDto, MessageDto, RoomSummary, ThreadSummary, WorkerRunDto, WorkerSummary,
 };
+
+use crate::domain::media::DEFAULT_MAX_UPLOAD_BYTES;
 
 /// Default built-in room identifier (`#general`).
 pub const DEFAULT_ROOM_ID: &str = "general";
@@ -78,6 +80,8 @@ pub struct HubConfig {
     pub save_tokens: bool,
     /// Whether plaintext HTTP/WS was explicitly permitted on non-loopback interfaces.
     pub allow_insecure_http: bool,
+    /// Maximum allowed single attachment upload size in bytes (default `2 GiB`, `interface_contract.md` §7).
+    pub max_upload_bytes: u64,
 }
 
 impl HubConfig {
@@ -104,6 +108,7 @@ impl Default for HubConfig {
             is_up_mode: true,
             save_tokens: false,
             allow_insecure_http: false,
+            max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
         }
     }
 }
@@ -231,6 +236,8 @@ impl ActorContext {
 /// Domain events emitted by services through the `EventPublisher` port.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DomainEvent {
+    /// Online Human presence snapshot changed (`FR-019`).
+    HumanPresenceUpdated(Vec<HumanPresenceDto>),
     /// Room created or updated.
     RoomUpdated(RoomSummary),
     /// New message persisted to SQLite.

@@ -18,3 +18,4 @@ pub use infra::store::HubStore;
 pub use ports::{Clock, EventPublisher};
 pub use state::AppState;
 pub use transport::http::build_router;
+pub use transport::server::BoundHubServer;
