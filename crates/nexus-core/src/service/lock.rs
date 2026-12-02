@@ -1,8 +1,8 @@
 //! Shared resource lock, monotonic Fencing Token (`lease_id`), server-side FIFO waiter queue,
 //! atomic promotion, TTL/disconnect/restart recovery, and bounded wait service
-//! (`ADR-004`, `BR-004`, `US-003`, `TASK-006`, `interface_contract.md` §2.4 & §2.6).
+//! (`ADR-004`, `BR-004`, `US-003`, `TASK-006`, `REQ-034 R1~R3`, `interface_contract.md` §2.4 & §2.6).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration as StdDuration;
 
@@ -26,11 +26,6 @@ use crate::domain::model::{
 };
 use crate::infra::store::{HubStore, format_utc_ts};
 use crate::ports::{Clock, EventPublisher};
-
-/// Bounded capacity of recently ended `(resource_name, owner_worker_id, lease_id)` tuples
-/// retained in memory so delayed `renew`/`release` calls after TTL expiry or forced release
-/// deterministically return `409 ERR_STALE_LEASE` regardless of background sweep timing (`R3`).
-const RECENT_ENDED_LEASES_CAPACITY: usize = 512;
 
 /// Shared per-resource `tokio::sync::Notify` registry allowing bounded-wait callers to wake
 /// immediately upon atomic FIFO promotion, cancellation, expiry, or disconnect (`ADR-004`).
@@ -79,6 +74,9 @@ pub struct LockSweepReport {
     pub expired_waiters: usize,
     /// Disconnected/stale `lock_waiters` pruned during promotion checks.
     pub pruned_disconnected_waiters: usize,
+    /// Queued waiters pruned during promotion because they entered a gated mission
+    /// `Planning`/`AwaitingApproval` phase (`REQ-034 R3`, `R5`).
+    pub pruned_plan_blocked_waiters: usize,
     /// Expired `locks` rows removed.
     pub expired_locks: usize,
     /// Active FIFO waiters atomically promoted to lock owners.
@@ -91,37 +89,9 @@ impl LockSweepReport {
     pub const fn any_changed(self) -> bool {
         self.expired_waiters > 0
             || self.pruned_disconnected_waiters > 0
+            || self.pruned_plan_blocked_waiters > 0
             || self.expired_locks > 0
             || self.promoted_waiters > 0
-    }
-}
-
-/// Ring buffer tracking recently expired/released leases for deterministic `ERR_STALE_LEASE`
-/// classification even after a background sweep has already removed the lock row.
-#[derive(Debug, Default)]
-struct EndedLeaseHistory {
-    entries: VecDeque<(String, String, u64)>,
-    lookup: HashSet<(String, String, u64)>,
-}
-
-impl EndedLeaseHistory {
-    fn record(&mut self, resource: String, worker_id: String, lease_id: u64) {
-        let key = (resource, worker_id, lease_id);
-        if self.lookup.contains(&key) {
-            return;
-        }
-        if self.entries.len() >= RECENT_ENDED_LEASES_CAPACITY {
-            if let Some(evicted) = self.entries.pop_front() {
-                self.lookup.remove(&evicted);
-            }
-        }
-        self.lookup.insert(key.clone());
-        self.entries.push_back(key);
-    }
-
-    fn contains(&self, resource: &str, worker_id: &str, lease_id: u64) -> bool {
-        self.lookup
-            .contains(&(resource.to_owned(), worker_id.to_owned(), lease_id))
     }
 }
 
@@ -132,7 +102,6 @@ pub struct LockService {
     clock: Arc<dyn Clock>,
     events: Arc<dyn EventPublisher>,
     notifiers: LockNotifierRegistry,
-    ended_leases: Arc<StdMutex<EndedLeaseHistory>>,
 }
 
 impl LockService {
@@ -148,7 +117,6 @@ impl LockService {
             clock,
             events,
             notifiers: LockNotifierRegistry::default(),
-            ended_leases: Arc::new(StdMutex::new(EndedLeaseHistory::default())),
         }
     }
 
@@ -201,20 +169,21 @@ impl LockService {
         })
     }
 
-    /// Runs a single atomic `BEGIN IMMEDIATE` expiry sweep: removes expired waiters, expires stale
-    /// locks, atomically promotes the head active FIFO waiter for each vacated resource, records
-    /// system events, and publishes `LockStateChanged` / `LockPromoted` / `MessagePosted` events.
+    /// Runs a single atomic `BEGIN IMMEDIATE` expiry sweep: reads `Clock::now_utc` inside the
+    /// serialized writer transaction (`REQ-034 R1`), removes expired waiters, expires stale locks,
+    /// atomically promotes the head eligible active FIFO waiter for each vacated resource, records
+    /// persistent `lock_leases` transitions & system events, and publishes domain events.
     pub async fn sweep_expired(&self) -> Result<LockSweepReport, DomainError> {
-        let now = self.clock.now_utc();
-        let now_str = format_utc_ts(now);
+        let clock_tx = Arc::clone(&self.clock);
         let events_post = Arc::clone(&self.events);
         let notifiers_post = self.notifiers.clone();
-        let ended_post = Arc::clone(&self.ended_leases);
 
         let bundle = self
             .store
             .write_with_post_commit(
                 move |tx| {
+                    let now = clock_tx.now_utc();
+                    let now_str = format_utc_ts(now);
                     let mut side_effects = TxSideEffects::default();
                     let report = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
                     let snapshot = if report.any_changed() {
@@ -226,7 +195,6 @@ impl LockService {
                 },
                 move |(report, snapshot, side_effects)| {
                     commit_post_effects(
-                        &ended_post,
                         &events_post,
                         &notifiers_post,
                         snapshot.as_ref(),
@@ -236,6 +204,7 @@ impl LockService {
                         tracing::debug!(
                             expired_waiters = report.expired_waiters,
                             pruned_waiters = report.pruned_disconnected_waiters,
+                            pruned_plan_waiters = report.pruned_plan_blocked_waiters,
                             expired_locks = report.expired_locks,
                             promoted_waiters = report.promoted_waiters,
                             "lock expiry sweep committed"
@@ -249,18 +218,18 @@ impl LockService {
     }
 
     /// Lists all active shared resource locks and FIFO queue waiters after running a lazy expiry
-    /// sweep (`GET /api/v1/locks`, `ADR-004`).
+    /// sweep inside the serialized transaction (`GET /api/v1/locks`, `ADR-004`).
     pub async fn list_locks(&self, _actor: &ActorContext) -> Result<LockListResponse, DomainError> {
-        let now = self.clock.now_utc();
-        let now_str = format_utc_ts(now);
+        let clock_tx = Arc::clone(&self.clock);
         let events_post = Arc::clone(&self.events);
         let notifiers_post = self.notifiers.clone();
-        let ended_post = Arc::clone(&self.ended_leases);
 
         let (snapshot, _, _) = self
             .store
             .write_with_post_commit(
                 move |tx| {
+                    let now = clock_tx.now_utc();
+                    let now_str = format_utc_ts(now);
                     let mut side_effects = TxSideEffects::default();
                     let report = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
                     let snapshot = query_lock_snapshot_in_tx(tx)?;
@@ -268,13 +237,7 @@ impl LockService {
                 },
                 move |(snapshot, report, side_effects)| {
                     let publish_snap = report.any_changed().then_some(snapshot);
-                    commit_post_effects(
-                        &ended_post,
-                        &events_post,
-                        &notifiers_post,
-                        publish_snap,
-                        side_effects,
-                    );
+                    commit_post_effects(&events_post, &notifiers_post, publish_snap, side_effects);
                 },
             )
             .await?;
@@ -430,20 +393,21 @@ impl LockService {
         let worker_id_owned = worker_id.to_owned();
         let conn_id_owned = connection_id.to_owned();
         let resource_owned = resource.to_owned();
-        let now = self.clock.now_utc();
-        let now_str = format_utc_ts(now);
         let ttl_i64 = i64::try_from(ttl_sec).unwrap_or(DEFAULT_LOCK_TTL_SEC as i64);
         let queue_timeout_i64 =
             i64::try_from(queue_timeout_sec).unwrap_or(DEFAULT_LOCK_QUEUE_TIMEOUT_SEC as i64);
 
+        let clock_tx = Arc::clone(&self.clock);
         let events_post = Arc::clone(&self.events);
         let notifiers_post = self.notifiers.clone();
-        let ended_post = Arc::clone(&self.ended_leases);
 
         let tx_res = self
             .store
             .write_with_post_commit(
                 move |tx| {
+                    // Read authoritative clock INSIDE `BEGIN IMMEDIATE` (`REQ-034 R1`).
+                    let now = clock_tx.now_utc();
+                    let now_str = format_utc_ts(now);
                     let mut side_effects = TxSideEffects::default();
                     let sweep = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
                     let mut changed = sweep.any_changed();
@@ -457,6 +421,21 @@ impl LockService {
                         )?;
 
                         if is_worker_in_gated_mission_plan_in_tx(tx, &worker_id_owned)? {
+                            // Also remove any pre-existing waiter entry for this resource so a
+                            // worker entering Planning/AwaitingApproval cannot stay queued (`REQ-034 R3`).
+                            let pruned = tx
+                                .execute(
+                                    "DELETE FROM lock_waiters
+                                     WHERE resource_name = ?1 AND worker_id = ?2",
+                                    params![resource_owned, worker_id_owned],
+                                )
+                                .map_err(map_sqlite_err)?;
+                            if pruned > 0 {
+                                changed = true;
+                                side_effects
+                                    .notify_resources
+                                    .insert(resource_owned.clone());
+                            }
                             return Err(DomainError::new(
                                 ErrorCode::ErrPlanLocked,
                                 "Lock acquisition is blocked while executing a mission in Planning or AwaitingApproval phase.",
@@ -523,7 +502,7 @@ impl LockService {
                             });
                         }
 
-                        // No active owner exists; double-check no active waiter was left behind so
+                        // No active owner exists; double-check no eligible waiter was left behind so
                         // a fresh caller can never jump ahead of an existing FIFO waiter (`BR-004`).
                         let has_waiter: bool = tx
                             .query_row(
@@ -533,14 +512,17 @@ impl LockService {
                             )
                             .map_err(map_sqlite_err)?;
                         if has_waiter {
-                            if let Some(promoted) = promote_head_waiter_in_tx(
+                            let promo = promote_head_waiter_counting_in_tx(
                                 tx,
                                 &resource_owned,
                                 now,
                                 &now_str,
                                 &mut side_effects,
-                            )? {
+                            )?;
+                            if promo.any_pruned() || promo.promoted.is_some() {
                                 changed = true;
+                            }
+                            if let Some(promoted) = promo.promoted {
                                 if promoted.worker_id == worker_id_owned {
                                     return Ok(AcquireLockResponse::Acquired {
                                         lock: promoted.lock,
@@ -570,23 +552,17 @@ impl LockService {
                         let expires_at = now + Duration::seconds(ttl_i64);
                         let expires_str = format_utc_ts(expires_at);
                         let reason_str = reason_opt.unwrap_or_default();
-                        tx.execute(
-                            "INSERT INTO locks (
-                                resource_name, lease_id, owner_worker_id, owner_connection_id,
-                                reason, ttl_sec, acquired_at, expires_at, updated_at
-                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7)",
-                            params![
-                                resource_owned,
-                                i64::try_from(lease_id).unwrap_or(i64::MAX),
-                                worker_id_owned,
-                                conn_id_owned,
-                                reason_str,
-                                ttl_i64,
-                                now_str,
-                                expires_str
-                            ],
-                        )
-                        .map_err(map_sqlite_err)?;
+                        insert_active_lock_and_lease_in_tx(
+                            tx,
+                            &resource_owned,
+                            lease_id,
+                            &worker_id_owned,
+                            &conn_id_owned,
+                            &reason_str,
+                            ttl_i64,
+                            &now_str,
+                            &expires_str,
+                        )?;
                         changed = true;
                         Ok(AcquireLockResponse::Acquired {
                             lock: ResourceLockDto {
@@ -613,7 +589,6 @@ impl LockService {
                 },
                 move |env| {
                     commit_post_effects(
-                        &ended_post,
                         &events_post,
                         &notifiers_post,
                         env.snapshot.as_ref(),
@@ -636,19 +611,22 @@ impl LockService {
         let worker_id_owned = worker_id.to_owned();
         let conn_id_owned = connection_id.to_owned();
         let resource_owned = resource.to_owned();
-        let now = self.clock.now_utc();
-        let now_str = format_utc_ts(now);
 
+        let clock_tx = Arc::clone(&self.clock);
         let events_post = Arc::clone(&self.events);
         let notifiers_post = self.notifiers.clone();
-        let ended_post = Arc::clone(&self.ended_leases);
 
         let tx_res = self
             .store
             .write_with_post_commit(
                 move |tx| {
+                    // Read authoritative clock INSIDE `BEGIN IMMEDIATE` (`REQ-034 R1`).
+                    let now = clock_tx.now_utc();
+                    let now_str = format_utc_ts(now);
                     let mut side_effects = TxSideEffects::default();
                     let sweep = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
+                    let mut changed = sweep.any_changed();
+
                     let outcome: Result<WaitInspectOutcome, DomainError> = (|| {
                         verify_worker_connection_in_tx(
                             tx,
@@ -656,6 +634,29 @@ impl LockService {
                             &conn_id_owned,
                             conn_epoch,
                         )?;
+
+                        // If the waiting worker entered a gated mission `Planning`/`AwaitingApproval`
+                        // phase, purge its wait entry and abort bounded wait with `409 ERR_PLAN_LOCKED`
+                        // (`REQ-034 R3`, `R5`).
+                        if is_worker_in_gated_mission_plan_in_tx(tx, &worker_id_owned)? {
+                            let pruned = tx
+                                .execute(
+                                    "DELETE FROM lock_waiters
+                                     WHERE resource_name = ?1 AND worker_id = ?2",
+                                    params![resource_owned, worker_id_owned],
+                                )
+                                .map_err(map_sqlite_err)?;
+                            if pruned > 0 {
+                                changed = true;
+                                side_effects
+                                    .notify_resources
+                                    .insert(resource_owned.clone());
+                            }
+                            return Err(DomainError::new(
+                                ErrorCode::ErrPlanLocked,
+                                "Lock wait aborted because worker entered a gated mission Planning or AwaitingApproval phase.",
+                            ));
+                        }
 
                         if let Some(lock) = query_lock_by_resource_in_tx(tx, &resource_owned)? {
                             if lock.owner_worker_id == worker_id_owned {
@@ -693,7 +694,7 @@ impl LockService {
                         Ok(WaitInspectOutcome::Removed)
                     })();
 
-                    let snapshot = if sweep.any_changed() {
+                    let snapshot = if changed {
                         Some(query_lock_snapshot_in_tx(tx)?)
                     } else {
                         None
@@ -706,7 +707,6 @@ impl LockService {
                 },
                 move |env| {
                     commit_post_effects(
-                        &ended_post,
                         &events_post,
                         &notifiers_post,
                         env.snapshot.as_ref(),
@@ -720,7 +720,8 @@ impl LockService {
     }
 
     /// Renews an active lock lease after verifying `(resource, authenticated_worker_id, lease_id)`
-    /// inside a single `BEGIN IMMEDIATE` transaction (`POST /api/v1/locks/{resource}/renew`, `R3`).
+    /// inside a single `BEGIN IMMEDIATE` transaction (`POST /api/v1/locks/{resource}/renew`, `R3`,
+    /// `REQ-034 R1/R2`).
     pub async fn renew_lock(
         &self,
         actor: &ActorContext,
@@ -741,11 +742,8 @@ impl LockService {
         let conn_id_owned = connection_id.to_owned();
         let resource_owned = resource.to_owned();
         let requested_lease = req.lease_id;
-        let now = self.clock.now_utc();
-        let now_str = format_utc_ts(now);
 
-        let ended_tx = Arc::clone(&self.ended_leases);
-        let ended_post = Arc::clone(&self.ended_leases);
+        let clock_tx = Arc::clone(&self.clock);
         let events_post = Arc::clone(&self.events);
         let notifiers_post = self.notifiers.clone();
 
@@ -753,6 +751,9 @@ impl LockService {
             .store
             .write_with_post_commit(
                 move |tx| {
+                    // Read authoritative clock INSIDE `BEGIN IMMEDIATE` (`REQ-034 R1`).
+                    let now = clock_tx.now_utc();
+                    let now_str = format_utc_ts(now);
                     let mut side_effects = TxSideEffects::default();
                     let sweep = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
                     let mut changed = sweep.any_changed();
@@ -767,12 +768,11 @@ impl LockService {
 
                         let current = query_lock_by_resource_in_tx(tx, &resource_owned)?;
                         let lock = verify_lease_ownership_in_tx(
+                            tx,
                             current,
                             &resource_owned,
                             &worker_id_owned,
                             requested_lease,
-                            &side_effects.ended_leases,
-                            &ended_tx,
                         )?;
 
                         let new_expires = now + Duration::seconds(ttl_i64);
@@ -822,7 +822,6 @@ impl LockService {
                 },
                 move |env| {
                     commit_post_effects(
-                        &ended_post,
                         &events_post,
                         &notifiers_post,
                         env.snapshot.as_ref(),
@@ -836,8 +835,8 @@ impl LockService {
     }
 
     /// Releases an active lock lease owned by the authenticated worker and atomically promotes the
-    /// head active FIFO waiter in the same `BEGIN IMMEDIATE` transaction
-    /// (`POST /api/v1/locks/{resource}/release`, `ADR-004`, `R3`).
+    /// head eligible active FIFO waiter in the same `BEGIN IMMEDIATE` transaction
+    /// (`POST /api/v1/locks/{resource}/release`, `ADR-004`, `R3`, `REQ-034 R1~R3`).
     pub async fn release_lock(
         &self,
         actor: &ActorContext,
@@ -856,11 +855,8 @@ impl LockService {
         let conn_id_owned = connection_id.to_owned();
         let resource_owned = resource.to_owned();
         let requested_lease = req.lease_id;
-        let now = self.clock.now_utc();
-        let now_str = format_utc_ts(now);
 
-        let ended_tx = Arc::clone(&self.ended_leases);
-        let ended_post = Arc::clone(&self.ended_leases);
+        let clock_tx = Arc::clone(&self.clock);
         let events_post = Arc::clone(&self.events);
         let notifiers_post = self.notifiers.clone();
 
@@ -868,6 +864,9 @@ impl LockService {
             .store
             .write_with_post_commit(
                 move |tx| {
+                    // Read authoritative clock INSIDE `BEGIN IMMEDIATE` (`REQ-034 R1`).
+                    let now = clock_tx.now_utc();
+                    let now_str = format_utc_ts(now);
                     let mut side_effects = TxSideEffects::default();
                     let sweep = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
                     let mut changed = sweep.any_changed();
@@ -882,36 +881,28 @@ impl LockService {
 
                         let current = query_lock_by_resource_in_tx(tx, &resource_owned)?;
                         let lock = verify_lease_ownership_in_tx(
+                            tx,
                             current,
                             &resource_owned,
                             &worker_id_owned,
                             requested_lease,
-                            &side_effects.ended_leases,
-                            &ended_tx,
                         )?;
 
+                        let lease_i64 = i64::try_from(lock.lease_id).unwrap_or(i64::MAX);
                         tx.execute(
                             "DELETE FROM locks
                              WHERE resource_name = ?1
                                AND owner_worker_id = ?2
                                AND lease_id = ?3",
-                            params![
-                                resource_owned,
-                                worker_id_owned,
-                                i64::try_from(lock.lease_id).unwrap_or(i64::MAX)
-                            ],
+                            params![resource_owned, worker_id_owned, lease_i64],
                         )
                         .map_err(map_sqlite_err)?;
 
-                        side_effects.ended_leases.push((
-                            resource_owned.clone(),
-                            worker_id_owned.clone(),
-                            lock.lease_id,
-                        ));
+                        mark_lease_ended_in_tx(tx, lock.lease_id, "released", &now_str)?;
                         side_effects.notify_resources.insert(resource_owned.clone());
                         changed = true;
 
-                        let promoted = promote_head_waiter_in_tx(
+                        let promo = promote_head_waiter_counting_in_tx(
                             tx,
                             &resource_owned,
                             now,
@@ -919,7 +910,7 @@ impl LockService {
                             &mut side_effects,
                         )?;
 
-                        let (promoted_worker_id, promoted_lease_id) = match promoted {
+                        let (promoted_worker_id, promoted_lease_id) = match promo.promoted {
                             Some(p) => {
                                 let msg_text = format!(
                                     "Lock '{}' released by @{}; promoted @{} (lease #{}).",
@@ -956,7 +947,6 @@ impl LockService {
                 },
                 move |env| {
                     commit_post_effects(
-                        &ended_post,
                         &events_post,
                         &notifiers_post,
                         env.snapshot.as_ref(),
@@ -982,10 +972,8 @@ impl LockService {
         let worker_id_owned = worker_id.to_owned();
         let conn_id_owned = connection_id.to_owned();
         let resource_owned = resource.to_owned();
-        let now = self.clock.now_utc();
-        let now_str = format_utc_ts(now);
 
-        let ended_post = Arc::clone(&self.ended_leases);
+        let clock_tx = Arc::clone(&self.clock);
         let events_post = Arc::clone(&self.events);
         let notifiers_post = self.notifiers.clone();
 
@@ -993,6 +981,8 @@ impl LockService {
             .store
             .write_with_post_commit(
                 move |tx| {
+                    let now = clock_tx.now_utc();
+                    let now_str = format_utc_ts(now);
                     let mut side_effects = TxSideEffects::default();
                     let sweep = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
                     let mut changed = sweep.any_changed();
@@ -1036,7 +1026,6 @@ impl LockService {
                 },
                 move |env| {
                     commit_post_effects(
-                        &ended_post,
                         &events_post,
                         &notifiers_post,
                         env.snapshot.as_ref(),
@@ -1069,10 +1058,7 @@ impl LockService {
         };
 
         let resource_owned = resource.to_owned();
-        let now = self.clock.now_utc();
-        let now_str = format_utc_ts(now);
-
-        let ended_post = Arc::clone(&self.ended_leases);
+        let clock_tx = Arc::clone(&self.clock);
         let events_post = Arc::clone(&self.events);
         let notifiers_post = self.notifiers.clone();
 
@@ -1080,6 +1066,8 @@ impl LockService {
             .store
             .write_with_post_commit(
                 move |tx| {
+                    let now = clock_tx.now_utc();
+                    let now_str = format_utc_ts(now);
                     let mut side_effects = TxSideEffects::default();
                     let sweep = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
                     let mut changed = sweep.any_changed();
@@ -1098,15 +1086,11 @@ impl LockService {
                         )
                         .map_err(map_sqlite_err)?;
 
-                        side_effects.ended_leases.push((
-                            resource_owned.clone(),
-                            existing.owner_worker_id.clone(),
-                            existing.lease_id,
-                        ));
+                        mark_lease_ended_in_tx(tx, existing.lease_id, "force_released", &now_str)?;
                         side_effects.notify_resources.insert(resource_owned.clone());
                         changed = true;
 
-                        let promoted = promote_head_waiter_in_tx(
+                        let promo = promote_head_waiter_counting_in_tx(
                             tx,
                             &resource_owned,
                             now,
@@ -1114,7 +1098,8 @@ impl LockService {
                             &mut side_effects,
                         )?;
 
-                        let (promoted_worker_id, promoted_lease_id, msg_text) = match promoted {
+                        let (promoted_worker_id, promoted_lease_id, msg_text) = match promo.promoted
+                        {
                             Some(p) => {
                                 let text = format!(
                                     "Lock '{}' force-released by Admin ({}; previous owner @{}); promoted @{} (lease #{}).",
@@ -1161,7 +1146,6 @@ impl LockService {
                 },
                 move |env| {
                     commit_post_effects(
-                        &ended_post,
                         &events_post,
                         &notifiers_post,
                         env.snapshot.as_ref(),
@@ -1188,10 +1172,7 @@ impl LockService {
 
         let resource_owned = resource.to_owned();
         let worker_id_owned = worker_id.to_owned();
-        let now = self.clock.now_utc();
-        let now_str = format_utc_ts(now);
-
-        let ended_post = Arc::clone(&self.ended_leases);
+        let clock_tx = Arc::clone(&self.clock);
         let events_post = Arc::clone(&self.events);
         let notifiers_post = self.notifiers.clone();
 
@@ -1199,6 +1180,8 @@ impl LockService {
             .store
             .write_with_post_commit(
                 move |tx| {
+                    let now = clock_tx.now_utc();
+                    let now_str = format_utc_ts(now);
                     let mut side_effects = TxSideEffects::default();
                     let sweep = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
                     let mut changed = sweep.any_changed();
@@ -1236,7 +1219,6 @@ impl LockService {
                 },
                 move |env| {
                     commit_post_effects(
-                        &ended_post,
                         &events_post,
                         &notifiers_post,
                         env.snapshot.as_ref(),
@@ -1257,10 +1239,7 @@ impl LockService {
         connection_id: &str,
     ) -> Result<usize, DomainError> {
         let conn_owned = connection_id.to_owned();
-        let now = self.clock.now_utc();
-        let now_str = format_utc_ts(now);
-
-        let ended_post = Arc::clone(&self.ended_leases);
+        let clock_tx = Arc::clone(&self.clock);
         let events_post = Arc::clone(&self.events);
         let notifiers_post = self.notifiers.clone();
 
@@ -1268,6 +1247,8 @@ impl LockService {
             .store
             .write_with_post_commit(
                 move |tx| {
+                    let now = clock_tx.now_utc();
+                    let now_str = format_utc_ts(now);
                     let mut side_effects = TxSideEffects::default();
                     let sweep = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
 
@@ -1292,7 +1273,6 @@ impl LockService {
                 },
                 move |(_, snapshot, side_effects)| {
                     commit_post_effects(
-                        &ended_post,
                         &events_post,
                         &notifiers_post,
                         snapshot.as_ref(),
@@ -1383,9 +1363,20 @@ struct PromotedLease {
     lock: ResourceLockDto,
 }
 
+struct PromotionAttempt {
+    promoted: Option<PromotedLease>,
+    pruned_disconnected: usize,
+    pruned_plan_blocked: usize,
+}
+
+impl PromotionAttempt {
+    const fn any_pruned(&self) -> bool {
+        self.pruned_disconnected > 0 || self.pruned_plan_blocked > 0
+    }
+}
+
 #[derive(Default)]
 struct TxSideEffects {
-    ended_leases: Vec<(String, String, u64)>,
     promoted: Vec<PromotedLease>,
     system_messages: Vec<MessageDto>,
     notify_resources: HashSet<String>,
@@ -1398,21 +1389,11 @@ struct TxCommitEnvelope<T> {
 }
 
 fn commit_post_effects(
-    ended_leases: &StdMutex<EndedLeaseHistory>,
     events: &Arc<dyn EventPublisher>,
     notifiers: &LockNotifierRegistry,
     snapshot: Option<&LockListResponse>,
     side_effects: &TxSideEffects,
 ) {
-    if !side_effects.ended_leases.is_empty() {
-        let mut hist = ended_leases
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (res, wid, lease_id) in &side_effects.ended_leases {
-            hist.record(res.clone(), wid.clone(), *lease_id);
-        }
-    }
-
     if let Some(snap) = snapshot {
         events.publish(DomainEvent::LockStateChanged {
             locks: snap.locks.clone(),
@@ -1494,21 +1475,96 @@ fn is_worker_in_gated_mission_plan_in_tx(
     .map_err(map_sqlite_err)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn insert_active_lock_and_lease_in_tx(
+    tx: &Transaction<'_>,
+    resource_name: &str,
+    lease_id: u64,
+    owner_worker_id: &str,
+    owner_connection_id: &str,
+    reason: &str,
+    ttl_sec: i64,
+    now_str: &str,
+    expires_str: &str,
+) -> Result<(), DomainError> {
+    let lease_i64 = i64::try_from(lease_id).unwrap_or(i64::MAX);
+    tx.execute(
+        "INSERT INTO locks (
+            resource_name, lease_id, owner_worker_id, owner_connection_id,
+            reason, ttl_sec, acquired_at, expires_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7)",
+        params![
+            resource_name,
+            lease_i64,
+            owner_worker_id,
+            owner_connection_id,
+            reason,
+            ttl_sec,
+            now_str,
+            expires_str
+        ],
+    )
+    .map_err(map_sqlite_err)?;
+
+    tx.execute(
+        "INSERT INTO lock_leases (
+            lease_id, resource_name, owner_worker_id, status, acquired_at, ended_at
+         ) VALUES (?1, ?2, ?3, 'active', ?4, NULL)",
+        params![lease_i64, resource_name, owner_worker_id, now_str],
+    )
+    .map_err(map_sqlite_err)?;
+
+    Ok(())
+}
+
+fn mark_lease_ended_in_tx(
+    tx: &Transaction<'_>,
+    lease_id: u64,
+    ended_status: &str,
+    now_str: &str,
+) -> Result<(), DomainError> {
+    let lease_i64 = i64::try_from(lease_id).unwrap_or(i64::MAX);
+    tx.execute(
+        "UPDATE lock_leases
+         SET status = ?1, ended_at = ?2
+         WHERE lease_id = ?3",
+        params![ended_status, now_str, lease_i64],
+    )
+    .map_err(map_sqlite_err)?;
+    Ok(())
+}
+
+/// Authoritative Fencing Token validation backed by persistent `lock_leases` (`REQ-034 R2`, `R3`).
+///
+/// Survives hub restarts and arbitrary lease volumes without in-memory eviction:
+/// - Same owner with stale `lease_id` -> `409 ERR_STALE_LEASE`
+/// - Previous owner of an expired/released/force-released `lease_id` -> `409 ERR_STALE_LEASE`
+/// - Non-owner attempting to renew/release another worker's lock -> `403 ERR_NOT_LOCK_OWNER`
+/// - Unknown/never-held lease on a free resource -> `404 ERR_NOT_FOUND`
 fn verify_lease_ownership_in_tx(
+    tx: &Transaction<'_>,
     current: Option<ResourceLockDto>,
     resource: &str,
     worker_id: &str,
     requested_lease: u64,
-    tx_ended: &[(String, String, u64)],
-    ended_history: &StdMutex<EndedLeaseHistory>,
 ) -> Result<ResourceLockDto, DomainError> {
-    let was_recently_ended = tx_ended
-        .iter()
-        .any(|(r, w, l)| r == resource && w == worker_id && *l == requested_lease)
-        || ended_history
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains(resource, worker_id, requested_lease);
+    let lease_i64 = i64::try_from(requested_lease).unwrap_or(i64::MAX);
+    let lease_row: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT resource_name, owner_worker_id, status
+             FROM lock_leases
+             WHERE lease_id = ?1",
+            params![lease_i64],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(map_sqlite_err)?;
+
+    let is_ended_owner_lease = matches!(
+        lease_row,
+        Some((ref rec_res, ref rec_owner, ref rec_status))
+            if rec_res == resource && rec_owner == worker_id && rec_status != "active"
+    );
 
     match current {
         Some(lock) if lock.owner_worker_id == worker_id => {
@@ -1525,7 +1581,7 @@ fn verify_lease_ownership_in_tx(
             }
         }
         Some(lock) => {
-            if was_recently_ended {
+            if is_ended_owner_lease {
                 Err(DomainError::new(
                     ErrorCode::ErrStaleLease,
                     format!(
@@ -1544,7 +1600,7 @@ fn verify_lease_ownership_in_tx(
             }
         }
         None => {
-            if was_recently_ended {
+            if is_ended_owner_lease {
                 Err(DomainError::new(
                     ErrorCode::ErrStaleLease,
                     format!(
@@ -1589,7 +1645,7 @@ fn sweep_expired_in_tx(
         )
         .map_err(map_sqlite_err)?;
 
-    // 2. Expire overdue locks and atomically promote the head active FIFO waiter for each resource.
+    // 2. Expire overdue locks and atomically promote the head eligible active FIFO waiter.
     let expired_locks: Vec<(String, u64, String)> = {
         let mut stmt = tx
             .prepare(
@@ -1622,17 +1678,15 @@ fn sweep_expired_in_tx(
             params![res_name],
         )
         .map_err(map_sqlite_err)?;
+        mark_lease_ended_in_tx(tx, lease_id, "expired", now_str)?;
         report.expired_locks += 1;
-        side_effects
-            .ended_leases
-            .push((res_name.clone(), prev_owner.clone(), lease_id));
         side_effects.notify_resources.insert(res_name.clone());
 
-        let (promoted, pruned) =
-            promote_head_waiter_counting_in_tx(tx, &res_name, now, now_str, side_effects)?;
-        report.pruned_disconnected_waiters += pruned;
+        let promo = promote_head_waiter_counting_in_tx(tx, &res_name, now, now_str, side_effects)?;
+        report.pruned_disconnected_waiters += promo.pruned_disconnected;
+        report.pruned_plan_blocked_waiters += promo.pruned_plan_blocked;
 
-        let msg_text = match promoted {
+        let msg_text = match promo.promoted {
             Some(p) => {
                 report.promoted_waiters += 1;
                 format!(
@@ -1672,10 +1726,10 @@ fn sweep_expired_in_tx(
     };
 
     for res_name in unowned_waiter_resources {
-        let (promoted, pruned) =
-            promote_head_waiter_counting_in_tx(tx, &res_name, now, now_str, side_effects)?;
-        report.pruned_disconnected_waiters += pruned;
-        if let Some(p) = promoted {
+        let promo = promote_head_waiter_counting_in_tx(tx, &res_name, now, now_str, side_effects)?;
+        report.pruned_disconnected_waiters += promo.pruned_disconnected;
+        report.pruned_plan_blocked_waiters += promo.pruned_plan_blocked;
+        if let Some(p) = promo.promoted {
             report.promoted_waiters += 1;
             let msg_text = format!(
                 "Lock '{}' promoted @{} (lease #{}).",
@@ -1690,25 +1744,18 @@ fn sweep_expired_in_tx(
     Ok(report)
 }
 
-fn promote_head_waiter_in_tx(
-    tx: &Transaction<'_>,
-    resource_name: &str,
-    now: DateTime<Utc>,
-    now_str: &str,
-    side_effects: &mut TxSideEffects,
-) -> Result<Option<PromotedLease>, DomainError> {
-    let (promoted, _) =
-        promote_head_waiter_counting_in_tx(tx, resource_name, now, now_str, side_effects)?;
-    Ok(promoted)
-}
-
+/// Promotes the earliest eligible active FIFO waiter on `resource_name`:
+/// - Prunes any candidate whose WS `connection_id` is offline or superseded (`US-003 AC-2`).
+/// - Prunes any candidate currently executing a gated mission in `Planning` or `AwaitingApproval`
+///   so queued waiters cannot bypass the read-only plan phase lock ban (`REQ-034 R3`, `R5`),
+///   and immediately advances to the next eligible FIFO waiter.
 fn promote_head_waiter_counting_in_tx(
     tx: &Transaction<'_>,
     resource_name: &str,
     now: DateTime<Utc>,
     now_str: &str,
     side_effects: &mut TxSideEffects,
-) -> Result<(Option<PromotedLease>, usize), DomainError> {
+) -> Result<PromotionAttempt, DomainError> {
     struct WaiterCandidate {
         seq: i64,
         worker_id: String,
@@ -1744,9 +1791,11 @@ fn promote_head_waiter_counting_in_tx(
         list
     };
 
-    let mut pruned = 0_usize;
+    let mut pruned_disconnected = 0_usize;
+    let mut pruned_plan_blocked = 0_usize;
+
     for candidate in candidates {
-        // Cross-check live worker connection so a disconnected waiter can never block promotion (`US-003 AC-2`).
+        // 1. Cross-check live worker connection (`US-003 AC-2`).
         let worker_live: bool = tx
             .query_row(
                 "SELECT status, connection_id FROM workers WHERE worker_id = ?1",
@@ -1766,7 +1815,16 @@ fn promote_head_waiter_counting_in_tx(
         .map_err(map_sqlite_err)?;
 
         if !worker_live {
-            pruned += 1;
+            pruned_disconnected += 1;
+            side_effects
+                .notify_resources
+                .insert(resource_name.to_owned());
+            continue;
+        }
+
+        // 2. Re-check gated mission `Planning`/`AwaitingApproval` restriction at promotion time (`REQ-034 R3`).
+        if is_worker_in_gated_mission_plan_in_tx(tx, &candidate.worker_id)? {
+            pruned_plan_blocked += 1;
             side_effects
                 .notify_resources
                 .insert(resource_name.to_owned());
@@ -1780,23 +1838,17 @@ fn promote_head_waiter_counting_in_tx(
         let expires_at = now + Duration::seconds(ttl_clamped);
         let expires_str = format_utc_ts(expires_at);
 
-        tx.execute(
-            "INSERT INTO locks (
-                resource_name, lease_id, owner_worker_id, owner_connection_id,
-                reason, ttl_sec, acquired_at, expires_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7)",
-            params![
-                resource_name,
-                i64::try_from(lease_id).unwrap_or(i64::MAX),
-                candidate.worker_id,
-                candidate.connection_id,
-                candidate.reason,
-                ttl_clamped,
-                now_str,
-                expires_str
-            ],
-        )
-        .map_err(map_sqlite_err)?;
+        insert_active_lock_and_lease_in_tx(
+            tx,
+            resource_name,
+            lease_id,
+            &candidate.worker_id,
+            &candidate.connection_id,
+            &candidate.reason,
+            ttl_clamped,
+            now_str,
+            &expires_str,
+        )?;
 
         let lock_dto = ResourceLockDto {
             resource_name: resource_name.to_owned(),
@@ -1821,10 +1873,18 @@ fn promote_head_waiter_counting_in_tx(
         side_effects
             .notify_resources
             .insert(resource_name.to_owned());
-        return Ok((Some(promoted), pruned));
+        return Ok(PromotionAttempt {
+            promoted: Some(promoted),
+            pruned_disconnected,
+            pruned_plan_blocked,
+        });
     }
 
-    Ok((None, pruned))
+    Ok(PromotionAttempt {
+        promoted: None,
+        pruned_disconnected,
+        pruned_plan_blocked,
+    })
 }
 
 struct EnqueuedWaiter {

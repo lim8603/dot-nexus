@@ -1527,3 +1527,700 @@ async fn bounded_wait_timeout_preserves_queue_position_and_background_sweeper_pr
         "1-second background expiry sweeper must promote queued waiter w-b automatically"
     );
 }
+
+/// Regression test for `REQ-034 R1`:
+/// Verifies `LockService` reads `Clock::now_utc()` INSIDE the serialized `BEGIN IMMEDIATE`
+/// writer transaction rather than before enqueueing onto the SQLite writer queue.
+#[tokio::test]
+async fn writer_queue_delay_past_ttl_expires_lock_and_waiter_inside_tx() {
+    let start = Utc.with_ymd_and_hms(2026, 12, 2, 16, 0, 0).unwrap();
+    let clock = Arc::new(FixedClock::new(start));
+    let recorder = Arc::new(RecordingEventPublisher::new());
+    let store = Arc::new(HubStore::in_memory().expect("in-memory store"));
+    let state = Arc::new(AppState::new(
+        HubConfig::default(),
+        Arc::clone(&store),
+        clock.clone(),
+        recorder.clone(),
+    ));
+    let boot = state.auth.bootstrap().await.expect("bootstrap");
+    let worker_tok = boot.initial_worker_token.expect("worker token");
+    seed_workers(&store, &format_utc_ts(start), &["w-a", "w-b", "w-c"]).await;
+    let (actor_a, _) = connect_worker(&state, "w-a", "inst-a", &worker_tok).await;
+    let (actor_b, _) = connect_worker(&state, "w-b", "inst-b", &worker_tok).await;
+    let (actor_c, _) = connect_worker(&state, "w-c", "inst-c", &worker_tok).await;
+
+    // 1. Worker A acquires `gpu-1` (TTL = 20s).
+    let lease_a = match state
+        .lock
+        .acquire_lock(
+            &actor_a,
+            "gpu-1",
+            AcquireLockRequest {
+                reason: Some("job".to_owned()),
+                ttl_sec: Some(20),
+                wait_timeout_sec: Some(0),
+                queue_timeout_sec: None,
+            },
+        )
+        .await
+        .expect("a acquires")
+    {
+        AcquireLockResponse::Acquired { lock } => lock.lease_id,
+        AcquireLockResponse::Queued { .. } => panic!("expected acquire"),
+    };
+
+    // Pause the single SQLite writer thread deterministically right before submitting `renew_lock`.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let store_blocker = Arc::clone(&store);
+    let blocker = tokio::spawn(async move {
+        store_blocker
+            .write(move |_tx| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                Ok(())
+            })
+            .await
+            .expect("blocker write");
+    });
+    entered_rx.await.expect("writer thread blocked");
+
+    // Enqueue `renew_lock` while clock is still BEFORE expiry (t=0 < 20s).
+    let lock_svc = state.lock.clone();
+    let actor_a_clone = actor_a.clone();
+    let queued_renew = tokio::spawn(async move {
+        lock_svc
+            .renew_lock(
+                &actor_a_clone,
+                "gpu-1",
+                RenewLockRequest {
+                    lease_id: lease_a,
+                    ttl_sec: Some(120),
+                },
+            )
+            .await
+    });
+
+    // Yield so `queued_renew` enters the writer channel queue before we advance the clock.
+    tokio::time::sleep(StdDuration::from_millis(25)).await;
+    clock.advance(Duration::seconds(25));
+    release_tx.send(()).expect("unblock writer");
+    blocker.await.expect("join blocker");
+
+    // Because clock moved past TTL while queued, `renew_lock` MUST expire lease #1 and return `409 ERR_STALE_LEASE`.
+    let renew_err = queued_renew
+        .await
+        .expect("join renew")
+        .expect_err("delayed renew past TTL must NOT revive expired lease");
+    assert_eq!(renew_err.code, ErrorCode::ErrStaleLease);
+    assert!(
+        state
+            .lock
+            .list_locks(&admin_actor())
+            .await
+            .expect("list")
+            .locks
+            .is_empty(),
+        "expired lock must have been deleted inside tx"
+    );
+
+    // 2. Same check for waiter queue expiration racing with owner release:
+    //    A holds `gpu-2` (120s), B waits with `queue_timeout_sec = 10`, C waits with `queue_timeout_sec = 600`.
+    let lease_a2 = match state
+        .lock
+        .acquire_lock(
+            &actor_a,
+            "gpu-2",
+            AcquireLockRequest {
+                ttl_sec: Some(120),
+                wait_timeout_sec: Some(0),
+                ..AcquireLockRequest::default()
+            },
+        )
+        .await
+        .expect("a acquires gpu-2")
+    {
+        AcquireLockResponse::Acquired { lock } => lock.lease_id,
+        AcquireLockResponse::Queued { .. } => panic!("expected acquire"),
+    };
+    let _ = state
+        .lock
+        .acquire_lock(
+            &actor_b,
+            "gpu-2",
+            AcquireLockRequest {
+                ttl_sec: Some(60),
+                wait_timeout_sec: Some(0),
+                queue_timeout_sec: Some(10),
+                ..AcquireLockRequest::default()
+            },
+        )
+        .await
+        .expect("b queues");
+    let _ = state
+        .lock
+        .acquire_lock(
+            &actor_c,
+            "gpu-2",
+            AcquireLockRequest {
+                ttl_sec: Some(60),
+                wait_timeout_sec: Some(0),
+                queue_timeout_sec: Some(600),
+                ..AcquireLockRequest::default()
+            },
+        )
+        .await
+        .expect("c queues");
+
+    let (entered_tx2, entered_rx2) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx2, release_rx2) = std::sync::mpsc::channel::<()>();
+    let store_blocker2 = Arc::clone(&store);
+    let blocker2 = tokio::spawn(async move {
+        store_blocker2
+            .write(move |_tx| {
+                let _ = entered_tx2.send(());
+                let _ = release_rx2.recv();
+                Ok(())
+            })
+            .await
+            .expect("blocker2 write");
+    });
+    entered_rx2.await.expect("writer thread blocked 2");
+
+    // Enqueue A's release BEFORE B's 10s queue timeout expires, then advance clock +15s while queued.
+    let lock_svc2 = state.lock.clone();
+    let actor_a_clone2 = actor_a.clone();
+    let queued_release = tokio::spawn(async move {
+        lock_svc2
+            .release_lock(
+                &actor_a_clone2,
+                "gpu-2",
+                ReleaseLockRequest { lease_id: lease_a2 },
+            )
+            .await
+    });
+    tokio::time::sleep(StdDuration::from_millis(25)).await;
+    clock.advance(Duration::seconds(15));
+    release_tx2.send(()).expect("unblock writer 2");
+    blocker2.await.expect("join blocker 2");
+
+    let rel_out = queued_release
+        .await
+        .expect("join release")
+        .expect("release succeeds");
+    assert_eq!(
+        rel_out.promoted_worker_id.as_deref(),
+        Some("w-c"),
+        "expired waiter w-b must be swept inside tx and w-c promoted instead"
+    );
+}
+
+/// Regression test for `REQ-034 R2`:
+/// Verifies persistent `lock_leases` history keeps `409 ERR_STALE_LEASE` vs `403 ERR_NOT_LOCK_OWNER`
+/// vs `404 ERR_NOT_FOUND` deterministic across both >512 ended leases and full hub restarts.
+#[tokio::test]
+async fn persisted_lease_history_survives_restart_and_exceeding_512_ended_leases() {
+    let base_tmp = make_temp_nexus_dir("dot-nexus-t6-r2-history");
+    let data_dir = base_tmp.join("nexus");
+    let db_path = NexusDataDir::new(&data_dir).db_path();
+    let start = Utc.with_ymd_and_hms(2026, 12, 2, 17, 0, 0).unwrap();
+
+    // Boot 1: Worker A acquires & releases lease #1 on `res-main`, then acquires & expires lease #2
+    // on `res-free`, then churns >520 additional ended leases on `res-churn`, and finally Worker B
+    // acquires `res-main`.
+    let (worker_tok, lease_a_released, lease_a_expired, lease_b_active) = {
+        let clock = Arc::new(FixedClock::new(start));
+        let store = Arc::new(HubStore::open_file(&db_path).expect("open boot 1"));
+        let state = AppState::new(
+            HubConfig {
+                data_dir: data_dir.clone(),
+                is_up_mode: false,
+                ..HubConfig::default()
+            },
+            Arc::clone(&store),
+            clock.clone(),
+            Arc::new(RecordingEventPublisher::new()),
+        );
+        let boot = state.auth.bootstrap().await.expect("boot 1");
+        let wtok = boot.initial_worker_token.expect("worker token");
+        seed_workers(&store, &format_utc_ts(start), &["w-a", "w-b", "w-c"]).await;
+        let (actor_a, _) = connect_worker(&state, "w-a", "inst-a1", &wtok).await;
+        let (actor_b, _) = connect_worker(&state, "w-b", "inst-b1", &wtok).await;
+
+        let l1 = match state
+            .lock
+            .acquire_lock(
+                &actor_a,
+                "res-main",
+                AcquireLockRequest {
+                    ttl_sec: Some(120),
+                    wait_timeout_sec: Some(0),
+                    ..AcquireLockRequest::default()
+                },
+            )
+            .await
+            .expect("acquire l1")
+        {
+            AcquireLockResponse::Acquired { lock } => lock.lease_id,
+            AcquireLockResponse::Queued { .. } => panic!("expected acquire"),
+        };
+        state
+            .lock
+            .release_lock(&actor_a, "res-main", ReleaseLockRequest { lease_id: l1 })
+            .await
+            .expect("release l1");
+
+        // Lease #2 on `res-free` left to expire on restart boot recovery.
+        let l2 = match state
+            .lock
+            .acquire_lock(
+                &actor_a,
+                "res-free",
+                AcquireLockRequest {
+                    ttl_sec: Some(20),
+                    wait_timeout_sec: Some(0),
+                    ..AcquireLockRequest::default()
+                },
+            )
+            .await
+            .expect("acquire l2")
+        {
+            AcquireLockResponse::Acquired { lock } => lock.lease_id,
+            AcquireLockResponse::Queued { .. } => panic!("expected acquire"),
+        };
+
+        // Insert 530 ended leases directly to exceed the old 512 in-memory cap quickly.
+        let now_s = format_utc_ts(start);
+        store
+            .write(move |tx| {
+                for id in 3_i64..=532_i64 {
+                    tx.execute(
+                        "INSERT INTO lock_leases
+                            (lease_id, resource_name, owner_worker_id, status, acquired_at, ended_at)
+                         VALUES (?1, 'res-churn', 'w-c', 'released', ?2, ?2)",
+                        rusqlite::params![id, now_s],
+                    )
+                    .expect("seed churn lease");
+                }
+                tx.execute(
+                    "UPDATE hub_state SET next_lease_id = 533 WHERE id = 1",
+                    [],
+                )
+                .expect("advance next_lease_id");
+                Ok(())
+            })
+            .await
+            .expect("seed 530 churn leases");
+
+        // Worker B acquires `res-main` (lease #533, long TTL so it survives restart).
+        let lb = match state
+            .lock
+            .acquire_lock(
+                &actor_b,
+                "res-main",
+                AcquireLockRequest {
+                    ttl_sec: Some(600),
+                    wait_timeout_sec: Some(0),
+                    ..AcquireLockRequest::default()
+                },
+            )
+            .await
+            .expect("b acquires res-main")
+        {
+            AcquireLockResponse::Acquired { lock } => lock.lease_id,
+            AcquireLockResponse::Queued { .. } => panic!("expected acquire"),
+        };
+        assert_eq!(lb, 533);
+
+        // Even BEFORE restart and AFTER 530 churned leases, A retrying l1 gets `409 ERR_STALE_LEASE`.
+        let pre_restart_stale = state
+            .lock
+            .renew_lock(
+                &actor_a,
+                "res-main",
+                RenewLockRequest {
+                    lease_id: l1,
+                    ttl_sec: Some(60),
+                },
+            )
+            .await
+            .expect_err("a retrying l1 after >512 leases must still be ERR_STALE_LEASE");
+        assert_eq!(pre_restart_stale.code, ErrorCode::ErrStaleLease);
+
+        (wtok, l1, l2, lb)
+    };
+
+    // Boot 2 (+40s later): full hub restart + `recover_on_boot` expires `res-free` (lease #2).
+    let restart_ts = start + Duration::seconds(40);
+    let clock2 = Arc::new(FixedClock::new(restart_ts));
+    let store2 = Arc::new(HubStore::open_file(&db_path).expect("open boot 2"));
+    let rec = store2
+        .recover_on_boot(restart_ts)
+        .await
+        .expect("boot 2 recovery");
+    assert_eq!(rec.expired_locks, 1);
+
+    let state2 = AppState::new(
+        HubConfig {
+            data_dir: data_dir.clone(),
+            is_up_mode: false,
+            ..HubConfig::default()
+        },
+        Arc::clone(&store2),
+        clock2.clone(),
+        Arc::new(RecordingEventPublisher::new()),
+    );
+    state2.auth.bootstrap().await.expect("boot 2 auth");
+
+    let (actor_a2, _) = connect_worker(&state2, "w-a", "inst-a2", &worker_tok).await;
+    let (actor_c2, _) = connect_worker(&state2, "w-c", "inst-c2", &worker_tok).await;
+
+    // 1. After restart, original owner A retrying `l1` while B holds `res-main` -> `409 ERR_STALE_LEASE`.
+    let post_restart_renew = state2
+        .lock
+        .renew_lock(
+            &actor_a2,
+            "res-main",
+            RenewLockRequest {
+                lease_id: lease_a_released,
+                ttl_sec: Some(60),
+            },
+        )
+        .await
+        .expect_err("post-restart stale renew must be 409");
+    assert_eq!(post_restart_renew.code, ErrorCode::ErrStaleLease);
+
+    let post_restart_release = state2
+        .lock
+        .release_lock(
+            &actor_a2,
+            "res-main",
+            ReleaseLockRequest {
+                lease_id: lease_a_released,
+            },
+        )
+        .await
+        .expect_err("post-restart stale release must be 409");
+    assert_eq!(post_restart_release.code, ErrorCode::ErrStaleLease);
+
+    // 2. After restart, original owner A retrying boot-expired `l2` on now-free `res-free` -> `409 ERR_STALE_LEASE` (NOT 404!).
+    let post_restart_free_stale = state2
+        .lock
+        .release_lock(
+            &actor_a2,
+            "res-free",
+            ReleaseLockRequest {
+                lease_id: lease_a_expired,
+            },
+        )
+        .await
+        .expect_err("post-restart boot-expired lease must be 409");
+    assert_eq!(post_restart_free_stale.code, ErrorCode::ErrStaleLease);
+
+    // 3. Non-owner C attempting to release B's active `res-main` (with B's or A's lease_id) -> `403 ERR_NOT_LOCK_OWNER`.
+    let non_owner_err = state2
+        .lock
+        .release_lock(
+            &actor_c2,
+            "res-main",
+            ReleaseLockRequest {
+                lease_id: lease_b_active,
+            },
+        )
+        .await
+        .expect_err("non-owner must be 403");
+    assert_eq!(non_owner_err.code, ErrorCode::ErrNotLockOwner);
+
+    // 4. Non-owner C attempting to release never-held free `res-free` -> `404 ERR_NOT_FOUND`.
+    let unknown_free_err = state2
+        .lock
+        .release_lock(
+            &actor_c2,
+            "res-free",
+            ReleaseLockRequest {
+                lease_id: lease_a_expired,
+            },
+        )
+        .await
+        .expect_err("non-owner on free resource must be 404");
+    assert_eq!(unknown_free_err.code, ErrorCode::ErrNotFound);
+
+    drop(state2);
+    drop(store2);
+    let _ = std::fs::remove_dir_all(&base_tmp);
+}
+
+/// Regression test for `REQ-034 R3`:
+/// Verifies FIFO promotion re-checks gated mission `Planning` / `AwaitingApproval` phase at
+/// promotion time across release, TTL expiry, and bounded-wait paths, pruning blocked candidates
+/// and immediately promoting the next eligible FIFO waiter.
+#[tokio::test]
+async fn fifo_promotion_blocks_waiter_entering_gated_mission_plan_on_release_expiry_and_bounded_wait()
+ {
+    let start = Utc.with_ymd_and_hms(2026, 12, 2, 18, 0, 0).unwrap();
+    let clock = Arc::new(FixedClock::new(start));
+    let recorder = Arc::new(RecordingEventPublisher::new());
+    let store = Arc::new(HubStore::in_memory().expect("in-memory store"));
+    let state = Arc::new(AppState::new(
+        HubConfig::default(),
+        Arc::clone(&store),
+        clock.clone(),
+        recorder.clone(),
+    ));
+    let boot = state.auth.bootstrap().await.expect("bootstrap");
+    let worker_tok = boot.initial_worker_token.expect("worker token");
+    let now_str = format_utc_ts(start);
+    seed_workers(&store, &now_str, &["w-a", "w-b", "w-c"]).await;
+    let (actor_a, _) = connect_worker(&state, "w-a", "inst-a", &worker_tok).await;
+    let (actor_b, _) = connect_worker(&state, "w-b", "inst-b", &worker_tok).await;
+    let (actor_c, _) = connect_worker(&state, "w-c", "inst-c", &worker_tok).await;
+
+    // --- Path 1: Owner release promotes C when queued head B enters `planning` ---
+    let lease_a1 = match state
+        .lock
+        .acquire_lock(
+            &actor_a,
+            "res-rel",
+            AcquireLockRequest {
+                ttl_sec: Some(120),
+                wait_timeout_sec: Some(0),
+                ..AcquireLockRequest::default()
+            },
+        )
+        .await
+        .expect("a acquires res-rel")
+    {
+        AcquireLockResponse::Acquired { lock } => lock.lease_id,
+        AcquireLockResponse::Queued { .. } => panic!("expected acquire"),
+    };
+    assert!(matches!(
+        state
+            .lock
+            .acquire_lock(
+                &actor_b,
+                "res-rel",
+                AcquireLockRequest {
+                    ttl_sec: Some(60),
+                    wait_timeout_sec: Some(0),
+                    queue_timeout_sec: Some(600),
+                    ..AcquireLockRequest::default()
+                },
+            )
+            .await
+            .expect("b queues"),
+        AcquireLockResponse::Queued { position: 1, .. }
+    ));
+    assert!(matches!(
+        state
+            .lock
+            .acquire_lock(
+                &actor_c,
+                "res-rel",
+                AcquireLockRequest {
+                    ttl_sec: Some(60),
+                    wait_timeout_sec: Some(0),
+                    queue_timeout_sec: Some(600),
+                    ..AcquireLockRequest::default()
+                },
+            )
+            .await
+            .expect("c queues"),
+        AcquireLockResponse::Queued { position: 2, .. }
+    ));
+
+    // After B is queued, B starts executing a gated mission in `planning` phase.
+    let thread_id = new_uuid_v7();
+    let run_id = new_uuid_v7();
+    {
+        let tid = thread_id.clone();
+        let rid = run_id.clone();
+        let ts = now_str.clone();
+        store
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO threads (
+                        thread_id, room_id, root_message_id, kind, title, status,
+                        moderator_type, moderator_id, max_turns, used_turns,
+                        require_plan_approval, plan_version, created_by, created_at, updated_at
+                     ) VALUES (
+                        ?1, 'general', NULL, 'mission', 'Plan Promotion Guard', 'planning',
+                        'worker', 'w-b', 10, 0, 1, 0, 'admin', ?2, ?2
+                     )",
+                    rusqlite::params![tid, ts],
+                )
+                .expect("insert thread");
+                tx.execute(
+                    "INSERT INTO worker_runs (
+                        run_id, worker_id, generation, connection_id, adapter_kind, model_id,
+                        room_id, thread_id, trigger_kind, mission_phase,
+                        origin_actor_type, status, created_at
+                     ) VALUES (
+                        ?1, 'w-b', 1, NULL, 'claude_code', 'claude',
+                        'general', ?2, 'mission', 'planning',
+                        'orchestrator', 'running', ?3
+                     )",
+                    rusqlite::params![rid, tid, ts],
+                )
+                .expect("insert run");
+                Ok(())
+            })
+            .await
+            .expect("seed planning run for w-b");
+    }
+
+    // A releases `res-rel`: B MUST NOT be promoted (pruned from queue), and C MUST be promoted immediately.
+    let rel1 = state
+        .lock
+        .release_lock(
+            &actor_a,
+            "res-rel",
+            ReleaseLockRequest { lease_id: lease_a1 },
+        )
+        .await
+        .expect("release res-rel");
+    assert_eq!(rel1.promoted_worker_id.as_deref(), Some("w-c"));
+    let snap1 = state.lock.list_locks(&admin_actor()).await.expect("list");
+    assert!(
+        snap1.waiters.is_empty(),
+        "blocked waiter w-b must be pruned"
+    );
+    assert_eq!(snap1.locks[0].owner_worker_id, "w-c");
+
+    // --- Path 2: TTL expiry sweep skips queued head B in `awaiting_approval` and promotes C ---
+    // Temporarily complete w-b's run so w-b can legally queue on `res-exp` first.
+    {
+        let rid = run_id.clone();
+        store
+            .write(move |tx| {
+                tx.execute(
+                    "UPDATE worker_runs SET status = 'succeeded' WHERE run_id = ?1",
+                    rusqlite::params![rid],
+                )
+                .expect("finish run");
+                Ok(())
+            })
+            .await
+            .expect("finish run");
+    }
+
+    let _ = state
+        .lock
+        .acquire_lock(
+            &actor_a,
+            "res-exp",
+            AcquireLockRequest {
+                ttl_sec: Some(20),
+                wait_timeout_sec: Some(0),
+                ..AcquireLockRequest::default()
+            },
+        )
+        .await
+        .expect("a acquires res-exp");
+
+    // B starts bounded wait (`wait_timeout_sec = 10`) at position 1, C queues at position 2.
+    let b_lock_svc = state.lock.clone();
+    let b_actor_clone = actor_b.clone();
+    let b_bounded = tokio::spawn(async move {
+        b_lock_svc
+            .acquire_lock(
+                &b_actor_clone,
+                "res-exp",
+                AcquireLockRequest {
+                    ttl_sec: Some(60),
+                    wait_timeout_sec: Some(10),
+                    queue_timeout_sec: Some(600),
+                    ..AcquireLockRequest::default()
+                },
+            )
+            .await
+    });
+
+    for _ in 0..50 {
+        let snap = state.lock.list_locks(&admin_actor()).await.expect("list");
+        if snap
+            .waiters
+            .iter()
+            .any(|w| w.resource_name == "res-exp" && w.worker_id == "w-b")
+        {
+            break;
+        }
+        tokio::time::sleep(StdDuration::from_millis(10)).await;
+    }
+
+    assert!(matches!(
+        state
+            .lock
+            .acquire_lock(
+                &actor_c,
+                "res-exp",
+                AcquireLockRequest {
+                    ttl_sec: Some(60),
+                    wait_timeout_sec: Some(0),
+                    queue_timeout_sec: Some(600),
+                    ..AcquireLockRequest::default()
+                },
+            )
+            .await
+            .expect("c queues res-exp"),
+        AcquireLockResponse::Queued { position: 2, .. }
+    ));
+
+    // Now B enters an `awaiting_approval` gated mission run while queued.
+    {
+        let tid = thread_id.clone();
+        let rid2 = new_uuid_v7();
+        let ts = now_str.clone();
+        store
+            .write(move |tx| {
+                tx.execute(
+                    "UPDATE threads SET status = 'awaiting_approval' WHERE thread_id = ?1",
+                    rusqlite::params![tid],
+                )
+                .expect("update thread awaiting_approval");
+                tx.execute(
+                    "INSERT INTO worker_runs (
+                        run_id, worker_id, generation, connection_id, adapter_kind, model_id,
+                        room_id, thread_id, trigger_kind, mission_phase,
+                        origin_actor_type, status, created_at
+                     ) VALUES (
+                        ?1, 'w-b', 1, NULL, 'claude_code', 'claude',
+                        'general', ?2, 'mission', 'executing',
+                        'orchestrator', 'running', ?3
+                     )",
+                    rusqlite::params![rid2, tid, ts],
+                )
+                .expect("insert awaiting_approval run");
+                Ok(())
+            })
+            .await
+            .expect("seed awaiting_approval run");
+    }
+
+    // Advance past A's 20s TTL and run expiry sweep: B MUST be pruned (NOT promoted), C promoted,
+    // and B's bounded wait MUST wake immediately with `409 ERR_PLAN_LOCKED`.
+    clock.advance(Duration::seconds(25));
+    let sweep = state.lock.sweep_expired().await.expect("sweep");
+    assert_eq!(sweep.expired_locks, 1);
+    assert_eq!(sweep.pruned_plan_blocked_waiters, 1);
+    assert_eq!(sweep.promoted_waiters, 1);
+
+    let b_err = tokio::time::timeout(StdDuration::from_secs(2), b_bounded)
+        .await
+        .expect("b bounded wait must wake promptly")
+        .expect("join b")
+        .expect_err("b must fail with ERR_PLAN_LOCKED");
+    assert_eq!(b_err.code, ErrorCode::ErrPlanLocked);
+
+    let snap2 = state.lock.list_locks(&admin_actor()).await.expect("list");
+    let exp_lock = snap2
+        .locks
+        .iter()
+        .find(|l| l.resource_name == "res-exp")
+        .expect("res-exp lock");
+    assert_eq!(exp_lock.owner_worker_id, "w-c");
+    assert!(
+        snap2.waiters.iter().all(|w| w.resource_name != "res-exp"),
+        "no blocked waiter left behind on res-exp"
+    );
+}

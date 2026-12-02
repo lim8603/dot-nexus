@@ -180,6 +180,27 @@ CREATE TABLE pending_file_deletions (
 );
 ";
 
+/// Canonical v5 `lock_leases` persistent Fencing Token history DDL (`REQ-034 R2`, `ADR-004`).
+const LOCK_LEASES_V5_DDL: &str = "
+CREATE TABLE IF NOT EXISTS lock_leases (
+    lease_id INTEGER PRIMARY KEY NOT NULL CHECK (lease_id >= 1),
+    resource_name TEXT NOT NULL,
+    owner_worker_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('active', 'released', 'expired', 'force_released')),
+    acquired_at TEXT NOT NULL,
+    ended_at TEXT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_lock_leases_res_owner_lease
+    ON lock_leases(resource_name, owner_worker_id, lease_id);
+
+INSERT OR IGNORE INTO lock_leases (
+    lease_id, resource_name, owner_worker_id, status, acquired_at, ended_at
+)
+SELECT lease_id, resource_name, owner_worker_id, 'active', acquired_at, NULL
+FROM locks;
+";
+
 /// All 13 tables whose primary key is a single `TEXT` column requiring explicit `NOT NULL` (`REQ-014 R2`).
 const TEXT_PK_TABLES: &[(&str, &str)] = &[
     ("humans", "human_id"),
@@ -1609,6 +1630,19 @@ impl HubStore {
                 .execute("DELETE FROM lock_waiters", [])
                 .map_err(map_sqlite_error)?;
 
+            // Mark expiring locks as `expired` in persistent `lock_leases` history before deleting
+            // so delayed post-restart `renew`/`release` calls deterministically classify as
+            // `409 ERR_STALE_LEASE` (`REQ-034 R2`).
+            tx.execute(
+                "UPDATE lock_leases
+                 SET status = 'expired',
+                     ended_at = ?1
+                 WHERE status = 'active'
+                   AND lease_id IN (SELECT lease_id FROM locks WHERE expires_at <= ?1)",
+                params![now_str],
+            )
+            .map_err(map_sqlite_error)?;
+
             let expired_locks = tx
                 .execute("DELETE FROM locks WHERE expires_at <= ?1", params![now_str])
                 .map_err(map_sqlite_error)?;
@@ -2855,6 +2889,19 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), DomainError> {
             .map_err(map_sqlite_error)?;
         }
 
+        // v5: persistent `lock_leases` Fencing Token history for deterministic `409 ERR_STALE_LEASE`
+        // across hub restarts and unbounded lease counts (`REQ-034 R2`, `ADR-004`).
+        if !applied.contains(&5) {
+            tx.execute_batch(LOCK_LEASES_V5_DDL)
+                .map_err(map_sqlite_error)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at)
+                 VALUES (5, '0005_lock_leases_history', ?1)",
+                params![now_str],
+            )
+            .map_err(map_sqlite_error)?;
+        }
+
         let fk_violations: usize = tx
             .prepare("PRAGMA foreign_key_check")
             .map_err(map_sqlite_error)?
@@ -3369,6 +3416,7 @@ mod tests {
             "hub_state",
             "human_sessions",
             "humans",
+            "lock_leases",
             "lock_waiters",
             "locks",
             "messages",
@@ -3385,7 +3433,7 @@ mod tests {
             "worker_skills",
             "workers",
         ];
-        assert_eq!(tables.len(), 20);
+        assert_eq!(tables.len(), 21);
         assert_eq!(tables, expected_tables);
 
         let (has_general, next_lease_id, human_count): (bool, i64, i64) = store
@@ -3443,7 +3491,7 @@ mod tests {
 
             assert!(journal_mode.eq_ignore_ascii_case("wal"));
             assert_eq!(foreign_keys, 1);
-            assert_eq!(mig_count, 4);
+            assert_eq!(mig_count, 5);
 
             let writer_sync: i64 = store
                 .write(|tx| {
@@ -3464,7 +3512,7 @@ mod tests {
                 })
                 .await
                 .expect("read migration count after reopen");
-            assert_eq!(mig_count, 4);
+            assert_eq!(mig_count, 5);
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -3733,7 +3781,7 @@ mod tests {
                 })
                 .await
                 .expect("migration count");
-            assert_eq!(mig_count, 4);
+            assert_eq!(mig_count, 5);
 
             // Existing quarantined row metadata (attempts=3, last_error) must be preserved.
             let (q_attempts, q_err): (i64, String) = store
@@ -3795,7 +3843,7 @@ mod tests {
                 })
                 .await
                 .expect("verify idempotent reopen");
-            assert_eq!(mig_count, 4);
+            assert_eq!(mig_count, 5);
             assert_eq!(row_count, 1, "only preserved quarantined row remains");
         }
 
@@ -5300,7 +5348,7 @@ mod tests {
             })
             .await
             .expect("read migration count");
-        assert_eq!(mig_count, 4);
+        assert_eq!(mig_count, 5);
 
         seed_base_fixtures(&store).await;
         let t0 = Utc.with_ymd_and_hms(2026, 11, 27, 14, 30, 0).unwrap();
