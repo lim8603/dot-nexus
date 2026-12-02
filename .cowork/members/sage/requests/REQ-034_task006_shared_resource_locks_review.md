@@ -1,0 +1,9 @@
+# REQ-034 `TASK-006` 공유 자원 락 · Fencing Token · FIFO 원자 승격 · 복구 엔진 독립 리뷰 요청 (및 `034d41a..a932256` 문서 통합 검증)
+
+| 항목 | 내용 |
+| --- | --- |
+| 요청자 | `Main (lim8603)` |
+| 범위 | `034d41a..468a8fa` — ① 직전 인계 보류 문서 동기화 범위(`034d41a..a932256`, `review_2026-11-30_001.md` 처리 포함) + ② `TASK-006` 구현 및 테스트(`8fd6403`: `crates/nexus-protocol/src/types.rs`, `crates/nexus-core/src/{domain/model.rs,infra/{fs.rs,store.rs},service/{auth.rs,lock.rs},state.rs,transport/{http.rs,ws.rs}}`, `crates/nexus-core/tests/task006_locks_and_fifo.rs`, `crates/nexus-cli/src/main.rs`) + ③ 상태 동기화(`468a8fa`: `milestone_registry.md`, `task_registry.md`, `project_state.md`, `my_state.md`) |
+| 렌즈 | ① `ADR-004`·`BR-004`·`US-003` 공유 자원 락 단일 `BEGIN IMMEDIATE` 동시 경합·선두 활성 대기자 원자 승격(반납/TTL 만료/Admin 강제 해제 시 새치기 0건)·소유자/대기자 멱등성; ② Fencing Token(`lease_id`, `R3`) 검증 — 동일 워커 재획득 지연 `renew`/`release` 및 만료·강제해제 후 지연 요청의 결정론적 `409 ERR_STALE_LEASE` vs 비소유자 `403 ERR_NOT_LOCK_OWNER` 구분, 그리고 에러 응답 시 선행 지연 스윕 승격이 롤백되지 않는지; ③ 게이트 미션 `Planning`/`AwaitingApproval` 락 획득 차단(`409 ERR_PLAN_LOCKED`, `R5`); ④ `AuthService` 단절/강퇴/연결 교체 시 `lock_waiters` 원자 정리 + `Notify` Bounded Wait(`0..=120s`, lost-wakeup/취소 busy-loop 방어); ⑤ 허브 재기동 복구(`recover_on_boot` `owner_connection_id = NULL`·만료 락/고아 큐 정리) 및 1초 백그라운드 스윕; ⑥ 3계층 RBAC & `--no-auth` 워커 격리(`Admin` 전용 강제 해제/대기자 제거), 헥사고날 경계(HTTP 핸들러 SQL/규칙 0건); ⑦ Windows Elevated 권한(`BUILTIN\Administrators` 출생 `TokenOwner`)에서 시크릿 파일 최종 `Owner == TokenUser` + `D:P(A;;FA;;;<TokenUser>)` 정규화(`crates/nexus-core/src/infra/fs.rs`)의 보안 경계 무결성 |
+| 배경 | `TASK-006` 구현·테스트 및 전체 품질 게이트 검증을 완료했다: `cargo fmt --all -- --check` 통과, `cargo clippy --workspace --all-targets --locked -- -D warnings` 및 `--no-default-features` 양쪽 경고 0건, `cargo test --workspace --locked` **Rust 92/92 통과**(`task006_locks_and_fifo` **8/8** 기본/`--no-default-features` 양쪽 통과). Human 결정(2026-12-02)에 따라 `review_2026-11-30_001.md`에서 기준점 미전진으로 남았던 문서 동기화 4커밋(`034d41a..a932256`)도 이번 `REQ-034`에서 통합 검토를 요청한다. |
+| 기준점 | `468a8fa` |
