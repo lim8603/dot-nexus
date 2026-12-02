@@ -10,8 +10,8 @@
 |---|---|
 | 이름 | lim8603 |
 | 역할 (Role ID) | 프로젝트 오너 (Master) |
-| 활성 Milestone | `MS-1` (`project_state.md` 기준) |
-| 마지막 갱신일 | 2026-11-29 |
+| 활성 Milestone | `MS-2` (`project_state.md` 기준) |
+| 마지막 갱신일 | 2026-12-02 |
 | 참조 세션 로그 | `session_2026-11-28_001.md` |
 
 ---
@@ -22,6 +22,7 @@
 |---|---|---|---|---|---|
 | `TASK-004` | 허브 HTTP/WS(`axum` + `tokio-rustls`) 방·메시지·스트리밍 파일·Human Presence·mDNS | `MS-1` | Done | 100% | 없음 (`REQ-029` 0/0/0 사인오프) |
 | `TASK-005` | 내장 Web UI(Preact + Signals + Vite → `rust-embed`, `T2` `embedded-ui` feature) | `MS-1` | Done | 100% | 없음 (`REQ-033` 0/0/0 사인오프) |
+| `TASK-006` | 공유 자원 락 · Fencing Token(`lease_id`) · FIFO 대기 큐 원자 승격 · 복구 엔진 | `MS-2` | Review | 100% | `REQ-034` 독립 리뷰 대기 (Rust 92/92 통과) |
 
 ---
 
@@ -42,11 +43,13 @@
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: `MS-1` 완료 → **`MS-2` `TASK-006`**(공유 자원 락 · Fencing Token · FIFO 대기 큐) 착수.
+- 다음 순서: `REQ-034` (`TASK-006` + `034d41a..a932256` 통합 리뷰) 사인오프 → **`TASK-007`** 착수.
 
 ---
 
 ## 최근 결정/작업 메모
+
+- 2026-12-02: 미반입 인계 보고서 `review_2026-11-30_001.md`(조건부 보류 · 지적 0건 · 문서 동기화 전용) 반입·정리 후 `MS-2` **`TASK-006` 구현 완료**(`LockService` 단일 `BEGIN IMMEDIATE` 획득·멱등 갱신·`lease_id` Fencing Token `409 ERR_STALE_LEASE`/비소유자 `403`·FIFO 원자 승격·게이트 미션 `Planning`/`AwaitingApproval` `409 ERR_PLAN_LOCKED`·`Notify` Bounded Wait·1s 백그라운드 스윕·`#general` 시스템 이벤트, `AuthService` 단절/강퇴 시 `lock_waiters` 원자 정리, REST 7종 + `WS /ws/ui` `lock.updated`, `recover_on_boot` `owner_connection_id` 초기화, Windows Elevated `fs.rs` 소유자 정규화; `fmt`/`clippy --locked` 양 feature 경고 0건 · **Rust 92/92 통과** · `task006_locks_and_fifo` 8/8) → `REQ-034` 발행.
 
 - 2026-11-29: `REQ-033` (`review_2026-11-29_009.md`, Critical 0 · Major 0 · Minor 0) 반입 및 사인오프 수락 → **`TASK-005` `Done` 확정, `MS-1` 완료** (Web 15/15 · Rust 83/83). 다음은 `MS-2` `TASK-006`.
 
