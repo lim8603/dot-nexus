@@ -1,9 +1,129 @@
-//! Shared resource lock & FIFO waiter coordinator service (`ADR-004`, `TASK-006`).
+//! Shared resource lock, monotonic Fencing Token (`lease_id`), server-side FIFO waiter queue,
+//! atomic promotion, TTL/disconnect/restart recovery, and bounded wait service
+//! (`ADR-004`, `BR-004`, `US-003`, `TASK-006`, `interface_contract.md` §2.4 & §2.6).
 
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration as StdDuration;
 
-use crate::infra::store::HubStore;
+use chrono::{DateTime, Duration, Utc};
+use nexus_protocol::{
+    AcquireLockRequest, AcquireLockResponse, CancelLockWaitResponse, DomainError, ErrorCode,
+    LockListResponse, LockWaiterDto, MessageDto, ReleaseLockRequest, ReleaseLockResponse,
+    RenewLockRequest, ResourceLockDto, SenderType, new_uuid_v7,
+};
+use rusqlite::{OptionalExtension, Transaction, params};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+use crate::domain::auth::validate_worker_id;
+use crate::domain::mention::validate_slug;
+use crate::domain::model::{
+    ActorContext, DEFAULT_LOCK_QUEUE_TIMEOUT_SEC, DEFAULT_LOCK_TTL_SEC,
+    DEFAULT_LOCK_WAIT_TIMEOUT_SEC, DEFAULT_ROOM_ID, DomainEvent, LOCK_SWEEP_INTERVAL_SEC,
+    MAX_LOCK_QUEUE_TIMEOUT_SEC, MAX_LOCK_REASON_BYTES, MAX_LOCK_TTL_SEC, MAX_LOCK_WAIT_TIMEOUT_SEC,
+    MIN_LOCK_QUEUE_TIMEOUT_SEC, MIN_LOCK_TTL_SEC,
+};
+use crate::infra::store::{HubStore, format_utc_ts};
 use crate::ports::{Clock, EventPublisher};
+
+/// Bounded capacity of recently ended `(resource_name, owner_worker_id, lease_id)` tuples
+/// retained in memory so delayed `renew`/`release` calls after TTL expiry or forced release
+/// deterministically return `409 ERR_STALE_LEASE` regardless of background sweep timing (`R3`).
+const RECENT_ENDED_LEASES_CAPACITY: usize = 512;
+
+/// Shared per-resource `tokio::sync::Notify` registry allowing bounded-wait callers to wake
+/// immediately upon atomic FIFO promotion, cancellation, expiry, or disconnect (`ADR-004`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LockNotifierRegistry {
+    notifiers: Arc<StdMutex<HashMap<String, Arc<Notify>>>>,
+}
+
+impl LockNotifierRegistry {
+    /// Returns (or creates) the `Notify` handle for `resource_name`.
+    pub(crate) fn notifier_for(&self, resource_name: &str) -> Arc<Notify> {
+        let mut guard = self
+            .notifiers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard.get(resource_name) {
+            return Arc::clone(existing);
+        }
+        let created = Arc::new(Notify::new());
+        guard.insert(resource_name.to_owned(), Arc::clone(&created));
+        created
+    }
+
+    /// Wakes all bounded-wait tasks waiting on any resource in `resources`.
+    pub(crate) fn notify_resources<'a>(&self, resources: impl IntoIterator<Item = &'a str>) {
+        let targets: Vec<Arc<Notify>> = {
+            let guard = self
+                .notifiers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            resources
+                .into_iter()
+                .filter_map(|res| guard.get(res).cloned())
+                .collect()
+        };
+        for notify in targets {
+            notify.notify_waiters();
+        }
+    }
+}
+
+/// Summary of mutations committed during an expiry sweep (`ADR-004`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LockSweepReport {
+    /// Expired `lock_waiters` rows removed.
+    pub expired_waiters: usize,
+    /// Disconnected/stale `lock_waiters` pruned during promotion checks.
+    pub pruned_disconnected_waiters: usize,
+    /// Expired `locks` rows removed.
+    pub expired_locks: usize,
+    /// Active FIFO waiters atomically promoted to lock owners.
+    pub promoted_waiters: usize,
+}
+
+impl LockSweepReport {
+    /// Returns `true` if any lock or waiter row changed during the sweep.
+    #[must_use]
+    pub const fn any_changed(self) -> bool {
+        self.expired_waiters > 0
+            || self.pruned_disconnected_waiters > 0
+            || self.expired_locks > 0
+            || self.promoted_waiters > 0
+    }
+}
+
+/// Ring buffer tracking recently expired/released leases for deterministic `ERR_STALE_LEASE`
+/// classification even after a background sweep has already removed the lock row.
+#[derive(Debug, Default)]
+struct EndedLeaseHistory {
+    entries: VecDeque<(String, String, u64)>,
+    lookup: HashSet<(String, String, u64)>,
+}
+
+impl EndedLeaseHistory {
+    fn record(&mut self, resource: String, worker_id: String, lease_id: u64) {
+        let key = (resource, worker_id, lease_id);
+        if self.lookup.contains(&key) {
+            return;
+        }
+        if self.entries.len() >= RECENT_ENDED_LEASES_CAPACITY {
+            if let Some(evicted) = self.entries.pop_front() {
+                self.lookup.remove(&evicted);
+            }
+        }
+        self.lookup.insert(key.clone());
+        self.entries.push_back(key);
+    }
+
+    fn contains(&self, resource: &str, worker_id: &str, lease_id: u64) -> bool {
+        self.lookup
+            .contains(&(resource.to_owned(), worker_id.to_owned(), lease_id))
+    }
+}
 
 /// Service coordinating exclusive resource locks, Fencing Tokens (`lease_id`), and FIFO promotion.
 #[derive(Clone)]
@@ -11,6 +131,8 @@ pub struct LockService {
     store: Arc<HubStore>,
     clock: Arc<dyn Clock>,
     events: Arc<dyn EventPublisher>,
+    notifiers: LockNotifierRegistry,
+    ended_leases: Arc<StdMutex<EndedLeaseHistory>>,
 }
 
 impl LockService {
@@ -25,6 +147,8 @@ impl LockService {
             store,
             clock,
             events,
+            notifiers: LockNotifierRegistry::default(),
+            ended_leases: Arc::new(StdMutex::new(EndedLeaseHistory::default())),
         }
     }
 
@@ -45,4 +169,1963 @@ impl LockService {
     pub fn events(&self) -> &Arc<dyn EventPublisher> {
         &self.events
     }
+
+    /// Returns a clone of the shared per-resource notifier registry so `AuthService` can wake
+    /// bounded-wait callers immediately when a worker disconnects or is kicked.
+    #[must_use]
+    pub(crate) fn notifier_registry(&self) -> LockNotifierRegistry {
+        self.notifiers.clone()
+    }
+
+    /// Spawns the 1-second background lock/waiter expiry sweeper (`ADR-004` §Decision #1).
+    #[must_use]
+    pub fn spawn_expiry_sweeper(&self, shutdown: CancellationToken) -> tokio::task::JoinHandle<()> {
+        let svc = self.clone();
+        tokio::spawn(async move {
+            let mut interval =
+                tokio::time::interval(StdDuration::from_secs(LOCK_SWEEP_INTERVAL_SEC));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip immediate first tick so first sweep fires after 1 second (boot recovery ran at startup).
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => return,
+                    _ = interval.tick() => {
+                        if let Err(err) = svc.sweep_expired().await {
+                            tracing::warn!(error = %err, "background lock expiry sweep failed");
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    /// Runs a single atomic `BEGIN IMMEDIATE` expiry sweep: removes expired waiters, expires stale
+    /// locks, atomically promotes the head active FIFO waiter for each vacated resource, records
+    /// system events, and publishes `LockStateChanged` / `LockPromoted` / `MessagePosted` events.
+    pub async fn sweep_expired(&self) -> Result<LockSweepReport, DomainError> {
+        let now = self.clock.now_utc();
+        let now_str = format_utc_ts(now);
+        let events_post = Arc::clone(&self.events);
+        let notifiers_post = self.notifiers.clone();
+        let ended_post = Arc::clone(&self.ended_leases);
+
+        let bundle = self
+            .store
+            .write_with_post_commit(
+                move |tx| {
+                    let mut side_effects = TxSideEffects::default();
+                    let report = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
+                    let snapshot = if report.any_changed() {
+                        Some(query_lock_snapshot_in_tx(tx)?)
+                    } else {
+                        None
+                    };
+                    Ok((report, snapshot, side_effects))
+                },
+                move |(report, snapshot, side_effects)| {
+                    commit_post_effects(
+                        &ended_post,
+                        &events_post,
+                        &notifiers_post,
+                        snapshot.as_ref(),
+                        side_effects,
+                    );
+                    if report.any_changed() {
+                        tracing::debug!(
+                            expired_waiters = report.expired_waiters,
+                            pruned_waiters = report.pruned_disconnected_waiters,
+                            expired_locks = report.expired_locks,
+                            promoted_waiters = report.promoted_waiters,
+                            "lock expiry sweep committed"
+                        );
+                    }
+                },
+            )
+            .await?;
+
+        Ok(bundle.0)
+    }
+
+    /// Lists all active shared resource locks and FIFO queue waiters after running a lazy expiry
+    /// sweep (`GET /api/v1/locks`, `ADR-004`).
+    pub async fn list_locks(&self, _actor: &ActorContext) -> Result<LockListResponse, DomainError> {
+        let now = self.clock.now_utc();
+        let now_str = format_utc_ts(now);
+        let events_post = Arc::clone(&self.events);
+        let notifiers_post = self.notifiers.clone();
+        let ended_post = Arc::clone(&self.ended_leases);
+
+        let (snapshot, _, _) = self
+            .store
+            .write_with_post_commit(
+                move |tx| {
+                    let mut side_effects = TxSideEffects::default();
+                    let report = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
+                    let snapshot = query_lock_snapshot_in_tx(tx)?;
+                    Ok((snapshot, report, side_effects))
+                },
+                move |(snapshot, report, side_effects)| {
+                    let publish_snap = report.any_changed().then_some(snapshot);
+                    commit_post_effects(
+                        &ended_post,
+                        &events_post,
+                        &notifiers_post,
+                        publish_snap,
+                        side_effects,
+                    );
+                },
+            )
+            .await?;
+
+        Ok(snapshot)
+    }
+
+    /// Acquires (or idempotently renews / queues for) a named shared resource lock using server-
+    /// derived worker identity (`POST /api/v1/locks/{resource}/acquire`, `ADR-004`, `BR-004`).
+    pub async fn acquire_lock(
+        &self,
+        actor: &ActorContext,
+        resource: &str,
+        req: AcquireLockRequest,
+    ) -> Result<AcquireLockResponse, DomainError> {
+        self.acquire_lock_with_cancel(actor, resource, req, None)
+            .await
+    }
+
+    /// Acquires a named shared resource lock with an optional connection cancellation token so
+    /// bounded wait aborts immediately if the worker's WebSocket session is disconnected or kicked.
+    pub async fn acquire_lock_with_cancel(
+        &self,
+        actor: &ActorContext,
+        resource: &str,
+        req: AcquireLockRequest,
+        connection_cancel: Option<CancellationToken>,
+    ) -> Result<AcquireLockResponse, DomainError> {
+        let (worker_id, connection_id, conn_epoch) = require_worker_actor(actor)?;
+        validate_lock_resource_name(resource)?;
+        let reason_opt = match req.reason.as_deref() {
+            Some(raw) => Some(validate_lock_reason(raw)?),
+            None => None,
+        };
+        let ttl_sec = validate_ttl_sec(req.ttl_sec.unwrap_or(DEFAULT_LOCK_TTL_SEC))?;
+        let queue_timeout_sec = validate_queue_timeout_sec(
+            req.queue_timeout_sec
+                .unwrap_or(DEFAULT_LOCK_QUEUE_TIMEOUT_SEC),
+        )?;
+        let wait_timeout_sec = validate_wait_timeout_sec(
+            req.wait_timeout_sec
+                .unwrap_or(DEFAULT_LOCK_WAIT_TIMEOUT_SEC),
+        )?;
+
+        let initial = self
+            .try_acquire_once(
+                worker_id,
+                connection_id,
+                conn_epoch,
+                resource,
+                reason_opt,
+                ttl_sec,
+                queue_timeout_sec,
+            )
+            .await?;
+
+        match initial {
+            AcquireLockResponse::Acquired { lock } => {
+                return Ok(AcquireLockResponse::Acquired { lock });
+            }
+            queued @ AcquireLockResponse::Queued { .. } if wait_timeout_sec == 0 => {
+                return Ok(queued);
+            }
+            AcquireLockResponse::Queued { .. } => {}
+        }
+
+        let wait_deadline = tokio::time::Instant::now() + StdDuration::from_secs(wait_timeout_sec);
+        let notify = self.notifiers.notifier_for(resource);
+
+        loop {
+            // Register notification BEFORE inspecting SQLite so no concurrent promotion/cancel
+            // can slip between our DB read and waiting (lost-wakeup prevention).
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let current_queued = match self
+                .inspect_wait_state(worker_id, connection_id, conn_epoch, resource)
+                .await?
+            {
+                WaitInspectOutcome::Promoted(lock) => {
+                    return Ok(AcquireLockResponse::Acquired { lock });
+                }
+                WaitInspectOutcome::StillQueued {
+                    position,
+                    owner,
+                    expires_at,
+                } => AcquireLockResponse::Queued {
+                    position,
+                    owner,
+                    expires_at,
+                },
+                WaitInspectOutcome::Removed => {
+                    return Err(DomainError::not_found(format!(
+                        "Lock wait entry for resource '{resource}' was cancelled or expired before acquisition."
+                    )));
+                }
+            };
+
+            // Guard against a cancelled token spinning in `select!` if cancellation was signalled
+            // externally before the SQLite disconnect transaction became visible.
+            if connection_cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(DomainError::new(
+                    ErrorCode::ErrStaleConnection,
+                    "Worker connection was cancelled while waiting for resource lock.",
+                ));
+            }
+
+            let now_instant = tokio::time::Instant::now();
+            if now_instant >= wait_deadline {
+                return Ok(current_queued);
+            }
+            let remaining = wait_deadline.saturating_duration_since(now_instant);
+            let sleep_dur = remaining.min(StdDuration::from_secs(LOCK_SWEEP_INTERVAL_SEC));
+
+            match &connection_cancel {
+                Some(cancel) => {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {
+                            // Loop once more so `inspect_wait_state` can report promotion if it
+                            // committed just before cancellation, or `409 ERR_STALE_CONNECTION`.
+                        }
+                        () = notified => {}
+                        () = tokio::time::sleep(sleep_dur) => {}
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        biased;
+                        () = notified => {}
+                        () = tokio::time::sleep(sleep_dur) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_acquire_once(
+        &self,
+        worker_id: &str,
+        connection_id: &str,
+        conn_epoch: u64,
+        resource: &str,
+        reason_opt: Option<String>,
+        ttl_sec: u64,
+        queue_timeout_sec: u64,
+    ) -> Result<AcquireLockResponse, DomainError> {
+        let worker_id_owned = worker_id.to_owned();
+        let conn_id_owned = connection_id.to_owned();
+        let resource_owned = resource.to_owned();
+        let now = self.clock.now_utc();
+        let now_str = format_utc_ts(now);
+        let ttl_i64 = i64::try_from(ttl_sec).unwrap_or(DEFAULT_LOCK_TTL_SEC as i64);
+        let queue_timeout_i64 =
+            i64::try_from(queue_timeout_sec).unwrap_or(DEFAULT_LOCK_QUEUE_TIMEOUT_SEC as i64);
+
+        let events_post = Arc::clone(&self.events);
+        let notifiers_post = self.notifiers.clone();
+        let ended_post = Arc::clone(&self.ended_leases);
+
+        let tx_res = self
+            .store
+            .write_with_post_commit(
+                move |tx| {
+                    let mut side_effects = TxSideEffects::default();
+                    let sweep = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
+                    let mut changed = sweep.any_changed();
+
+                    let outcome: Result<AcquireLockResponse, DomainError> = (|| {
+                        verify_worker_connection_in_tx(
+                            tx,
+                            &worker_id_owned,
+                            &conn_id_owned,
+                            conn_epoch,
+                        )?;
+
+                        if is_worker_in_gated_mission_plan_in_tx(tx, &worker_id_owned)? {
+                            return Err(DomainError::new(
+                                ErrorCode::ErrPlanLocked,
+                                "Lock acquisition is blocked while executing a mission in Planning or AwaitingApproval phase.",
+                            ));
+                        }
+
+                        if let Some(existing) = query_lock_by_resource_in_tx(tx, &resource_owned)? {
+                            if existing.owner_worker_id == worker_id_owned {
+                                // Idempotent renewal preserving the existing Fencing Token (`lease_id`, `ADR-004`).
+                                let new_expires = now + Duration::seconds(ttl_i64);
+                                let new_expires_str = format_utc_ts(new_expires);
+                                let next_reason =
+                                    reason_opt.clone().unwrap_or_else(|| existing.reason.clone());
+                                tx.execute(
+                                    "UPDATE locks
+                                     SET owner_connection_id = ?1,
+                                         reason = ?2,
+                                         ttl_sec = ?3,
+                                         expires_at = ?4,
+                                         updated_at = ?5
+                                     WHERE resource_name = ?6",
+                                    params![
+                                        conn_id_owned,
+                                        next_reason,
+                                        ttl_i64,
+                                        new_expires_str,
+                                        now_str,
+                                        resource_owned
+                                    ],
+                                )
+                                .map_err(map_sqlite_err)?;
+                                changed = true;
+                                return Ok(AcquireLockResponse::Acquired {
+                                    lock: ResourceLockDto {
+                                        resource_name: existing.resource_name,
+                                        owner_worker_id: existing.owner_worker_id,
+                                        lease_id: existing.lease_id,
+                                        reason: next_reason,
+                                        acquired_at: existing.acquired_at,
+                                        expires_at: new_expires,
+                                    },
+                                });
+                            }
+
+                            // Another worker owns the lock: preserve existing queue position or enqueue at tail.
+                            let queued = enqueue_or_preserve_waiter_in_tx(
+                                tx,
+                                &resource_owned,
+                                &worker_id_owned,
+                                &conn_id_owned,
+                                reason_opt.as_deref().unwrap_or(""),
+                                ttl_i64,
+                                now,
+                                &now_str,
+                                queue_timeout_i64,
+                            )?;
+                            if queued.inserted {
+                                changed = true;
+                            }
+                            return Ok(AcquireLockResponse::Queued {
+                                position: queued.position,
+                                owner: existing,
+                                expires_at: queued.expires_at,
+                            });
+                        }
+
+                        // No active owner exists; double-check no active waiter was left behind so
+                        // a fresh caller can never jump ahead of an existing FIFO waiter (`BR-004`).
+                        let has_waiter: bool = tx
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM lock_waiters WHERE resource_name = ?1)",
+                                params![resource_owned],
+                                |row| row.get::<_, i64>(0).map(|v| v != 0),
+                            )
+                            .map_err(map_sqlite_err)?;
+                        if has_waiter {
+                            if let Some(promoted) = promote_head_waiter_in_tx(
+                                tx,
+                                &resource_owned,
+                                now,
+                                &now_str,
+                                &mut side_effects,
+                            )? {
+                                changed = true;
+                                if promoted.worker_id == worker_id_owned {
+                                    return Ok(AcquireLockResponse::Acquired {
+                                        lock: promoted.lock,
+                                    });
+                                }
+                                let queued = enqueue_or_preserve_waiter_in_tx(
+                                    tx,
+                                    &resource_owned,
+                                    &worker_id_owned,
+                                    &conn_id_owned,
+                                    reason_opt.as_deref().unwrap_or(""),
+                                    ttl_i64,
+                                    now,
+                                    &now_str,
+                                    queue_timeout_i64,
+                                )?;
+                                return Ok(AcquireLockResponse::Queued {
+                                    position: queued.position,
+                                    owner: promoted.lock,
+                                    expires_at: queued.expires_at,
+                                });
+                            }
+                        }
+
+                        // Resource is free and queue is empty: grant immediately with fresh `lease_id`.
+                        let lease_id = allocate_lease_id_in_tx(tx, &now_str)?;
+                        let expires_at = now + Duration::seconds(ttl_i64);
+                        let expires_str = format_utc_ts(expires_at);
+                        let reason_str = reason_opt.unwrap_or_default();
+                        tx.execute(
+                            "INSERT INTO locks (
+                                resource_name, lease_id, owner_worker_id, owner_connection_id,
+                                reason, ttl_sec, acquired_at, expires_at, updated_at
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7)",
+                            params![
+                                resource_owned,
+                                i64::try_from(lease_id).unwrap_or(i64::MAX),
+                                worker_id_owned,
+                                conn_id_owned,
+                                reason_str,
+                                ttl_i64,
+                                now_str,
+                                expires_str
+                            ],
+                        )
+                        .map_err(map_sqlite_err)?;
+                        changed = true;
+                        Ok(AcquireLockResponse::Acquired {
+                            lock: ResourceLockDto {
+                                resource_name: resource_owned,
+                                owner_worker_id: worker_id_owned,
+                                lease_id,
+                                reason: reason_str,
+                                acquired_at: now,
+                                expires_at,
+                            },
+                        })
+                    })();
+
+                    let snapshot = if changed {
+                        Some(query_lock_snapshot_in_tx(tx)?)
+                    } else {
+                        None
+                    };
+                    Ok(TxCommitEnvelope {
+                        outcome,
+                        snapshot,
+                        side_effects,
+                    })
+                },
+                move |env| {
+                    commit_post_effects(
+                        &ended_post,
+                        &events_post,
+                        &notifiers_post,
+                        env.snapshot.as_ref(),
+                        &env.side_effects,
+                    );
+                },
+            )
+            .await?;
+
+        tx_res.outcome
+    }
+
+    async fn inspect_wait_state(
+        &self,
+        worker_id: &str,
+        connection_id: &str,
+        conn_epoch: u64,
+        resource: &str,
+    ) -> Result<WaitInspectOutcome, DomainError> {
+        let worker_id_owned = worker_id.to_owned();
+        let conn_id_owned = connection_id.to_owned();
+        let resource_owned = resource.to_owned();
+        let now = self.clock.now_utc();
+        let now_str = format_utc_ts(now);
+
+        let events_post = Arc::clone(&self.events);
+        let notifiers_post = self.notifiers.clone();
+        let ended_post = Arc::clone(&self.ended_leases);
+
+        let tx_res = self
+            .store
+            .write_with_post_commit(
+                move |tx| {
+                    let mut side_effects = TxSideEffects::default();
+                    let sweep = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
+                    let outcome: Result<WaitInspectOutcome, DomainError> = (|| {
+                        verify_worker_connection_in_tx(
+                            tx,
+                            &worker_id_owned,
+                            &conn_id_owned,
+                            conn_epoch,
+                        )?;
+
+                        if let Some(lock) = query_lock_by_resource_in_tx(tx, &resource_owned)? {
+                            if lock.owner_worker_id == worker_id_owned {
+                                return Ok(WaitInspectOutcome::Promoted(lock));
+                            }
+                            if let Some((seq, exp_str)) = tx
+                                .query_row(
+                                    "SELECT seq, expires_at
+                                     FROM lock_waiters
+                                     WHERE resource_name = ?1 AND worker_id = ?2",
+                                    params![resource_owned, worker_id_owned],
+                                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                                )
+                                .optional()
+                                .map_err(map_sqlite_err)?
+                            {
+                                let pos_i64: i64 = tx
+                                    .query_row(
+                                        "SELECT COUNT(*)
+                                         FROM lock_waiters
+                                         WHERE resource_name = ?1 AND seq <= ?2",
+                                        params![resource_owned, seq],
+                                        |row| row.get(0),
+                                    )
+                                    .map_err(map_sqlite_err)?;
+                                let expires_at = parse_utc_ts(&exp_str)?;
+                                return Ok(WaitInspectOutcome::StillQueued {
+                                    position: usize::try_from(pos_i64).unwrap_or(1),
+                                    owner: lock,
+                                    expires_at,
+                                });
+                            }
+                        }
+
+                        Ok(WaitInspectOutcome::Removed)
+                    })();
+
+                    let snapshot = if sweep.any_changed() {
+                        Some(query_lock_snapshot_in_tx(tx)?)
+                    } else {
+                        None
+                    };
+                    Ok(TxCommitEnvelope {
+                        outcome,
+                        snapshot,
+                        side_effects,
+                    })
+                },
+                move |env| {
+                    commit_post_effects(
+                        &ended_post,
+                        &events_post,
+                        &notifiers_post,
+                        env.snapshot.as_ref(),
+                        &env.side_effects,
+                    );
+                },
+            )
+            .await?;
+
+        tx_res.outcome
+    }
+
+    /// Renews an active lock lease after verifying `(resource, authenticated_worker_id, lease_id)`
+    /// inside a single `BEGIN IMMEDIATE` transaction (`POST /api/v1/locks/{resource}/renew`, `R3`).
+    pub async fn renew_lock(
+        &self,
+        actor: &ActorContext,
+        resource: &str,
+        req: RenewLockRequest,
+    ) -> Result<ResourceLockDto, DomainError> {
+        let (worker_id, connection_id, conn_epoch) = require_worker_actor(actor)?;
+        validate_lock_resource_name(resource)?;
+        if req.lease_id == 0 {
+            return Err(DomainError::validation(
+                "lease_id must be a positive integer (>= 1).",
+            ));
+        }
+        let ttl_sec = validate_ttl_sec(req.ttl_sec.unwrap_or(DEFAULT_LOCK_TTL_SEC))?;
+        let ttl_i64 = i64::try_from(ttl_sec).unwrap_or(DEFAULT_LOCK_TTL_SEC as i64);
+
+        let worker_id_owned = worker_id.to_owned();
+        let conn_id_owned = connection_id.to_owned();
+        let resource_owned = resource.to_owned();
+        let requested_lease = req.lease_id;
+        let now = self.clock.now_utc();
+        let now_str = format_utc_ts(now);
+
+        let ended_tx = Arc::clone(&self.ended_leases);
+        let ended_post = Arc::clone(&self.ended_leases);
+        let events_post = Arc::clone(&self.events);
+        let notifiers_post = self.notifiers.clone();
+
+        let tx_res = self
+            .store
+            .write_with_post_commit(
+                move |tx| {
+                    let mut side_effects = TxSideEffects::default();
+                    let sweep = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
+                    let mut changed = sweep.any_changed();
+
+                    let outcome: Result<ResourceLockDto, DomainError> = (|| {
+                        verify_worker_connection_in_tx(
+                            tx,
+                            &worker_id_owned,
+                            &conn_id_owned,
+                            conn_epoch,
+                        )?;
+
+                        let current = query_lock_by_resource_in_tx(tx, &resource_owned)?;
+                        let lock = verify_lease_ownership_in_tx(
+                            current,
+                            &resource_owned,
+                            &worker_id_owned,
+                            requested_lease,
+                            &side_effects.ended_leases,
+                            &ended_tx,
+                        )?;
+
+                        let new_expires = now + Duration::seconds(ttl_i64);
+                        let new_expires_str = format_utc_ts(new_expires);
+                        tx.execute(
+                            "UPDATE locks
+                             SET owner_connection_id = ?1,
+                                 ttl_sec = ?2,
+                                 expires_at = ?3,
+                                 updated_at = ?4
+                             WHERE resource_name = ?5
+                               AND owner_worker_id = ?6
+                               AND lease_id = ?7",
+                            params![
+                                conn_id_owned,
+                                ttl_i64,
+                                new_expires_str,
+                                now_str,
+                                resource_owned,
+                                worker_id_owned,
+                                i64::try_from(requested_lease).unwrap_or(i64::MAX)
+                            ],
+                        )
+                        .map_err(map_sqlite_err)?;
+                        changed = true;
+
+                        Ok(ResourceLockDto {
+                            resource_name: lock.resource_name,
+                            owner_worker_id: lock.owner_worker_id,
+                            lease_id: lock.lease_id,
+                            reason: lock.reason,
+                            acquired_at: lock.acquired_at,
+                            expires_at: new_expires,
+                        })
+                    })();
+
+                    let snapshot = if changed {
+                        Some(query_lock_snapshot_in_tx(tx)?)
+                    } else {
+                        None
+                    };
+                    Ok(TxCommitEnvelope {
+                        outcome,
+                        snapshot,
+                        side_effects,
+                    })
+                },
+                move |env| {
+                    commit_post_effects(
+                        &ended_post,
+                        &events_post,
+                        &notifiers_post,
+                        env.snapshot.as_ref(),
+                        &env.side_effects,
+                    );
+                },
+            )
+            .await?;
+
+        tx_res.outcome
+    }
+
+    /// Releases an active lock lease owned by the authenticated worker and atomically promotes the
+    /// head active FIFO waiter in the same `BEGIN IMMEDIATE` transaction
+    /// (`POST /api/v1/locks/{resource}/release`, `ADR-004`, `R3`).
+    pub async fn release_lock(
+        &self,
+        actor: &ActorContext,
+        resource: &str,
+        req: ReleaseLockRequest,
+    ) -> Result<ReleaseLockResponse, DomainError> {
+        let (worker_id, connection_id, conn_epoch) = require_worker_actor(actor)?;
+        validate_lock_resource_name(resource)?;
+        if req.lease_id == 0 {
+            return Err(DomainError::validation(
+                "lease_id must be a positive integer (>= 1).",
+            ));
+        }
+
+        let worker_id_owned = worker_id.to_owned();
+        let conn_id_owned = connection_id.to_owned();
+        let resource_owned = resource.to_owned();
+        let requested_lease = req.lease_id;
+        let now = self.clock.now_utc();
+        let now_str = format_utc_ts(now);
+
+        let ended_tx = Arc::clone(&self.ended_leases);
+        let ended_post = Arc::clone(&self.ended_leases);
+        let events_post = Arc::clone(&self.events);
+        let notifiers_post = self.notifiers.clone();
+
+        let tx_res = self
+            .store
+            .write_with_post_commit(
+                move |tx| {
+                    let mut side_effects = TxSideEffects::default();
+                    let sweep = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
+                    let mut changed = sweep.any_changed();
+
+                    let outcome: Result<ReleaseLockResponse, DomainError> = (|| {
+                        verify_worker_connection_in_tx(
+                            tx,
+                            &worker_id_owned,
+                            &conn_id_owned,
+                            conn_epoch,
+                        )?;
+
+                        let current = query_lock_by_resource_in_tx(tx, &resource_owned)?;
+                        let lock = verify_lease_ownership_in_tx(
+                            current,
+                            &resource_owned,
+                            &worker_id_owned,
+                            requested_lease,
+                            &side_effects.ended_leases,
+                            &ended_tx,
+                        )?;
+
+                        tx.execute(
+                            "DELETE FROM locks
+                             WHERE resource_name = ?1
+                               AND owner_worker_id = ?2
+                               AND lease_id = ?3",
+                            params![
+                                resource_owned,
+                                worker_id_owned,
+                                i64::try_from(lock.lease_id).unwrap_or(i64::MAX)
+                            ],
+                        )
+                        .map_err(map_sqlite_err)?;
+
+                        side_effects.ended_leases.push((
+                            resource_owned.clone(),
+                            worker_id_owned.clone(),
+                            lock.lease_id,
+                        ));
+                        side_effects.notify_resources.insert(resource_owned.clone());
+                        changed = true;
+
+                        let promoted = promote_head_waiter_in_tx(
+                            tx,
+                            &resource_owned,
+                            now,
+                            &now_str,
+                            &mut side_effects,
+                        )?;
+
+                        let (promoted_worker_id, promoted_lease_id) = match promoted {
+                            Some(p) => {
+                                let msg_text = format!(
+                                    "Lock '{}' released by @{}; promoted @{} (lease #{}).",
+                                    resource_owned, worker_id_owned, p.worker_id, p.lock.lease_id
+                                );
+                                if let Some(msg) =
+                                    insert_lock_system_event_in_tx(tx, &msg_text, now, &now_str)?
+                                {
+                                    side_effects.system_messages.push(msg);
+                                }
+                                (Some(p.worker_id), Some(p.lock.lease_id))
+                            }
+                            None => (None, None),
+                        };
+
+                        Ok(ReleaseLockResponse {
+                            released: true,
+                            promoted_worker_id,
+                            promoted_lease_id,
+                        })
+                    })(
+                    );
+
+                    let snapshot = if changed {
+                        Some(query_lock_snapshot_in_tx(tx)?)
+                    } else {
+                        None
+                    };
+                    Ok(TxCommitEnvelope {
+                        outcome,
+                        snapshot,
+                        side_effects,
+                    })
+                },
+                move |env| {
+                    commit_post_effects(
+                        &ended_post,
+                        &events_post,
+                        &notifiers_post,
+                        env.snapshot.as_ref(),
+                        &env.side_effects,
+                    );
+                },
+            )
+            .await?;
+
+        tx_res.outcome
+    }
+
+    /// Cancels the authenticated worker's own FIFO wait entry for `resource`
+    /// (`DELETE /api/v1/locks/{resource}/wait`, `interface_contract.md` §2.4).
+    pub async fn cancel_lock_wait(
+        &self,
+        actor: &ActorContext,
+        resource: &str,
+    ) -> Result<CancelLockWaitResponse, DomainError> {
+        let (worker_id, connection_id, conn_epoch) = require_worker_actor(actor)?;
+        validate_lock_resource_name(resource)?;
+
+        let worker_id_owned = worker_id.to_owned();
+        let conn_id_owned = connection_id.to_owned();
+        let resource_owned = resource.to_owned();
+        let now = self.clock.now_utc();
+        let now_str = format_utc_ts(now);
+
+        let ended_post = Arc::clone(&self.ended_leases);
+        let events_post = Arc::clone(&self.events);
+        let notifiers_post = self.notifiers.clone();
+
+        let tx_res = self
+            .store
+            .write_with_post_commit(
+                move |tx| {
+                    let mut side_effects = TxSideEffects::default();
+                    let sweep = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
+                    let mut changed = sweep.any_changed();
+
+                    let outcome: Result<CancelLockWaitResponse, DomainError> = (|| {
+                        verify_worker_connection_in_tx(
+                            tx,
+                            &worker_id_owned,
+                            &conn_id_owned,
+                            conn_epoch,
+                        )?;
+
+                        let deleted = tx
+                            .execute(
+                                "DELETE FROM lock_waiters
+                                 WHERE resource_name = ?1 AND worker_id = ?2",
+                                params![resource_owned, worker_id_owned],
+                            )
+                            .map_err(map_sqlite_err)?;
+
+                        if deleted > 0 {
+                            changed = true;
+                            side_effects.notify_resources.insert(resource_owned);
+                        }
+                        Ok(CancelLockWaitResponse {
+                            cancelled: deleted > 0,
+                        })
+                    })(
+                    );
+
+                    let snapshot = if changed {
+                        Some(query_lock_snapshot_in_tx(tx)?)
+                    } else {
+                        None
+                    };
+                    Ok(TxCommitEnvelope {
+                        outcome,
+                        snapshot,
+                        side_effects,
+                    })
+                },
+                move |env| {
+                    commit_post_effects(
+                        &ended_post,
+                        &events_post,
+                        &notifiers_post,
+                        env.snapshot.as_ref(),
+                        &env.side_effects,
+                    );
+                },
+            )
+            .await?;
+
+        tx_res.outcome
+    }
+
+    /// Admin-only forced release of an active shared resource lock with atomic FIFO promotion
+    /// (`POST /api/v1/admin/locks/{resource}/force-release`, `BR-004`, `BR-007`).
+    pub async fn force_release_lock(
+        &self,
+        actor: &ActorContext,
+        resource: &str,
+    ) -> Result<ReleaseLockResponse, DomainError> {
+        actor.require_admin()?;
+        validate_lock_resource_name(resource)?;
+        let admin_id = match actor {
+            ActorContext::Human { human_id, .. } => human_id.clone(),
+            ActorContext::Worker { .. } => {
+                return Err(DomainError::new(
+                    ErrorCode::ErrHumanPrivilegeRequired,
+                    "This endpoint requires Human Admin privileges.",
+                ));
+            }
+        };
+
+        let resource_owned = resource.to_owned();
+        let now = self.clock.now_utc();
+        let now_str = format_utc_ts(now);
+
+        let ended_post = Arc::clone(&self.ended_leases);
+        let events_post = Arc::clone(&self.events);
+        let notifiers_post = self.notifiers.clone();
+
+        let tx_res = self
+            .store
+            .write_with_post_commit(
+                move |tx| {
+                    let mut side_effects = TxSideEffects::default();
+                    let sweep = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
+                    let mut changed = sweep.any_changed();
+
+                    let outcome: Result<ReleaseLockResponse, DomainError> = (|| {
+                        let Some(existing) = query_lock_by_resource_in_tx(tx, &resource_owned)?
+                        else {
+                            return Err(DomainError::not_found(format!(
+                                "No active lock found for resource '{resource_owned}'."
+                            )));
+                        };
+
+                        tx.execute(
+                            "DELETE FROM locks WHERE resource_name = ?1",
+                            params![resource_owned],
+                        )
+                        .map_err(map_sqlite_err)?;
+
+                        side_effects.ended_leases.push((
+                            resource_owned.clone(),
+                            existing.owner_worker_id.clone(),
+                            existing.lease_id,
+                        ));
+                        side_effects.notify_resources.insert(resource_owned.clone());
+                        changed = true;
+
+                        let promoted = promote_head_waiter_in_tx(
+                            tx,
+                            &resource_owned,
+                            now,
+                            &now_str,
+                            &mut side_effects,
+                        )?;
+
+                        let (promoted_worker_id, promoted_lease_id, msg_text) = match promoted {
+                            Some(p) => {
+                                let text = format!(
+                                    "Lock '{}' force-released by Admin ({}; previous owner @{}); promoted @{} (lease #{}).",
+                                    resource_owned,
+                                    admin_id,
+                                    existing.owner_worker_id,
+                                    p.worker_id,
+                                    p.lock.lease_id
+                                );
+                                (Some(p.worker_id), Some(p.lock.lease_id), text)
+                            }
+                            None => {
+                                let text = format!(
+                                    "Lock '{}' force-released by Admin ({}; previous owner @{}).",
+                                    resource_owned, admin_id, existing.owner_worker_id
+                                );
+                                (None, None, text)
+                            }
+                        };
+
+                        if let Some(msg) =
+                            insert_lock_system_event_in_tx(tx, &msg_text, now, &now_str)?
+                        {
+                            side_effects.system_messages.push(msg);
+                        }
+
+                        Ok(ReleaseLockResponse {
+                            released: true,
+                            promoted_worker_id,
+                            promoted_lease_id,
+                        })
+                    })();
+
+                    let snapshot = if changed {
+                        Some(query_lock_snapshot_in_tx(tx)?)
+                    } else {
+                        None
+                    };
+                    Ok(TxCommitEnvelope {
+                        outcome,
+                        snapshot,
+                        side_effects,
+                    })
+                },
+                move |env| {
+                    commit_post_effects(
+                        &ended_post,
+                        &events_post,
+                        &notifiers_post,
+                        env.snapshot.as_ref(),
+                        &env.side_effects,
+                    );
+                },
+            )
+            .await?;
+
+        tx_res.outcome
+    }
+
+    /// Admin-only forced removal of a specific queued FIFO waiter
+    /// (`DELETE /api/v1/admin/locks/{resource}/waiters/{worker_id}`, `interface_contract.md` §2.6).
+    pub async fn admin_remove_waiter(
+        &self,
+        actor: &ActorContext,
+        resource: &str,
+        worker_id: &str,
+    ) -> Result<CancelLockWaitResponse, DomainError> {
+        actor.require_admin()?;
+        validate_lock_resource_name(resource)?;
+        validate_worker_id(worker_id)?;
+
+        let resource_owned = resource.to_owned();
+        let worker_id_owned = worker_id.to_owned();
+        let now = self.clock.now_utc();
+        let now_str = format_utc_ts(now);
+
+        let ended_post = Arc::clone(&self.ended_leases);
+        let events_post = Arc::clone(&self.events);
+        let notifiers_post = self.notifiers.clone();
+
+        let tx_res = self
+            .store
+            .write_with_post_commit(
+                move |tx| {
+                    let mut side_effects = TxSideEffects::default();
+                    let sweep = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
+                    let mut changed = sweep.any_changed();
+
+                    let outcome: Result<CancelLockWaitResponse, DomainError> = (|| {
+                        let deleted = tx
+                            .execute(
+                                "DELETE FROM lock_waiters
+                                 WHERE resource_name = ?1 AND worker_id = ?2",
+                                params![resource_owned, worker_id_owned],
+                            )
+                            .map_err(map_sqlite_err)?;
+
+                        if deleted == 0 {
+                            return Err(DomainError::not_found(format!(
+                                "Waiter '@{worker_id_owned}' is not queued for resource '{resource_owned}'."
+                            )));
+                        }
+
+                        changed = true;
+                        side_effects.notify_resources.insert(resource_owned);
+                        Ok(CancelLockWaitResponse { cancelled: true })
+                    })();
+
+                    let snapshot = if changed {
+                        Some(query_lock_snapshot_in_tx(tx)?)
+                    } else {
+                        None
+                    };
+                    Ok(TxCommitEnvelope {
+                        outcome,
+                        snapshot,
+                        side_effects,
+                    })
+                },
+                move |env| {
+                    commit_post_effects(
+                        &ended_post,
+                        &events_post,
+                        &notifiers_post,
+                        env.snapshot.as_ref(),
+                        &env.side_effects,
+                    );
+                },
+            )
+            .await?;
+
+        tx_res.outcome
+    }
+
+    /// Removes all FIFO waiter entries bound to a disconnected worker `connection_id` without
+    /// releasing any active locks held by that worker (locks persist until TTL expiry or explicit
+    /// release per `data_model.md` §1.12, `US-003 AC-2`).
+    pub async fn remove_waiters_for_connection(
+        &self,
+        connection_id: &str,
+    ) -> Result<usize, DomainError> {
+        let conn_owned = connection_id.to_owned();
+        let now = self.clock.now_utc();
+        let now_str = format_utc_ts(now);
+
+        let ended_post = Arc::clone(&self.ended_leases);
+        let events_post = Arc::clone(&self.events);
+        let notifiers_post = self.notifiers.clone();
+
+        let (removed, _, _) = self
+            .store
+            .write_with_post_commit(
+                move |tx| {
+                    let mut side_effects = TxSideEffects::default();
+                    let sweep = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
+
+                    let affected = collect_waiter_resources_by_conn_in_tx(tx, &conn_owned)?;
+                    let deleted = tx
+                        .execute(
+                            "DELETE FROM lock_waiters WHERE connection_id = ?1",
+                            params![conn_owned],
+                        )
+                        .map_err(map_sqlite_err)?;
+
+                    for res in affected {
+                        side_effects.notify_resources.insert(res);
+                    }
+                    let changed = sweep.any_changed() || deleted > 0;
+                    let snapshot = if changed {
+                        Some(query_lock_snapshot_in_tx(tx)?)
+                    } else {
+                        None
+                    };
+                    Ok((deleted, snapshot, side_effects))
+                },
+                move |(_, snapshot, side_effects)| {
+                    commit_post_effects(
+                        &ended_post,
+                        &events_post,
+                        &notifiers_post,
+                        snapshot.as_ref(),
+                        side_effects,
+                    );
+                },
+            )
+            .await?;
+
+        Ok(removed)
+    }
+}
+
+/// Validates a shared resource lock name slug (`[a-z0-9-_]`, 1..=64 chars, path traversal blocked).
+pub fn validate_lock_resource_name(raw: &str) -> Result<(), DomainError> {
+    validate_slug(raw, "resource")
+}
+
+fn validate_lock_reason(raw: &str) -> Result<String, DomainError> {
+    if raw.contains('\0') {
+        return Err(DomainError::validation(
+            "Lock reason must not contain NUL characters.",
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.len() > MAX_LOCK_REASON_BYTES {
+        return Err(DomainError::validation(format!(
+            "Lock reason must be at most {MAX_LOCK_REASON_BYTES} bytes."
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_ttl_sec(ttl_sec: u64) -> Result<u64, DomainError> {
+    if !(MIN_LOCK_TTL_SEC..=MAX_LOCK_TTL_SEC).contains(&ttl_sec) {
+        return Err(DomainError::validation(format!(
+            "ttl_sec must be between {MIN_LOCK_TTL_SEC} and {MAX_LOCK_TTL_SEC}."
+        )));
+    }
+    Ok(ttl_sec)
+}
+
+fn validate_queue_timeout_sec(queue_timeout_sec: u64) -> Result<u64, DomainError> {
+    if !(MIN_LOCK_QUEUE_TIMEOUT_SEC..=MAX_LOCK_QUEUE_TIMEOUT_SEC).contains(&queue_timeout_sec) {
+        return Err(DomainError::validation(format!(
+            "queue_timeout_sec must be between {MIN_LOCK_QUEUE_TIMEOUT_SEC} and {MAX_LOCK_QUEUE_TIMEOUT_SEC}."
+        )));
+    }
+    Ok(queue_timeout_sec)
+}
+
+fn validate_wait_timeout_sec(wait_timeout_sec: u64) -> Result<u64, DomainError> {
+    if wait_timeout_sec > MAX_LOCK_WAIT_TIMEOUT_SEC {
+        return Err(DomainError::validation(format!(
+            "wait_timeout_sec must be between 0 and {MAX_LOCK_WAIT_TIMEOUT_SEC}."
+        )));
+    }
+    Ok(wait_timeout_sec)
+}
+
+fn require_worker_actor(actor: &ActorContext) -> Result<(&str, &str, u64), DomainError> {
+    match actor {
+        ActorContext::Worker {
+            worker_id,
+            connection_id,
+            conn_epoch,
+        } => Ok((worker_id.as_str(), connection_id.as_str(), *conn_epoch)),
+        ActorContext::Human { .. } => Err(DomainError::validation(
+            "Lock acquire/renew/release/wait operations require an authenticated Worker connection (dnx_c_); Humans inspect locks via GET /api/v1/locks and manage them via Admin endpoints.",
+        )),
+    }
+}
+
+enum WaitInspectOutcome {
+    Promoted(ResourceLockDto),
+    StillQueued {
+        position: usize,
+        owner: ResourceLockDto,
+        expires_at: DateTime<Utc>,
+    },
+    Removed,
+}
+
+struct PromotedLease {
+    worker_id: String,
+    connection_id: String,
+    resource_name: String,
+    lock: ResourceLockDto,
+}
+
+#[derive(Default)]
+struct TxSideEffects {
+    ended_leases: Vec<(String, String, u64)>,
+    promoted: Vec<PromotedLease>,
+    system_messages: Vec<MessageDto>,
+    notify_resources: HashSet<String>,
+}
+
+struct TxCommitEnvelope<T> {
+    outcome: Result<T, DomainError>,
+    snapshot: Option<LockListResponse>,
+    side_effects: TxSideEffects,
+}
+
+fn commit_post_effects(
+    ended_leases: &StdMutex<EndedLeaseHistory>,
+    events: &Arc<dyn EventPublisher>,
+    notifiers: &LockNotifierRegistry,
+    snapshot: Option<&LockListResponse>,
+    side_effects: &TxSideEffects,
+) {
+    if !side_effects.ended_leases.is_empty() {
+        let mut hist = ended_leases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (res, wid, lease_id) in &side_effects.ended_leases {
+            hist.record(res.clone(), wid.clone(), *lease_id);
+        }
+    }
+
+    if let Some(snap) = snapshot {
+        events.publish(DomainEvent::LockStateChanged {
+            locks: snap.locks.clone(),
+            waiters: snap.waiters.clone(),
+        });
+    }
+
+    for promoted in &side_effects.promoted {
+        events.publish(DomainEvent::LockPromoted {
+            worker_id: promoted.worker_id.clone(),
+            connection_id: promoted.connection_id.clone(),
+            resource_name: promoted.resource_name.clone(),
+            lock: promoted.lock.clone(),
+        });
+    }
+
+    for msg in &side_effects.system_messages {
+        events.publish(DomainEvent::MessagePosted(msg.clone()));
+    }
+
+    if !side_effects.notify_resources.is_empty() {
+        notifiers.notify_resources(side_effects.notify_resources.iter().map(String::as_str));
+    }
+}
+
+fn verify_worker_connection_in_tx(
+    tx: &Transaction<'_>,
+    worker_id: &str,
+    connection_id: &str,
+    conn_epoch: u64,
+) -> Result<(), DomainError> {
+    let row: Option<(String, Option<String>, i64)> = tx
+        .query_row(
+            "SELECT status, connection_id, conn_epoch FROM workers WHERE worker_id = ?1",
+            params![worker_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(map_sqlite_err)?;
+
+    let active_match = matches!(
+        row,
+        Some((status, Some(db_cid), db_epoch))
+            if status != "offline"
+                && db_cid == connection_id
+                && u64::try_from(db_epoch).ok() == Some(conn_epoch)
+    );
+
+    if !active_match {
+        return Err(DomainError::new(
+            ErrorCode::ErrStaleConnection,
+            "Worker connection has been superseded, kicked, or disconnected.",
+        ));
+    }
+
+    Ok(())
+}
+
+fn is_worker_in_gated_mission_plan_in_tx(
+    tx: &Transaction<'_>,
+    worker_id: &str,
+) -> Result<bool, DomainError> {
+    tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1
+            FROM worker_runs wr
+            JOIN threads t ON t.thread_id = wr.thread_id
+            WHERE wr.worker_id = ?1
+              AND wr.status = 'running'
+              AND wr.trigger_kind = 'mission'
+              AND (
+                  wr.mission_phase = 'planning'
+                  OR t.status IN ('planning', 'awaiting_approval')
+              )
+        )",
+        params![worker_id],
+        |row| row.get::<_, i64>(0).map(|v| v != 0),
+    )
+    .map_err(map_sqlite_err)
+}
+
+fn verify_lease_ownership_in_tx(
+    current: Option<ResourceLockDto>,
+    resource: &str,
+    worker_id: &str,
+    requested_lease: u64,
+    tx_ended: &[(String, String, u64)],
+    ended_history: &StdMutex<EndedLeaseHistory>,
+) -> Result<ResourceLockDto, DomainError> {
+    let was_recently_ended = tx_ended
+        .iter()
+        .any(|(r, w, l)| r == resource && w == worker_id && *l == requested_lease)
+        || ended_history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(resource, worker_id, requested_lease);
+
+    match current {
+        Some(lock) if lock.owner_worker_id == worker_id => {
+            if lock.lease_id == requested_lease {
+                Ok(lock)
+            } else {
+                Err(DomainError::new(
+                    ErrorCode::ErrStaleLease,
+                    format!(
+                        "Lease #{requested_lease} for resource '{resource}' is stale; current active lease is #{}.",
+                        lock.lease_id
+                    ),
+                ))
+            }
+        }
+        Some(lock) => {
+            if was_recently_ended {
+                Err(DomainError::new(
+                    ErrorCode::ErrStaleLease,
+                    format!(
+                        "Lease #{requested_lease} for resource '{resource}' has expired or been released; resource is now held by @{} (lease #{}).",
+                        lock.owner_worker_id, lock.lease_id
+                    ),
+                ))
+            } else {
+                Err(DomainError::new(
+                    ErrorCode::ErrNotLockOwner,
+                    format!(
+                        "Worker '@{worker_id}' does not own resource lock '{resource}' (held by @{}).",
+                        lock.owner_worker_id
+                    ),
+                ))
+            }
+        }
+        None => {
+            if was_recently_ended {
+                Err(DomainError::new(
+                    ErrorCode::ErrStaleLease,
+                    format!(
+                        "Lease #{requested_lease} for resource '{resource}' has already expired or been released."
+                    ),
+                ))
+            } else {
+                Err(DomainError::not_found(format!(
+                    "No active lock found for resource '{resource}'."
+                )))
+            }
+        }
+    }
+}
+
+fn sweep_expired_in_tx(
+    tx: &Transaction<'_>,
+    now: DateTime<Utc>,
+    now_str: &str,
+    side_effects: &mut TxSideEffects,
+) -> Result<LockSweepReport, DomainError> {
+    let mut report = LockSweepReport::default();
+
+    // 1. Delete expired waiters FIRST so expired entries can never be promoted below (`ADR-004`).
+    {
+        let mut stmt = tx
+            .prepare("SELECT DISTINCT resource_name FROM lock_waiters WHERE expires_at <= ?1")
+            .map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map(params![now_str], |r| r.get::<_, String>(0))
+            .map_err(map_sqlite_err)?;
+        for row in rows {
+            side_effects
+                .notify_resources
+                .insert(row.map_err(map_sqlite_err)?);
+        }
+    }
+    report.expired_waiters = tx
+        .execute(
+            "DELETE FROM lock_waiters WHERE expires_at <= ?1",
+            params![now_str],
+        )
+        .map_err(map_sqlite_err)?;
+
+    // 2. Expire overdue locks and atomically promote the head active FIFO waiter for each resource.
+    let expired_locks: Vec<(String, u64, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT resource_name, lease_id, owner_worker_id
+                 FROM locks
+                 WHERE expires_at <= ?1
+                 ORDER BY resource_name ASC",
+            )
+            .map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map(params![now_str], |r| {
+                let lease_i64: i64 = r.get(1)?;
+                Ok((
+                    r.get::<_, String>(0)?,
+                    u64::try_from(lease_i64).unwrap_or(1),
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(map_sqlite_err)?;
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row.map_err(map_sqlite_err)?);
+        }
+        list
+    };
+
+    for (res_name, lease_id, prev_owner) in expired_locks {
+        tx.execute(
+            "DELETE FROM locks WHERE resource_name = ?1",
+            params![res_name],
+        )
+        .map_err(map_sqlite_err)?;
+        report.expired_locks += 1;
+        side_effects
+            .ended_leases
+            .push((res_name.clone(), prev_owner.clone(), lease_id));
+        side_effects.notify_resources.insert(res_name.clone());
+
+        let (promoted, pruned) =
+            promote_head_waiter_counting_in_tx(tx, &res_name, now, now_str, side_effects)?;
+        report.pruned_disconnected_waiters += pruned;
+
+        let msg_text = match promoted {
+            Some(p) => {
+                report.promoted_waiters += 1;
+                format!(
+                    "Lock '{}' TTL expired (previous owner @{}); promoted @{} (lease #{}).",
+                    res_name, prev_owner, p.worker_id, p.lock.lease_id
+                )
+            }
+            None => format!(
+                "Lock '{}' TTL expired (previous owner @{}).",
+                res_name, prev_owner
+            ),
+        };
+        if let Some(msg) = insert_lock_system_event_in_tx(tx, &msg_text, now, now_str)? {
+            side_effects.system_messages.push(msg);
+        }
+    }
+
+    // 3. Defensively promote any orphaned waiters whose resource currently has no active owner.
+    let unowned_waiter_resources: Vec<String> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT DISTINCT w.resource_name
+                 FROM lock_waiters w
+                 LEFT JOIN locks l ON l.resource_name = w.resource_name
+                 WHERE l.resource_name IS NULL
+                 ORDER BY w.resource_name ASC",
+            )
+            .map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(map_sqlite_err)?;
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row.map_err(map_sqlite_err)?);
+        }
+        list
+    };
+
+    for res_name in unowned_waiter_resources {
+        let (promoted, pruned) =
+            promote_head_waiter_counting_in_tx(tx, &res_name, now, now_str, side_effects)?;
+        report.pruned_disconnected_waiters += pruned;
+        if let Some(p) = promoted {
+            report.promoted_waiters += 1;
+            let msg_text = format!(
+                "Lock '{}' promoted @{} (lease #{}).",
+                res_name, p.worker_id, p.lock.lease_id
+            );
+            if let Some(msg) = insert_lock_system_event_in_tx(tx, &msg_text, now, now_str)? {
+                side_effects.system_messages.push(msg);
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+fn promote_head_waiter_in_tx(
+    tx: &Transaction<'_>,
+    resource_name: &str,
+    now: DateTime<Utc>,
+    now_str: &str,
+    side_effects: &mut TxSideEffects,
+) -> Result<Option<PromotedLease>, DomainError> {
+    let (promoted, _) =
+        promote_head_waiter_counting_in_tx(tx, resource_name, now, now_str, side_effects)?;
+    Ok(promoted)
+}
+
+fn promote_head_waiter_counting_in_tx(
+    tx: &Transaction<'_>,
+    resource_name: &str,
+    now: DateTime<Utc>,
+    now_str: &str,
+    side_effects: &mut TxSideEffects,
+) -> Result<(Option<PromotedLease>, usize), DomainError> {
+    struct WaiterCandidate {
+        seq: i64,
+        worker_id: String,
+        connection_id: String,
+        reason: String,
+        requested_ttl_sec: i64,
+    }
+
+    let candidates: Vec<WaiterCandidate> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT seq, worker_id, connection_id, reason, requested_ttl_sec
+                 FROM lock_waiters
+                 WHERE resource_name = ?1
+                 ORDER BY seq ASC",
+            )
+            .map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map(params![resource_name], |r| {
+                Ok(WaiterCandidate {
+                    seq: r.get(0)?,
+                    worker_id: r.get(1)?,
+                    connection_id: r.get(2)?,
+                    reason: r.get(3)?,
+                    requested_ttl_sec: r.get(4)?,
+                })
+            })
+            .map_err(map_sqlite_err)?;
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row.map_err(map_sqlite_err)?);
+        }
+        list
+    };
+
+    let mut pruned = 0_usize;
+    for candidate in candidates {
+        // Cross-check live worker connection so a disconnected waiter can never block promotion (`US-003 AC-2`).
+        let worker_live: bool = tx
+            .query_row(
+                "SELECT status, connection_id FROM workers WHERE worker_id = ?1",
+                params![candidate.worker_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?
+            .is_some_and(|(status, cid)| {
+                status != "offline" && cid.as_deref() == Some(candidate.connection_id.as_str())
+            });
+
+        tx.execute(
+            "DELETE FROM lock_waiters WHERE seq = ?1",
+            params![candidate.seq],
+        )
+        .map_err(map_sqlite_err)?;
+
+        if !worker_live {
+            pruned += 1;
+            side_effects
+                .notify_resources
+                .insert(resource_name.to_owned());
+            continue;
+        }
+
+        let lease_id = allocate_lease_id_in_tx(tx, now_str)?;
+        let ttl_clamped = candidate
+            .requested_ttl_sec
+            .clamp(MIN_LOCK_TTL_SEC as i64, MAX_LOCK_TTL_SEC as i64);
+        let expires_at = now + Duration::seconds(ttl_clamped);
+        let expires_str = format_utc_ts(expires_at);
+
+        tx.execute(
+            "INSERT INTO locks (
+                resource_name, lease_id, owner_worker_id, owner_connection_id,
+                reason, ttl_sec, acquired_at, expires_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7)",
+            params![
+                resource_name,
+                i64::try_from(lease_id).unwrap_or(i64::MAX),
+                candidate.worker_id,
+                candidate.connection_id,
+                candidate.reason,
+                ttl_clamped,
+                now_str,
+                expires_str
+            ],
+        )
+        .map_err(map_sqlite_err)?;
+
+        let lock_dto = ResourceLockDto {
+            resource_name: resource_name.to_owned(),
+            owner_worker_id: candidate.worker_id.clone(),
+            lease_id,
+            reason: candidate.reason,
+            acquired_at: now,
+            expires_at,
+        };
+        let promoted = PromotedLease {
+            worker_id: candidate.worker_id,
+            connection_id: candidate.connection_id,
+            resource_name: resource_name.to_owned(),
+            lock: lock_dto.clone(),
+        };
+        side_effects.promoted.push(PromotedLease {
+            worker_id: promoted.worker_id.clone(),
+            connection_id: promoted.connection_id.clone(),
+            resource_name: promoted.resource_name.clone(),
+            lock: lock_dto,
+        });
+        side_effects
+            .notify_resources
+            .insert(resource_name.to_owned());
+        return Ok((Some(promoted), pruned));
+    }
+
+    Ok((None, pruned))
+}
+
+struct EnqueuedWaiter {
+    position: usize,
+    expires_at: DateTime<Utc>,
+    inserted: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_or_preserve_waiter_in_tx(
+    tx: &Transaction<'_>,
+    resource_name: &str,
+    worker_id: &str,
+    connection_id: &str,
+    reason: &str,
+    requested_ttl_sec: i64,
+    now: DateTime<Utc>,
+    now_str: &str,
+    queue_timeout_sec: i64,
+) -> Result<EnqueuedWaiter, DomainError> {
+    let existing: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT seq, expires_at
+             FROM lock_waiters
+             WHERE resource_name = ?1 AND worker_id = ?2",
+            params![resource_name, worker_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(map_sqlite_err)?;
+
+    let (seq, expires_at, inserted) = match existing {
+        Some((seq, exp_str)) => {
+            // Preserve original FIFO `seq` position and expiration (`ADR-004` idempotent re-wait),
+            // while refreshing `connection_id` in case the worker reconnected.
+            tx.execute(
+                "UPDATE lock_waiters SET connection_id = ?1 WHERE seq = ?2",
+                params![connection_id, seq],
+            )
+            .map_err(map_sqlite_err)?;
+            (seq, parse_utc_ts(&exp_str)?, false)
+        }
+        None => {
+            let expires_at = now + Duration::seconds(queue_timeout_sec);
+            let expires_str = format_utc_ts(expires_at);
+            tx.execute(
+                "INSERT INTO lock_waiters (
+                    resource_name, worker_id, connection_id, reason,
+                    requested_ttl_sec, enqueued_at, expires_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    resource_name,
+                    worker_id,
+                    connection_id,
+                    reason,
+                    requested_ttl_sec,
+                    now_str,
+                    expires_str
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+            let seq = tx.last_insert_rowid();
+            (seq, expires_at, true)
+        }
+    };
+
+    let pos_i64: i64 = tx
+        .query_row(
+            "SELECT COUNT(*)
+             FROM lock_waiters
+             WHERE resource_name = ?1 AND seq <= ?2",
+            params![resource_name, seq],
+            |r| r.get(0),
+        )
+        .map_err(map_sqlite_err)?;
+
+    Ok(EnqueuedWaiter {
+        position: usize::try_from(pos_i64).unwrap_or(1),
+        expires_at,
+        inserted,
+    })
+}
+
+fn allocate_lease_id_in_tx(tx: &Transaction<'_>, now_str: &str) -> Result<u64, DomainError> {
+    let next_opt: Option<i64> = tx
+        .query_row(
+            "SELECT next_lease_id FROM hub_state WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_sqlite_err)?;
+
+    match next_opt {
+        Some(current) if current >= 1 => {
+            let next_val = current.checked_add(1).ok_or_else(|| {
+                DomainError::new(
+                    ErrorCode::ErrInternal,
+                    "Monotonic lock lease_id counter overflowed.",
+                )
+            })?;
+            tx.execute(
+                "UPDATE hub_state SET next_lease_id = ?1, updated_at = ?2 WHERE id = 1",
+                params![next_val, now_str],
+            )
+            .map_err(map_sqlite_err)?;
+            Ok(u64::try_from(current).unwrap_or(1))
+        }
+        _ => {
+            tx.execute(
+                "INSERT OR REPLACE INTO hub_state
+                    (id, global_kill_switch, kill_reason, next_lease_id, updated_at)
+                 VALUES (1, 0, NULL, 2, ?1)",
+                params![now_str],
+            )
+            .map_err(map_sqlite_err)?;
+            Ok(1)
+        }
+    }
+}
+
+fn insert_lock_system_event_in_tx(
+    tx: &Transaction<'_>,
+    body_md: &str,
+    now: DateTime<Utc>,
+    now_str: &str,
+) -> Result<Option<MessageDto>, DomainError> {
+    let general_exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM rooms WHERE room_id = ?1)",
+            params![DEFAULT_ROOM_ID],
+            |r| r.get::<_, i64>(0).map(|v| v != 0),
+        )
+        .map_err(map_sqlite_err)?;
+
+    if !general_exists {
+        return Ok(None);
+    }
+
+    let message_id = new_uuid_v7();
+    tx.execute(
+        "INSERT INTO messages (
+            message_id, room_id, thread_id, sender_type, sender_id,
+            kind, body_md, mentions_json, auto_fanout_used, created_at
+         ) VALUES (?1, ?2, NULL, 'system', 'system', 'system_event', ?3, '[]', 0, ?4)",
+        params![message_id, DEFAULT_ROOM_ID, body_md, now_str],
+    )
+    .map_err(map_sqlite_err)?;
+    let seq_id = tx.last_insert_rowid();
+
+    Ok(Some(MessageDto {
+        message_id,
+        room_id: DEFAULT_ROOM_ID.to_owned(),
+        thread_id: None,
+        seq_id,
+        sender_type: SenderType::System,
+        sender_id: "system".to_owned(),
+        sender_display_name: "System".to_owned(),
+        body_md: body_md.to_owned(),
+        attachments: Vec::new(),
+        created_at: now,
+    }))
+}
+
+fn query_lock_by_resource_in_tx(
+    tx: &Transaction<'_>,
+    resource_name: &str,
+) -> Result<Option<ResourceLockDto>, DomainError> {
+    tx.query_row(
+        "SELECT resource_name, owner_worker_id, lease_id, reason, acquired_at, expires_at
+         FROM locks
+         WHERE resource_name = ?1",
+        params![resource_name],
+        map_lock_row,
+    )
+    .optional()
+    .map_err(map_sqlite_err)
+}
+
+/// Queries the complete ordered `(locks, waiters)` snapshot inside an active SQLite transaction.
+pub(crate) fn query_lock_snapshot_in_tx(
+    tx: &Transaction<'_>,
+) -> Result<LockListResponse, DomainError> {
+    let locks = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT resource_name, owner_worker_id, lease_id, reason, acquired_at, expires_at
+                 FROM locks
+                 ORDER BY resource_name ASC",
+            )
+            .map_err(map_sqlite_err)?;
+        let rows = stmt.query_map([], map_lock_row).map_err(map_sqlite_err)?;
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row.map_err(map_sqlite_err)?);
+        }
+        list
+    };
+
+    let waiters = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT resource_name, seq, worker_id, expires_at
+                 FROM lock_waiters
+                 ORDER BY resource_name ASC, seq ASC",
+            )
+            .map_err(map_sqlite_err)?;
+        let rows = stmt.query_map([], map_waiter_row).map_err(map_sqlite_err)?;
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row.map_err(map_sqlite_err)?);
+        }
+        list
+    };
+
+    Ok(LockListResponse { locks, waiters })
+}
+
+pub(crate) fn collect_waiter_resources_by_conn_in_tx(
+    tx: &Transaction<'_>,
+    connection_id: &str,
+) -> Result<Vec<String>, DomainError> {
+    let mut stmt = tx
+        .prepare("SELECT DISTINCT resource_name FROM lock_waiters WHERE connection_id = ?1")
+        .map_err(map_sqlite_err)?;
+    let rows = stmt
+        .query_map(params![connection_id], |r| r.get::<_, String>(0))
+        .map_err(map_sqlite_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(map_sqlite_err)?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn collect_waiter_resources_by_worker_in_tx(
+    tx: &Transaction<'_>,
+    worker_id: &str,
+) -> Result<Vec<String>, DomainError> {
+    let mut stmt = tx
+        .prepare("SELECT DISTINCT resource_name FROM lock_waiters WHERE worker_id = ?1")
+        .map_err(map_sqlite_err)?;
+    let rows = stmt
+        .query_map(params![worker_id], |r| r.get::<_, String>(0))
+        .map_err(map_sqlite_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(map_sqlite_err)?);
+    }
+    Ok(out)
+}
+
+fn map_lock_row(row: &rusqlite::Row<'_>) -> Result<ResourceLockDto, rusqlite::Error> {
+    let acq_s: String = row.get(4)?;
+    let exp_s: String = row.get(5)?;
+    Ok(ResourceLockDto {
+        resource_name: row.get(0)?,
+        owner_worker_id: row.get(1)?,
+        lease_id: u64::try_from(row.get::<_, i64>(2)?).unwrap_or(1),
+        reason: row.get(3)?,
+        acquired_at: parse_utc_ts_sql(&acq_s, 4)?,
+        expires_at: parse_utc_ts_sql(&exp_s, 5)?,
+    })
+}
+
+fn map_waiter_row(row: &rusqlite::Row<'_>) -> Result<LockWaiterDto, rusqlite::Error> {
+    let exp_s: String = row.get(3)?;
+    Ok(LockWaiterDto {
+        resource_name: row.get(0)?,
+        seq: row.get(1)?,
+        worker_id: row.get(2)?,
+        expires_at: parse_utc_ts_sql(&exp_s, 3)?,
+    })
+}
+
+fn parse_utc_ts(raw: &str) -> Result<DateTime<Utc>, DomainError> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|err| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                format!("Invalid persisted lock UTC timestamp '{raw}': {err}"),
+            )
+        })
+}
+
+fn parse_utc_ts_sql(raw: &str, col: usize) -> Result<DateTime<Utc>, rusqlite::Error> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(
+                col,
+                rusqlite::types::Type::Text,
+                Box::new(err),
+            )
+        })
+}
+
+fn map_sqlite_err(err: rusqlite::Error) -> DomainError {
+    DomainError::new(
+        ErrorCode::ErrInternal,
+        format!("Lock database operation failed: {err}"),
+    )
 }

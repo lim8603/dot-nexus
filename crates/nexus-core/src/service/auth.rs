@@ -33,6 +33,10 @@ use crate::infra::fs::{AuthJsonFile, NexusDataDir};
 use crate::infra::store::{HubStore, StoreBackend, format_utc_ts};
 use crate::infra::tls::{ExportedCaInfo, export_ca_pem};
 use crate::ports::{Clock, EventPublisher};
+use crate::service::lock::{
+    LockNotifierRegistry, collect_waiter_resources_by_conn_in_tx,
+    collect_waiter_resources_by_worker_in_tx, query_lock_snapshot_in_tx,
+};
 
 /// Maximum number of revoked/superseded `dnx_c_` hashes retained for deterministic `409 ERR_STALE_CONNECTION`.
 const MAX_STALE_CONN_TOKEN_TOMBSTONES: usize = 4096;
@@ -343,6 +347,7 @@ pub struct AuthService {
     clock: Arc<dyn Clock>,
     events: Arc<dyn EventPublisher>,
     runtime: Arc<RwLock<AuthRuntimeInner>>,
+    lock_notifiers: LockNotifierRegistry,
 }
 
 impl AuthService {
@@ -354,13 +359,46 @@ impl AuthService {
         clock: Arc<dyn Clock>,
         events: Arc<dyn EventPublisher>,
     ) -> Self {
+        Self::with_lock_notifiers(
+            config,
+            store,
+            clock,
+            events,
+            LockNotifierRegistry::default(),
+        )
+    }
+
+    /// Creates a new `AuthService` sharing `LockService`'s per-resource `Notify` registry so
+    /// worker disconnects/kicks immediately wake any bounded-wait lock callers (`ADR-004`).
+    #[must_use]
+    pub(crate) fn with_lock_notifiers(
+        config: HubConfig,
+        store: Arc<HubStore>,
+        clock: Arc<dyn Clock>,
+        events: Arc<dyn EventPublisher>,
+        lock_notifiers: LockNotifierRegistry,
+    ) -> Self {
         Self {
             config,
             store,
             clock,
             events,
             runtime: Arc::new(RwLock::new(AuthRuntimeInner::default())),
+            lock_notifiers,
         }
+    }
+
+    /// Returns the cancellation token for an active worker WebSocket `connection_id`, if live.
+    #[must_use]
+    pub fn worker_connection_cancel_token(&self, connection_id: &str) -> Option<CancellationToken> {
+        let rt = self
+            .runtime
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        rt.active_worker_conns
+            .values()
+            .find(|conn| conn.connection_id == connection_id)
+            .map(|conn| conn.cancel_token.clone())
     }
 
     /// Builds the public `GET /api/v1/health` response payload.
@@ -1738,8 +1776,10 @@ impl AuthService {
         let token_hash_hex = sha256_hex(raw_token.expose().as_bytes());
         let now_str = format_utc_ts(self.clock.now_utc());
         let runtime_post = Arc::clone(&self.runtime);
+        let events_post = Arc::clone(&self.events);
+        let lock_notifiers_post = self.lock_notifiers.clone();
 
-        let new_epoch = self
+        let (new_epoch, _, _) = self
             .store
             .write_with_post_commit(
                 move |tx| {
@@ -1762,6 +1802,21 @@ impl AuthService {
                         )));
                     }
 
+                    // Purge FIFO lock waiters for the kicked worker atomically (`US-003 AC-2`).
+                    let affected_resources =
+                        collect_waiter_resources_by_worker_in_tx(tx, &target_id)?;
+                    let removed_waiters = tx
+                        .execute(
+                            "DELETE FROM lock_waiters WHERE worker_id = ?1",
+                            params![target_id],
+                        )
+                        .map_err(map_sqlite_err)?;
+                    let lock_snapshot = if removed_waiters > 0 {
+                        Some(query_lock_snapshot_in_tx(tx)?)
+                    } else {
+                        None
+                    };
+
                     let epoch: i64 = tx
                         .query_row(
                             "SELECT conn_epoch FROM workers WHERE worker_id = ?1",
@@ -1769,13 +1824,29 @@ impl AuthService {
                             |row| row.get(0),
                         )
                         .map_err(map_sqlite_err)?;
-                    Ok(u64::try_from(epoch).unwrap_or(0))
+                    Ok((
+                        u64::try_from(epoch).unwrap_or(0),
+                        lock_snapshot,
+                        affected_resources,
+                    ))
                 },
-                move |_| {
-                    let mut rt = runtime_post
-                        .write()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    rt.revoke_worker_connections(&target_post);
+                move |(_, lock_snapshot, affected_resources)| {
+                    {
+                        let mut rt = runtime_post
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        rt.revoke_worker_connections(&target_post);
+                    }
+                    if let Some(snap) = lock_snapshot {
+                        events_post.publish(DomainEvent::LockStateChanged {
+                            locks: snap.locks.clone(),
+                            waiters: snap.waiters.clone(),
+                        });
+                    }
+                    if !affected_resources.is_empty() {
+                        lock_notifiers_post
+                            .notify_resources(affected_resources.iter().map(String::as_str));
+                    }
                 },
             )
             .await?;
@@ -1801,8 +1872,10 @@ impl AuthService {
         let target_post = target_id.clone();
         let now_str = format_utc_ts(self.clock.now_utc());
         let runtime_post = Arc::clone(&self.runtime);
+        let events_post = Arc::clone(&self.events);
+        let lock_notifiers_post = self.lock_notifiers.clone();
 
-        let new_epoch = self
+        let (new_epoch, _, _) = self
             .store
             .write_with_post_commit(
                 move |tx| {
@@ -1824,6 +1897,21 @@ impl AuthService {
                         )));
                     }
 
+                    // Purge FIFO lock waiters for the kicked worker atomically (`US-003 AC-2`).
+                    let affected_resources =
+                        collect_waiter_resources_by_worker_in_tx(tx, &target_id)?;
+                    let removed_waiters = tx
+                        .execute(
+                            "DELETE FROM lock_waiters WHERE worker_id = ?1",
+                            params![target_id],
+                        )
+                        .map_err(map_sqlite_err)?;
+                    let lock_snapshot = if removed_waiters > 0 {
+                        Some(query_lock_snapshot_in_tx(tx)?)
+                    } else {
+                        None
+                    };
+
                     let epoch: i64 = tx
                         .query_row(
                             "SELECT conn_epoch FROM workers WHERE worker_id = ?1",
@@ -1831,13 +1919,29 @@ impl AuthService {
                             |row| row.get(0),
                         )
                         .map_err(map_sqlite_err)?;
-                    Ok(u64::try_from(epoch).unwrap_or(0))
+                    Ok((
+                        u64::try_from(epoch).unwrap_or(0),
+                        lock_snapshot,
+                        affected_resources,
+                    ))
                 },
-                move |_| {
-                    let mut rt = runtime_post
-                        .write()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    rt.revoke_worker_connections(&target_post);
+                move |(_, lock_snapshot, affected_resources)| {
+                    {
+                        let mut rt = runtime_post
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        rt.revoke_worker_connections(&target_post);
+                    }
+                    if let Some(snap) = lock_snapshot {
+                        events_post.publish(DomainEvent::LockStateChanged {
+                            locks: snap.locks.clone(),
+                            waiters: snap.waiters.clone(),
+                        });
+                    }
+                    if !affected_resources.is_empty() {
+                        lock_notifiers_post
+                            .notify_resources(affected_resources.iter().map(String::as_str));
+                    }
                 },
             )
             .await?;
@@ -1989,6 +2093,8 @@ impl AuthService {
         let runtime_tx = Arc::clone(&self.runtime);
         let runtime_post = Arc::clone(&self.runtime);
         let runtime_cleanup = Arc::clone(&self.runtime);
+        let events_post = Arc::clone(&self.events);
+        let lock_notifiers_post = self.lock_notifiers.clone();
         let store_cleanup = Arc::clone(&self.store);
         let tokio_handle_cleanup = tokio::runtime::Handle::try_current().ok();
 
@@ -1996,6 +2102,8 @@ impl AuthService {
             conn_epoch: u64,
             consumed_ticket_key: Option<[u8; 32]>,
             reconciled_cleanup_ids: Vec<String>,
+            lock_snapshot: Option<nexus_protocol::LockListResponse>,
+            affected_lock_resources: Vec<String>,
         }
 
         let established = self
@@ -2098,6 +2206,23 @@ impl AuthService {
                     )
                     .map_err(map_sqlite_err)?;
 
+                    // Any FIFO lock wait entries from a superseded connection of this worker are
+                    // orphaned by the socket replacement and removed atomically (`US-003 AC-2`).
+                    let affected_lock_resources =
+                        collect_waiter_resources_by_worker_in_tx(tx, &target_id)?;
+                    let removed_waiters = tx
+                        .execute(
+                            "DELETE FROM lock_waiters
+                             WHERE worker_id = ?1 AND connection_id != ?2",
+                            params![target_id, conn_id_tx],
+                        )
+                        .map_err(map_sqlite_err)?;
+                    let lock_snapshot = if removed_waiters > 0 {
+                        Some(query_lock_snapshot_in_tx(tx)?)
+                    } else {
+                        None
+                    };
+
                     let epoch: i64 = tx
                         .query_row(
                             "SELECT conn_epoch FROM workers WHERE worker_id = ?1",
@@ -2110,30 +2235,45 @@ impl AuthService {
                         conn_epoch: u64::try_from(epoch).unwrap_or(1),
                         consumed_ticket_key,
                         reconciled_cleanup_ids,
+                        lock_snapshot,
+                        affected_lock_resources,
                     })
                 },
                 move |res| {
-                    let mut rt = runtime_post
-                        .write()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    for stale_cid in &res.reconciled_cleanup_ids {
-                        rt.pending_worker_cleanups.remove(stale_cid);
+                    {
+                        let mut rt = runtime_post
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        for stale_cid in &res.reconciled_cleanup_ids {
+                            rt.pending_worker_cleanups.remove(stale_cid);
+                        }
+                        if let Some(ticket_key) = res.consumed_ticket_key {
+                            rt.takeover_tickets.remove(&ticket_key);
+                        }
+                        rt.revoke_worker_connections(&target_post);
+                        rt.worker_committed_sessions
+                            .insert(target_post.clone(), (conn_id_post.clone(), res.conn_epoch));
+                        rt.active_worker_conns.insert(
+                            conn_token_hash,
+                            ActiveWorkerConn {
+                                worker_id: target_post,
+                                connection_id: conn_id_post,
+                                conn_epoch: res.conn_epoch,
+                                cancel_token: cancel_post,
+                            },
+                        );
                     }
-                    if let Some(ticket_key) = res.consumed_ticket_key {
-                        rt.takeover_tickets.remove(&ticket_key);
+                    if let Some(snap) = &res.lock_snapshot {
+                        events_post.publish(DomainEvent::LockStateChanged {
+                            locks: snap.locks.clone(),
+                            waiters: snap.waiters.clone(),
+                        });
                     }
-                    rt.revoke_worker_connections(&target_post);
-                    rt.worker_committed_sessions
-                        .insert(target_post.clone(), (conn_id_post.clone(), res.conn_epoch));
-                    rt.active_worker_conns.insert(
-                        conn_token_hash,
-                        ActiveWorkerConn {
-                            worker_id: target_post,
-                            connection_id: conn_id_post,
-                            conn_epoch: res.conn_epoch,
-                            cancel_token: cancel_post,
-                        },
-                    );
+                    if !res.affected_lock_resources.is_empty() {
+                        lock_notifiers_post.notify_resources(
+                            res.affected_lock_resources.iter().map(String::as_str),
+                        );
+                    }
                 },
                 move |conn, _undelivered| {
                     // Caller dropped before receiving `WorkerSessionGrant`:
@@ -2201,13 +2341,17 @@ impl AuthService {
     }
 
     /// Marks a specific worker connection disconnected in both SQLite (`status='offline'`,
-    /// `connection_id=NULL` if still the active connection) and in-memory `dnx_c_` registry
+    /// `connection_id=NULL` if still the active connection), atomically removes any FIFO
+    /// `lock_waiters` bound to `connection_id` (while preserving active locks until TTL expiry or
+    /// release per `data_model.md` §1.12, `US-003 AC-2`), and revokes its in-memory `dnx_c_`
     /// synchronously in `post_commit` (`REQ-022 R1`).
     pub async fn disconnect_worker_session(&self, connection_id: &str) -> Result<(), DomainError> {
         let conn_tx = connection_id.to_owned();
         let conn_post = conn_tx.clone();
         let now_str = format_utc_ts(self.clock.now_utc());
         let runtime_post = Arc::clone(&self.runtime);
+        let events_post = Arc::clone(&self.events);
+        let lock_notifiers_post = self.lock_notifiers.clone();
 
         self.store
             .write_with_post_commit(
@@ -2221,16 +2365,42 @@ impl AuthService {
                         params![now_str, conn_tx],
                     )
                     .map_err(map_sqlite_err)?;
-                    Ok(())
+
+                    let affected_resources = collect_waiter_resources_by_conn_in_tx(tx, &conn_tx)?;
+                    let removed_waiters = tx
+                        .execute(
+                            "DELETE FROM lock_waiters WHERE connection_id = ?1",
+                            params![conn_tx],
+                        )
+                        .map_err(map_sqlite_err)?;
+                    let lock_snapshot = if removed_waiters > 0 {
+                        Some(query_lock_snapshot_in_tx(tx)?)
+                    } else {
+                        None
+                    };
+                    Ok((lock_snapshot, affected_resources))
                 },
-                move |_| {
-                    let mut rt = runtime_post
-                        .write()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    rt.disconnect_worker_connection(&conn_post);
+                move |(lock_snapshot, affected_resources)| {
+                    {
+                        let mut rt = runtime_post
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        rt.disconnect_worker_connection(&conn_post);
+                    }
+                    if let Some(snap) = lock_snapshot {
+                        events_post.publish(DomainEvent::LockStateChanged {
+                            locks: snap.locks.clone(),
+                            waiters: snap.waiters.clone(),
+                        });
+                    }
+                    if !affected_resources.is_empty() {
+                        lock_notifiers_post
+                            .notify_resources(affected_resources.iter().map(String::as_str));
+                    }
                 },
             )
             .await
+            .map(|_| ())
     }
 
     /// Admin-only remote re-export of the built-in local CA PEM (`GET /api/v1/admin/tls/ca.pem`).

@@ -1052,12 +1052,14 @@ pub(crate) fn write_file_atomic_safe(
         let staging_dir = ensure_windows_private_staging_dir(&parent_dir)?;
 
         use cap_std::fs::OpenOptionsExt as CapWinOpenOptionsExt;
-        // Request GENERIC_READ | GENERIC_WRITE | READ_CONTROL | WRITE_DAC on the single handle
-        // used for creation-time ACL verification, SetSecurityInfo, GetSecurityInfo, and secret I/O.
+        // Request GENERIC_READ | GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER on the
+        // single handle used for creation-time ACL verification, SetSecurityInfo, GetSecurityInfo,
+        // and secret I/O (WRITE_OWNER normalizes elevated `TokenOwner` to `TokenUser`).
         const GENERIC_READ: u32 = 0x8000_0000;
         const GENERIC_WRITE: u32 = 0x4000_0000;
         const READ_CONTROL: u32 = 0x0002_0000;
         const WRITE_DAC: u32 = 0x0004_0000;
+        const WRITE_OWNER: u32 = 0x0008_0000;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
         let mut cap_opts = CapOpenOptions::new();
@@ -1066,7 +1068,7 @@ pub(crate) fn write_file_atomic_safe(
             .write(true)
             .create_new(true)
             .follow(FollowSymlinks::No)
-            .access_mode(GENERIC_READ | GENERIC_WRITE | READ_CONTROL | WRITE_DAC)
+            .access_mode(GENERIC_READ | GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         let mut file = staging_dir
             .open_with(&tmp_name, &cap_opts)
@@ -1267,6 +1269,34 @@ fn current_windows_user_sid() -> Result<&'static str, DomainError> {
     }
 }
 
+/// Locale-independent check for whether the current Windows process runs with an elevated
+/// administrator token whose kernel default `TokenOwner` for newly created objects is
+/// `BUILTIN\Administrators` (`S-1-5-32-544`) rather than `TokenUser` (`S-1-5-21-...`).
+///
+/// Inspects only invariant SID strings (`S-1-5-32-544` + High/System Mandatory Level
+/// `S-1-16-12288` / `S-1-16-16384`) so non-English Windows locales behave identically.
+#[cfg(windows)]
+fn is_windows_elevated_admin_token() -> bool {
+    use std::sync::OnceLock;
+    static IS_ELEVATED: OnceLock<bool> = OnceLock::new();
+    *IS_ELEVATED.get_or_init(|| {
+        let Ok(output) = std::process::Command::new(system32_exe("whoami.exe"))
+            .args(["/groups", "/fo", "csv", "/nh"])
+            .output()
+        else {
+            return false;
+        };
+        if !output.status.success() {
+            return false;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let has_admin_group = stdout.contains("\"S-1-5-32-544\"");
+        let has_high_or_system_il =
+            stdout.contains("\"S-1-16-12288\"") || stdout.contains("\"S-1-16-16384\"");
+        has_admin_group && has_high_or_system_il
+    })
+}
+
 /// Ensures `<parent>/.nexus-private-staging` exists relative to the verified `parent_dir` handle
 /// as a non-link directory with a handle-verified protected owner-only inheriting DACL
 /// (`D:P(A;OICI;FA;;;<SID>)`) and returns that exact verified `Dir` handle for handle-relative
@@ -1275,7 +1305,7 @@ fn current_windows_user_sid() -> Result<&'static str, DomainError> {
 fn ensure_windows_private_staging_dir(parent_dir: &Dir) -> Result<Dir, DomainError> {
     use cap_std::fs::OpenOptionsExt as CapWinOpenOptionsExt;
     use windows_permissions::constants::{SeObjectType, SecurityInformation};
-    use windows_permissions::{LocalBox, SecurityDescriptor, wrappers};
+    use windows_permissions::{LocalBox, SecurityDescriptor, Sid, wrappers};
 
     const STAGING_DIR_NAME: &str = ".nexus-private-staging";
     const FILE_LIST_DIRECTORY: u32 = 0x0001;
@@ -1284,6 +1314,7 @@ fn ensure_windows_private_staging_dir(parent_dir: &Dir) -> Result<Dir, DomainErr
     const FILE_DELETE_CHILD: u32 = 0x0040;
     const READ_CONTROL: u32 = 0x0002_0000;
     const WRITE_DAC: u32 = 0x0004_0000;
+    const WRITE_OWNER: u32 = 0x0008_0000;
     const SYNCHRONIZE: u32 = 0x0010_0000;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -1305,6 +1336,7 @@ fn ensure_windows_private_staging_dir(parent_dir: &Dir) -> Result<Dir, DomainErr
                 | FILE_DELETE_CHILD
                 | READ_CONTROL
                 | WRITE_DAC
+                | WRITE_OWNER
                 | SYNCHRONIZE,
         )
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
@@ -1332,8 +1364,46 @@ fn ensure_windows_private_staging_dir(parent_dir: &Dir) -> Result<Dir, DomainErr
         }
     }
 
-    let sid = current_windows_user_sid()?;
-    let sddl_str = format!("D:P(A;OICI;FA;;;{sid})");
+    let sid_str = current_windows_user_sid()?;
+    let expected_sid: LocalBox<Sid> = sid_str.parse().map_err(|_| {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            "Failed to parse current Windows owner SID into binary Sid.",
+        )
+    })?;
+
+    // Before touching Owner/DACL on an existing staging directory, refuse directories owned by
+    // any unrelated principal (only allow `TokenUser`, or `BUILTIN\Administrators` when running
+    // elevated where Windows assigns `TokenOwner = S-1-5-32-544` at creation time).
+    let pre_sd = wrappers::GetSecurityInfo(
+        &dir_file,
+        SeObjectType::SE_FILE_OBJECT,
+        SecurityInformation::Owner,
+    )
+    .map_err(|_| {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            "GetSecurityInfo failed while inspecting private staging directory owner.",
+        )
+    })?;
+    let pre_owner = pre_sd.owner().ok_or_else(|| {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            "Private staging directory security descriptor does not contain an Owner SID.",
+        )
+    })?;
+    let elevated_admin_owner = is_windows_elevated_admin_token()
+        && "S-1-5-32-544"
+            .parse::<LocalBox<Sid>>()
+            .is_ok_and(|admin_sid| pre_owner == admin_sid.as_ref());
+    if pre_owner != expected_sid.as_ref() && !elevated_admin_owner {
+        return Err(DomainError::new(
+            ErrorCode::ErrInternal,
+            "Refused private staging directory whose Owner SID does not match the current process owner.",
+        ));
+    }
+
+    let sddl_str = format!("D:P(A;OICI;FA;;;{sid_str})");
     let sd: LocalBox<SecurityDescriptor> = sddl_str.parse().map_err(|_| {
         DomainError::new(
             ErrorCode::ErrInternal,
@@ -1347,11 +1417,19 @@ fn ensure_windows_private_staging_dir(parent_dir: &Dir) -> Result<Dir, DomainErr
         )
     })?;
 
+    let mut sec_info = SecurityInformation::Dacl | SecurityInformation::ProtectedDacl;
+    let owner_arg = if pre_owner != expected_sid.as_ref() {
+        sec_info |= SecurityInformation::Owner;
+        Some(expected_sid.as_ref())
+    } else {
+        None
+    };
+
     wrappers::SetSecurityInfo(
         &mut dir_file,
         SeObjectType::SE_FILE_OBJECT,
-        SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
-        None,
+        sec_info,
+        owner_arg,
         None,
         Some(dacl),
         None,
@@ -1367,15 +1445,22 @@ fn ensure_windows_private_staging_dir(parent_dir: &Dir) -> Result<Dir, DomainErr
     Ok(Dir::from_std_file(dir_file))
 }
 
-/// Applies and immediately verifies a protected owner-only DACL (`D:P(A;;FA;;;<SID>)`) directly
-/// on the open file handle (`SetSecurityInfo` + `GetSecurityInfo`, `REQ-023 R3`).
+/// Applies and immediately verifies a protected owner-only DACL (`D:P(A;;FA;;;<SID>)`) and
+/// explicit `TokenUser` Owner SID directly on the open file handle (`SetSecurityInfo` +
+/// `GetSecurityInfo`, `REQ-023 R3`).
 #[cfg(windows)]
 fn apply_and_verify_windows_owner_only_handle(file: &mut std::fs::File) -> Result<(), DomainError> {
     use windows_permissions::constants::{SeObjectType, SecurityInformation};
-    use windows_permissions::{LocalBox, SecurityDescriptor, wrappers};
+    use windows_permissions::{LocalBox, SecurityDescriptor, Sid, wrappers};
 
-    let sid = current_windows_user_sid()?;
-    let sddl_str = format!("D:P(A;;FA;;;{sid})");
+    let sid_str = current_windows_user_sid()?;
+    let expected_sid: LocalBox<Sid> = sid_str.parse().map_err(|_| {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            "Failed to parse current Windows owner SID into binary Sid.",
+        )
+    })?;
+    let sddl_str = format!("D:P(A;;FA;;;{sid_str})");
     let sd: LocalBox<SecurityDescriptor> = sddl_str.parse().map_err(|_| {
         DomainError::new(
             ErrorCode::ErrInternal,
@@ -1389,11 +1474,19 @@ fn apply_and_verify_windows_owner_only_handle(file: &mut std::fs::File) -> Resul
         )
     })?;
 
+    let mut sec_info = SecurityInformation::Dacl | SecurityInformation::ProtectedDacl;
+    let owner_arg = if is_windows_elevated_admin_token() {
+        sec_info |= SecurityInformation::Owner;
+        Some(expected_sid.as_ref())
+    } else {
+        None
+    };
+
     wrappers::SetSecurityInfo(
         file,
         SeObjectType::SE_FILE_OBJECT,
-        SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
-        None,
+        sec_info,
+        owner_arg,
         None,
         Some(dacl),
         None,
@@ -1433,7 +1526,16 @@ fn verify_windows_owner_only_handle(
                 "GetSecurityInfo failed while inspecting open secret file handle ACL.",
             )
         })?;
-    validate_owner_only_security_descriptor(&sd, &expected_sid, require_protected_dacl)
+    if require_protected_dacl {
+        validate_owner_only_security_descriptor(&sd, &expected_sid, true)
+    } else {
+        validate_owner_only_security_descriptor_inner(
+            &sd,
+            &expected_sid,
+            false,
+            is_windows_elevated_admin_token(),
+        )
+    }
 }
 
 /// Validates a Windows `SecurityDescriptor` using binary `Sid` equality (`EqualSid`) on both
@@ -1447,8 +1549,23 @@ pub(crate) fn validate_owner_only_security_descriptor(
     expected_owner_sid: &windows_permissions::Sid,
     require_protected_dacl: bool,
 ) -> Result<(), DomainError> {
+    validate_owner_only_security_descriptor_inner(
+        sd,
+        expected_owner_sid,
+        require_protected_dacl,
+        false,
+    )
+}
+
+#[cfg(windows)]
+fn validate_owner_only_security_descriptor_inner(
+    sd: &windows_permissions::SecurityDescriptor,
+    expected_owner_sid: &windows_permissions::Sid,
+    require_protected_dacl: bool,
+    allow_elevated_birth_owner: bool,
+) -> Result<(), DomainError> {
     use windows_permissions::constants::{AceType, SecurityInformation};
-    use windows_permissions::wrappers;
+    use windows_permissions::{LocalBox, Sid, wrappers};
 
     let owner_sid = sd.owner().ok_or_else(|| {
         DomainError::new(
@@ -1456,7 +1573,11 @@ pub(crate) fn validate_owner_only_security_descriptor(
             "Secret file security descriptor does not contain an Owner SID.",
         )
     })?;
-    if owner_sid != expected_owner_sid {
+    let birth_admin_owner_ok = allow_elevated_birth_owner
+        && "S-1-5-32-544"
+            .parse::<LocalBox<Sid>>()
+            .is_ok_and(|admin_sid| owner_sid == admin_sid.as_ref());
+    if owner_sid != expected_owner_sid && !birth_admin_owner_ok {
         return Err(DomainError::new(
             ErrorCode::ErrInternal,
             "Refused secret file whose Owner SID does not match the current process owner.",

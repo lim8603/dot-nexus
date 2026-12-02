@@ -15,15 +15,17 @@ use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, patch, post};
+use axum::routing::{any, delete, get, patch, post};
 use axum::{Json, Router};
 use cap_std::fs::Dir;
 use nexus_protocol::{
-    AttachmentDto, AuthModeResponse, CreateHumanRequest, CreateRoomRequest, DomainError, ErrorCode,
+    AcquireLockRequest, AcquireLockResponse, AttachmentDto, AuthModeResponse,
+    CancelLockWaitResponse, CreateHumanRequest, CreateRoomRequest, DomainError, ErrorCode,
     HealthResponse, HumanAccountDto, HumanIdentity, HumanListResponse, HumanWithTokenResponse,
-    HumansPresenceResponse, LoginRequest, LogoutResponse, MessageDto, MessageListResponse,
-    NoAuthSessionRequest, PostMessageRequest, RevokeHumanResponse, RoomListResponse, RoomSummary,
-    SecretToken, TakeoverTicketResponse, UpdateHumanRequest, WorkerKickResponse,
+    HumansPresenceResponse, LockListResponse, LoginRequest, LogoutResponse, MessageDto,
+    MessageListResponse, NoAuthSessionRequest, PostMessageRequest, ReleaseLockRequest,
+    ReleaseLockResponse, RenewLockRequest, ResourceLockDto, RevokeHumanResponse, RoomListResponse,
+    RoomSummary, SecretToken, TakeoverTicketResponse, UpdateHumanRequest, WorkerKickResponse,
     WorkerTokenResponse, new_uuid_v7,
 };
 use serde::Deserialize;
@@ -187,6 +189,21 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(upload_room_file_handler).layer(DefaultBodyLimit::disable()),
         )
         .route("/api/v1/files/{attachment_id}", get(download_file_handler))
+        // Shared resource locks & FIFO queue (`interface_contract.md` §2.4, `ADR-004`, `TASK-006`)
+        .route("/api/v1/locks", get(list_locks_handler))
+        .route(
+            "/api/v1/locks/{resource}/acquire",
+            post(acquire_lock_handler),
+        )
+        .route("/api/v1/locks/{resource}/renew", post(renew_lock_handler))
+        .route(
+            "/api/v1/locks/{resource}/release",
+            post(release_lock_handler),
+        )
+        .route(
+            "/api/v1/locks/{resource}/wait",
+            delete(cancel_lock_wait_handler),
+        )
         // Admin-only routes (`/api/v1/admin/*`)
         .route(
             "/api/v1/admin/humans",
@@ -215,6 +232,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/v1/admin/workers/{worker_id}/takeover-ticket",
             post(admin_issue_takeover_ticket_handler),
+        )
+        .route(
+            "/api/v1/admin/locks/{resource}/force-release",
+            post(admin_force_release_lock_handler),
+        )
+        .route(
+            "/api/v1/admin/locks/{resource}/waiters/{worker_id}",
+            delete(admin_remove_lock_waiter_handler),
         )
         .route("/api/v1/admin/tls/ca.pem", get(admin_export_ca_handler))
         // Protected catch-all fallbacks guaranteeing 100% `401` on all non-public `/api/v1/*` and `/ws/*`
@@ -966,6 +991,86 @@ fn map_upload_io_err(err: std::io::Error) -> DomainError {
             "Failed to persist uploaded attachment bytes.",
         )
     }
+}
+
+async fn list_locks_handler(
+    State(state): State<Arc<AppState>>,
+    SharedActor(auth): SharedActor,
+) -> Result<Json<LockListResponse>, ApiError> {
+    let locks = state.lock.list_locks(&auth.actor).await?;
+    Ok(Json(locks))
+}
+
+async fn acquire_lock_handler(
+    State(state): State<Arc<AppState>>,
+    SharedActor(auth): SharedActor,
+    Path(resource): Path<String>,
+    Json(req): Json<AcquireLockRequest>,
+) -> Result<Json<AcquireLockResponse>, ApiError> {
+    let cancel_token = match &auth.actor {
+        crate::domain::model::ActorContext::Worker { connection_id, .. } => {
+            state.auth.worker_connection_cancel_token(connection_id)
+        }
+        crate::domain::model::ActorContext::Human { .. } => None,
+    };
+    let outcome = state
+        .lock
+        .acquire_lock_with_cancel(&auth.actor, &resource, req, cancel_token)
+        .await?;
+    Ok(Json(outcome))
+}
+
+async fn renew_lock_handler(
+    State(state): State<Arc<AppState>>,
+    SharedActor(auth): SharedActor,
+    Path(resource): Path<String>,
+    Json(req): Json<RenewLockRequest>,
+) -> Result<Json<ResourceLockDto>, ApiError> {
+    let lock = state.lock.renew_lock(&auth.actor, &resource, req).await?;
+    Ok(Json(lock))
+}
+
+async fn release_lock_handler(
+    State(state): State<Arc<AppState>>,
+    SharedActor(auth): SharedActor,
+    Path(resource): Path<String>,
+    Json(req): Json<ReleaseLockRequest>,
+) -> Result<Json<ReleaseLockResponse>, ApiError> {
+    let resp = state.lock.release_lock(&auth.actor, &resource, req).await?;
+    Ok(Json(resp))
+}
+
+async fn cancel_lock_wait_handler(
+    State(state): State<Arc<AppState>>,
+    SharedActor(auth): SharedActor,
+    Path(resource): Path<String>,
+) -> Result<Json<CancelLockWaitResponse>, ApiError> {
+    let resp = state.lock.cancel_lock_wait(&auth.actor, &resource).await?;
+    Ok(Json(resp))
+}
+
+async fn admin_force_release_lock_handler(
+    State(state): State<Arc<AppState>>,
+    AdminActor(auth): AdminActor,
+    Path(resource): Path<String>,
+) -> Result<Json<ReleaseLockResponse>, ApiError> {
+    let resp = state
+        .lock
+        .force_release_lock(&auth.actor, &resource)
+        .await?;
+    Ok(Json(resp))
+}
+
+async fn admin_remove_lock_waiter_handler(
+    State(state): State<Arc<AppState>>,
+    AdminActor(auth): AdminActor,
+    Path((resource, worker_id)): Path<(String, String)>,
+) -> Result<Json<CancelLockWaitResponse>, ApiError> {
+    let resp = state
+        .lock
+        .admin_remove_waiter(&auth.actor, &resource, &worker_id)
+        .await?;
+    Ok(Json(resp))
 }
 
 async fn admin_list_humans_handler(

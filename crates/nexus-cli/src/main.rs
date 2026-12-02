@@ -25,7 +25,7 @@ use nexus_mcp::{McpServerConfig, McpToolRegistry};
 use nexus_protocol::mcp::McpMilestoneGate;
 use nexus_protocol::{
     AdapterKind, AuthModeResponse, DomainError, ErrorCode, HealthResponse, HumanWithTokenResponse,
-    RoomListResponse, SecretToken,
+    LockListResponse, RoomListResponse, SecretToken,
 };
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
@@ -521,6 +521,7 @@ async fn run_hub_server<W: Write>(
     let recovery = store.recover_on_boot(clock.now_utc()).await?;
     if recovery.offlined_workers > 0
         || recovery.cancelled_runs > 0
+        || recovery.cleared_waiters > 0
         || recovery.expired_locks > 0
         || recovery.orphaned_upload_files_removed > 0
         || recovery.orphaned_upload_files_pending > 0
@@ -528,6 +529,7 @@ async fn run_hub_server<W: Write>(
         tracing::info!(
             workers_offline = recovery.offlined_workers,
             runs_cancelled = recovery.cancelled_runs,
+            cleared_waiters = recovery.cleared_waiters,
             expired_locks = recovery.expired_locks,
             orphaned_uploads_removed = recovery.orphaned_upload_files_removed,
             orphaned_uploads_pending_retry = recovery.orphaned_upload_files_pending,
@@ -551,6 +553,7 @@ async fn run_hub_server<W: Write>(
 
     let (state, _bus) = AppState::with_defaults(hub_config.clone(), store);
     let boot = state.auth.bootstrap().await?;
+    let lock_sweeper = state.lock.spawn_expiry_sweeper(shutdown.clone());
     let router = build_router(Arc::new(state));
 
     let server = BoundHubServer::bind(
@@ -586,6 +589,7 @@ async fn run_hub_server<W: Write>(
     }
 
     let serve_res = server.serve_until(shutdown).await;
+    let _ = lock_sweeper.await;
     drop(mdns);
     serve_res
 }
@@ -757,7 +761,7 @@ async fn execute_status(
             )
         })?;
 
-    let rooms_count = if let Some(tok) = token {
+    let (rooms_count, locks_counts) = if let Some(tok) = token {
         let rooms: RoomListResponse = client
             .get(format!("{base}/api/v1/rooms"))
             .bearer_auth(tok.expose())
@@ -783,9 +787,37 @@ async fn execute_status(
                     format!("Failed to decode hub rooms response: {err}"),
                 )
             })?;
-        Some(rooms.rooms.len())
+        let locks: LockListResponse = client
+            .get(format!("{base}/api/v1/locks"))
+            .bearer_auth(tok.expose())
+            .send()
+            .await
+            .map_err(|err| {
+                DomainError::new(
+                    ErrorCode::ErrInternal,
+                    format!("Failed to query hub locks: {err}"),
+                )
+            })?
+            .error_for_status()
+            .map_err(|err| {
+                DomainError::unauthorized(format!(
+                    "Hub rejected status credential when listing locks: {err}"
+                ))
+            })?
+            .json()
+            .await
+            .map_err(|err| {
+                DomainError::new(
+                    ErrorCode::ErrInternal,
+                    format!("Failed to decode hub locks response: {err}"),
+                )
+            })?;
+        (
+            Some(rooms.rooms.len()),
+            Some((locks.locks.len(), locks.waiters.len())),
+        )
     } else {
-        None
+        (None, None)
     };
 
     let mut stdout = std::io::stdout().lock();
@@ -812,6 +844,12 @@ async fn execute_status(
         )?;
         if let Some(count) = rooms_count {
             writeln!(stdout, "Rooms: {count}")?;
+        }
+        if let Some((active_locks, waiting_count)) = locks_counts {
+            writeln!(
+                stdout,
+                "Locks: {active_locks} active, {waiting_count} waiting"
+            )?;
         }
         stdout.flush()?;
         Ok(())

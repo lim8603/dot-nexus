@@ -1613,6 +1613,17 @@ impl HubStore {
                 .execute("DELETE FROM locks WHERE expires_at <= ?1", params![now_str])
                 .map_err(map_sqlite_error)?;
 
+            // Surviving unexpired locks keep ownership until TTL expiry or explicit release,
+            // but their pre-restart socket `owner_connection_id` is no longer live (`ADR-004`).
+            tx.execute(
+                "UPDATE locks
+                 SET owner_connection_id = NULL,
+                     updated_at = ?1
+                 WHERE owner_connection_id IS NOT NULL",
+                params![now_str],
+            )
+            .map_err(map_sqlite_error)?;
+
             tx.execute(
                 "UPDATE pending_file_deletions
                  SET claim_token = NULL, lease_expires_at = NULL

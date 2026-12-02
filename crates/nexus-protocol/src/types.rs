@@ -600,6 +600,89 @@ pub struct LockWaiterDto {
     pub expires_at: DateTime<Utc>,
 }
 
+/// Response body for `GET /api/v1/locks` (`interface_contract.md` §2.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockListResponse {
+    /// Active shared resource locks ordered by resource name.
+    pub locks: Vec<ResourceLockDto>,
+    /// Active FIFO queue waiters ordered by resource name and sequence number.
+    pub waiters: Vec<LockWaiterDto>,
+}
+
+/// Request body for `POST /api/v1/locks/{resource}/acquire` (`interface_contract.md` §2.4).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AcquireLockRequest {
+    /// Optional human-readable reason for acquiring the lock.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Desired lock lease TTL in seconds (`10..=3600`, default `300`).
+    #[serde(default)]
+    pub ttl_sec: Option<u64>,
+    /// Bounded wait timeout in seconds when queued (`0..=120`, default `30`).
+    #[serde(default)]
+    pub wait_timeout_sec: Option<u64>,
+    /// Maximum FIFO queue residency timeout in seconds (`10..=3600`, default `600`).
+    #[serde(default)]
+    pub queue_timeout_sec: Option<u64>,
+}
+
+/// Response body for `POST /api/v1/locks/{resource}/acquire` (`interface_contract.md` §2.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum AcquireLockResponse {
+    /// Lock was acquired immediately, renewed idempotently, or promoted during bounded wait.
+    Acquired {
+        /// Active lock lease including its monotonic Fencing Token (`lease_id`).
+        lock: ResourceLockDto,
+    },
+    /// Resource is currently held by another worker; caller remains queued in FIFO order.
+    Queued {
+        /// 1-based FIFO queue position for this worker on the resource.
+        position: usize,
+        /// Current active lock owner snapshot.
+        owner: ResourceLockDto,
+        /// Queue entry expiration timestamp (UTC).
+        expires_at: DateTime<Utc>,
+    },
+}
+
+/// Request body for `POST /api/v1/locks/{resource}/renew` (`interface_contract.md` §2.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenewLockRequest {
+    /// Fencing Token (`lease_id`) of the caller's active lock lease (`R3`).
+    pub lease_id: u64,
+    /// Optional updated TTL in seconds (`10..=3600`, default `300`).
+    #[serde(default)]
+    pub ttl_sec: Option<u64>,
+}
+
+/// Request body for `POST /api/v1/locks/{resource}/release` (`interface_contract.md` §2.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseLockRequest {
+    /// Fencing Token (`lease_id`) of the caller's active lock lease (`R3`).
+    pub lease_id: u64,
+}
+
+/// Response body for `POST /api/v1/locks/{resource}/release` and
+/// `POST /api/v1/admin/locks/{resource}/force-release` (`interface_contract.md` §2.4, §2.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseLockResponse {
+    /// Always `true` when the lock was released.
+    pub released: bool,
+    /// Next FIFO waiter atomically promoted to owner, if any.
+    pub promoted_worker_id: Option<String>,
+    /// Fresh Fencing Token (`lease_id`) issued to the promoted owner, if any.
+    pub promoted_lease_id: Option<u64>,
+}
+
+/// Response body for `DELETE /api/v1/locks/{resource}/wait` and
+/// `DELETE /api/v1/admin/locks/{resource}/waiters/{worker_id}` (`interface_contract.md` §2.4, §2.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelLockWaitResponse {
+    /// `true` if a waiting FIFO queue entry was removed, `false` if none was queued.
+    pub cancelled: bool,
+}
+
 /// Pinned skill metadata DTO (`FR-017`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillMetadataDto {
@@ -802,4 +885,49 @@ pub struct MessageListResponse {
     /// Whether additional messages exist beyond this page in the requested direction.
     #[serde(default)]
     pub has_more: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{TimeZone, Utc};
+    use serde_json::json;
+
+    use super::{AcquireLockRequest, AcquireLockResponse, ResourceLockDto};
+
+    #[test]
+    fn lock_acquire_response_serializes_with_canonical_status_tag() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 2, 10, 0, 0).unwrap();
+        let lock = ResourceLockDto {
+            resource_name: "docker".to_owned(),
+            owner_worker_id: "claude-desk".to_owned(),
+            lease_id: 42,
+            reason: "build".to_owned(),
+            acquired_at: now,
+            expires_at: now,
+        };
+
+        let acquired = AcquireLockResponse::Acquired { lock: lock.clone() };
+        let encoded_acq = serde_json::to_value(&acquired).expect("encode acquired");
+        assert_eq!(encoded_acq["status"], json!("acquired"));
+        assert_eq!(encoded_acq["lock"]["lease_id"], json!(42));
+        let decoded_acq: AcquireLockResponse =
+            serde_json::from_value(encoded_acq).expect("decode acquired");
+        assert_eq!(decoded_acq, acquired);
+
+        let queued = AcquireLockResponse::Queued {
+            position: 2,
+            owner: lock,
+            expires_at: now,
+        };
+        let encoded_q = serde_json::to_value(&queued).expect("encode queued");
+        assert_eq!(encoded_q["status"], json!("queued"));
+        assert_eq!(encoded_q["position"], json!(2));
+        let decoded_q: AcquireLockResponse =
+            serde_json::from_value(encoded_q).expect("decode queued");
+        assert_eq!(decoded_q, queued);
+
+        let empty_req: AcquireLockRequest =
+            serde_json::from_value(json!({})).expect("decode empty acquire request");
+        assert_eq!(empty_req, AcquireLockRequest::default());
+    }
 }

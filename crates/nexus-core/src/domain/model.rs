@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use chrono::{DateTime, Utc};
 use nexus_protocol::{
     ActorScope, DomainError, ErrorCode, HumanIdentity, HumanPresenceDto, HumanRole,
-    KillSwitchStateDto, MessageDto, RoomSummary, ThreadSummary, WorkerRunDto, WorkerSummary,
+    KillSwitchStateDto, LockWaiterDto, MessageDto, ResourceLockDto, RoomSummary, ThreadSummary,
+    WorkerRunDto, WorkerSummary,
 };
 
 use crate::domain::media::DEFAULT_MAX_UPLOAD_BYTES;
@@ -48,6 +49,27 @@ pub const MIN_LOCK_TTL_SEC: u64 = 10;
 
 /// Maximum allowed lock TTL in seconds.
 pub const MAX_LOCK_TTL_SEC: u64 = 3600;
+
+/// Default FIFO lock waiter queue expiration in seconds (`ADR-004`, `D5`).
+pub const DEFAULT_LOCK_QUEUE_TIMEOUT_SEC: u64 = 600;
+
+/// Minimum allowed FIFO lock waiter queue timeout in seconds (`ADR-004`).
+pub const MIN_LOCK_QUEUE_TIMEOUT_SEC: u64 = 10;
+
+/// Maximum allowed FIFO lock waiter queue timeout in seconds (`ADR-004`).
+pub const MAX_LOCK_QUEUE_TIMEOUT_SEC: u64 = 3600;
+
+/// Default bounded wait timeout in seconds for `acquire_lock` (`ADR-004`).
+pub const DEFAULT_LOCK_WAIT_TIMEOUT_SEC: u64 = 30;
+
+/// Maximum allowed bounded wait timeout in seconds for `acquire_lock` (`ADR-004`).
+pub const MAX_LOCK_WAIT_TIMEOUT_SEC: u64 = 120;
+
+/// Background lock/waiter expiry sweep interval in seconds (`ADR-004`).
+pub const LOCK_SWEEP_INTERVAL_SEC: u64 = 1;
+
+/// Maximum UTF-8 byte length for a lock acquisition reason string.
+pub const MAX_LOCK_REASON_BYTES: usize = 512;
 
 /// Default worker disconnect deadman grace period in seconds (`REQ-002 R7`).
 pub const DEFAULT_DISCONNECT_GRACE_SEC: u64 = 30;
@@ -248,6 +270,24 @@ pub enum DomainEvent {
     WorkerPresenceChanged(WorkerSummary),
     /// Worker run updated.
     WorkerRunUpdated(WorkerRunDto),
+    /// Shared resource lock ownership or FIFO waiter queue changed (`ADR-004`, `TASK-006`).
+    LockStateChanged {
+        /// All active shared resource locks.
+        locks: Vec<ResourceLockDto>,
+        /// All active FIFO queue waiters.
+        waiters: Vec<LockWaiterDto>,
+    },
+    /// A queued FIFO waiter was atomically promoted to lock owner (`ADR-004`, `interface_contract.md` §3.2).
+    LockPromoted {
+        /// Promoted worker identifier.
+        worker_id: String,
+        /// Active WS connection identifier of the promoted worker.
+        connection_id: String,
+        /// Shared resource name.
+        resource_name: String,
+        /// Newly granted lock including fresh Fencing Token (`lease_id`).
+        lock: ResourceLockDto,
+    },
     /// Global or room Kill Switch state changed.
     KillSwitchChanged {
         /// Updated state snapshot.

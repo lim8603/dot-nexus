@@ -119,11 +119,14 @@ async fn serve_human_ui_socket(
     };
     let humans_online = state.auth.online_humans();
 
-    // Race initial snapshot build against session cancellation (`REQ-027 R3`).
+    // Race lazy lock expiry sweep + initial snapshot build against session cancellation (`REQ-027 R3`, `ADR-004`).
     let snapshot = tokio::select! {
         biased;
         () = registration.cancel_token.cancelled() => return,
-        res = state.room.build_ui_snapshot(&actor, registration.identity.clone(), humans_online) => {
+        res = async {
+            let _ = state.lock.sweep_expired().await;
+            state.room.build_ui_snapshot(&actor, registration.identity.clone(), humans_online).await
+        } => {
             match res {
                 Ok(snap) => snap,
                 Err(err) => {
@@ -496,6 +499,10 @@ fn domain_event_to_ui_frame(event: DomainEvent) -> Option<UiServerFrame> {
         DomainEvent::ThreadStateChanged(thread) => Some(UiServerFrame::ThreadUpdated(thread)),
         DomainEvent::WorkerPresenceChanged(worker) => Some(UiServerFrame::WorkerUpdated(worker)),
         DomainEvent::WorkerRunUpdated(run) => Some(UiServerFrame::WorkerRunUpdated(run)),
+        DomainEvent::LockStateChanged { locks, waiters } => {
+            Some(UiServerFrame::LockUpdated { locks, waiters })
+        }
+        DomainEvent::LockPromoted { .. } => None,
         DomainEvent::KillSwitchChanged { state, .. } => {
             Some(UiServerFrame::KillSwitchUpdated(state))
         }

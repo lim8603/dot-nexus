@@ -49,11 +49,13 @@ impl AppState {
         clock: Arc<dyn Clock>,
         events: Arc<dyn EventPublisher>,
     ) -> Self {
-        let auth = AuthService::new(
+        let lock = LockService::new(Arc::clone(&store), Arc::clone(&clock), Arc::clone(&events));
+        let auth = AuthService::with_lock_notifiers(
             config.clone(),
             Arc::clone(&store),
             Arc::clone(&clock),
             Arc::clone(&events),
+            lock.notifier_registry(),
         );
         let room = RoomService::with_data_dir(
             Arc::clone(&store),
@@ -63,7 +65,6 @@ impl AppState {
         );
         let orchestrator =
             OrchestratorService::new(Arc::clone(&store), Arc::clone(&clock), Arc::clone(&events));
-        let lock = LockService::new(Arc::clone(&store), Arc::clone(&clock), Arc::clone(&events));
         let ambient =
             AmbientService::new(Arc::clone(&store), Arc::clone(&clock), Arc::clone(&events));
         let handoff =
