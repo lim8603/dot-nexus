@@ -306,6 +306,18 @@
 | `idx_lock_waiters_conn` | `(connection_id)` | B-Tree (단절 대기자 O(1) 제거) |
 | `idx_locks_expires` | `(expires_at)` | B-Tree |
 
+**`lock_leases` (영속 Fencing Token 이력, `v5` · `REQ-034 R2`):**
+| 필드 | 타입 | 제약 | 설명 |
+|---|---|---|---|
+| `lease_id` | `INTEGER` | `PK NOT NULL CHECK (lease_id >= 1)` | 단조 증가 Fencing Token (`hub_state.next_lease_id` 발급) |
+| `resource_name` | `TEXT` | `NOT NULL` | 대상 공유 자원명 |
+| `owner_worker_id` | `TEXT` | `NOT NULL` | 해당 `lease_id`의 점유 주체 워커 ID |
+| `status` | `TEXT` | `NOT NULL CHECK (status IN ('active','released','expired','force_released'))` | 리스 생애 상태 (허브 재기동·대량 종료 후에도 구 소유자 `409 ERR_STALE_LEASE` vs 비소유자 `403 ERR_NOT_LOCK_OWNER` 결정론적 판정) |
+| `acquired_at` | `TEXT` | `NOT NULL` | 발급 시각 (UTC) |
+| `ended_at` | `TEXT` | `NULL` | 종료 시각 (UTC; `active` 시 `NULL`) |
+
+**인덱스:** `idx_lock_leases_res_owner_lease` on `(resource_name, owner_worker_id, lease_id)` (B-Tree)
+
 ### 1.13 `skills` & `worker_skills`
 **`skills`:**
 | 필드 | 타입 | 제약 | 설명 |
@@ -502,7 +514,8 @@ erDiagram
 | `v2` (`0002_pk_outbox_and_message_hardening`) | 구 `v1` DB 업그레이드 경로: `pending_file_deletions` 구조화 재구성(손상/`NULL` 행 `target_kind='quarantined'` 격리), 구 `v1` 테이블 `TEXT PK NOT NULL` 가드 트리거 및 `messages` 루트·결론 역방향 불변 트리거 보강 (`REQ-014 R1~R3`) | Forward-compatible |
 | `v3` (`0003_outbox_job_id_lease_and_reuse_guards`) | 구 `v1`/`v2` DB 업그레이드 경로: `pending_file_deletions`에 `job_id`/`claim_token`/`lease_expires_at`/`typeof` 제약 보강(`ValueRef` 무패닉 바이트 디코딩으로 비유효 UTF-8 `TEXT`·`BLOB`·활성 `rooms`/`attachments` 참조 행 격리 및 기존 격리 이력 보존) + 미종결 아웃박스 존재 중 동일 `room_id`/저장 경로 재사용 차단 트리거(`trg_rooms_block_pending_deletion_reuse`, `trg_attachments_block_pending_deletion_reuse`) 설치 (`REQ-015 R2~R4`, `REQ-016 R2~R4`) | Forward-compatible |
 | `v4` (`0004_outbox_update_reuse_guards`) | 기존 `v3` DB 업그레이드 경로: `rooms(room_id)` 및 `attachments(attachment_id, room_id, stored_rel_path)`에 `BEFORE UPDATE` 재사용 차단 트리거(`trg_rooms_block_pending_deletion_reuse_update`, `trg_attachments_block_pending_deletion_reuse_update`) 추가 — 경로 외 메타데이터 갱신은 유지하면서 미종결 아웃박스 경로로의 식별자·경로 이동 차단 (`REQ-017 R2`) | Forward-compatible |
-| 향후 `v5+` | `nexus-core` 내장 SQL 파일(`include_str!`)을 부팅 시 트랜잭션 내 순차 적용, `schema_migrations`로 버전 추적. 파괴적 컬럼 삭제 없이 Additive 마이그레이션 원칙 준수 | Forward-compatible |
+| `v5` (`0005_lock_leases_history`) | 영속 Fencing Token 이력 테이블 `lock_leases`(`lease_id PK`, `resource_name`, `owner_worker_id`, `status`, `acquired_at`, `ended_at`) + 인덱스 추가 및 기존 활성 `locks` 백필 — 허브 재기동·대량 종료 리스 누적 후에도 구 소유자 `409 ERR_STALE_LEASE` vs 비소유자 `403 ERR_NOT_LOCK_OWNER` 판정을 영속 단일 권위로 보장 (`REQ-034 R2`) | Forward-compatible |
+| 향후 `v6+` | `nexus-core` 내장 SQL 파일(`include_str!`)을 부팅 시 트랜잭션 내 순차 적용, `schema_migrations`로 버전 추적. 파괴적 컬럼 삭제 없이 Additive 마이그레이션 원칙 준수 | Forward-compatible |
 
 ---
 
