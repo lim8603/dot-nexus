@@ -26,7 +26,7 @@
 | 공식 산출물 문서 언어 | 영어 (소스코드·주석 영어) |
 | 마지막 갱신일 | 2026-12-02 |
 | 마지막 갱신자 | AI |
-| 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-11-28_001.md` |
+| 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-12-02_001.md` |
 
 ### 한 줄 상태
 - **`MS-2` 착수 · `TASK-006` `REQ-034` R1~R3 전수 해소(`2026-12-02`, `fmt`/`clippy --locked` 양 feature 경고 0건 · Rust 95/95 통과) → `REQ-035` 재검증 대기** (`MS-1` `TASK-001`~`005` 완료).

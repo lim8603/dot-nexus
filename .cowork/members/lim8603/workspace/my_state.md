@@ -12,7 +12,7 @@
 | 역할 (Role ID) | 프로젝트 오너 (Master) |
 | 활성 Milestone | `MS-2` (`project_state.md` 기준) |
 | 마지막 갱신일 | 2026-12-02 |
-| 참조 세션 로그 | `session_2026-11-28_001.md` |
+| 참조 세션 로그 | `session_2026-12-02_001.md` |
 
 ---
 
@@ -37,6 +37,8 @@
 | #005 | 2026-11-27 | Design Gate 3 최종 승인(`DEC-019`) · `Build` (`MS-1`) 전환 · `TASK-001` 사인오프(`Done`) · `TASK-002` 구현 및 `REQ-014`~`016` 전수 해소(`REQ-017` 발행) | `MS-1` | `TASK-001` (`Done`), `TASK-002` (`Review`) | 완료(인계) |
 | #006 | 2026-11-27 | `TASK-002` 독립 리뷰 4라운드(`REQ-017`~`020`) 전수 해소(`fs4` OS 배타 락·OS 스레드 스윕·소유 루트 고정·`SQLITE_OPEN_NOFOLLOW`·`cap-fs-ext` Windows NTFS 하드 링크 차단, 47/47 통과) 및 `REQ-021` 최종 사인오프 발행 | `MS-1` | `TASK-002` (`Review`) | 완료(인계) |
 | #007 | 2026-11-28 | `REQ-021` 사인오프(`TASK-002` `Done`), `TASK-003` 구현 및 `REQ-022`~`023` 전수 해소(66/66 통과), macOS CI·릴리즈 대상 추가(`DEC-020`, `T3`) 및 `REQ-024` 최종 재검증 발행 | `MS-1` | `TASK-002` (`Done`), `TASK-003` (`Review`) | 완료(인계) |
+| #008 | 2026-11-29 | `REQ-029` 사인오프(`TASK-004` `Done`), `TASK-005` 구현(`T2` 해소) 및 `REQ-030`~`033` 사인오프 → `MS-1` 완료 | `MS-1` | `TASK-004` (`Done`), `TASK-005` (`Done`) | 완료(마감) |
+| #009 | 2026-12-02 | `review_2026-11-30_001` 정리, `MS-2` `TASK-006` 구현 및 `REQ-034` R1~R3 전수 해소(Rust 95/95) → `REQ-035` 재검증 발행 | `MS-2` | `TASK-006` (`Review`) | 완료(마감) |
 
 ---
 
@@ -114,3 +116,5 @@
 | #005 | 2026-11-27 | Human Design Gate 3 최종 승인(`DEC-019`), `Build` (`MS-1`) 전환, `T2` 등록, `TASK-001` 완료(`Done`), `TASK-002` 구현 및 `REQ-014`~`016` 전수 해소 → `REQ-017` 발행 (`session_2026-11-27_001.md`) |
 | #006 | 2026-11-27 | `TASK-002` 독립 리뷰 `REQ-017`~`020` 전수 해소(`v4` UPDATE 재사용 트리거·`fs4` `.nexus.lock`·OS 스레드 스윕·소유 루트 고정·POSIX/NTFS 하드 링크 차단, 47/47 통과) → `REQ-021` 발행 (`session_2026-11-27_002.md`) |
 | #007 | 2026-11-28 | `REQ-021` 사인오프(`TASK-002` `Done`), `TASK-003` 구현 및 `REQ-022`~`023` 전수 해소(`write_cancellable_delivery`+`DeliveryGuard`·유휴 WS 자동 만료·`windows-permissions` 핸들 ACL·단일 파일 원자 TLS SAN 갱신, 66/66 통과), macOS CI·릴리즈 반영(`DEC-020`, `T3`) → `REQ-024` 발행 (`session_2026-11-28_001.md`) |
+| #008 | 2026-11-29 | `REQ-029` 사인오프(`TASK-004` `Done`), `TASK-005` 내장 Preact Web UI + `T2` `embedded-ui` 구현 및 `REQ-030`~`033` 사인오프, `MS-1` 완료 (`session_2026-11-29_001.md`) |
+| #009 | 2026-12-02 | `review_2026-11-30_001` 정리, `MS-2` `TASK-006` 구현 및 `REQ-034` R1~R3 전수 해소(`v5` 영속 `lock_leases` · 트랜잭션 내부 시각 · 승격 계획 단계 검증, Rust 95/95) → `REQ-035` 발행 후 마감 (`session_2026-12-02_001.md`) |
