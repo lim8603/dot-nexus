@@ -19,7 +19,7 @@
 | 현재 Phase | Build |
 | 활성 Intent | `INT-001` |
 | 활성 Milestone | `MS-2` (`v0.1` 조율 — `TASK-006` `Review`, `TASK-007`~`008` 대기) |
-| 활성 Task | `TASK-006` (`Review` — `REQ-034` R1~R3 + `REQ-035` R1~R2 해소, `REQ-036` 재검증 대기, Rust **97/97 통과**) |
+| 활성 Task | `TASK-006` (`Review` — `REQ-034`~`036` 전수 해소, `REQ-037` 재검증 대기, Rust **98/98 통과**) |
 | 상태 | Green |
 | 대화 언어 | 한국어 |
 | 작업 문서 언어 | 한국어 |
@@ -29,10 +29,10 @@
 | 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-12-02_001.md` |
 
 ### 한 줄 상태
-- **`MS-2` 착수 · `TASK-006` `REQ-035` R1~R2 전수 해소(`2026-12-03`, `fmt`/`clippy --locked` 양 feature 경고 0건 · Rust 97/97 통과) → `REQ-036` 재검증 대기** (`MS-1` `TASK-001`~`005` 완료).
+- **`MS-2` 착수 · `TASK-006` `REQ-036` R1~R3 전수 해소(`2026-12-03`, `fmt`/`clippy --locked` 양 feature 경고 0건 · Rust 98/98 통과) → `REQ-037` 최종 재검증 대기** (`MS-1` `TASK-001`~`005` 완료).
 
 ### 현재 작업 스트림
-- **`MS-2` (`v0.1` 조율):** **`TASK-006`(공유 자원 락 · Fencing Token · FIFO 원자 승격 · 복구 엔진) `Review` (`REQ-036` 발행)** → `TASK-007`(동적 지휘자 · 멘션 파서 · 방 턴 예산 · Kill Switch · `DispatchFence`/`WorkerOutboundGate`) → `TASK-008`(Web UI 락/지휘자/Kill Switch/워커 패널).
+- **`MS-2` (`v0.1` 조율):** **`TASK-006`(공유 자원 락 · Fencing Token · FIFO 원자 승격 · 복구 엔진) `Review` (`REQ-037` 발행)** → `TASK-007`(동적 지휘자 · 멘션 파서 · 방 턴 예산 · Kill Switch · `DispatchFence`/`WorkerOutboundGate`) → `TASK-008`(Web UI 락/지휘자/Kill Switch/워커 패널).
 - **운영 방식:** 1인(`lim8603`, `solo`) + `dot-probe`(`PROP-006`) 준용 메인 작업 AI 세션 및 독립 리뷰 AI 세션(`../dot-nexus-review`, `review.py`). **Task 단위 완료 시마다 분리 커밋·푸시 → `REQ-NNN` 발행 → Orca(`orca.exe orchestration send`)로 같은 프로젝트 리뷰어(`dot-nexus-review` / `Sage`)에게 직접 리뷰 요청·응답 수신 → `review.py pull` 반입 → 반영/재검증 사이클 적용.**
 
 ---
@@ -41,13 +41,13 @@
 
 | Task ID | 제목 | 담당 | 상태 | 마지막 갱신일 | 다음 액션 |
 |---|---|---|---|---|---|
-| `TASK-006` | 공유 자원 락 · Fencing Token(`lease_id`) · 서버 FIFO 대기 큐 원자 승격 · TTL 만료/단절/재기동 복구 엔진 구현 | AI | Review | 2026-12-03 | `REQ-034` R1~R3 + `REQ-035` R1~R2 전수 해소(`inspect_wait_state` 기승격 소유권 선확인 일치화 · `LockNotifierGuard` RAII 자원별 `Notify` 회수) → `REQ-036` 재검증 회신 반입 후 사인오프 시 `Done` 전환 → `TASK-007` 착수 (Rust **97/97** · `task006_locks_and_fifo` 13/13 · `fmt`/`clippy --locked` 양 feature 경고 0건) |
+| `TASK-006` | 공유 자원 락 · Fencing Token(`lease_id`) · 서버 FIFO 대기 큐 원자 승격 · TTL 만료/단절/재기동 복구 엔진 구현 | AI | Review | 2026-12-03 | `REQ-034`~`036` 전수 해소(`BusinessCheck<T>` SQL 오류 전체 롤백 보장 · 동기 순서 장벽/이벤트·이력 대조 · 타임아웃 알림 회수 단언) → `REQ-037` 재검증 회신 반입 후 사인오프 시 `Done` 전환 → 테스트 파일 도메인 명명 리네임(`coding_convention.md` 반영) 후 `TASK-007` 착수 (Rust **98/98** · `task006_locks_and_fifo` 14/14 · `fmt`/`clippy --locked` 양 feature 경고 0건) |
 
 ---
 
 ## 다음 시작점
 
-1. **`REQ-036` (`TASK-006` `REQ-035` R1~R2 해소 + 전체 범위 최종 재검증) 회신 반입 및 사인오프:** 독립 리뷰어(`dot-nexus-review` / `Sage`) 회신 확인 후 `review.py pull`로 반입·처리 → 사인오프 시 `TASK-006` `Done` 확정.
+1. **`REQ-037` (`TASK-006` `REQ-036` R1~R3 해소 + 전체 범위 최종 재검증) 회신 반입 및 사인오프:** 독립 리뷰어(`9ce53834-7bc5-4e57-b56e-0ec9059cd6fa` / `Sage`) 회신 확인 후 `review.py pull`로 반입·처리 → 사인오프 시 `TASK-006` `Done` 확정 → 기존 `taskNNN_*.rs` 통합 테스트 2개 도메인 명명 리네임 및 `coding_convention.md` 규칙 추가(Human 확정).
 2. **`TASK-007` 착수 (동적 지휘자 · 마크다운 멘션 파서 · 방 턴 예산 · Kill Switch/Resume · `DispatchFence` + `WorkerOutboundGate`):** `TASK-006` 사인오프 후 착수.
 3. **리뷰 왕복 자동화(Orca):** `REQ-NNN` 커밋·푸시 후 `orca.exe agent list --json`으로 `dot-nexus-review`(`sage/reviews`) 세션을 찾아 `orca.exe orchestration send --to "orca_session_id:<id>" --type question --body-file <파일>`로 직접 리뷰를 요청하고 응답 수신 후 `review.py pull`로 반입한다.
 
@@ -137,7 +137,7 @@
 
 | 파일 | 변경 요약 | 관련 작업 |
 |---|---|---|
-| `crates/nexus-protocol/src/types.rs`, `crates/nexus-core/src/{domain/model.rs,infra/{fs.rs,store.rs},service/{auth.rs,lock.rs},state.rs,transport/{http.rs,ws.rs}}`, `crates/nexus-core/tests/task006_locks_and_fifo.rs`, `crates/nexus-cli/src/main.rs`, `data_model.md` | `TASK-006` + `REQ-034` R1~R3 + `REQ-035` R1~R2 해소: `LockService`(트랜잭션 내부 `clock.now_utc()` · `v5` 영속 `lock_leases` Fencing Token `409 ERR_STALE_LEASE`/비소유자 `403` · FIFO 원자 승격/Bounded Wait 게이트 미션 `Planning`/`AwaitingApproval` 재검증 및 기승격 소유권-응답 일치화 · RAII `LockNotifierGuard` 자원별 `Notify` 회수 · 1초 만료 스윕 · `#general` 시스템 이벤트), `AuthService` 단절/강퇴 시 `lock_waiters` 원자 정리, REST 7종 + `WS /ws/ui` `lock.updated`, `recover_on_boot` `lock_leases` 만료 갱신·`owner_connection_id` 초기화, Windows Elevated `fs.rs` 소유자 정규화 및 **Rust 97/97 통과**(`task006_locks_and_fifo` 13/13, `REQ-036` 대기) | `MS-2` · `TASK-006` |
+| `crates/nexus-protocol/src/types.rs`, `crates/nexus-core/src/{domain/model.rs,infra/{fs.rs,store.rs},service/{auth.rs,lock.rs},state.rs,transport/{http.rs,ws.rs}}`, `crates/nexus-core/tests/task006_locks_and_fifo.rs`, `crates/nexus-cli/src/main.rs`, `data_model.md` | `TASK-006` + `REQ-034`~`036` 전수 해소: `LockService`(트랜잭션 내부 `clock.now_utc()` · `v5` 영속 `lock_leases` Fencing Token · FIFO 원자 승격/기승격 소유권-응답 일치화 · RAII `LockNotifierGuard` 회수 · `BusinessCheck<T>` SQL 오류 전체 롤백 및 커밋 후 이벤트 억제 · 1초 만료 스윕 · `#general` 시스템 이벤트), `AuthService` 단절/강퇴 시 `lock_waiters` 원자 정리, REST 7종 + `WS /ws/ui` `lock.updated`, `recover_on_boot`, Windows Elevated `fs.rs` 소유자 정규화 및 **Rust 98/98 통과**(`task006_locks_and_fifo` 14/14, `REQ-037` 대기) | `MS-2` · `TASK-006` |
 | `.gitignore`, `crates/nexus-core/{Cargo.toml,build.rs,src/transport/ui.rs}`, `crates/nexus-cli/Cargo.toml`, `web/*`, `web/dist/*` | `TASK-005` + `T2`: Preact 10 + `@preact/signals` + TypeScript + Vite 내장 Web UI(`47.3 KB gzip`, 외부 URL 0건, Vitest **15/15**) · `rust-embed` + `default = ["embedded-ui"]` · `web/dist/` Git 추적 + `build.rs` · `REQ-030`~`033` 전수 해소 · **Rust 83/83 통과** (`Done`) | `MS-1` · `TASK-005` (`T2`) |
 | `Cargo.toml`, `Cargo.lock`, `crates/nexus-{protocol,core,cli}/*` | `TASK-004`: 방 생성/목록, 단조 `seq_id` 메시지(`BlindGuard`·`R9` 타방 참조 차단·서버 파생 발신자·Human 개입 시 `auto_turn_count` 초기화), 104 MiB 스트리밍 멀티파트 업로드(RAII 임시파일 정리·실패 시 쓰기 스레드 정리)·HTTP `Range`(200/206/416) 스트리밍 다운로드·XSS `sandbox`/위장 SVG·HTML 차단·하드링크/경로이탈 차단, `WS /ws/ui`(`snapshot.init`·다중 Human Presence·`room.subscribe`·CSWSH 방어·즉시 폐기), `BoundHubServer`(HTTP/HTTPS·WSS 자동 TLS), `mdns-sd` mDNS, `up`/`hub`/`status` CLI 배선 및 **82/82 테스트 통과** (`REQ-029` 0/0/0 사인오프 `Done`) | `MS-1` · `TASK-004` |
 | `Cargo.toml`, `Cargo.lock`, `crates/nexus-{protocol,core,cli}/*`, `data_model.md`, `interface_contract.md`, `US-001` | `TASK-003`: 다중 Human 개별 토큰(`dnx_h_<id>_`, SQLite `humans` 단일 권위 저장소 · `.nexus/auth.json` 워커 해시 전용), 3계층 RBAC + `Owner\|Admin`, `write_cancellable_delivery`+`DeliveryGuard`+`pending_worker_cleanups` 보정 재시도·선제 트랜잭션 수렴 및 인수 미전달 운영 의미 명시, 유휴 Human WS `watch` 자동 만료 감시, `dnx_c_` DB 교차 검증, `--no-auth` CSRF 출처 검증, `cap-std` 검증 스테이징 `Dir` 핸들 상대 `CreateFileAtW` 임시 생성·출생 시점 상속 DACL 선검증·`windows-permissions` 바이너리 `Sid`(`EqualSid`) 서비스 별칭 정규화, `if-addrs`+`x509-parser` 복수 NIC/`ca-key.pem` SPKI 선검증·기존 `key.pem` 재사용 단일 파일 원자 SAN 갱신, HTTP 슬라이딩 쿠키 갱신, 로컬 복구 CLI 출력 오류 전파, `US-001` AC-5 macOS 반영 및 **67/67 테스트 통과** (`REQ-025` 0/0/0 사인오프 `Done`) | `MS-1` · `TASK-003` |

@@ -22,7 +22,7 @@
 |---|---|---|---|---|---|
 | `TASK-004` | 허브 HTTP/WS(`axum` + `tokio-rustls`) 방·메시지·스트리밍 파일·Human Presence·mDNS | `MS-1` | Done | 100% | 없음 (`REQ-029` 0/0/0 사인오프) |
 | `TASK-005` | 내장 Web UI(Preact + Signals + Vite → `rust-embed`, `T2` `embedded-ui` feature) | `MS-1` | Done | 100% | 없음 (`REQ-033` 0/0/0 사인오프) |
-| `TASK-006` | 공유 자원 락 · Fencing Token(`lease_id`) · FIFO 대기 큐 원자 승격 · 복구 엔진 | `MS-2` | Review | 100% | `REQ-036` 재검증 대기 (`REQ-035` R1~R2 해소, Rust 97/97 통과) |
+| `TASK-006` | 공유 자원 락 · Fencing Token(`lease_id`) · FIFO 대기 큐 원자 승격 · 복구 엔진 | `MS-2` | Review | 100% | `REQ-037` 재검증 대기 (`REQ-036` R1~R3 해소, Rust 98/98 통과) |
 
 ---
 
@@ -45,11 +45,13 @@
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: `REQ-036` (`TASK-006` `REQ-035` R1~R2 해소 재검증) 사인오프 → **`TASK-007`** 착수.
+- 다음 순서: `REQ-037` (`TASK-006` `REQ-036` R1~R3 해소 재검증) 사인오프 → 테스트 파일 도메인 명명 리네임 → **`TASK-007`** 착수.
 
 ---
 
 ## 최근 결정/작업 메모
+
+- 2026-12-03: `REQ-036` (`review_2026-12-03_001.md`, Critical 0 · Major 1 · Minor 2) 반입 및 R1~R3 전수 해소(`BusinessCheck<T>` 타입 분리로 SQL/저장소 실패 전체 롤백·커밋 후 이벤트 0건 보장 + `ABORT` 트리거 실패 주입 회귀 테스트, `GateOnPromotedEventPublisher` + 동기 `poll` 장벽 및 5개 축 교차 단언, bounded wait 타임아웃 알림 회수 단언, `fmt`/`clippy --locked` 양 feature 경고 0건 · **Rust 98/98** · `task006_locks_and_fifo` **14/14** 양 feature 통과) → `REQ-037` 재검증 발행 및 Orca 리뷰어(`9ce53834-7bc5-4e57-b56e-0ec9059cd6fa`) 직접 요청.
 
 - 2026-12-03: `REQ-035` (`review_2026-12-02_002.md`, Critical 0 · Major 1 · Minor 1) 반입 및 R1~R2 전수 해소(`inspect_wait_state` 기승격 소유권 선확인으로 소유권-응답 일치화, `LockNotifierRegistry` 참조 카운트 + RAII `LockNotifierGuard` 자원별 `Notify` 즉시 회수, `fmt`/`clippy --locked` 양 feature 경고 0건 · **Rust 97/97** · `task006_locks_and_fifo` **13/13** 양 feature 통과) → `REQ-036` 재검증 발행 및 Orca 독립 리뷰어 요청.
 
