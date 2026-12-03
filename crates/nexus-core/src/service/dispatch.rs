@@ -97,9 +97,33 @@ pub enum WorkerRecvError {
 #[derive(Debug)]
 struct OutboundQueueInner {
     queue: VecDeque<WorkerServerFrame>,
+    /// Unsent `DispatchRequest` run IDs preserved across synchronous receiver drop until a
+    /// `DispatchService` cleanup path marks them `failed (ERR_DISPATCH_SEND_FAILED)` (`REQ-040 R1`).
+    pending_fail_run_ids: Vec<String>,
     request_capacity: usize,
     closed: bool,
     receiver_alive: bool,
+}
+
+impl OutboundQueueInner {
+    /// Moves any unsent `DispatchRequest` run IDs still in `queue` into `pending_fail_run_ids`
+    /// and clears `queue`. Already-popped frames are never touched.
+    fn move_unsent_to_pending(&mut self) {
+        for queued in self.queue.drain(..) {
+            if let WorkerServerFrame::DispatchRequest(req) = queued {
+                self.pending_fail_run_ids.push(req.run_id);
+            }
+        }
+    }
+
+    /// Takes ownership of all unsent `DispatchRequest` run IDs from BOTH `pending_fail_run_ids`
+    /// and `queue` (marking the queue closed and empty) so every termination path hands them off
+    /// to `mark_purged_runs_send_failed` exactly once (`REQ-040 R1`).
+    fn close_and_take_unsent_locked(&mut self) -> Vec<String> {
+        self.move_unsent_to_pending();
+        self.closed = true;
+        std::mem::take(&mut self.pending_fail_run_ids)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +138,7 @@ impl OutboundQueueShared {
         Self {
             inner: Arc::new(StdMutex::new(OutboundQueueInner {
                 queue: VecDeque::new(),
+                pending_fail_run_ids: Vec::new(),
                 request_capacity: request_capacity.max(1),
                 closed: false,
                 receiver_alive: true,
@@ -121,6 +146,10 @@ impl OutboundQueueShared {
             notify: Arc::new(Notify::new()),
             disconnect_token,
         }
+    }
+
+    fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     fn is_live(&self) -> bool {
@@ -162,7 +191,8 @@ impl OutboundQueueShared {
     /// already closed or saturated (`len >= request_capacity`), purges all unsent queued frames so
     /// no stale `DispatchRequest` can be delivered, marks the channel closed, cancels the
     /// mandatory `disconnect_token` (forcing immediate WS teardown so any already-sent running
-    /// execution is cancelled), and returns `Some(purged_request_run_ids)` (`REQ-039 R1`).
+    /// execution is cancelled), and returns `Some(purged_request_run_ids)` (`REQ-039 R1`,
+    /// `REQ-040 R1`).
     fn enqueue_cancel_or_purge_disconnect(&self, frame: WorkerServerFrame) -> Option<Vec<String>> {
         let mut purged_request_run_ids = Vec::new();
         let saturated_or_closed = {
@@ -178,12 +208,7 @@ impl OutboundQueueShared {
                 guard.queue.push_back(frame);
                 false
             } else {
-                for queued in guard.queue.drain(..) {
-                    if let WorkerServerFrame::DispatchRequest(req) = queued {
-                        purged_request_run_ids.push(req.run_id);
-                    }
-                }
-                guard.closed = true;
+                purged_request_run_ids = guard.close_and_take_unsent_locked();
                 true
             }
         };
@@ -197,34 +222,59 @@ impl OutboundQueueShared {
         }
     }
 
+    /// Closes the channel, cancels its `disconnect_token`, and takes ownership of every unsent
+    /// `DispatchRequest` run ID (from both `queue` and `pending_fail_run_ids`) (`REQ-040 R1`).
     fn close_and_disconnect(&self) -> Vec<String> {
-        let mut purged = Vec::new();
-        {
+        let purged = {
             let mut guard = self
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for queued in guard.queue.drain(..) {
-                if let WorkerServerFrame::DispatchRequest(req) = queued {
-                    purged.push(req.run_id);
-                }
-            }
-            guard.closed = true;
-        }
+            guard.close_and_take_unsent_locked()
+        };
         self.disconnect_token.cancel();
         self.notify.notify_waiters();
         purged
     }
+
+    /// Synchronously marks the receiver as dropped while preserving unsent `DispatchRequest` run
+    /// IDs inside `pending_fail_run_ids` until a `DispatchService` cleanup path flushes them to
+    /// SQLite (`REQ-040 R1`). Returns `true` if any unsent run IDs need DB failure rollup.
+    fn mark_receiver_dropped_preserving_unsent(&self) -> bool {
+        let has_pending = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.receiver_alive = false;
+            guard.closed = true;
+            guard.move_unsent_to_pending();
+            !guard.pending_fail_run_ids.is_empty()
+        };
+        self.notify.notify_waiters();
+        has_pending
+    }
 }
 
 /// Gate-owned single-FIFO receiver drained by a worker's WebSocket outbound pump (`REQ-009 R2`,
-/// `REQ-010 R1`, `REQ-039 R1`).
+/// `REQ-010 R1`, `REQ-039 R1`, `REQ-040 R1`).
 ///
-/// Paired with a mandatory [`CancellationToken`] so saturation during cancellation immediately
-/// purges unsent requests, closes the stream, and signals transport teardown.
-#[derive(Debug)]
+/// Paired with a mandatory [`CancellationToken`] so saturation, detach, replacement, or receiver
+/// drop uniformly purges unsent requests and transitions their DB rows to
+/// `failed (ERR_DISPATCH_SEND_FAILED)`.
 pub struct WorkerOutboundReceiver {
+    worker_id: String,
     shared: OutboundQueueShared,
+    service: DispatchService,
+}
+
+impl std::fmt::Debug for WorkerOutboundReceiver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerOutboundReceiver")
+            .field("worker_id", &self.worker_id)
+            .field("shared", &self.shared)
+            .finish()
+    }
 }
 
 impl WorkerOutboundReceiver {
@@ -267,6 +317,15 @@ impl WorkerOutboundReceiver {
         }
     }
 
+    /// Gracefully closes this receiver and awaits failure rollup (`ERR_DISPATCH_SEND_FAILED`) for
+    /// any unsent `DispatchRequest` frames still buffered in the FIFO (`REQ-040 R1`).
+    pub async fn close(self) {
+        let _ = self.shared.mark_receiver_dropped_preserving_unsent();
+        self.service
+            .finalize_closed_outbound(&self.worker_id, &self.shared)
+            .await;
+    }
+
     /// Returns `true` if this outbound channel has been closed or disconnected.
     #[must_use]
     pub fn is_closed(&self) -> bool {
@@ -282,17 +341,17 @@ impl WorkerOutboundReceiver {
 
 impl Drop for WorkerOutboundReceiver {
     fn drop(&mut self) {
-        {
-            let mut guard = self
-                .shared
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.receiver_alive = false;
-            guard.closed = true;
-            guard.queue.clear();
+        let has_pending = self.shared.mark_receiver_dropped_preserving_unsent();
+        if has_pending {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let service = self.service.clone();
+                let worker_id = self.worker_id.clone();
+                let shared = self.shared.clone();
+                rt.spawn(async move {
+                    service.finalize_closed_outbound(&worker_id, &shared).await;
+                });
+            }
         }
-        self.shared.notify.notify_waiters();
     }
 }
 
@@ -425,7 +484,11 @@ impl DispatchService {
     }
 
     /// Attaches a worker's live single-FIFO outbound channel with an explicit request capacity
-    /// (`>= 1`) and mandatory [`CancellationToken`] (`REQ-039 R1`).
+    /// (`>= 1`) and mandatory [`CancellationToken`] (`REQ-039 R1`, `REQ-040 R1`).
+    ///
+    /// If a previous channel was attached to `worker_id`, it is closed and any unsent
+    /// `DispatchRequest` runs buffered in the replaced FIFO are transitioned to
+    /// `failed (ERR_DISPATCH_SEND_FAILED)` inside the same critical section.
     pub async fn attach_worker_channel_with_capacity(
         &self,
         worker_id: &str,
@@ -433,30 +496,104 @@ impl DispatchService {
         request_capacity: usize,
         disconnect_token: CancellationToken,
     ) -> WorkerOutboundReceiver {
+        let svc = self.clone();
+        let worker_id = worker_id.to_owned();
+        let connection_id = connection_id.to_owned();
         let shared = OutboundQueueShared::new(request_capacity, disconnect_token);
-        let rx = WorkerOutboundReceiver {
-            shared: shared.clone(),
-        };
-        let gate_arc = self.gates.gate_for(worker_id);
-        let mut gate = gate_arc.lock().await;
-        if let Some(previous) = gate.outbound.take() {
-            let _ = previous.close_and_disconnect();
-        }
-        gate.connection_id = Some(connection_id.to_owned());
-        gate.outbound = Some(shared);
-        rx
+        let fallback_shared = shared.clone();
+        let fallback_worker_id = worker_id.clone();
+        let fallback_service = self.clone();
+
+        let handle = tokio::spawn(async move {
+            // Construct the receiver inside the owned task so if the caller aborts mid-await,
+            // dropping the JoinHandle drops the receiver and closes the new channel cleanly.
+            let rx = WorkerOutboundReceiver {
+                worker_id: worker_id.clone(),
+                shared: shared.clone(),
+                service: svc.clone(),
+            };
+            // Unidirectional lock order: DispatchFence.read() -> WorkerOutboundGate -> HubStore.
+            let _fence_read = svc.dispatch_fence.read().await;
+            let gate_arc = svc.gates.gate_for(&worker_id);
+            let mut gate = gate_arc.lock().await;
+            let purged_unsent = gate
+                .outbound
+                .take()
+                .map(|previous| previous.close_and_disconnect())
+                .unwrap_or_default();
+            gate.connection_id = Some(connection_id);
+            gate.outbound = Some(shared);
+            if !purged_unsent.is_empty() {
+                let _ = mark_purged_runs_send_failed(
+                    &svc.store,
+                    &svc.clock,
+                    &svc.events,
+                    purged_unsent,
+                )
+                .await;
+            }
+            rx
+        });
+
+        handle.await.unwrap_or_else(|_| WorkerOutboundReceiver {
+            worker_id: fallback_worker_id,
+            shared: fallback_shared,
+            service: fallback_service,
+        })
     }
 
     /// Detaches a worker's outbound channel only if `connection_id` matches the currently attached
-    /// connection, preventing a stale disconnect from clearing a newer session.
+    /// connection, preventing a stale disconnect from clearing a newer session. Any unsent
+    /// `DispatchRequest` runs still buffered in the detached FIFO are transitioned to
+    /// `failed (ERR_DISPATCH_SEND_FAILED)` inside the same critical section (`REQ-040 R1`).
     pub async fn detach_worker_channel(&self, worker_id: &str, connection_id: &str) {
+        let svc = self.clone();
+        let worker_id = worker_id.to_owned();
+        let connection_id = connection_id.to_owned();
+        let handle = tokio::spawn(async move {
+            let _fence_read = svc.dispatch_fence.read().await;
+            let gate_arc = svc.gates.gate_for(&worker_id);
+            let mut gate = gate_arc.lock().await;
+            if gate.connection_id.as_deref() == Some(connection_id.as_str()) {
+                gate.connection_id = None;
+                if let Some(outbound) = gate.outbound.take() {
+                    let purged_unsent = outbound.close_and_disconnect();
+                    if !purged_unsent.is_empty() {
+                        let _ = mark_purged_runs_send_failed(
+                            &svc.store,
+                            &svc.clock,
+                            &svc.events,
+                            purged_unsent,
+                        )
+                        .await;
+                    }
+                }
+            }
+        });
+        let _ = handle.await;
+    }
+
+    /// Finalizes a closed receiver's outbound channel under `DispatchFence.read()` ->
+    /// `WorkerOutboundGate` -> `HubStore`, detaching the gate entry if it still points to `shared`
+    /// and transitioning any unsent `DispatchRequest` runs to `failed (ERR_DISPATCH_SEND_FAILED)`
+    /// (`REQ-040 R1`).
+    async fn finalize_closed_outbound(&self, worker_id: &str, shared: &OutboundQueueShared) {
+        let _fence_read = self.dispatch_fence.read().await;
         let gate_arc = self.gates.gate_for(worker_id);
         let mut gate = gate_arc.lock().await;
-        if gate.connection_id.as_deref() == Some(connection_id) {
+        if gate
+            .outbound
+            .as_ref()
+            .is_some_and(|current| current.ptr_eq(shared))
+        {
             gate.connection_id = None;
-            if let Some(outbound) = gate.outbound.take() {
-                let _ = outbound.close_and_disconnect();
-            }
+            gate.outbound = None;
+        }
+        let purged_unsent = shared.close_and_disconnect();
+        if !purged_unsent.is_empty() {
+            let _ =
+                mark_purged_runs_send_failed(&self.store, &self.clock, &self.events, purged_unsent)
+                    .await;
         }
     }
 
@@ -510,6 +647,25 @@ impl DispatchService {
 
             if gate.is_cancelled(&run_id) {
                 return Ok(DispatchStartOutcome::SkippedCancelled);
+            }
+
+            // If the previously attached outbound channel died (e.g., receiver dropped synchronously
+            // before its background cleanup ran), detach it and flush its unsent runs first
+            // (`REQ-040 R1`).
+            if gate.outbound.as_ref().is_some_and(|o| !o.is_live()) {
+                gate.connection_id = None;
+                if let Some(dead) = gate.outbound.take() {
+                    let purged_unsent = dead.close_and_disconnect();
+                    if !purged_unsent.is_empty() {
+                        mark_purged_runs_send_failed(
+                            &svc.store,
+                            &svc.clock,
+                            &svc.events,
+                            purged_unsent,
+                        )
+                        .await?;
+                    }
+                }
             }
 
             let attached_conn_id = gate.active_connection_id().map(str::to_owned);

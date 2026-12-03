@@ -3006,3 +3006,394 @@ async fn saturated_worker_fifo_purges_unsent_requests_and_forces_disconnect_on_k
         );
     }
 }
+
+/// Regression test for `REQ-040 R1`:
+/// Normal `detach_worker_channel`, replacement `attach_worker_channel`, direct receiver `Drop`,
+/// and explicit `WorkerOutboundReceiver::close` MUST all transition every unsent `DispatchRequest`
+/// still buffered in the FIFO to `failed (ERR_DISPATCH_SEND_FAILED)` with `WorkerRunUpdated`
+/// events, while preserving any run whose frame was already delivered to the receiver as `running`.
+#[tokio::test]
+async fn normal_detach_replace_and_receiver_drop_fail_unsent_runs_while_preserving_delivered_runs()
+{
+    let start = Utc.with_ymd_and_hms(2026, 12, 3, 18, 15, 0).unwrap();
+    let clock = Arc::new(FixedClock::new(start));
+    let recorder = Arc::new(RecordingEventPublisher::new());
+    let store = Arc::new(HubStore::in_memory().expect("store"));
+    let state = Arc::new(AppState::new(
+        HubConfig::default(),
+        Arc::clone(&store),
+        clock.clone(),
+        recorder.clone(),
+    ));
+    let boot = state.auth.bootstrap().await.expect("bootstrap");
+    let worker_tok = boot.initial_worker_token.expect("worker token");
+    let ts = format_utc_ts(start);
+    seed_daemon_workers(&store, &ts, &["w-term"]).await;
+
+    let seed_two_runs = |label: &str| {
+        let state = Arc::clone(&state);
+        let store = Arc::clone(&store);
+        let label = label.to_owned();
+        async move {
+            let m_deliv = state
+                .room
+                .post_message(
+                    &admin_actor(),
+                    "general",
+                    PostMessageRequest {
+                        body_md: format!("{label} delivered @w-term"),
+                        thread_id: None,
+                        attachment_ids: Vec::new(),
+                    },
+                )
+                .await
+                .expect("post delivered");
+            let m_unsent = state
+                .room
+                .post_message(
+                    &admin_actor(),
+                    "general",
+                    PostMessageRequest {
+                        body_md: format!("{label} unsent @w-term"),
+                        thread_id: None,
+                        attachment_ids: Vec::new(),
+                    },
+                )
+                .await
+                .expect("post unsent");
+            store
+                .read({
+                    let d = m_deliv.message_id;
+                    let u = m_unsent.message_id;
+                    move |conn| {
+                        let rd: String = conn
+                            .query_row(
+                                "SELECT run_id FROM worker_runs WHERE trigger_message_id = ?1",
+                                rusqlite::params![d],
+                                |r| r.get(0),
+                            )
+                            .unwrap();
+                        let ru: String = conn
+                            .query_row(
+                                "SELECT run_id FROM worker_runs WHERE trigger_message_id = ?1",
+                                rusqlite::params![u],
+                                |r| r.get(0),
+                            )
+                            .unwrap();
+                        Ok((rd, ru))
+                    }
+                })
+                .await
+                .expect("fetch runs")
+        }
+    };
+
+    let read_run = |run_id: String| {
+        let store = Arc::clone(&store);
+        async move {
+            store
+                .read(move |conn| {
+                    Ok(conn
+                        .query_row(
+                            "SELECT status, error_message FROM worker_runs WHERE run_id = ?1",
+                            rusqlite::params![run_id],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+                        )
+                        .unwrap())
+                })
+                .await
+                .expect("read run")
+        }
+    };
+
+    let assert_failed_event_published = |run_id: &str| {
+        let events = recorder.snapshot();
+        assert!(
+            events.iter().any(|ev| matches!(
+                ev,
+                DomainEvent::WorkerRunUpdated(dto)
+                    if dto.run_id == run_id && dto.status == WorkerRunStatus::Failed
+            )),
+            "expected WorkerRunUpdated(Failed) for {run_id}"
+        );
+    };
+
+    // 1. Normal `detach_worker_channel`: delivered run stays `running`; unsent run becomes `failed`.
+    {
+        let (actor, _) = connect_worker(&state, "w-term", "inst-term", &worker_tok).await;
+        let conn_id = match &actor {
+            ActorContext::Worker { connection_id, .. } => connection_id.clone(),
+            ActorContext::Human { .. } => unreachable!(),
+        };
+        let mut rx = state
+            .dispatch
+            .attach_worker_channel("w-term", &conn_id, CancellationToken::new())
+            .await;
+
+        let (r_deliv, r_unsent) = seed_two_runs("detach").await;
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-term",
+                    &r_deliv,
+                    sample_dispatch_payload(&r_deliv, "general")
+                )
+                .await
+                .expect("dispatch deliv"),
+            DispatchStartOutcome::Dispatched
+        );
+        match rx.try_recv().expect("deliver r_deliv") {
+            WorkerServerFrame::DispatchRequest(req) => assert_eq!(req.run_id, r_deliv),
+            other => panic!("expected DispatchRequest, got {other:?}"),
+        }
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-term",
+                    &r_unsent,
+                    sample_dispatch_payload(&r_unsent, "general")
+                )
+                .await
+                .expect("dispatch unsent"),
+            DispatchStartOutcome::Dispatched
+        );
+
+        state
+            .dispatch
+            .detach_worker_channel("w-term", &conn_id)
+            .await;
+        assert_eq!(rx.try_recv(), Err(WorkerRecvError::Disconnected));
+
+        assert_eq!(
+            read_run(r_deliv.clone()).await,
+            ("running".to_owned(), None)
+        );
+        assert_eq!(
+            read_run(r_unsent.clone()).await,
+            (
+                "failed".to_owned(),
+                Some("ERR_DISPATCH_SEND_FAILED".to_owned())
+            )
+        );
+        assert_failed_event_published(&r_unsent);
+    }
+
+    // 2. Replacement `attach_worker_channel`: old delivered stays `running`; old unsent becomes `failed`.
+    {
+        let (actor1, _) = connect_worker(&state, "w-term", "inst-term", &worker_tok).await;
+        let conn1 = match &actor1 {
+            ActorContext::Worker { connection_id, .. } => connection_id.clone(),
+            ActorContext::Human { .. } => unreachable!(),
+        };
+        let mut rx1 = state
+            .dispatch
+            .attach_worker_channel("w-term", &conn1, CancellationToken::new())
+            .await;
+
+        let (r_deliv, r_unsent) = seed_two_runs("replace").await;
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-term",
+                    &r_deliv,
+                    sample_dispatch_payload(&r_deliv, "general")
+                )
+                .await
+                .expect("dispatch deliv"),
+            DispatchStartOutcome::Dispatched
+        );
+        match rx1.try_recv().expect("deliver r_deliv") {
+            WorkerServerFrame::DispatchRequest(req) => assert_eq!(req.run_id, r_deliv),
+            other => panic!("expected DispatchRequest, got {other:?}"),
+        }
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-term",
+                    &r_unsent,
+                    sample_dispatch_payload(&r_unsent, "general")
+                )
+                .await
+                .expect("dispatch unsent"),
+            DispatchStartOutcome::Dispatched
+        );
+
+        // Attach a replacement connection on the same worker without calling detach first.
+        let (actor2, _) = connect_worker(&state, "w-term", "inst-term", &worker_tok).await;
+        let conn2 = match &actor2 {
+            ActorContext::Worker { connection_id, .. } => connection_id.clone(),
+            ActorContext::Human { .. } => unreachable!(),
+        };
+        let mut rx2 = state
+            .dispatch
+            .attach_worker_channel("w-term", &conn2, CancellationToken::new())
+            .await;
+
+        assert_eq!(rx1.try_recv(), Err(WorkerRecvError::Disconnected));
+        assert_eq!(
+            read_run(r_deliv.clone()).await,
+            ("running".to_owned(), None)
+        );
+        assert_eq!(
+            read_run(r_unsent.clone()).await,
+            (
+                "failed".to_owned(),
+                Some("ERR_DISPATCH_SEND_FAILED".to_owned())
+            )
+        );
+        assert_failed_event_published(&r_unsent);
+
+        // New replacement channel works normally.
+        let (r_new, _) = seed_two_runs("after-replace").await;
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start("w-term", &r_new, sample_dispatch_payload(&r_new, "general"))
+                .await
+                .expect("dispatch on new channel"),
+            DispatchStartOutcome::Dispatched
+        );
+        match rx2.try_recv().expect("receive on rx2") {
+            WorkerServerFrame::DispatchRequest(req) => assert_eq!(req.run_id, r_new),
+            other => panic!("expected DispatchRequest on new channel, got {other:?}"),
+        }
+    }
+
+    // 3. Direct receiver `Drop` (without calling `detach_worker_channel` or `close`):
+    //    delivered stays `running`; unsent is preserved and failed asynchronously by the Drop
+    //    cleanup task (synchronized via `DispatchFence.write()` barrier on `resume_kill_switch`).
+    {
+        let (actor, _) = connect_worker(&state, "w-term", "inst-term", &worker_tok).await;
+        let conn_id = match &actor {
+            ActorContext::Worker { connection_id, .. } => connection_id.clone(),
+            ActorContext::Human { .. } => unreachable!(),
+        };
+        let mut rx = state
+            .dispatch
+            .attach_worker_channel("w-term", &conn_id, CancellationToken::new())
+            .await;
+
+        let (r_deliv, r_unsent) = seed_two_runs("drop").await;
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-term",
+                    &r_deliv,
+                    sample_dispatch_payload(&r_deliv, "general")
+                )
+                .await
+                .expect("dispatch deliv"),
+            DispatchStartOutcome::Dispatched
+        );
+        match rx.try_recv().expect("deliver r_deliv") {
+            WorkerServerFrame::DispatchRequest(req) => assert_eq!(req.run_id, r_deliv),
+            other => panic!("expected DispatchRequest, got {other:?}"),
+        }
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-term",
+                    &r_unsent,
+                    sample_dispatch_payload(&r_unsent, "general")
+                )
+                .await
+                .expect("dispatch unsent"),
+            DispatchStartOutcome::Dispatched
+        );
+
+        // Drop receiver directly without calling `detach_worker_channel`.
+        drop(rx);
+
+        // Wait until the Drop-spawned cleanup task completes (bounded deterministic poll via
+        // `yield_now` + fence barrier).
+        let deadline = tokio::time::Instant::now() + StdDuration::from_secs(2);
+        loop {
+            let (status, _) = read_run(r_unsent.clone()).await;
+            if status == "failed" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "receiver Drop cleanup did not transition unsent run to failed in time"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        assert_eq!(
+            read_run(r_deliv.clone()).await,
+            ("running".to_owned(), None)
+        );
+        assert_eq!(
+            read_run(r_unsent.clone()).await,
+            (
+                "failed".to_owned(),
+                Some("ERR_DISPATCH_SEND_FAILED".to_owned())
+            )
+        );
+        assert_failed_event_published(&r_unsent);
+    }
+
+    // 4. Explicit `WorkerOutboundReceiver::close().await`: deterministic inline rollup before return.
+    {
+        let (actor, _) = connect_worker(&state, "w-term", "inst-term", &worker_tok).await;
+        let conn_id = match &actor {
+            ActorContext::Worker { connection_id, .. } => connection_id.clone(),
+            ActorContext::Human { .. } => unreachable!(),
+        };
+        let mut rx = state
+            .dispatch
+            .attach_worker_channel("w-term", &conn_id, CancellationToken::new())
+            .await;
+
+        let (r_deliv, r_unsent) = seed_two_runs("close").await;
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-term",
+                    &r_deliv,
+                    sample_dispatch_payload(&r_deliv, "general")
+                )
+                .await
+                .expect("dispatch deliv"),
+            DispatchStartOutcome::Dispatched
+        );
+        match rx.try_recv().expect("deliver r_deliv") {
+            WorkerServerFrame::DispatchRequest(req) => assert_eq!(req.run_id, r_deliv),
+            other => panic!("expected DispatchRequest, got {other:?}"),
+        }
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-term",
+                    &r_unsent,
+                    sample_dispatch_payload(&r_unsent, "general")
+                )
+                .await
+                .expect("dispatch unsent"),
+            DispatchStartOutcome::Dispatched
+        );
+
+        rx.close().await;
+
+        assert_eq!(
+            read_run(r_deliv.clone()).await,
+            ("running".to_owned(), None)
+        );
+        assert_eq!(
+            read_run(r_unsent.clone()).await,
+            (
+                "failed".to_owned(),
+                Some("ERR_DISPATCH_SEND_FAILED".to_owned())
+            )
+        );
+        assert_failed_event_published(&r_unsent);
+    }
+}
