@@ -1,6 +1,6 @@
 //! Shared resource lock, monotonic Fencing Token (`lease_id`), server-side FIFO waiter queue,
 //! atomic promotion, TTL/disconnect/restart recovery, and bounded wait service
-//! (`ADR-004`, `BR-004`, `US-003`, `TASK-006`, `REQ-034 R1~R3`, `REQ-035 R1~R2`,
+//! (`ADR-004`, `BR-004`, `US-003`, `TASK-006`, `REQ-034 R1~R3`, `REQ-035 R1~R2`, `REQ-036 R1`,
 //! `interface_contract.md` §2.4 & §2.6).
 
 use std::collections::{HashMap, HashSet};
@@ -494,122 +494,82 @@ impl LockService {
                     let sweep = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
                     let mut changed = sweep.any_changed();
 
-                    let outcome: Result<AcquireLockResponse, DomainError> = (|| {
-                        verify_worker_connection_in_tx(
-                            tx,
-                            &worker_id_owned,
-                            &conn_id_owned,
-                            conn_epoch,
-                        )?;
-
-                        if is_worker_in_gated_mission_plan_in_tx(tx, &worker_id_owned)? {
-                            // Also remove any pre-existing waiter entry for this resource so a
-                            // worker entering Planning/AwaitingApproval cannot stay queued (`REQ-034 R3`).
-                            let pruned = tx
-                                .execute(
-                                    "DELETE FROM lock_waiters
-                                     WHERE resource_name = ?1 AND worker_id = ?2",
-                                    params![resource_owned, worker_id_owned],
-                                )
-                                .map_err(map_sqlite_err)?;
-                            if pruned > 0 {
-                                changed = true;
-                                side_effects
-                                    .notify_resources
-                                    .insert(resource_owned.clone());
-                            }
-                            return Err(DomainError::new(
-                                ErrorCode::ErrPlanLocked,
-                                "Lock acquisition is blocked while executing a mission in Planning or AwaitingApproval phase.",
-                            ));
-                        }
-
-                        if let Some(existing) = query_lock_by_resource_in_tx(tx, &resource_owned)? {
-                            if existing.owner_worker_id == worker_id_owned {
-                                // Idempotent renewal preserving the existing Fencing Token (`lease_id`, `ADR-004`).
-                                let new_expires = now + Duration::seconds(ttl_i64);
-                                let new_expires_str = format_utc_ts(new_expires);
-                                let next_reason =
-                                    reason_opt.clone().unwrap_or_else(|| existing.reason.clone());
-                                tx.execute(
-                                    "UPDATE locks
-                                     SET owner_connection_id = ?1,
-                                         reason = ?2,
-                                         ttl_sec = ?3,
-                                         expires_at = ?4,
-                                         updated_at = ?5
-                                     WHERE resource_name = ?6",
-                                    params![
-                                        conn_id_owned,
-                                        next_reason,
-                                        ttl_i64,
-                                        new_expires_str,
-                                        now_str,
-                                        resource_owned
-                                    ],
-                                )
-                                .map_err(map_sqlite_err)?;
-                                changed = true;
-                                return Ok(AcquireLockResponse::Acquired {
-                                    lock: ResourceLockDto {
-                                        resource_name: existing.resource_name,
-                                        owner_worker_id: existing.owner_worker_id,
-                                        lease_id: existing.lease_id,
-                                        reason: next_reason,
-                                        acquired_at: existing.acquired_at,
-                                        expires_at: new_expires,
-                                    },
-                                });
-                            }
-
-                            // Another worker owns the lock: preserve existing queue position or enqueue at tail.
-                            let queued = enqueue_or_preserve_waiter_in_tx(
+                    let outcome: Result<AcquireLockResponse, DomainError> =
+                        match (|| -> Result<BusinessCheck<AcquireLockResponse>, DomainError> {
+                            if let BusinessCheck::Rejected(err) = verify_worker_connection_in_tx(
                                 tx,
-                                &resource_owned,
                                 &worker_id_owned,
                                 &conn_id_owned,
-                                reason_opt.as_deref().unwrap_or(""),
-                                ttl_i64,
-                                now,
-                                &now_str,
-                                queue_timeout_i64,
-                            )?;
-                            if queued.inserted {
-                                changed = true;
+                                conn_epoch,
+                            )? {
+                                return Ok(BusinessCheck::Rejected(err));
                             }
-                            return Ok(AcquireLockResponse::Queued {
-                                position: queued.position,
-                                owner: existing,
-                                expires_at: queued.expires_at,
-                            });
-                        }
 
-                        // No active owner exists; double-check no eligible waiter was left behind so
-                        // a fresh caller can never jump ahead of an existing FIFO waiter (`BR-004`).
-                        let has_waiter: bool = tx
-                            .query_row(
-                                "SELECT EXISTS(SELECT 1 FROM lock_waiters WHERE resource_name = ?1)",
-                                params![resource_owned],
-                                |row| row.get::<_, i64>(0).map(|v| v != 0),
-                            )
-                            .map_err(map_sqlite_err)?;
-                        if has_waiter {
-                            let promo = promote_head_waiter_counting_in_tx(
-                                tx,
-                                &resource_owned,
-                                now,
-                                &now_str,
-                                &mut side_effects,
-                            )?;
-                            if promo.any_pruned() || promo.promoted.is_some() {
-                                changed = true;
-                            }
-                            if let Some(promoted) = promo.promoted {
-                                if promoted.worker_id == worker_id_owned {
-                                    return Ok(AcquireLockResponse::Acquired {
-                                        lock: promoted.lock,
-                                    });
+                            if is_worker_in_gated_mission_plan_in_tx(tx, &worker_id_owned)? {
+                                // Also remove any pre-existing waiter entry for this resource so a
+                                // worker entering Planning/AwaitingApproval cannot stay queued (`REQ-034 R3`).
+                                let pruned = tx
+                                    .execute(
+                                        "DELETE FROM lock_waiters
+                                         WHERE resource_name = ?1 AND worker_id = ?2",
+                                        params![resource_owned, worker_id_owned],
+                                    )
+                                    .map_err(map_sqlite_err)?;
+                                if pruned > 0 {
+                                    changed = true;
+                                    side_effects
+                                        .notify_resources
+                                        .insert(resource_owned.clone());
                                 }
+                                return Ok(BusinessCheck::Rejected(DomainError::new(
+                                    ErrorCode::ErrPlanLocked,
+                                    "Lock acquisition is blocked while executing a mission in Planning or AwaitingApproval phase.",
+                                )));
+                            }
+
+                            if let Some(existing) = query_lock_by_resource_in_tx(tx, &resource_owned)?
+                            {
+                                if existing.owner_worker_id == worker_id_owned {
+                                    // Idempotent renewal preserving the existing Fencing Token (`lease_id`, `ADR-004`).
+                                    let new_expires = now + Duration::seconds(ttl_i64);
+                                    let new_expires_str = format_utc_ts(new_expires);
+                                    let next_reason = reason_opt
+                                        .clone()
+                                        .unwrap_or_else(|| existing.reason.clone());
+                                    tx.execute(
+                                        "UPDATE locks
+                                         SET owner_connection_id = ?1,
+                                             reason = ?2,
+                                             ttl_sec = ?3,
+                                             expires_at = ?4,
+                                             updated_at = ?5
+                                         WHERE resource_name = ?6",
+                                        params![
+                                            conn_id_owned,
+                                            next_reason,
+                                            ttl_i64,
+                                            new_expires_str,
+                                            now_str,
+                                            resource_owned
+                                        ],
+                                    )
+                                    .map_err(map_sqlite_err)?;
+                                    changed = true;
+                                    return Ok(BusinessCheck::Allowed(
+                                        AcquireLockResponse::Acquired {
+                                            lock: ResourceLockDto {
+                                                resource_name: existing.resource_name,
+                                                owner_worker_id: existing.owner_worker_id,
+                                                lease_id: existing.lease_id,
+                                                reason: next_reason,
+                                                acquired_at: existing.acquired_at,
+                                                expires_at: new_expires,
+                                            },
+                                        },
+                                    ));
+                                }
+
+                                // Another worker owns the lock: preserve existing queue position or enqueue at tail.
                                 let queued = enqueue_or_preserve_waiter_in_tx(
                                     tx,
                                     &resource_owned,
@@ -621,42 +581,96 @@ impl LockService {
                                     &now_str,
                                     queue_timeout_i64,
                                 )?;
-                                return Ok(AcquireLockResponse::Queued {
+                                if queued.inserted {
+                                    changed = true;
+                                }
+                                return Ok(BusinessCheck::Allowed(AcquireLockResponse::Queued {
                                     position: queued.position,
-                                    owner: promoted.lock,
+                                    owner: existing,
                                     expires_at: queued.expires_at,
-                                });
+                                }));
                             }
-                        }
 
-                        // Resource is free and queue is empty: grant immediately with fresh `lease_id`.
-                        let lease_id = allocate_lease_id_in_tx(tx, &now_str)?;
-                        let expires_at = now + Duration::seconds(ttl_i64);
-                        let expires_str = format_utc_ts(expires_at);
-                        let reason_str = reason_opt.unwrap_or_default();
-                        insert_active_lock_and_lease_in_tx(
-                            tx,
-                            &resource_owned,
-                            lease_id,
-                            &worker_id_owned,
-                            &conn_id_owned,
-                            &reason_str,
-                            ttl_i64,
-                            &now_str,
-                            &expires_str,
-                        )?;
-                        changed = true;
-                        Ok(AcquireLockResponse::Acquired {
-                            lock: ResourceLockDto {
-                                resource_name: resource_owned,
-                                owner_worker_id: worker_id_owned,
+                            // No active owner exists; double-check no eligible waiter was left behind so
+                            // a fresh caller can never jump ahead of an existing FIFO waiter (`BR-004`).
+                            let has_waiter: bool = tx
+                                .query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM lock_waiters WHERE resource_name = ?1)",
+                                    params![resource_owned],
+                                    |row| row.get::<_, i64>(0).map(|v| v != 0),
+                                )
+                                .map_err(map_sqlite_err)?;
+                            if has_waiter {
+                                let promo = promote_head_waiter_counting_in_tx(
+                                    tx,
+                                    &resource_owned,
+                                    now,
+                                    &now_str,
+                                    &mut side_effects,
+                                )?;
+                                if promo.any_pruned() || promo.promoted.is_some() {
+                                    changed = true;
+                                }
+                                if let Some(promoted) = promo.promoted {
+                                    if promoted.worker_id == worker_id_owned {
+                                        return Ok(BusinessCheck::Allowed(
+                                            AcquireLockResponse::Acquired {
+                                                lock: promoted.lock,
+                                            },
+                                        ));
+                                    }
+                                    let queued = enqueue_or_preserve_waiter_in_tx(
+                                        tx,
+                                        &resource_owned,
+                                        &worker_id_owned,
+                                        &conn_id_owned,
+                                        reason_opt.as_deref().unwrap_or(""),
+                                        ttl_i64,
+                                        now,
+                                        &now_str,
+                                        queue_timeout_i64,
+                                    )?;
+                                    return Ok(BusinessCheck::Allowed(
+                                        AcquireLockResponse::Queued {
+                                            position: queued.position,
+                                            owner: promoted.lock,
+                                            expires_at: queued.expires_at,
+                                        },
+                                    ));
+                                }
+                            }
+
+                            // Resource is free and queue is empty: grant immediately with fresh `lease_id`.
+                            let lease_id = allocate_lease_id_in_tx(tx, &now_str)?;
+                            let expires_at = now + Duration::seconds(ttl_i64);
+                            let expires_str = format_utc_ts(expires_at);
+                            let reason_str = reason_opt.unwrap_or_default();
+                            insert_active_lock_and_lease_in_tx(
+                                tx,
+                                &resource_owned,
                                 lease_id,
-                                reason: reason_str,
-                                acquired_at: now,
-                                expires_at,
-                            },
-                        })
-                    })();
+                                &worker_id_owned,
+                                &conn_id_owned,
+                                &reason_str,
+                                ttl_i64,
+                                &now_str,
+                                &expires_str,
+                            )?;
+                            changed = true;
+                            Ok(BusinessCheck::Allowed(AcquireLockResponse::Acquired {
+                                lock: ResourceLockDto {
+                                    resource_name: resource_owned,
+                                    owner_worker_id: worker_id_owned,
+                                    lease_id,
+                                    reason: reason_str,
+                                    acquired_at: now,
+                                    expires_at,
+                                },
+                            }))
+                        })()? {
+                            BusinessCheck::Allowed(resp) => Ok(resp),
+                            BusinessCheck::Rejected(err) => Err(err),
+                        };
 
                     let snapshot = if changed {
                         Some(query_lock_snapshot_in_tx(tx)?)
@@ -709,87 +723,97 @@ impl LockService {
                     let sweep = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
                     let mut changed = sweep.any_changed();
 
-                    let outcome: Result<WaitInspectOutcome, DomainError> = (|| {
-                        verify_worker_connection_in_tx(
-                            tx,
-                            &worker_id_owned,
-                            &conn_id_owned,
-                            conn_epoch,
-                        )?;
-
-                        // Promotion eligibility (including the gated mission
-                        // `Planning`/`AwaitingApproval` ban) is enforced atomically at the
-                        // promotion commit point (`promote_head_waiter_counting_in_tx`).
-                        // Once ownership has already committed while the worker was eligible,
-                        // `locks`, `lock_leases`, `ReleaseLockResponse`, and
-                        // `DomainEvent::LockPromoted` all reflect this worker as the active
-                        // owner; therefore we MUST check ownership first and return
-                        // `Promoted(lock)` even if the worker subsequently started a planning
-                        // run before this inspection executed (`REQ-035 R1`).
-                        let current_lock = query_lock_by_resource_in_tx(tx, &resource_owned)?;
-                        let other_owner_lock = match current_lock {
-                            Some(lock) if lock.owner_worker_id == worker_id_owned => {
-                                return Ok(WaitInspectOutcome::Promoted(lock));
+                    let outcome: Result<WaitInspectOutcome, DomainError> =
+                        match (|| -> Result<BusinessCheck<WaitInspectOutcome>, DomainError> {
+                            if let BusinessCheck::Rejected(err) = verify_worker_connection_in_tx(
+                                tx,
+                                &worker_id_owned,
+                                &conn_id_owned,
+                                conn_epoch,
+                            )? {
+                                return Ok(BusinessCheck::Rejected(err));
                             }
-                            other => other,
-                        };
 
-                        // Still not the active owner: if the waiting worker entered a gated
-                        // mission `Planning`/`AwaitingApproval` phase, purge any remaining wait
-                        // entry and abort bounded wait with `409 ERR_PLAN_LOCKED`
-                        // (`REQ-034 R3`, `REQ-035 R1`, `R5`).
-                        if is_worker_in_gated_mission_plan_in_tx(tx, &worker_id_owned)? {
-                            let pruned = tx
-                                .execute(
-                                    "DELETE FROM lock_waiters
-                                     WHERE resource_name = ?1 AND worker_id = ?2",
-                                    params![resource_owned, worker_id_owned],
-                                )
-                                .map_err(map_sqlite_err)?;
-                            if pruned > 0 {
-                                changed = true;
-                                side_effects
-                                    .notify_resources
-                                    .insert(resource_owned.clone());
-                            }
-                            return Err(DomainError::new(
-                                ErrorCode::ErrPlanLocked,
-                                "Lock wait aborted because worker entered a gated mission Planning or AwaitingApproval phase.",
-                            ));
-                        }
+                            // Promotion eligibility (including the gated mission
+                            // `Planning`/`AwaitingApproval` ban) is enforced atomically at the
+                            // promotion commit point (`promote_head_waiter_counting_in_tx`).
+                            // Once ownership has already committed while the worker was eligible,
+                            // `locks`, `lock_leases`, `ReleaseLockResponse`, and
+                            // `DomainEvent::LockPromoted` all reflect this worker as the active
+                            // owner; therefore we MUST check ownership first and return
+                            // `Promoted(lock)` even if the worker subsequently started a planning
+                            // run before this inspection executed (`REQ-035 R1`).
+                            let current_lock = query_lock_by_resource_in_tx(tx, &resource_owned)?;
+                            let other_owner_lock = match current_lock {
+                                Some(lock) if lock.owner_worker_id == worker_id_owned => {
+                                    return Ok(BusinessCheck::Allowed(
+                                        WaitInspectOutcome::Promoted(lock),
+                                    ));
+                                }
+                                other => other,
+                            };
 
-                        if let Some(lock) = other_owner_lock {
-                            if let Some((seq, exp_str)) = tx
-                                .query_row(
-                                    "SELECT seq, expires_at
-                                     FROM lock_waiters
-                                     WHERE resource_name = ?1 AND worker_id = ?2",
-                                    params![resource_owned, worker_id_owned],
-                                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-                                )
-                                .optional()
-                                .map_err(map_sqlite_err)?
-                            {
-                                let pos_i64: i64 = tx
-                                    .query_row(
-                                        "SELECT COUNT(*)
-                                         FROM lock_waiters
-                                         WHERE resource_name = ?1 AND seq <= ?2",
-                                        params![resource_owned, seq],
-                                        |row| row.get(0),
+                            // Still not the active owner: if the waiting worker entered a gated
+                            // mission `Planning`/`AwaitingApproval` phase, purge any remaining wait
+                            // entry and abort bounded wait with `409 ERR_PLAN_LOCKED`
+                            // (`REQ-034 R3`, `REQ-035 R1`, `R5`).
+                            if is_worker_in_gated_mission_plan_in_tx(tx, &worker_id_owned)? {
+                                let pruned = tx
+                                    .execute(
+                                        "DELETE FROM lock_waiters
+                                         WHERE resource_name = ?1 AND worker_id = ?2",
+                                        params![resource_owned, worker_id_owned],
                                     )
                                     .map_err(map_sqlite_err)?;
-                                let expires_at = parse_utc_ts(&exp_str)?;
-                                return Ok(WaitInspectOutcome::StillQueued {
-                                    position: usize::try_from(pos_i64).unwrap_or(1),
-                                    owner: lock,
-                                    expires_at,
-                                });
+                                if pruned > 0 {
+                                    changed = true;
+                                    side_effects
+                                        .notify_resources
+                                        .insert(resource_owned.clone());
+                                }
+                                return Ok(BusinessCheck::Rejected(DomainError::new(
+                                    ErrorCode::ErrPlanLocked,
+                                    "Lock wait aborted because worker entered a gated mission Planning or AwaitingApproval phase.",
+                                )));
                             }
-                        }
 
-                        Ok(WaitInspectOutcome::Removed)
-                    })();
+                            if let Some(lock) = other_owner_lock {
+                                if let Some((seq, exp_str)) = tx
+                                    .query_row(
+                                        "SELECT seq, expires_at
+                                         FROM lock_waiters
+                                         WHERE resource_name = ?1 AND worker_id = ?2",
+                                        params![resource_owned, worker_id_owned],
+                                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                                    )
+                                    .optional()
+                                    .map_err(map_sqlite_err)?
+                                {
+                                    let pos_i64: i64 = tx
+                                        .query_row(
+                                            "SELECT COUNT(*)
+                                             FROM lock_waiters
+                                             WHERE resource_name = ?1 AND seq <= ?2",
+                                            params![resource_owned, seq],
+                                            |row| row.get(0),
+                                        )
+                                        .map_err(map_sqlite_err)?;
+                                    let expires_at = parse_utc_ts(&exp_str)?;
+                                    return Ok(BusinessCheck::Allowed(
+                                        WaitInspectOutcome::StillQueued {
+                                            position: usize::try_from(pos_i64).unwrap_or(1),
+                                            owner: lock,
+                                            expires_at,
+                                        },
+                                    ));
+                                }
+                            }
+
+                            Ok(BusinessCheck::Allowed(WaitInspectOutcome::Removed))
+                        })()? {
+                            BusinessCheck::Allowed(resp) => Ok(resp),
+                            BusinessCheck::Rejected(err) => Err(err),
+                        };
 
                     let snapshot = if changed {
                         Some(query_lock_snapshot_in_tx(tx)?)
@@ -855,56 +879,67 @@ impl LockService {
                     let sweep = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
                     let mut changed = sweep.any_changed();
 
-                    let outcome: Result<ResourceLockDto, DomainError> = (|| {
-                        verify_worker_connection_in_tx(
-                            tx,
-                            &worker_id_owned,
-                            &conn_id_owned,
-                            conn_epoch,
-                        )?;
+                    let outcome: Result<ResourceLockDto, DomainError> =
+                        match (|| -> Result<BusinessCheck<ResourceLockDto>, DomainError> {
+                            if let BusinessCheck::Rejected(err) = verify_worker_connection_in_tx(
+                                tx,
+                                &worker_id_owned,
+                                &conn_id_owned,
+                                conn_epoch,
+                            )? {
+                                return Ok(BusinessCheck::Rejected(err));
+                            }
 
-                        let current = query_lock_by_resource_in_tx(tx, &resource_owned)?;
-                        let lock = verify_lease_ownership_in_tx(
-                            tx,
-                            current,
-                            &resource_owned,
-                            &worker_id_owned,
-                            requested_lease,
-                        )?;
+                            let current = query_lock_by_resource_in_tx(tx, &resource_owned)?;
+                            let lock = match verify_lease_ownership_in_tx(
+                                tx,
+                                current,
+                                &resource_owned,
+                                &worker_id_owned,
+                                requested_lease,
+                            )? {
+                                BusinessCheck::Allowed(lock) => lock,
+                                BusinessCheck::Rejected(err) => {
+                                    return Ok(BusinessCheck::Rejected(err));
+                                }
+                            };
 
-                        let new_expires = now + Duration::seconds(ttl_i64);
-                        let new_expires_str = format_utc_ts(new_expires);
-                        tx.execute(
-                            "UPDATE locks
-                             SET owner_connection_id = ?1,
-                                 ttl_sec = ?2,
-                                 expires_at = ?3,
-                                 updated_at = ?4
-                             WHERE resource_name = ?5
-                               AND owner_worker_id = ?6
-                               AND lease_id = ?7",
-                            params![
-                                conn_id_owned,
-                                ttl_i64,
-                                new_expires_str,
-                                now_str,
-                                resource_owned,
-                                worker_id_owned,
-                                i64::try_from(requested_lease).unwrap_or(i64::MAX)
-                            ],
-                        )
-                        .map_err(map_sqlite_err)?;
-                        changed = true;
+                            let new_expires = now + Duration::seconds(ttl_i64);
+                            let new_expires_str = format_utc_ts(new_expires);
+                            tx.execute(
+                                "UPDATE locks
+                                 SET owner_connection_id = ?1,
+                                     ttl_sec = ?2,
+                                     expires_at = ?3,
+                                     updated_at = ?4
+                                 WHERE resource_name = ?5
+                                   AND owner_worker_id = ?6
+                                   AND lease_id = ?7",
+                                params![
+                                    conn_id_owned,
+                                    ttl_i64,
+                                    new_expires_str,
+                                    now_str,
+                                    resource_owned,
+                                    worker_id_owned,
+                                    i64::try_from(requested_lease).unwrap_or(i64::MAX)
+                                ],
+                            )
+                            .map_err(map_sqlite_err)?;
+                            changed = true;
 
-                        Ok(ResourceLockDto {
-                            resource_name: lock.resource_name,
-                            owner_worker_id: lock.owner_worker_id,
-                            lease_id: lock.lease_id,
-                            reason: lock.reason,
-                            acquired_at: lock.acquired_at,
-                            expires_at: new_expires,
-                        })
-                    })();
+                            Ok(BusinessCheck::Allowed(ResourceLockDto {
+                                resource_name: lock.resource_name,
+                                owner_worker_id: lock.owner_worker_id,
+                                lease_id: lock.lease_id,
+                                reason: lock.reason,
+                                acquired_at: lock.acquired_at,
+                                expires_at: new_expires,
+                            }))
+                        })()? {
+                            BusinessCheck::Allowed(resp) => Ok(resp),
+                            BusinessCheck::Rejected(err) => Err(err),
+                        };
 
                     let snapshot = if changed {
                         Some(query_lock_snapshot_in_tx(tx)?)
@@ -968,68 +1003,81 @@ impl LockService {
                     let sweep = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
                     let mut changed = sweep.any_changed();
 
-                    let outcome: Result<ReleaseLockResponse, DomainError> = (|| {
-                        verify_worker_connection_in_tx(
-                            tx,
-                            &worker_id_owned,
-                            &conn_id_owned,
-                            conn_epoch,
-                        )?;
-
-                        let current = query_lock_by_resource_in_tx(tx, &resource_owned)?;
-                        let lock = verify_lease_ownership_in_tx(
-                            tx,
-                            current,
-                            &resource_owned,
-                            &worker_id_owned,
-                            requested_lease,
-                        )?;
-
-                        let lease_i64 = i64::try_from(lock.lease_id).unwrap_or(i64::MAX);
-                        tx.execute(
-                            "DELETE FROM locks
-                             WHERE resource_name = ?1
-                               AND owner_worker_id = ?2
-                               AND lease_id = ?3",
-                            params![resource_owned, worker_id_owned, lease_i64],
-                        )
-                        .map_err(map_sqlite_err)?;
-
-                        mark_lease_ended_in_tx(tx, lock.lease_id, "released", &now_str)?;
-                        side_effects.notify_resources.insert(resource_owned.clone());
-                        changed = true;
-
-                        let promo = promote_head_waiter_counting_in_tx(
-                            tx,
-                            &resource_owned,
-                            now,
-                            &now_str,
-                            &mut side_effects,
-                        )?;
-
-                        let (promoted_worker_id, promoted_lease_id) = match promo.promoted {
-                            Some(p) => {
-                                let msg_text = format!(
-                                    "Lock '{}' released by @{}; promoted @{} (lease #{}).",
-                                    resource_owned, worker_id_owned, p.worker_id, p.lock.lease_id
-                                );
-                                if let Some(msg) =
-                                    insert_lock_system_event_in_tx(tx, &msg_text, now, &now_str)?
-                                {
-                                    side_effects.system_messages.push(msg);
-                                }
-                                (Some(p.worker_id), Some(p.lock.lease_id))
+                    let outcome: Result<ReleaseLockResponse, DomainError> =
+                        match (|| -> Result<BusinessCheck<ReleaseLockResponse>, DomainError> {
+                            if let BusinessCheck::Rejected(err) = verify_worker_connection_in_tx(
+                                tx,
+                                &worker_id_owned,
+                                &conn_id_owned,
+                                conn_epoch,
+                            )? {
+                                return Ok(BusinessCheck::Rejected(err));
                             }
-                            None => (None, None),
-                        };
 
-                        Ok(ReleaseLockResponse {
-                            released: true,
-                            promoted_worker_id,
-                            promoted_lease_id,
-                        })
-                    })(
-                    );
+                            let current = query_lock_by_resource_in_tx(tx, &resource_owned)?;
+                            let lock = match verify_lease_ownership_in_tx(
+                                tx,
+                                current,
+                                &resource_owned,
+                                &worker_id_owned,
+                                requested_lease,
+                            )? {
+                                BusinessCheck::Allowed(lock) => lock,
+                                BusinessCheck::Rejected(err) => {
+                                    return Ok(BusinessCheck::Rejected(err));
+                                }
+                            };
+
+                            let lease_i64 = i64::try_from(lock.lease_id).unwrap_or(i64::MAX);
+                            tx.execute(
+                                "DELETE FROM locks
+                                 WHERE resource_name = ?1
+                                   AND owner_worker_id = ?2
+                                   AND lease_id = ?3",
+                                params![resource_owned, worker_id_owned, lease_i64],
+                            )
+                            .map_err(map_sqlite_err)?;
+
+                            mark_lease_ended_in_tx(tx, lock.lease_id, "released", &now_str)?;
+                            side_effects.notify_resources.insert(resource_owned.clone());
+                            changed = true;
+
+                            let promo = promote_head_waiter_counting_in_tx(
+                                tx,
+                                &resource_owned,
+                                now,
+                                &now_str,
+                                &mut side_effects,
+                            )?;
+
+                            let (promoted_worker_id, promoted_lease_id) = match promo.promoted {
+                                Some(p) => {
+                                    let msg_text = format!(
+                                        "Lock '{}' released by @{}; promoted @{} (lease #{}).",
+                                        resource_owned,
+                                        worker_id_owned,
+                                        p.worker_id,
+                                        p.lock.lease_id
+                                    );
+                                    if let Some(msg) = insert_lock_system_event_in_tx(
+                                        tx, &msg_text, now, &now_str,
+                                    )? {
+                                        side_effects.system_messages.push(msg);
+                                    }
+                                    (Some(p.worker_id), Some(p.lock.lease_id))
+                                }
+                                None => (None, None),
+                            };
+
+                            Ok(BusinessCheck::Allowed(ReleaseLockResponse {
+                                released: true,
+                                promoted_worker_id,
+                                promoted_lease_id,
+                            }))
+                        })()? {
+                            BusinessCheck::Allowed(resp) => Ok(resp),
+                            BusinessCheck::Rejected(err) => Err(err),
+                        };
 
                     let snapshot = if changed {
                         Some(query_lock_snapshot_in_tx(tx)?)
@@ -1084,31 +1132,36 @@ impl LockService {
                     let sweep = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
                     let mut changed = sweep.any_changed();
 
-                    let outcome: Result<CancelLockWaitResponse, DomainError> = (|| {
-                        verify_worker_connection_in_tx(
-                            tx,
-                            &worker_id_owned,
-                            &conn_id_owned,
-                            conn_epoch,
-                        )?;
+                    let outcome: Result<CancelLockWaitResponse, DomainError> =
+                        match (|| -> Result<BusinessCheck<CancelLockWaitResponse>, DomainError> {
+                            if let BusinessCheck::Rejected(err) = verify_worker_connection_in_tx(
+                                tx,
+                                &worker_id_owned,
+                                &conn_id_owned,
+                                conn_epoch,
+                            )? {
+                                return Ok(BusinessCheck::Rejected(err));
+                            }
 
-                        let deleted = tx
-                            .execute(
-                                "DELETE FROM lock_waiters
-                                 WHERE resource_name = ?1 AND worker_id = ?2",
-                                params![resource_owned, worker_id_owned],
-                            )
-                            .map_err(map_sqlite_err)?;
+                            let deleted = tx
+                                .execute(
+                                    "DELETE FROM lock_waiters
+                                     WHERE resource_name = ?1 AND worker_id = ?2",
+                                    params![resource_owned, worker_id_owned],
+                                )
+                                .map_err(map_sqlite_err)?;
 
-                        if deleted > 0 {
-                            changed = true;
-                            side_effects.notify_resources.insert(resource_owned);
-                        }
-                        Ok(CancelLockWaitResponse {
-                            cancelled: deleted > 0,
-                        })
-                    })(
-                    );
+                            if deleted > 0 {
+                                changed = true;
+                                side_effects.notify_resources.insert(resource_owned);
+                            }
+                            Ok(BusinessCheck::Allowed(CancelLockWaitResponse {
+                                cancelled: deleted > 0,
+                            }))
+                        })()? {
+                            BusinessCheck::Allowed(resp) => Ok(resp),
+                            BusinessCheck::Rejected(err) => Err(err),
+                        };
 
                     let snapshot = if changed {
                         Some(query_lock_snapshot_in_tx(tx)?)
@@ -1169,66 +1222,75 @@ impl LockService {
                     let sweep = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
                     let mut changed = sweep.any_changed();
 
-                    let outcome: Result<ReleaseLockResponse, DomainError> = (|| {
-                        let Some(existing) = query_lock_by_resource_in_tx(tx, &resource_owned)?
-                        else {
-                            return Err(DomainError::not_found(format!(
-                                "No active lock found for resource '{resource_owned}'."
-                            )));
-                        };
+                    let outcome: Result<ReleaseLockResponse, DomainError> =
+                        match (|| -> Result<BusinessCheck<ReleaseLockResponse>, DomainError> {
+                            let Some(existing) = query_lock_by_resource_in_tx(tx, &resource_owned)?
+                            else {
+                                return Ok(BusinessCheck::Rejected(DomainError::not_found(
+                                    format!("No active lock found for resource '{resource_owned}'."),
+                                )));
+                            };
 
-                        tx.execute(
-                            "DELETE FROM locks WHERE resource_name = ?1",
-                            params![resource_owned],
-                        )
-                        .map_err(map_sqlite_err)?;
+                            tx.execute(
+                                "DELETE FROM locks WHERE resource_name = ?1",
+                                params![resource_owned],
+                            )
+                            .map_err(map_sqlite_err)?;
 
-                        mark_lease_ended_in_tx(tx, existing.lease_id, "force_released", &now_str)?;
-                        side_effects.notify_resources.insert(resource_owned.clone());
-                        changed = true;
+                            mark_lease_ended_in_tx(
+                                tx,
+                                existing.lease_id,
+                                "force_released",
+                                &now_str,
+                            )?;
+                            side_effects.notify_resources.insert(resource_owned.clone());
+                            changed = true;
 
-                        let promo = promote_head_waiter_counting_in_tx(
-                            tx,
-                            &resource_owned,
-                            now,
-                            &now_str,
-                            &mut side_effects,
-                        )?;
+                            let promo = promote_head_waiter_counting_in_tx(
+                                tx,
+                                &resource_owned,
+                                now,
+                                &now_str,
+                                &mut side_effects,
+                            )?;
 
-                        let (promoted_worker_id, promoted_lease_id, msg_text) = match promo.promoted
-                        {
-                            Some(p) => {
-                                let text = format!(
-                                    "Lock '{}' force-released by Admin ({}; previous owner @{}); promoted @{} (lease #{}).",
-                                    resource_owned,
-                                    admin_id,
-                                    existing.owner_worker_id,
-                                    p.worker_id,
-                                    p.lock.lease_id
-                                );
-                                (Some(p.worker_id), Some(p.lock.lease_id), text)
+                            let (promoted_worker_id, promoted_lease_id, msg_text) =
+                                match promo.promoted {
+                                    Some(p) => {
+                                        let text = format!(
+                                            "Lock '{}' force-released by Admin ({}; previous owner @{}); promoted @{} (lease #{}).",
+                                            resource_owned,
+                                            admin_id,
+                                            existing.owner_worker_id,
+                                            p.worker_id,
+                                            p.lock.lease_id
+                                        );
+                                        (Some(p.worker_id), Some(p.lock.lease_id), text)
+                                    }
+                                    None => {
+                                        let text = format!(
+                                            "Lock '{}' force-released by Admin ({}; previous owner @{}).",
+                                            resource_owned, admin_id, existing.owner_worker_id
+                                        );
+                                        (None, None, text)
+                                    }
+                                };
+
+                            if let Some(msg) =
+                                insert_lock_system_event_in_tx(tx, &msg_text, now, &now_str)?
+                            {
+                                side_effects.system_messages.push(msg);
                             }
-                            None => {
-                                let text = format!(
-                                    "Lock '{}' force-released by Admin ({}; previous owner @{}).",
-                                    resource_owned, admin_id, existing.owner_worker_id
-                                );
-                                (None, None, text)
-                            }
+
+                            Ok(BusinessCheck::Allowed(ReleaseLockResponse {
+                                released: true,
+                                promoted_worker_id,
+                                promoted_lease_id,
+                            }))
+                        })()? {
+                            BusinessCheck::Allowed(resp) => Ok(resp),
+                            BusinessCheck::Rejected(err) => Err(err),
                         };
-
-                        if let Some(msg) =
-                            insert_lock_system_event_in_tx(tx, &msg_text, now, &now_str)?
-                        {
-                            side_effects.system_messages.push(msg);
-                        }
-
-                        Ok(ReleaseLockResponse {
-                            released: true,
-                            promoted_worker_id,
-                            promoted_lease_id,
-                        })
-                    })();
 
                     let snapshot = if changed {
                         Some(query_lock_snapshot_in_tx(tx)?)
@@ -1283,25 +1345,33 @@ impl LockService {
                     let sweep = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
                     let mut changed = sweep.any_changed();
 
-                    let outcome: Result<CancelLockWaitResponse, DomainError> = (|| {
-                        let deleted = tx
-                            .execute(
-                                "DELETE FROM lock_waiters
-                                 WHERE resource_name = ?1 AND worker_id = ?2",
-                                params![resource_owned, worker_id_owned],
-                            )
-                            .map_err(map_sqlite_err)?;
+                    let outcome: Result<CancelLockWaitResponse, DomainError> =
+                        match (|| -> Result<BusinessCheck<CancelLockWaitResponse>, DomainError> {
+                            let deleted = tx
+                                .execute(
+                                    "DELETE FROM lock_waiters
+                                     WHERE resource_name = ?1 AND worker_id = ?2",
+                                    params![resource_owned, worker_id_owned],
+                                )
+                                .map_err(map_sqlite_err)?;
 
-                        if deleted == 0 {
-                            return Err(DomainError::not_found(format!(
-                                "Waiter '@{worker_id_owned}' is not queued for resource '{resource_owned}'."
-                            )));
-                        }
+                            if deleted == 0 {
+                                return Ok(BusinessCheck::Rejected(DomainError::not_found(
+                                    format!(
+                                        "Waiter '@{worker_id_owned}' is not queued for resource '{resource_owned}'."
+                                    ),
+                                )));
+                            }
 
-                        changed = true;
-                        side_effects.notify_resources.insert(resource_owned);
-                        Ok(CancelLockWaitResponse { cancelled: true })
-                    })();
+                            changed = true;
+                            side_effects.notify_resources.insert(resource_owned);
+                            Ok(BusinessCheck::Allowed(CancelLockWaitResponse {
+                                cancelled: true,
+                            }))
+                        })()? {
+                            BusinessCheck::Allowed(resp) => Ok(resp),
+                            BusinessCheck::Rejected(err) => Err(err),
+                        };
 
                     let snapshot = if changed {
                         Some(query_lock_snapshot_in_tx(tx)?)
@@ -1479,6 +1549,15 @@ struct TxSideEffects {
     notify_resources: HashSet<String>,
 }
 
+/// Distinguishes intentional business-rule rejections (which preserve pre-request lazy expiry
+/// sweeps) from SQL/storage failures (`Err(DomainError)`), which MUST bubble out of
+/// `write_with_post_commit` so SQLite rolls back the entire transaction and suppresses all
+/// post-commit events (`REQ-036 R1`).
+enum BusinessCheck<T> {
+    Allowed(T),
+    Rejected(DomainError),
+}
+
 struct TxCommitEnvelope<T> {
     outcome: Result<T, DomainError>,
     snapshot: Option<LockListResponse>,
@@ -1521,7 +1600,7 @@ fn verify_worker_connection_in_tx(
     worker_id: &str,
     connection_id: &str,
     conn_epoch: u64,
-) -> Result<(), DomainError> {
+) -> Result<BusinessCheck<()>, DomainError> {
     let row: Option<(String, Option<String>, i64)> = tx
         .query_row(
             "SELECT status, connection_id, conn_epoch FROM workers WHERE worker_id = ?1",
@@ -1540,13 +1619,13 @@ fn verify_worker_connection_in_tx(
     );
 
     if !active_match {
-        return Err(DomainError::new(
+        return Ok(BusinessCheck::Rejected(DomainError::new(
             ErrorCode::ErrStaleConnection,
             "Worker connection has been superseded, kicked, or disconnected.",
-        ));
+        )));
     }
 
-    Ok(())
+    Ok(BusinessCheck::Allowed(()))
 }
 
 fn is_worker_in_gated_mission_plan_in_tx(
@@ -1644,7 +1723,7 @@ fn verify_lease_ownership_in_tx(
     resource: &str,
     worker_id: &str,
     requested_lease: u64,
-) -> Result<ResourceLockDto, DomainError> {
+) -> Result<BusinessCheck<ResourceLockDto>, DomainError> {
     let lease_i64 = i64::try_from(requested_lease).unwrap_or(i64::MAX);
     let lease_row: Option<(String, String, String)> = tx
         .query_row(
@@ -1666,48 +1745,48 @@ fn verify_lease_ownership_in_tx(
     match current {
         Some(lock) if lock.owner_worker_id == worker_id => {
             if lock.lease_id == requested_lease {
-                Ok(lock)
+                Ok(BusinessCheck::Allowed(lock))
             } else {
-                Err(DomainError::new(
+                Ok(BusinessCheck::Rejected(DomainError::new(
                     ErrorCode::ErrStaleLease,
                     format!(
                         "Lease #{requested_lease} for resource '{resource}' is stale; current active lease is #{}.",
                         lock.lease_id
                     ),
-                ))
+                )))
             }
         }
         Some(lock) => {
             if is_ended_owner_lease {
-                Err(DomainError::new(
+                Ok(BusinessCheck::Rejected(DomainError::new(
                     ErrorCode::ErrStaleLease,
                     format!(
                         "Lease #{requested_lease} for resource '{resource}' has expired or been released; resource is now held by @{} (lease #{}).",
                         lock.owner_worker_id, lock.lease_id
                     ),
-                ))
+                )))
             } else {
-                Err(DomainError::new(
+                Ok(BusinessCheck::Rejected(DomainError::new(
                     ErrorCode::ErrNotLockOwner,
                     format!(
                         "Worker '@{worker_id}' does not own resource lock '{resource}' (held by @{}).",
                         lock.owner_worker_id
                     ),
-                ))
+                )))
             }
         }
         None => {
             if is_ended_owner_lease {
-                Err(DomainError::new(
+                Ok(BusinessCheck::Rejected(DomainError::new(
                     ErrorCode::ErrStaleLease,
                     format!(
                         "Lease #{requested_lease} for resource '{resource}' has already expired or been released."
                     ),
-                ))
-            } else {
-                Err(DomainError::not_found(format!(
-                    "No active lock found for resource '{resource}'."
                 )))
+            } else {
+                Ok(BusinessCheck::Rejected(DomainError::not_found(format!(
+                    "No active lock found for resource '{resource}'."
+                ))))
             }
         }
     }
