@@ -24,7 +24,7 @@ use nexus_protocol::{
     ThreadSummary, WorkerRunDto, WorkerRunStatus, new_uuid_v7,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
-use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock as AsyncRwLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::domain::model::{ActorContext, DEFAULT_ROOM_ID, DomainEvent};
@@ -85,13 +85,223 @@ impl CancelledRunSet {
     }
 }
 
+/// Non-blocking receive error from [`WorkerOutboundReceiver`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerRecvError {
+    /// No frame is currently queued, while the worker outbound channel remains open.
+    Empty,
+    /// The worker outbound channel was closed (detached or forcibly disconnected on saturation).
+    Disconnected,
+}
+
+#[derive(Debug)]
+struct OutboundQueueInner {
+    queue: VecDeque<WorkerServerFrame>,
+    request_capacity: usize,
+    closed: bool,
+    receiver_alive: bool,
+}
+
+#[derive(Debug, Clone)]
+struct OutboundQueueShared {
+    inner: Arc<StdMutex<OutboundQueueInner>>,
+    notify: Arc<Notify>,
+    disconnect_token: CancellationToken,
+}
+
+impl OutboundQueueShared {
+    fn new(request_capacity: usize, disconnect_token: CancellationToken) -> Self {
+        Self {
+            inner: Arc::new(StdMutex::new(OutboundQueueInner {
+                queue: VecDeque::new(),
+                request_capacity: request_capacity.max(1),
+                closed: false,
+                receiver_alive: true,
+            })),
+            notify: Arc::new(Notify::new()),
+            disconnect_token,
+        }
+    }
+
+    fn is_live(&self) -> bool {
+        if self.disconnect_token.is_cancelled() {
+            return false;
+        }
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !guard.closed && guard.receiver_alive
+    }
+
+    fn try_send_request(&self, frame: WorkerServerFrame) -> GateSendOutcome {
+        if self.disconnect_token.is_cancelled() {
+            return GateSendOutcome::Closed;
+        }
+        let outcome = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.closed || !guard.receiver_alive {
+                GateSendOutcome::Closed
+            } else if guard.queue.len() >= guard.request_capacity {
+                GateSendOutcome::Full
+            } else {
+                guard.queue.push_back(frame);
+                GateSendOutcome::Sent
+            }
+        };
+        if outcome == GateSendOutcome::Sent {
+            self.notify.notify_one();
+        }
+        outcome
+    }
+
+    /// Enqueues a `DispatchCancel` onto the single FIFO if capacity permits; if the channel is
+    /// already closed or saturated (`len >= request_capacity`), purges all unsent queued frames so
+    /// no stale `DispatchRequest` can be delivered, marks the channel closed, cancels the
+    /// mandatory `disconnect_token` (forcing immediate WS teardown so any already-sent running
+    /// execution is cancelled), and returns `Some(purged_request_run_ids)` (`REQ-039 R1`).
+    fn enqueue_cancel_or_purge_disconnect(&self, frame: WorkerServerFrame) -> Option<Vec<String>> {
+        let mut purged_request_run_ids = Vec::new();
+        let saturated_or_closed = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !guard.closed
+                && guard.receiver_alive
+                && !self.disconnect_token.is_cancelled()
+                && guard.queue.len() < guard.request_capacity
+            {
+                guard.queue.push_back(frame);
+                false
+            } else {
+                for queued in guard.queue.drain(..) {
+                    if let WorkerServerFrame::DispatchRequest(req) = queued {
+                        purged_request_run_ids.push(req.run_id);
+                    }
+                }
+                guard.closed = true;
+                true
+            }
+        };
+        if saturated_or_closed {
+            self.disconnect_token.cancel();
+            self.notify.notify_waiters();
+            Some(purged_request_run_ids)
+        } else {
+            self.notify.notify_one();
+            None
+        }
+    }
+
+    fn close_and_disconnect(&self) -> Vec<String> {
+        let mut purged = Vec::new();
+        {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for queued in guard.queue.drain(..) {
+                if let WorkerServerFrame::DispatchRequest(req) = queued {
+                    purged.push(req.run_id);
+                }
+            }
+            guard.closed = true;
+        }
+        self.disconnect_token.cancel();
+        self.notify.notify_waiters();
+        purged
+    }
+}
+
+/// Gate-owned single-FIFO receiver drained by a worker's WebSocket outbound pump (`REQ-009 R2`,
+/// `REQ-010 R1`, `REQ-039 R1`).
+///
+/// Paired with a mandatory [`CancellationToken`] so saturation during cancellation immediately
+/// purges unsent requests, closes the stream, and signals transport teardown.
+#[derive(Debug)]
+pub struct WorkerOutboundReceiver {
+    shared: OutboundQueueShared,
+}
+
+impl WorkerOutboundReceiver {
+    /// Attempts to pop the next frame from the worker's single FIFO without blocking.
+    pub fn try_recv(&mut self) -> Result<WorkerServerFrame, WorkerRecvError> {
+        let mut guard = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(frame) = guard.queue.pop_front() {
+            Ok(frame)
+        } else if guard.closed {
+            Err(WorkerRecvError::Disconnected)
+        } else {
+            Err(WorkerRecvError::Empty)
+        }
+    }
+
+    /// Awaits the next FIFO frame, returning `None` once the channel is detached or forcibly closed.
+    pub async fn recv(&mut self) -> Option<WorkerServerFrame> {
+        loop {
+            let notified = self.shared.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut guard = self
+                    .shared
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(frame) = guard.queue.pop_front() {
+                    return Some(frame);
+                }
+                if guard.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    /// Returns `true` if this outbound channel has been closed or disconnected.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        !self.shared.is_live()
+    }
+
+    /// Returns the mandatory disconnect token associated with this worker connection.
+    #[must_use]
+    pub fn disconnect_token(&self) -> &CancellationToken {
+        &self.shared.disconnect_token
+    }
+}
+
+impl Drop for WorkerOutboundReceiver {
+    fn drop(&mut self) {
+        {
+            let mut guard = self
+                .shared
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.receiver_alive = false;
+            guard.closed = true;
+            guard.queue.clear();
+        }
+        self.shared.notify.notify_waiters();
+    }
+}
+
 /// Per-worker outbound serialization gate holding the single FIFO WS frame channel and cancelled
-/// run tombstones (`REQ-009 R2`, `REQ-010 R1`).
+/// run tombstones (`REQ-009 R2`, `REQ-010 R1`, `REQ-039 R1`).
 #[derive(Debug, Default)]
 struct WorkerGateState {
     connection_id: Option<String>,
-    outbound_tx: Option<mpsc::Sender<WorkerServerFrame>>,
-    disconnect_token: Option<CancellationToken>,
+    outbound: Option<OutboundQueueShared>,
     cancelled_run_ids: CancelledRunSet,
 }
 
@@ -112,28 +322,30 @@ impl WorkerGateState {
     }
 
     fn active_connection_id(&self) -> Option<&str> {
-        let tx = self.outbound_tx.as_ref()?;
-        if tx.is_closed() {
+        let outbound = self.outbound.as_ref()?;
+        if !outbound.is_live() {
             return None;
         }
         self.connection_id.as_deref()
     }
 
-    fn try_send(&self, frame: WorkerServerFrame) -> GateSendOutcome {
-        match &self.outbound_tx {
-            Some(tx) => match tx.try_send(frame) {
-                Ok(()) => GateSendOutcome::Sent,
-                Err(mpsc::error::TrySendError::Full(_)) => GateSendOutcome::Full,
-                Err(mpsc::error::TrySendError::Closed(_)) => GateSendOutcome::Closed,
-            },
+    fn try_send_request(&self, frame: WorkerServerFrame) -> GateSendOutcome {
+        match &self.outbound {
+            Some(outbound) => outbound.try_send_request(frame),
             None => GateSendOutcome::Closed,
         }
     }
 
-    fn force_disconnect(&self) {
-        if let Some(tok) = &self.disconnect_token {
-            tok.cancel();
+    fn enqueue_cancel_or_disconnect(&mut self, frame: WorkerServerFrame) -> Vec<String> {
+        let Some(outbound) = self.outbound.as_ref() else {
+            return Vec::new();
+        };
+        if let Some(purged) = outbound.enqueue_cancel_or_purge_disconnect(frame) {
+            self.connection_id = None;
+            self.outbound = None;
+            return purged;
         }
+        Vec::new()
     }
 }
 
@@ -192,21 +404,47 @@ impl DispatchService {
         &self.store
     }
 
-    /// Attaches a worker's live single-FIFO outbound channel to its `WorkerOutboundGate`.
+    /// Attaches a worker's live single-FIFO outbound channel (with default capacity
+    /// [`WORKER_OUTBOUND_QUEUE_CAPACITY`]) and mandatory [`CancellationToken`] to its
+    /// `WorkerOutboundGate`, returning the paired [`WorkerOutboundReceiver`] (`REQ-039 R1`).
     ///
     /// Called by `WS /ws/worker` (`TASK-009`) or integration tests upon successful registration.
     pub async fn attach_worker_channel(
         &self,
         worker_id: &str,
         connection_id: &str,
-        outbound_tx: mpsc::Sender<WorkerServerFrame>,
-        disconnect_token: Option<CancellationToken>,
-    ) {
+        disconnect_token: CancellationToken,
+    ) -> WorkerOutboundReceiver {
+        self.attach_worker_channel_with_capacity(
+            worker_id,
+            connection_id,
+            WORKER_OUTBOUND_QUEUE_CAPACITY,
+            disconnect_token,
+        )
+        .await
+    }
+
+    /// Attaches a worker's live single-FIFO outbound channel with an explicit request capacity
+    /// (`>= 1`) and mandatory [`CancellationToken`] (`REQ-039 R1`).
+    pub async fn attach_worker_channel_with_capacity(
+        &self,
+        worker_id: &str,
+        connection_id: &str,
+        request_capacity: usize,
+        disconnect_token: CancellationToken,
+    ) -> WorkerOutboundReceiver {
+        let shared = OutboundQueueShared::new(request_capacity, disconnect_token);
+        let rx = WorkerOutboundReceiver {
+            shared: shared.clone(),
+        };
         let gate_arc = self.gates.gate_for(worker_id);
         let mut gate = gate_arc.lock().await;
+        if let Some(previous) = gate.outbound.take() {
+            let _ = previous.close_and_disconnect();
+        }
         gate.connection_id = Some(connection_id.to_owned());
-        gate.outbound_tx = Some(outbound_tx);
-        gate.disconnect_token = disconnect_token;
+        gate.outbound = Some(shared);
+        rx
     }
 
     /// Detaches a worker's outbound channel only if `connection_id` matches the currently attached
@@ -216,8 +454,9 @@ impl DispatchService {
         let mut gate = gate_arc.lock().await;
         if gate.connection_id.as_deref() == Some(connection_id) {
             gate.connection_id = None;
-            gate.outbound_tx = None;
-            gate.disconnect_token = None;
+            if let Some(outbound) = gate.outbound.take() {
+                let _ = outbound.close_and_disconnect();
+            }
         }
     }
 
@@ -433,7 +672,7 @@ impl DispatchService {
                     if gate.is_cancelled(&run_id) {
                         return Ok(DispatchStartOutcome::SkippedCancelled);
                     }
-                    match gate.try_send(WorkerServerFrame::DispatchRequest(payload)) {
+                    match gate.try_send_request(WorkerServerFrame::DispatchRequest(payload)) {
                         GateSendOutcome::Sent => Ok(DispatchStartOutcome::Dispatched),
                         GateSendOutcome::Full | GateSendOutcome::Closed => {
                             let run_id_fail = run_id.clone();
@@ -554,14 +793,26 @@ impl DispatchService {
             if cancelled || already_cancelled {
                 gate.mark_cancelled(&run_id);
             }
+            let mut purged_other_runs = Vec::new();
             if was_running {
                 let frame = WorkerServerFrame::DispatchCancel(DispatchCancelPayload {
                     run_id: run_id.clone(),
                     reason,
                 });
-                if gate.try_send(frame) == GateSendOutcome::Full {
-                    gate.force_disconnect();
-                }
+                purged_other_runs = gate
+                    .enqueue_cancel_or_disconnect(frame)
+                    .into_iter()
+                    .filter(|rid| rid != &run_id)
+                    .collect();
+            }
+            if !purged_other_runs.is_empty() {
+                mark_purged_runs_send_failed(
+                    &svc.store,
+                    &svc.clock,
+                    &svc.events,
+                    purged_other_runs,
+                )
+                .await?;
             }
 
             Ok(cancelled)
@@ -769,7 +1020,13 @@ impl DispatchService {
 
             // STILL holding `DispatchFence.write()`: register every cancelled run in its worker's
             // `WorkerOutboundGate` and enqueue `dispatch.cancel` onto the same single FIFO channel
-            // for runs that were `running` (`REQ-009 R2`, `REQ-010 R1`, `REQ-038 R1`).
+            // for runs that were `running` (`REQ-009 R2`, `REQ-010 R1`, `REQ-038 R1`, `REQ-039 R1`).
+            let cancelled_run_set: HashSet<&str> = commit
+                .cancelled_runs
+                .iter()
+                .map(|(_, rid, _)| rid.as_str())
+                .collect();
+            let mut purged_other_runs = Vec::new();
             for (worker_id, run_id, was_running) in &commit.cancelled_runs {
                 let gate_arc = svc.gates.gate_for(worker_id);
                 let mut gate = gate_arc.lock().await;
@@ -779,10 +1036,21 @@ impl DispatchService {
                         run_id: run_id.clone(),
                         reason: CancelReason::KillSwitch,
                     });
-                    if gate.try_send(frame) == GateSendOutcome::Full {
-                        gate.force_disconnect();
+                    for purged_id in gate.enqueue_cancel_or_disconnect(frame) {
+                        if !cancelled_run_set.contains(purged_id.as_str()) {
+                            purged_other_runs.push(purged_id);
+                        }
                     }
                 }
+            }
+            if !purged_other_runs.is_empty() {
+                mark_purged_runs_send_failed(
+                    &svc.store,
+                    &svc.clock,
+                    &svc.events,
+                    purged_other_runs,
+                )
+                .await?;
             }
 
             Ok(KillSwitchResponse {
@@ -908,6 +1176,58 @@ impl DispatchService {
             )
         })?
     }
+}
+
+/// Marks any unsent `DispatchRequest` runs that were purged during forced saturation disconnect as
+/// `failed (ERR_DISPATCH_SEND_FAILED)` so they are never stranded in `running` without a frame
+/// (`REQ-039 R1`).
+async fn mark_purged_runs_send_failed(
+    store: &Arc<HubStore>,
+    clock: &Arc<dyn Clock>,
+    events: &Arc<dyn EventPublisher>,
+    purged_run_ids: Vec<String>,
+) -> Result<(), DomainError> {
+    if purged_run_ids.is_empty() {
+        return Ok(());
+    }
+    let clock_tx = Arc::clone(clock);
+    let events_post = Arc::clone(events);
+    store
+        .write_with_post_commit(
+            move |tx| {
+                let now_str = format_utc_ts(clock_tx.now_utc());
+                let mut updated_dtos = Vec::with_capacity(purged_run_ids.len());
+                for rid in purged_run_ids {
+                    let updated = tx
+                        .execute(
+                            "UPDATE worker_runs
+                             SET status = 'failed',
+                                 finished_at = ?1,
+                                 error_message = ?2
+                             WHERE run_id = ?3 AND status = 'running'",
+                            params![
+                                now_str,
+                                InternalReasonCode::ErrDispatchSendFailed.as_str(),
+                                rid
+                            ],
+                        )
+                        .map_err(map_sqlite_err)?;
+                    if updated == 1 {
+                        if let Some(dto) = query_worker_run_dto_in_tx(tx, &rid)? {
+                            updated_dtos.push(dto);
+                        }
+                    }
+                }
+                Ok(updated_dtos)
+            },
+            move |dtos| {
+                for dto in dtos {
+                    events_post.publish(DomainEvent::WorkerRunUpdated(dto.clone()));
+                }
+            },
+        )
+        .await?;
+    Ok(())
 }
 
 fn validate_kill_scope(

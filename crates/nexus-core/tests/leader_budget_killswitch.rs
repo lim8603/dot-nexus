@@ -18,7 +18,7 @@ use futures_util::StreamExt;
 use nexus_core::domain::model::{ActorContext, DomainEvent, HubConfig};
 use nexus_core::infra::store::{HubStore, format_utc_ts};
 use nexus_core::ports::{EventPublisher, FixedClock, RecordingEventPublisher};
-use nexus_core::service::dispatch::{DispatchStartOutcome, WORKER_OUTBOUND_QUEUE_CAPACITY};
+use nexus_core::service::dispatch::{DispatchStartOutcome, WorkerRecvError};
 use nexus_core::service::room::MessageListQuery;
 use nexus_core::{AppState, BoundHubServer, build_router};
 use nexus_protocol::ws::{CancelReason, DispatchRequestPayload, UiServerFrame, WorkerServerFrame};
@@ -29,7 +29,6 @@ use nexus_protocol::{
     RunTriggerKind, SenderType, SetRoomBudgetRequest, SetRoomLeaderRequest, TransferLeaderRequest,
     WorkerRunStatus, new_uuid_v7,
 };
-use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_util::sync::CancellationToken;
@@ -772,10 +771,9 @@ async fn kill_switch_cancels_runs_and_summarizing_threads_and_requires_explicit_
         ActorContext::Worker { connection_id, .. } => connection_id.clone(),
         ActorContext::Human { .. } => unreachable!(),
     };
-    let (out_tx, mut out_rx) = mpsc::channel(WORKER_OUTBOUND_QUEUE_CAPACITY);
-    state
+    let mut out_rx = state
         .dispatch
-        .attach_worker_channel("w-a", &conn_a, out_tx, None)
+        .attach_worker_channel("w-a", &conn_a, CancellationToken::new())
         .await;
 
     let room2 = state
@@ -1146,10 +1144,9 @@ async fn dispatch_fence_boundary_a_cancel_wins_even_paused_after_db_commit_befor
         ActorContext::Worker { connection_id, .. } => connection_id.clone(),
         ActorContext::Human { .. } => unreachable!(),
     };
-    let (out_tx, mut out_rx) = mpsc::channel(WORKER_OUTBOUND_QUEUE_CAPACITY);
-    state
+    let mut out_rx = state
         .dispatch
-        .attach_worker_channel("w-target", &target_conn, out_tx, None)
+        .attach_worker_channel("w-target", &target_conn, CancellationToken::new())
         .await;
 
     // Worker `@w-sender` mentions `@w-target`, atomically creating 1 `queued` run + 1 fanout + 1 budget.
@@ -1341,10 +1338,9 @@ async fn dispatch_fence_boundary_b_request_wins_and_cancel_follows_in_strict_fif
         ActorContext::Worker { connection_id, .. } => connection_id.clone(),
         ActorContext::Human { .. } => unreachable!(),
     };
-    let (out_tx, mut out_rx) = mpsc::channel(WORKER_OUTBOUND_QUEUE_CAPACITY);
-    state
+    let mut out_rx = state
         .dispatch
-        .attach_worker_channel("w-target", &target_conn, out_tx, None)
+        .attach_worker_channel("w-target", &target_conn, CancellationToken::new())
         .await;
 
     let msg = state
@@ -1492,12 +1488,11 @@ async fn dispatch_start_closed_channel_marks_failed_without_retry_and_http_ws_ui
 
     // Attach a channel whose receiver is immediately dropped -> `dispatch_start` must record
     // `failed (ERR_DISPATCH_SEND_FAILED)` with zero automatic retries (`ADR-006` §4).
-    let (dead_tx, dead_rx) = mpsc::channel(4);
-    drop(dead_rx);
-    state
+    let dead_rx = state
         .dispatch
-        .attach_worker_channel("w-dead", &conn_dead, dead_tx, None)
+        .attach_worker_channel("w-dead", &conn_dead, CancellationToken::new())
         .await;
+    drop(dead_rx);
 
     let msg = state
         .room
@@ -1801,10 +1796,9 @@ async fn kill_switch_caller_abort_after_db_commit_still_completes_tombstones_and
         ActorContext::Worker { connection_id, .. } => connection_id.clone(),
         ActorContext::Human { .. } => unreachable!(),
     };
-    let (out_tx, mut out_rx) = mpsc::channel(WORKER_OUTBOUND_QUEUE_CAPACITY);
-    state
+    let mut out_rx = state
         .dispatch
-        .attach_worker_channel("w-target", &target_conn, out_tx, None)
+        .attach_worker_channel("w-target", &target_conn, CancellationToken::new())
         .await;
 
     // Seed run 1 (`running`, already dispatched) and run 2 (`queued`).
@@ -2014,10 +2008,9 @@ async fn dispatch_start_caller_abort_completes_fifo_push_or_send_failed_rollup()
             ActorContext::Worker { connection_id, .. } => connection_id.clone(),
             ActorContext::Human { .. } => unreachable!(),
         };
-        let (out_tx, mut out_rx) = mpsc::channel(WORKER_OUTBOUND_QUEUE_CAPACITY);
-        state
+        let mut out_rx = state
             .dispatch
-            .attach_worker_channel("w-target", &target_conn, out_tx, None)
+            .attach_worker_channel("w-target", &target_conn, CancellationToken::new())
             .await;
 
         let msg = state
@@ -2143,10 +2136,9 @@ async fn dispatch_start_caller_abort_completes_fifo_push_or_send_failed_rollup()
             ActorContext::Worker { connection_id, .. } => connection_id.clone(),
             ActorContext::Human { .. } => unreachable!(),
         };
-        let (out_tx, out_rx) = mpsc::channel(WORKER_OUTBOUND_QUEUE_CAPACITY);
-        state
+        let out_rx = state
             .dispatch
-            .attach_worker_channel("w-target", &target_conn, out_tx, None)
+            .attach_worker_channel("w-target", &target_conn, CancellationToken::new())
             .await;
 
         let msg = state
@@ -2264,20 +2256,18 @@ async fn exact_turn_budget_reach_blocks_preexisting_queued_autonomous_runs_and_p
         ActorContext::Worker { connection_id, .. } => connection_id.clone(),
         ActorContext::Human { .. } => unreachable!(),
     };
-    let (w1_tx, _w1_rx) = mpsc::channel(WORKER_OUTBOUND_QUEUE_CAPACITY);
-    state
+    let _w1_rx = state
         .dispatch
-        .attach_worker_channel("w-1", &w1_conn, w1_tx, None)
+        .attach_worker_channel("w-1", &w1_conn, CancellationToken::new())
         .await;
 
     let wrun_conn = match &actor_wrun {
         ActorContext::Worker { connection_id, .. } => connection_id.clone(),
         ActorContext::Human { .. } => unreachable!(),
     };
-    let (wrun_tx, _wrun_rx) = mpsc::channel(WORKER_OUTBOUND_QUEUE_CAPACITY);
-    state
+    let _wrun_rx = state
         .dispatch
-        .attach_worker_channel("w-run", &wrun_conn, wrun_tx, None)
+        .attach_worker_channel("w-run", &wrun_conn, CancellationToken::new())
         .await;
 
     // Create a second room to verify room isolation.
@@ -2599,11 +2589,39 @@ async fn lazy_blockquote_and_indented_code_mentions_reserve_zero_runs_and_budget
         )
         .await
         .expect("post indented code");
+    let m_cr_quote = state
+        .room
+        .post_message(
+            &actor_sender,
+            "general",
+            PostMessageRequest {
+                body_md: "설명\r> @w-target".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post CR quote");
+    let m_cr_indented = state
+        .room
+        .post_message(
+            &actor_sender,
+            "general",
+            PostMessageRequest {
+                body_md: "설명\r\r    @w-target".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post CR indented code");
 
-    let (q_runs, i_runs): (i64, i64) = store
+    let (q_runs, i_runs, crq_runs, cri_runs): (i64, i64, i64, i64) = store
         .read({
             let mq = m_lazy_quote.message_id.clone();
             let mi = m_indented.message_id.clone();
+            let mcrq = m_cr_quote.message_id.clone();
+            let mcri = m_cr_indented.message_id.clone();
             move |conn| {
                 let q: i64 = conn
                     .query_row(
@@ -2619,7 +2637,21 @@ async fn lazy_blockquote_and_indented_code_mentions_reserve_zero_runs_and_budget
                         |r| r.get(0),
                     )
                     .unwrap();
-                Ok((q, i))
+                let crq: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM worker_runs WHERE trigger_message_id = ?1",
+                        rusqlite::params![mcrq],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let cri: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM worker_runs WHERE trigger_message_id = ?1",
+                        rusqlite::params![mcri],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                Ok((q, i, crq, cri))
             }
         })
         .await
@@ -2629,6 +2661,14 @@ async fn lazy_blockquote_and_indented_code_mentions_reserve_zero_runs_and_budget
         "lazy blockquote continuation must reserve 0 runs"
     );
     assert_eq!(i_runs, 0, "indented code block must reserve 0 runs");
+    assert_eq!(
+        crq_runs, 0,
+        "standalone CR blockquote must reserve 0 runs (`REQ-039 R2`)"
+    );
+    assert_eq!(
+        cri_runs, 0,
+        "standalone CR indented code block must reserve 0 runs (`REQ-039 R2`)"
+    );
 
     let room_before = state
         .room
@@ -2637,14 +2677,14 @@ async fn lazy_blockquote_and_indented_code_mentions_reserve_zero_runs_and_budget
         .expect("room before");
     assert_eq!(room_before.auto_turn_count, 0);
 
-    // Same `@w-target` in normal text after an indented code block DOES reserve 1 run & 1 turn.
+    // Same `@w-target` in normal text after CR/CRLF/LF indented code DOES reserve 1 run & 1 turn.
     let m_real = state
         .room
         .post_message(
             &actor_sender,
             "general",
             PostMessageRequest {
-                body_md: "    @w-target\n\nNormal call @w-target".to_owned(),
+                body_md: "    @w-target\r\rNormal call @w-target".to_owned(),
                 thread_id: None,
                 attachment_ids: Vec::new(),
             },
@@ -2673,4 +2713,296 @@ async fn lazy_blockquote_and_indented_code_mentions_reserve_zero_runs_and_budget
         .await
         .expect("room after");
     assert_eq!(room_after.auto_turn_count, 1);
+}
+
+/// Regression test for `REQ-039 R1`:
+/// When a worker's single-FIFO outbound channel is saturated (e.g., capacity=1 with receiver
+/// stalled), BOTH `trigger_kill_switch` and `cancel_single_run` MUST purge unsent queued
+/// `DispatchRequest` frames, close the outbound channel, cancel the mandatory `CancellationToken`,
+/// detach the saturated connection from `WorkerOutboundGate`, and mark any purged other-run
+/// requests `failed (ERR_DISPATCH_SEND_FAILED)` so no stale request can be delivered and no
+/// already-delivered execution escapes cancellation.
+#[tokio::test]
+async fn saturated_worker_fifo_purges_unsent_requests_and_forces_disconnect_on_kill_and_single_cancel()
+ {
+    let start = Utc.with_ymd_and_hms(2026, 12, 3, 18, 0, 0).unwrap();
+    let clock = Arc::new(FixedClock::new(start));
+    let recorder = Arc::new(RecordingEventPublisher::new());
+    let store = Arc::new(HubStore::in_memory().expect("store"));
+    let state = Arc::new(AppState::new(
+        HubConfig::default(),
+        Arc::clone(&store),
+        clock.clone(),
+        recorder.clone(),
+    ));
+    let boot = state.auth.bootstrap().await.expect("bootstrap");
+    let worker_tok = boot.initial_worker_token.expect("worker token");
+    let ts = format_utc_ts(start);
+    seed_daemon_workers(&store, &ts, &["w-target"]).await;
+
+    // Subcase A: Kill Switch on saturated capacity=1 channel holding unsent `DispatchRequest(r1)`.
+    {
+        let (actor_target, _) = connect_worker(&state, "w-target", "inst-sat-1", &worker_tok).await;
+        let conn_id = match &actor_target {
+            ActorContext::Worker { connection_id, .. } => connection_id.clone(),
+            ActorContext::Human { .. } => unreachable!(),
+        };
+        let disconnect_token = CancellationToken::new();
+        let mut out_rx = state
+            .dispatch
+            .attach_worker_channel_with_capacity("w-target", &conn_id, 1, disconnect_token.clone())
+            .await;
+
+        let m1 = state
+            .room
+            .post_message(
+                &admin_actor(),
+                "general",
+                PostMessageRequest {
+                    body_md: "Fill queue @w-target".to_owned(),
+                    thread_id: None,
+                    attachment_ids: Vec::new(),
+                },
+            )
+            .await
+            .expect("post m1");
+        let r1: String = store
+            .read({
+                let mid = m1.message_id.clone();
+                move |conn| {
+                    Ok(conn
+                        .query_row(
+                            "SELECT run_id FROM worker_runs WHERE trigger_message_id = ?1",
+                            rusqlite::params![mid],
+                            |r| r.get(0),
+                        )
+                        .unwrap())
+                }
+            })
+            .await
+            .expect("r1");
+
+        // Fill capacity=1 without draining `out_rx`.
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start("w-target", &r1, sample_dispatch_payload(&r1, "general"))
+                .await
+                .expect("dispatch r1"),
+            DispatchStartOutcome::Dispatched
+        );
+
+        let ks = state
+            .dispatch
+            .trigger_kill_switch(
+                &admin_actor(),
+                KillSwitchRequest {
+                    scope: KillSwitchScope::Room,
+                    room_id: Some("general".to_owned()),
+                    reason: Some("saturated FIFO kill".to_owned()),
+                },
+            )
+            .await
+            .expect("kill switch");
+        assert_eq!(ks.cancelled_runs, 1);
+
+        // Mandatory disconnect token cancelled, channel closed, and unsent `DispatchRequest(r1)` purged!
+        assert!(disconnect_token.is_cancelled());
+        assert!(out_rx.is_closed());
+        assert_eq!(out_rx.try_recv(), Err(WorkerRecvError::Disconnected));
+        assert!(out_rx.recv().await.is_none());
+        assert!(
+            state
+                .dispatch
+                .is_run_cancelled_in_gate("w-target", &r1)
+                .await
+        );
+
+        state
+            .dispatch
+            .resume_kill_switch(
+                &admin_actor(),
+                ResumeKillSwitchRequest {
+                    scope: KillSwitchScope::Room,
+                    room_id: Some("general".to_owned()),
+                },
+            )
+            .await
+            .expect("resume");
+    }
+
+    // Subcase B: `cancel_single_run` on saturated capacity=1 channel where `r1` was already
+    // delivered to the worker and unsent `r2` fills the buffer -> forces disconnect for `r1`,
+    // purges unsent `r2` from FIFO, and marks `r2` `failed (ERR_DISPATCH_SEND_FAILED)` in DB.
+    {
+        let (actor_target, _) = connect_worker(&state, "w-target", "inst-sat-1", &worker_tok).await;
+        let conn_id = match &actor_target {
+            ActorContext::Worker { connection_id, .. } => connection_id.clone(),
+            ActorContext::Human { .. } => unreachable!(),
+        };
+        let disconnect_token = CancellationToken::new();
+        let mut out_rx = state
+            .dispatch
+            .attach_worker_channel_with_capacity("w-target", &conn_id, 1, disconnect_token.clone())
+            .await;
+
+        let m1 = state
+            .room
+            .post_message(
+                &admin_actor(),
+                "general",
+                PostMessageRequest {
+                    body_md: "Delivered run @w-target".to_owned(),
+                    thread_id: None,
+                    attachment_ids: Vec::new(),
+                },
+            )
+            .await
+            .expect("post m1");
+        let m2 = state
+            .room
+            .post_message(
+                &admin_actor(),
+                "general",
+                PostMessageRequest {
+                    body_md: "Queued in FIFO @w-target".to_owned(),
+                    thread_id: None,
+                    attachment_ids: Vec::new(),
+                },
+            )
+            .await
+            .expect("post m2");
+        let (r1, r2): (String, String) = store
+            .read({
+                let m1_id = m1.message_id.clone();
+                let m2_id = m2.message_id.clone();
+                move |conn| {
+                    let r1: String = conn
+                        .query_row(
+                            "SELECT run_id FROM worker_runs WHERE trigger_message_id = ?1",
+                            rusqlite::params![m1_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    let r2: String = conn
+                        .query_row(
+                            "SELECT run_id FROM worker_runs WHERE trigger_message_id = ?1",
+                            rusqlite::params![m2_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    Ok((r1, r2))
+                }
+            })
+            .await
+            .expect("fetch r1/r2");
+
+        // Dispatch `r1` and consume it so `r1` is live on the worker.
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start("w-target", &r1, sample_dispatch_payload(&r1, "general"))
+                .await
+                .expect("dispatch r1"),
+            DispatchStartOutcome::Dispatched
+        );
+        match out_rx.try_recv().expect("consume r1") {
+            WorkerServerFrame::DispatchRequest(req) => assert_eq!(req.run_id, r1),
+            other => panic!("expected DispatchRequest(r1), got {other:?}"),
+        }
+
+        // Dispatch `r2` to saturate capacity=1 (not consumed by worker).
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start("w-target", &r2, sample_dispatch_payload(&r2, "general"))
+                .await
+                .expect("dispatch r2"),
+            DispatchStartOutcome::Dispatched
+        );
+
+        // Cancel `r1` while channel is saturated with `r2`.
+        assert!(
+            state
+                .dispatch
+                .cancel_single_run("w-target", &r1, CancelReason::Timeout)
+                .await
+                .expect("cancel r1")
+        );
+
+        assert!(disconnect_token.is_cancelled());
+        assert_eq!(out_rx.try_recv(), Err(WorkerRecvError::Disconnected));
+        assert!(
+            state
+                .dispatch
+                .is_run_cancelled_in_gate("w-target", &r1)
+                .await
+        );
+
+        let (r1_status, r2_status, r2_err): (String, String, Option<String>) = store
+            .read({
+                let r1_c = r1.clone();
+                let r2_c = r2.clone();
+                move |conn| {
+                    let s1: String = conn
+                        .query_row(
+                            "SELECT status FROM worker_runs WHERE run_id = ?1",
+                            rusqlite::params![r1_c],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    let (s2, e2): (String, Option<String>) = conn
+                        .query_row(
+                            "SELECT status, error_message FROM worker_runs WHERE run_id = ?1",
+                            rusqlite::params![r2_c],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .unwrap();
+                    Ok((s1, s2, e2))
+                }
+            })
+            .await
+            .expect("check DB statuses");
+        assert_eq!(r1_status, "cancelled");
+        assert_eq!(r2_status, "failed");
+        assert_eq!(r2_err.as_deref(), Some("ERR_DISPATCH_SEND_FAILED"));
+
+        // Saturated connection was detached, so a new dispatch fails fast with `SendFailed`.
+        let m3 = state
+            .room
+            .post_message(
+                &admin_actor(),
+                "general",
+                PostMessageRequest {
+                    body_md: "After detach @w-target".to_owned(),
+                    thread_id: None,
+                    attachment_ids: Vec::new(),
+                },
+            )
+            .await
+            .expect("post m3");
+        let r3: String = store
+            .read({
+                let m3_id = m3.message_id.clone();
+                move |conn| {
+                    Ok(conn
+                        .query_row(
+                            "SELECT run_id FROM worker_runs WHERE trigger_message_id = ?1",
+                            rusqlite::params![m3_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap())
+                }
+            })
+            .await
+            .expect("r3");
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start("w-target", &r3, sample_dispatch_payload(&r3, "general"))
+                .await
+                .expect("dispatch r3"),
+            DispatchStartOutcome::SendFailed
+        );
+    }
 }

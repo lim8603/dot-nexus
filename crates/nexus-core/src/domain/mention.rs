@@ -51,8 +51,7 @@ pub fn parse_markdown_mentions(body_md: &str) -> Vec<String> {
     let mut containers: Vec<Container> = Vec::new();
     let mut leaf = LeafBlock::None;
 
-    for raw_line in body_md.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    for line in commonmark_lines(body_md) {
         let mut cursor = LineCursor::new(line);
 
         // Phase 1: match already-open container blocks from outermost to innermost.
@@ -253,6 +252,58 @@ pub fn extract_dispatchable_mentions(
             registered_workers.contains(id) && sender_worker_id.is_none_or(|self_id| self_id != id)
         })
         .collect()
+}
+
+/// Splits Markdown input into lines according to CommonMark 0.31.2 §2.1, treating LF (`\n`),
+/// CRLF (`\r\n`), and standalone CR (`\r`) equivalently as line endings (`REQ-039 R2`).
+fn commonmark_lines(input: &str) -> CommonMarkLines<'_> {
+    CommonMarkLines {
+        rest: input,
+        finished: input.is_empty(),
+    }
+}
+
+struct CommonMarkLines<'a> {
+    rest: &'a str,
+    finished: bool,
+}
+
+impl<'a> Iterator for CommonMarkLines<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.finished {
+            return None;
+        }
+        let bytes = self.rest.as_bytes();
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b'\n' {
+                let line = &self.rest[..idx];
+                self.rest = &self.rest[idx + 1..];
+                if self.rest.is_empty() {
+                    self.finished = true;
+                }
+                return Some(line);
+            }
+            if b == b'\r' {
+                let line = &self.rest[..idx];
+                let advance = if bytes.get(idx + 1) == Some(&b'\n') {
+                    2
+                } else {
+                    1
+                };
+                self.rest = &self.rest[idx + advance..];
+                if self.rest.is_empty() {
+                    self.finished = true;
+                }
+                return Some(line);
+            }
+        }
+        let line = self.rest;
+        self.rest = "";
+        self.finished = true;
+        Some(line)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -734,10 +785,25 @@ Punctuation (@gemini-cli), [@local_qwen]: @codex-1님 and unmatched ` @after-unc
     }
 
     #[test]
-    fn markdown_mention_parser_handles_multiline_inline_code_and_crlf() {
+    fn markdown_mention_parser_handles_multiline_inline_code_crlf_and_standalone_cr() {
         let md = "Start `code span\r\nwith @inside-span`\r\noutside @worker-a\r\n```\r\n@inside-fence\r\n```\r\nend @worker-b";
         let parsed = parse_markdown_mentions(md);
         assert_eq!(parsed, vec!["worker-a", "worker-b"]);
+
+        // CommonMark §2.1: standalone CR (`\r`) is a full line ending (`REQ-039 R2`).
+        assert!(parse_markdown_mentions("설명\r> @w-target").is_empty());
+        assert!(parse_markdown_mentions("설명\r\r    @w-target").is_empty());
+        assert!(parse_markdown_mentions("설명\r```\r@w-target\r```").is_empty());
+        assert_eq!(
+            parse_markdown_mentions(
+                "설명\r> @quoted-cr\r\r@normal-after-cr\r\n    @indented-mixed"
+            ),
+            vec!["normal-after-cr", "indented-mixed"]
+        );
+        assert_eq!(
+            parse_markdown_mentions("설명\r> @quoted-cr\r\r    @indented-cr\r\n@after-cr-code"),
+            vec!["after-cr-code"]
+        );
     }
 
     #[test]
