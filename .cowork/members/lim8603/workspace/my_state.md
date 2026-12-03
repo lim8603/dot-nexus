@@ -23,7 +23,7 @@
 | `TASK-004` | 허브 HTTP/WS(`axum` + `tokio-rustls`) 방·메시지·스트리밍 파일·Human Presence·mDNS | `MS-1` | Done | 100% | 없음 (`REQ-029` 0/0/0 사인오프) |
 | `TASK-005` | 내장 Web UI(Preact + Signals + Vite → `rust-embed`, `T2` `embedded-ui` feature) | `MS-1` | Done | 100% | 없음 (`REQ-033` 0/0/0 사인오프) |
 | `TASK-006` | 공유 자원 락 · Fencing Token(`lease_id`) · FIFO 대기 큐 원자 승격 · 복구 엔진 | `MS-2` | Done | 100% | 없음 (`REQ-037` 0/0/2 사인오프 + R1·R2 보완 및 테스트 도메인 리네임 `199d15c`, Rust 98/98 통과) |
-| `TASK-007` | 동적 지휘자 · 멘션 파서 · 방 턴 예산 · Kill Switch/Resume · `DispatchFence`/`WorkerOutboundGate` · `admin` CLI | `MS-2` | Review | 100% | 없음 (`REQ-038` R1~R4 전수 해소 `5c52c80`, `REQ-039` 재검증 대기, Rust 115/115 통과) |
+| `TASK-007` | 동적 지휘자 · 멘션 파서 · 방 턴 예산 · Kill Switch/Resume · `DispatchFence`/`WorkerOutboundGate` · `admin` CLI | `MS-2` | Review | 100% | 없음 (`REQ-038`~`039` 전수 해소 `9458bce`, `REQ-040` 최종 재검증 대기, Rust 116/116 통과) |
 
 ---
 
@@ -46,11 +46,13 @@
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: **`REQ-039` 독립 재검증 결과 수신 및 사인오프** → `TASK-007` `Done` 확정 후 `TASK-008` 착수.
+- 다음 순서: **`REQ-040` 최종 재검증 결과 수신 및 사인오프** → `TASK-007` `Done` 확정 후 `TASK-008` 착수.
 
 ---
 
 ## 최근 결정/작업 메모
+
+- 2026-12-03: `REQ-039` (`review_2026-12-03_004.md`, Critical 0 · Major 2 · Minor 1) 반입 및 R1~R3 전수 해소(`9458bce`: 게이트 소유 `WorkerOutboundReceiver` + 필수 `CancellationToken` 포화 시 미전송 요청 퍼지·채널 폐쇄·강제 단절 및 타 실행 `ERR_DISPATCH_SEND_FAILED` 마감, CommonMark `commonmark_lines` 단독 CR(`\r`) 줄바꿈 지원, `review_2026-12-03_003.md`/`004.md` `> 처리 =` 표식 정합화; `fmt`/`clippy --locked` 양 feature 경고 0건 · **Rust 116/116** · `leader_budget_killswitch` **11/11** · CLI **7/7** 양 feature 통과) → `REQ-040` 최종 재검증 발행 및 Orca 리뷰어 직접 요청.
 
 - 2026-12-03: `REQ-038` (`review_2026-12-03_003.md`, Critical 0 · Major 3 · Minor 1) 반입 및 R1~R4 전수 해소(`5c52c80`: `DispatchService` 소유 태스크 취소 안전화, 턴 예산 정확 도달 시 기존 대기 자율 실행 차단·소진 알림 분리, CommonMark 컨테이너 스택 멘션 파서(lazy 인용문·들여쓰기 코드·중첩 리스트), `admin` CLI `validate_slug` + `path_segments_mut` URL 안전 조립; `fmt`/`clippy --locked` 양 feature 경고 0건 · **Rust 115/115** · `leader_budget_killswitch` **10/10** · CLI **7/7** 양 feature 통과) → `REQ-039` 최종 재검증 발행 및 Orca 리뷰어 직접 요청.
 
