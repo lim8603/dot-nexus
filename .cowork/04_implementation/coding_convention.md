@@ -27,6 +27,7 @@
 | 최종 개행 | 파일 끝 개행 1개 |
 | 대화 언어 | 한국어 |
 | 코드 / 커밋 언어 | 영문 |
+| 테스트 파일 명명 | 도메인·기능·동작 기준 (`http_ws_streaming.rs`, `locks_and_fifo.rs`, `security_and_sync.test.ts`). `taskNNN_` 등 내부 WBS 작업 번호 접두사 금지 |
 
 ### 주석 규칙 (공통)
 
