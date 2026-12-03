@@ -1030,12 +1030,15 @@ async fn execute_admin(action: AdminCommand) -> Result<(), DomainError> {
             reason,
         } => {
             let parsed_scope = parse_cli_kill_scope(&scope)?;
+            if let Some(rid) = room_id.as_deref() {
+                nexus_core::domain::mention::validate_slug(rid, "room_id")?;
+            }
             let client = build_cli_http_client(tls_ca.as_deref())?;
-            let url = format!("{}/api/v1/admin/kill-switch", hub.trim_end_matches('/'));
+            let url = build_admin_endpoint_url(&hub, &["api", "v1", "admin", "kill-switch"])?;
             let resp: KillSwitchResponse = send_admin_json_request(
                 &client,
                 reqwest::Method::POST,
-                &url,
+                url,
                 token.as_ref(),
                 &KillSwitchRequest {
                     scope: parsed_scope,
@@ -1064,12 +1067,15 @@ async fn execute_admin(action: AdminCommand) -> Result<(), DomainError> {
             room_id,
         } => {
             let parsed_scope = parse_cli_kill_scope(&scope)?;
+            if let Some(rid) = room_id.as_deref() {
+                nexus_core::domain::mention::validate_slug(rid, "room_id")?;
+            }
             let client = build_cli_http_client(tls_ca.as_deref())?;
-            let url = format!("{}/api/v1/admin/resume", hub.trim_end_matches('/'));
+            let url = build_admin_endpoint_url(&hub, &["api", "v1", "admin", "resume"])?;
             let state: KillSwitchStateDto = send_admin_json_request(
                 &client,
                 reqwest::Method::POST,
-                &url,
+                url,
                 token.as_ref(),
                 &ResumeKillSwitchRequest {
                     scope: parsed_scope,
@@ -1099,17 +1105,20 @@ async fn execute_admin(action: AdminCommand) -> Result<(), DomainError> {
                     reason,
                 },
         } => {
-            NexusDataDir::validate_single_segment(&room_id, "room_id")?;
+            nexus_core::domain::mention::validate_slug(&room_id, "room_id")?;
+            if let Some(lid) = leader_id.as_deref() {
+                nexus_core::domain::mention::validate_slug(lid, "leader_id")?;
+            }
             let parsed_type = parse_cli_leader_type(&leader_type)?;
             let client = build_cli_http_client(tls_ca.as_deref())?;
-            let url = format!(
-                "{}/api/v1/admin/rooms/{room_id}/leader",
-                hub.trim_end_matches('/')
-            );
+            let url = build_admin_endpoint_url(
+                &hub,
+                &["api", "v1", "admin", "rooms", &room_id, "leader"],
+            )?;
             let room: RoomSummary = send_admin_json_request(
                 &client,
                 reqwest::Method::PUT,
-                &url,
+                url,
                 token.as_ref(),
                 &SetRoomLeaderRequest {
                     leader_type: parsed_type,
@@ -1139,16 +1148,16 @@ async fn execute_admin(action: AdminCommand) -> Result<(), DomainError> {
                     turn_budget,
                 },
         } => {
-            NexusDataDir::validate_single_segment(&room_id, "room_id")?;
+            nexus_core::domain::mention::validate_slug(&room_id, "room_id")?;
             let client = build_cli_http_client(tls_ca.as_deref())?;
-            let url = format!(
-                "{}/api/v1/admin/rooms/{room_id}/budget",
-                hub.trim_end_matches('/')
-            );
+            let url = build_admin_endpoint_url(
+                &hub,
+                &["api", "v1", "admin", "rooms", &room_id, "budget"],
+            )?;
             let room: RoomSummary = send_admin_json_request(
                 &client,
                 reqwest::Method::PUT,
-                &url,
+                url,
                 token.as_ref(),
                 &SetRoomBudgetRequest { turn_budget },
             )
@@ -1171,16 +1180,16 @@ async fn execute_admin(action: AdminCommand) -> Result<(), DomainError> {
                     resource,
                 },
         } => {
-            NexusDataDir::validate_single_segment(&resource, "resource")?;
+            nexus_core::domain::mention::validate_slug(&resource, "resource")?;
             let client = build_cli_http_client(tls_ca.as_deref())?;
-            let url = format!(
-                "{}/api/v1/admin/locks/{resource}/force-release",
-                hub.trim_end_matches('/')
-            );
+            let url = build_admin_endpoint_url(
+                &hub,
+                &["api", "v1", "admin", "locks", &resource, "force-release"],
+            )?;
             let resp: ReleaseLockResponse = send_admin_json_request(
                 &client,
                 reqwest::Method::POST,
-                &url,
+                url,
                 token.as_ref(),
                 &EmptyJsonBody {},
             )
@@ -1248,13 +1257,40 @@ fn parse_cli_leader_type(raw: &str) -> Result<LeaderType, DomainError> {
     }
 }
 
+fn build_admin_endpoint_url(hub: &str, segments: &[&str]) -> Result<reqwest::Url, DomainError> {
+    let mut url = reqwest::Url::parse(hub)
+        .map_err(|err| DomainError::validation(format!("Invalid --hub URL '{hub}': {err}")))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(DomainError::validation(format!(
+            "Unsupported --hub URL scheme '{}'; expected 'http' or 'https'.",
+            url.scheme()
+        )));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(DomainError::validation(
+            "--hub base URL must not contain query parameters or fragments.",
+        ));
+    }
+    {
+        let mut path_segments = url.path_segments_mut().map_err(|()| {
+            DomainError::validation(format!("--hub URL '{hub}' cannot be a base URL."))
+        })?;
+        path_segments.pop_if_empty();
+        for seg in segments {
+            path_segments.push(seg);
+        }
+    }
+    Ok(url)
+}
+
 async fn send_admin_json_request<B: serde::Serialize, R: serde::de::DeserializeOwned>(
     client: &reqwest::Client,
     method: reqwest::Method,
-    url: &str,
+    url: reqwest::Url,
     token: Option<&SecretToken>,
     body: &B,
 ) -> Result<R, DomainError> {
+    let url_display = url.as_str().to_owned();
     let mut req = client.request(method, url).json(body);
     if let Some(tok) = token {
         req = req.bearer_auth(tok.expose());
@@ -1262,7 +1298,7 @@ async fn send_admin_json_request<B: serde::Serialize, R: serde::de::DeserializeO
     let resp = req.send().await.map_err(|err| {
         DomainError::new(
             ErrorCode::ErrInternal,
-            format!("Failed to contact hub endpoint '{url}': {err}"),
+            format!("Failed to contact hub endpoint '{url_display}': {err}"),
         )
     })?;
     let status = resp.status();
@@ -1280,13 +1316,13 @@ async fn send_admin_json_request<B: serde::Serialize, R: serde::de::DeserializeO
             } else {
                 ErrorCode::ErrInternal
             },
-            format!("Hub returned HTTP {status} for '{url}'."),
+            format!("Hub returned HTTP {status} for '{url_display}'."),
         ));
     }
     resp.json::<R>().await.map_err(|err| {
         DomainError::new(
             ErrorCode::ErrInternal,
-            format!("Failed to decode hub response from '{url}': {err}"),
+            format!("Failed to decode hub response from '{url_display}': {err}"),
         )
     })
 }
@@ -1929,5 +1965,101 @@ mod tests {
             .await
             .expect("join server")
             .expect("clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn admin_cli_rejects_url_smuggling_identifiers_and_builds_segment_safe_urls() {
+        use nexus_protocol::ErrorCode;
+
+        // 1. Segment-safe URL builder handles trailing slashes and encodes special segments cleanly.
+        let url = super::build_admin_endpoint_url(
+            "http://127.0.0.1:4200/",
+            &[
+                "api",
+                "v1",
+                "admin",
+                "locks",
+                "build-cache",
+                "force-release",
+            ],
+        )
+        .expect("valid admin URL");
+        assert_eq!(
+            url.as_str(),
+            "http://127.0.0.1:4200/api/v1/admin/locks/build-cache/force-release"
+        );
+        // Even if a raw caller passes `?`/`#`/`%`, path_segments_mut percent-encodes them as a
+        // single path segment rather than splitting into query/fragment.
+        let encoded = super::build_admin_endpoint_url(
+            "http://127.0.0.1:4200",
+            &["api", "v1", "admin", "rooms", "general?x#y", "budget"],
+        )
+        .expect("segment encoding");
+        assert_eq!(encoded.query(), None);
+        assert_eq!(encoded.fragment(), None);
+        assert_eq!(encoded.path(), "/api/v1/admin/rooms/general%3Fx%23y/budget");
+        // Base `--hub` with query/fragment or non-http scheme is rejected.
+        assert!(
+            super::build_admin_endpoint_url("http://127.0.0.1:4200?foo=bar", &["api"]).is_err()
+        );
+        assert!(super::build_admin_endpoint_url("file:///etc/passwd", &["api"]).is_err());
+
+        // 2. CLI identifier validation rejects percent-encoded, query, and fragment smuggling
+        //    values BEFORE contacting any hub (`REQ-038 R4`).
+        for bad_resource in [
+            "build%2dcache",
+            "build?x",
+            "build#x",
+            "../evil",
+            "UpperCase",
+        ] {
+            let cmd = Cli::try_parse_from([
+                "dot-nexus",
+                "admin",
+                "lock",
+                "force-release",
+                "--hub",
+                "http://127.0.0.1:1",
+                "--resource",
+                bad_resource,
+            ])
+            .expect("parse lock force-release");
+            let err = execute(cmd.command)
+                .await
+                .expect_err("smuggled resource must be rejected client-side");
+            assert!(
+                matches!(
+                    err.code,
+                    ErrorCode::ErrValidation | ErrorCode::ErrPathTraversal
+                ),
+                "unexpected error for resource '{bad_resource}': {err:?}"
+            );
+        }
+
+        for bad_room in ["general%2d1", "general?x", "general#x", "../evil"] {
+            let cmd = Cli::try_parse_from([
+                "dot-nexus",
+                "admin",
+                "budget",
+                "set",
+                "--hub",
+                "http://127.0.0.1:1",
+                "--room-id",
+                bad_room,
+                "--turn-budget",
+                "4",
+            ])
+            .expect("parse budget set");
+            let err = execute(cmd.command)
+                .await
+                .expect_err("smuggled room_id must be rejected client-side");
+            assert!(
+                matches!(
+                    err.code,
+                    ErrorCode::ErrValidation | ErrorCode::ErrPathTraversal
+                ),
+                "unexpected error for room_id '{bad_room}': {err:?}"
+            );
+        }
     }
 }

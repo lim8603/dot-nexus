@@ -1612,10 +1612,9 @@ impl RoomService {
                             }
 
                             let blocked_targets = &daemon_mentions[admitted_count..];
-                            let hit_budget_limit =
-                                !blocked_targets.is_empty() && new_auto_count >= room_budget;
+                            let reached_budget_limit = new_auto_count >= room_budget;
                             if !blocked_targets.is_empty() {
-                                let err_msg = if hit_budget_limit {
+                                let err_msg = if reached_budget_limit {
                                     "ERR_TURN_BUDGET_EXHAUSTED: room autonomous turn budget reached."
                                 } else {
                                     "ERR_TURN_BUDGET_EXHAUSTED: autonomous fan-out limit (4) exceeded."
@@ -1661,28 +1660,48 @@ impl RoomService {
                                         }
                                     }
                                 }
+                            }
 
-                                // When room budget is exhausted, block any other pre-existing queued
-                                // autonomous work in this room (leaving running turns untouched and
-                                // other rooms unaffected, `US-004 AC-2`).
-                                if hit_budget_limit {
-                                    let extra_blocked = block_queued_autonomous_runs_in_room_tx(
-                                        tx,
-                                        &target_room,
-                                        &admitted_run_ids,
-                                        &created_at_str,
-                                    )?;
-                                    run_updates.extend(extra_blocked);
-                                }
+                            // When room budget is reached (including an exact hit with zero overflow
+                            // targets on the current message, `REQ-038 R2`), block any pre-existing
+                            // queued autonomous work in this room while preserving running turns,
+                            // Human-triggered runs, other rooms, and this message's admitted runs
+                            // (`FR-010`, `US-004 AC-2`).
+                            let mut extra_blocked_count = 0usize;
+                            if reached_budget_limit {
+                                let extra_blocked = block_queued_autonomous_runs_in_room_tx(
+                                    tx,
+                                    &target_room,
+                                    &admitted_run_ids,
+                                    &created_at_str,
+                                )?;
+                                extra_blocked_count = extra_blocked.len();
+                                run_updates.extend(extra_blocked);
+                            }
 
-                                let blocked_list: Vec<String> =
-                                    blocked_targets.iter().map(|w| format!("@{w}")).collect();
-                                let sys_body = if hit_budget_limit {
-                                    format!(
-                                        "Turn budget reached ({new_auto_count}/{room_budget}) — Human confirmation required. Blocked: {}.",
-                                        blocked_list.join(", ")
-                                    )
+                            if reached_budget_limit || !blocked_targets.is_empty() {
+                                let sys_body = if reached_budget_limit {
+                                    if !blocked_targets.is_empty() {
+                                        let blocked_list: Vec<String> = blocked_targets
+                                            .iter()
+                                            .map(|w| format!("@{w}"))
+                                            .collect();
+                                        format!(
+                                            "Turn budget reached ({new_auto_count}/{room_budget}) — Human confirmation required. Blocked: {}.",
+                                            blocked_list.join(", ")
+                                        )
+                                    } else if extra_blocked_count > 0 {
+                                        format!(
+                                            "Turn budget reached ({new_auto_count}/{room_budget}) — Human confirmation required. Blocked {extra_blocked_count} queued autonomous run(s)."
+                                        )
+                                    } else {
+                                        format!(
+                                            "Turn budget reached ({new_auto_count}/{room_budget}) — Human confirmation required."
+                                        )
+                                    }
                                 } else {
+                                    let blocked_list: Vec<String> =
+                                        blocked_targets.iter().map(|w| format!("@{w}")).collect();
                                     format!(
                                         "Autonomous fan-out limit ({MAX_AUTO_FANOUT}) reached for message; skipped: {}.",
                                         blocked_list.join(", ")
