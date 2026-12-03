@@ -23,6 +23,7 @@
 | `TASK-004` | 허브 HTTP/WS(`axum` + `tokio-rustls`) 방·메시지·스트리밍 파일·Human Presence·mDNS | `MS-1` | Done | 100% | 없음 (`REQ-029` 0/0/0 사인오프) |
 | `TASK-005` | 내장 Web UI(Preact + Signals + Vite → `rust-embed`, `T2` `embedded-ui` feature) | `MS-1` | Done | 100% | 없음 (`REQ-033` 0/0/0 사인오프) |
 | `TASK-006` | 공유 자원 락 · Fencing Token(`lease_id`) · FIFO 대기 큐 원자 승격 · 복구 엔진 | `MS-2` | Done | 100% | 없음 (`REQ-037` 0/0/2 사인오프 + R1·R2 보완 및 테스트 도메인 리네임 `199d15c`, Rust 98/98 통과) |
+| `TASK-007` | 동적 지휘자 · 멘션 파서 · 방 턴 예산 · Kill Switch/Resume · `DispatchFence`/`WorkerOutboundGate` · `admin` CLI | `MS-2` | Review | 100% | 없음 (`REQ-038` 독립 리뷰 대기, `55ed789`, Rust 109/109 통과) |
 
 ---
 
@@ -45,11 +46,13 @@
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: **`TASK-007`** (동적 지휘자 · 멘션 파서 · 방 턴 예산 · Kill Switch/Resume · `DispatchFence`/`WorkerOutboundGate`) 착수.
+- 다음 순서: **`REQ-038` 독립 리뷰 결과 수신 및 반영** → `TASK-007` `Done` 확정 후 `TASK-008` 착수.
 
 ---
 
 ## 최근 결정/작업 메모
+
+- 2026-12-03: **`TASK-007` 구현 및 검증 완료(`55ed789`)** — 동적 지휘자(`set`/`transfer`, `403 ERR_NOT_LEADER`, `409 ERR_STALE_CONNECTION`), CommonMark 마크다운 멘션 파서(코드블록·인라인 코드·인용문·자기 멘션·이메일/경로 차단), 방 턴 예산(Per-Dispatch 1:1 차감 · Fan-out `4` · `blocked_budget` · Human 리셋 비자동재개), 방/전역 Kill Switch(`Summarizing` 포함 취소) 및 명시적 Admin Resume, `DispatchService`(`DispatchFence (RwLock)` → `WorkerOutboundGate` → `HubStore` 단일 직렬화 경계 A/B · `CancelledRunSet` 툼스톤 · `ERR_DISPATCH_SEND_FAILED`), `dot-nexus admin` CLI 5종(`kill`/`resume`/`leader set`/`budget set`/`lock force-release`). `fmt`/`clippy --locked` 양 feature 경고 0건 · **Rust 109/109** (`leader_budget_killswitch` **6/6**, CLI **6/6**) 양 feature 통과 → `REQ-038` 발행 및 Orca 리뷰어 직접 요청.
 
 - 2026-12-03: `REQ-037` (`review_2026-12-03_002.md`, 통과 권고 · Critical 0 · Major 0 · Minor 2 · 기준점 `3932c69` 전진) 반입 및 사인오프 수락 → **`TASK-006` `Done` 확정**. Minor 2건(직접 future 폴링 제어, 강제 해제 실패 직후 `lock_leases` 단언) 즉시 보완 및 Human 지시에 따른 통합 테스트 2개 도메인 명명 리네임(`http_ws_streaming.rs`, `locks_and_fifo.rs`, `199d15c`) + `coding_convention.md` 명명 규칙 추가 완료 (`fmt`/`clippy --locked` 양 feature 경고 0건 · **Rust 98/98** · `locks_and_fifo` **14/14** 양 feature 통과). 다음은 `TASK-007`.
 
