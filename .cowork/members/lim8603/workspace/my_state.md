@@ -11,7 +11,7 @@
 | 이름 | lim8603 |
 | 역할 (Role ID) | 프로젝트 오너 (Master) |
 | 활성 Milestone | `MS-2` (`project_state.md` 기준) |
-| 마지막 갱신일 | 2026-12-02 |
+| 마지막 갱신일 | 2026-12-03 |
 | 참조 세션 로그 | `session_2026-12-02_001.md` |
 
 ---
@@ -22,7 +22,7 @@
 |---|---|---|---|---|---|
 | `TASK-004` | 허브 HTTP/WS(`axum` + `tokio-rustls`) 방·메시지·스트리밍 파일·Human Presence·mDNS | `MS-1` | Done | 100% | 없음 (`REQ-029` 0/0/0 사인오프) |
 | `TASK-005` | 내장 Web UI(Preact + Signals + Vite → `rust-embed`, `T2` `embedded-ui` feature) | `MS-1` | Done | 100% | 없음 (`REQ-033` 0/0/0 사인오프) |
-| `TASK-006` | 공유 자원 락 · Fencing Token(`lease_id`) · FIFO 대기 큐 원자 승격 · 복구 엔진 | `MS-2` | Review | 100% | `REQ-035` 재검증 대기 (`REQ-034` R1~R3 해소, Rust 95/95 통과) |
+| `TASK-006` | 공유 자원 락 · Fencing Token(`lease_id`) · FIFO 대기 큐 원자 승격 · 복구 엔진 | `MS-2` | Review | 100% | `REQ-036` 재검증 대기 (`REQ-035` R1~R2 해소, Rust 97/97 통과) |
 
 ---
 
@@ -45,11 +45,13 @@
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: `REQ-035` (`TASK-006` `REQ-034` R1~R3 해소 재검증) 사인오프 → **`TASK-007`** 착수.
+- 다음 순서: `REQ-036` (`TASK-006` `REQ-035` R1~R2 해소 재검증) 사인오프 → **`TASK-007`** 착수.
 
 ---
 
 ## 최근 결정/작업 메모
+
+- 2026-12-03: `REQ-035` (`review_2026-12-02_002.md`, Critical 0 · Major 1 · Minor 1) 반입 및 R1~R2 전수 해소(`inspect_wait_state` 기승격 소유권 선확인으로 소유권-응답 일치화, `LockNotifierRegistry` 참조 카운트 + RAII `LockNotifierGuard` 자원별 `Notify` 즉시 회수, `fmt`/`clippy --locked` 양 feature 경고 0건 · **Rust 97/97** · `task006_locks_and_fifo` **13/13** 양 feature 통과) → `REQ-036` 재검증 발행 및 Orca 독립 리뷰어 요청.
 
 - 2026-12-02: `REQ-034` (`review_2026-12-02_001.md`, Critical 0 · Major 3 · Minor 0) 반입 및 R1~R3 전수 해소(트랜잭션 진입 후 `clock.now_utc()` 단일 시각 통일, Additive `v5` `0005_lock_leases_history` 영속 Fencing Token 이력 및 `recover_on_boot` 만료 갱신, FIFO 승격·Bounded Wait 게이트 미션 `Planning`/`AwaitingApproval` 재검증 및 차단 후보 제거, `fmt`/`clippy --locked` 양 feature 경고 0건 · **Rust 95/95** · `task006_locks_and_fifo` **11/11** 양 feature 통과) → `REQ-035` 재검증 발행 및 Orca 리뷰어 직접 요청.
 
