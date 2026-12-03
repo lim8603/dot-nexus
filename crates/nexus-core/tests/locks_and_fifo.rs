@@ -17,7 +17,7 @@ use futures_util::StreamExt;
 use nexus_core::domain::model::{ActorContext, DomainEvent, HubConfig};
 use nexus_core::infra::fs::NexusDataDir;
 use nexus_core::infra::store::{HubStore, format_utc_ts};
-use nexus_core::ports::{EventPublisher, FixedClock, RecordingEventPublisher};
+use nexus_core::ports::{FixedClock, RecordingEventPublisher};
 use nexus_core::{AppState, BoundHubServer, build_router};
 use nexus_protocol::ws::UiServerFrame;
 use nexus_protocol::{
@@ -2236,78 +2236,26 @@ async fn fifo_promotion_blocks_waiter_entering_gated_mission_plan_on_release_exp
     );
 }
 
-/// Regression test for `REQ-035 R1` & `REQ-036 R2` (reverse order with deterministic barrier):
-/// When waiter B is eligible at promotion commit time (A releases `res-rev` -> B promoted to
-/// `lease_b`), and B subsequently enters a gated mission `Planning` phase strictly BEFORE B's
-/// woken `inspect_wait_state` runs, B's `acquire_lock` MUST return `Acquired { lock(lease_b) }`
-/// matching `ReleaseLockResponse`, active `locks`, persistent `lock_leases`, and the recorded
-/// `DomainEvent::LockPromoted` rather than failing with `409 ERR_PLAN_LOCKED`.
+/// Regression test for `REQ-035 R1`, `REQ-036 R2`, & `REQ-037 R1` (reverse order):
+/// Drives B's bounded-wait future directly on the test task so neither `Notify` nor the 1s poll
+/// timer can trigger `inspect_wait_state` until BOTH A's release (promoting eligible B to
+/// `lease_b`) AND B's gated-mission `Planning` run have committed in SQLite. Verifies that B's
+/// `acquire_lock` returns `Acquired { lock(lease_b) }` matching `ReleaseLockResponse`, active
+/// `locks`, persistent `lock_leases`, and the recorded `DomainEvent::LockPromoted`.
 #[tokio::test]
 async fn promoted_waiter_entering_plan_before_inspect_returns_acquired_matching_ownership() {
     use std::future::Future;
-    use std::sync::Mutex as StdMutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::{Context, Waker};
-
-    /// Wraps `RecordingEventPublisher` and pauses synchronously on the SQLite writer thread
-    /// inside `commit_post_effects` right when `DomainEvent::LockPromoted` for `(res-rev, w-b)`
-    /// is published — strictly AFTER A's release commits and strictly BEFORE `notify_resources`
-    /// can wake B's bounded-wait task (`REQ-036 R2`).
-    struct GateOnPromotedEventPublisher {
-        inner: Arc<RecordingEventPublisher>,
-        promoted_tx: StdMutex<Option<tokio::sync::oneshot::Sender<u64>>>,
-        allow_notify_rx: StdMutex<Option<std::sync::mpsc::Receiver<()>>>,
-    }
-
-    impl EventPublisher for GateOnPromotedEventPublisher {
-        fn publish(&self, event: DomainEvent) {
-            let match_lease = match &event {
-                DomainEvent::LockPromoted {
-                    worker_id,
-                    resource_name,
-                    lock,
-                    ..
-                } if resource_name == "res-rev" && worker_id == "w-b" => Some(lock.lease_id),
-                _ => None,
-            };
-            self.inner.publish(event);
-            if let Some(lease_id) = match_lease {
-                if let Some(tx) = self
-                    .promoted_tx
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .take()
-                {
-                    let _ = tx.send(lease_id);
-                }
-                if let Some(rx) = self
-                    .allow_notify_rx
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .take()
-                {
-                    let _ = rx.recv();
-                }
-            }
-        }
-    }
 
     let start = Utc.with_ymd_and_hms(2026, 12, 3, 9, 0, 0).unwrap();
     let clock = Arc::new(FixedClock::new(start));
     let recorder = Arc::new(RecordingEventPublisher::new());
-    let (promoted_tx, promoted_rx) = tokio::sync::oneshot::channel::<u64>();
-    let (allow_notify_tx, allow_notify_rx) = std::sync::mpsc::channel::<()>();
-    let gated_events: Arc<dyn EventPublisher> = Arc::new(GateOnPromotedEventPublisher {
-        inner: Arc::clone(&recorder),
-        promoted_tx: StdMutex::new(Some(promoted_tx)),
-        allow_notify_rx: StdMutex::new(Some(allow_notify_rx)),
-    });
     let store = Arc::new(HubStore::in_memory().expect("in-memory store"));
     let state = Arc::new(AppState::new(
         HubConfig::default(),
         Arc::clone(&store),
         clock.clone(),
-        gated_events,
+        recorder.clone(),
     ));
     let boot = state.auth.bootstrap().await.expect("bootstrap");
     let worker_tok = boot.initial_worker_token.expect("worker token");
@@ -2335,37 +2283,37 @@ async fn promoted_waiter_entering_plan_before_inspect_returns_acquired_matching_
         AcquireLockResponse::Queued { .. } => panic!("expected acquire"),
     };
 
-    // B enters bounded wait (`wait_timeout_sec = 10`) on `res-rev`.
-    let b_finished = Arc::new(AtomicBool::new(false));
-    let b_finished_flag = Arc::clone(&b_finished);
-    let b_lock_svc = state.lock.clone();
-    let b_actor_clone = actor_b.clone();
-    let b_bounded = tokio::spawn(async move {
-        let res = b_lock_svc
-            .acquire_lock(
-                &b_actor_clone,
-                "res-rev",
-                AcquireLockRequest {
-                    ttl_sec: Some(60),
-                    wait_timeout_sec: Some(10),
-                    queue_timeout_sec: Some(600),
-                    ..AcquireLockRequest::default()
-                },
-            )
-            .await;
-        b_finished_flag.store(true, Ordering::SeqCst);
-        res
-    });
+    // Drive B's bounded-wait future directly on this task (NOT spawned) so polling is strictly
+    // controlled: neither `Notify` nor the 1s poll timer can run `inspect_wait_state` while we
+    // commit A's release and B's planning run (`REQ-037 R1`).
+    let mut b_fut = Box::pin(state.lock.acquire_lock(
+        &actor_b,
+        "res-rev",
+        AcquireLockRequest {
+            ttl_sec: Some(60),
+            wait_timeout_sec: Some(10),
+            queue_timeout_sec: Some(600),
+            ..AcquireLockRequest::default()
+        },
+    ));
+    let mut noop_cx = Context::from_waker(Waker::noop());
 
-    // Wait until B has subscribed to the notifier, then queue C at position 2 (which also drains
-    // the FIFO writer past B's initial `inspect_wait_state` so B is parked on `notified.await`).
-    for _ in 0..100 {
+    // Step 1: Advance `b_fut` until `try_acquire_once` commits and `subscribe("res-rev")` runs
+    // (which synchronously enqueues B's initial `inspect_wait_state` onto the writer FIFO).
+    for _ in 0..200 {
+        assert!(
+            b_fut.as_mut().poll(&mut noop_cx).is_pending(),
+            "B must remain pending while A owns res-rev"
+        );
         if state.lock.active_wait_notifier_count() == 1 {
             break;
         }
         tokio::time::sleep(StdDuration::from_millis(5)).await;
     }
     assert_eq!(state.lock.active_wait_notifier_count(), 1);
+
+    // Step 2: Queue C at position 2 (also drains the FIFO writer past B's initial
+    // `inspect_wait_state`), then poll `b_fut` once more so it parks on `select! { notified, sleep }`.
     assert!(matches!(
         state
             .lock
@@ -2383,94 +2331,67 @@ async fn promoted_waiter_entering_plan_before_inspect_returns_acquired_matching_
             .expect("c queues at pos 2"),
         AcquireLockResponse::Queued { position: 2, .. }
     ));
-
-    // Step 1: Start A's release. Because `GateOnPromotedEventPublisher` pauses synchronously on
-    // the writer thread when `LockPromoted(res-rev, w-b)` is emitted (BEFORE `notify_resources`),
-    // receiving `promoted_rx` proves A's promotion committed while B is STILL parked.
-    let lock_svc_a = state.lock.clone();
-    let actor_a_clone = actor_a.clone();
-    let a_release_task = tokio::spawn(async move {
-        lock_svc_a
-            .release_lock(
-                &actor_a_clone,
-                "res-rev",
-                ReleaseLockRequest { lease_id: lease_a },
-            )
-            .await
-    });
-    let event_lease_b = tokio::time::timeout(StdDuration::from_secs(2), promoted_rx)
-        .await
-        .expect("LockPromoted gate must fire promptly")
-        .expect("receive promoted lease id");
     assert!(
-        !b_finished.load(Ordering::SeqCst),
-        "B must still be parked in bounded wait before notify_resources runs"
+        b_fut.as_mut().poll(&mut noop_cx).is_pending(),
+        "B must remain parked after initial inspect_wait_state"
     );
 
-    // Step 2: Synchronously enqueue the planning-phase write onto the FIFO writer channel BEFORE
-    // releasing the `post_commit` gate (`send_writer_job` runs on the very first `poll`).
-    // This guarantees `release -> planning_commit -> B.inspect_wait_state` with zero sleeps.
-    let b_finished_in_plan = Arc::clone(&b_finished);
-    let ts_plan = now_str.clone();
-    let mut plan_fut = Box::pin(store.write(move |tx| {
-        assert!(
-            !b_finished_in_plan.load(Ordering::SeqCst),
-            "planning run MUST commit before B's bounded wait returns"
-        );
-        let tid = new_uuid_v7();
-        let rid = new_uuid_v7();
-        tx.execute(
-            "INSERT INTO threads (
-                thread_id, room_id, root_message_id, kind, title, status,
-                moderator_type, moderator_id, max_turns, used_turns,
-                require_plan_approval, plan_version, created_by, created_at, updated_at
-             ) VALUES (
-                ?1, 'general', NULL, 'mission', 'Reverse Order Plan Entry', 'planning',
-                'worker', 'w-b', 10, 0, 1, 0, 'admin', ?2, ?2
-             )",
-            rusqlite::params![tid, ts_plan],
+    // Step 3: While `b_fut` is NOT polled at all, commit A's release (promoting eligible B to
+    // `lease_b`) AND THEN commit B entering a gated mission `planning` run.
+    let rel_res = state
+        .lock
+        .release_lock(
+            &actor_a,
+            "res-rev",
+            ReleaseLockRequest { lease_id: lease_a },
         )
-        .expect("insert planning thread");
-        tx.execute(
-            "INSERT INTO worker_runs (
-                run_id, worker_id, generation, connection_id, adapter_kind, model_id,
-                room_id, thread_id, trigger_kind, mission_phase,
-                origin_actor_type, status, created_at
-             ) VALUES (
-                ?1, 'w-b', 1, NULL, 'claude_code', 'claude',
-                'general', ?2, 'mission', 'planning',
-                'orchestrator', 'running', ?3
-             )",
-            rusqlite::params![rid, tid, ts_plan],
-        )
-        .expect("insert planning run");
-        Ok(())
-    }));
-    let mut noop_cx = Context::from_waker(Waker::noop());
-    assert!(
-        plan_fut.as_mut().poll(&mut noop_cx).is_pending(),
-        "planning write must be enqueued in the blocked writer FIFO channel"
-    );
-
-    // Step 3: Release the `post_commit` gate -> `notify_resources` wakes B, whose `inspect_wait_state`
-    // is enqueued strictly AFTER `plan_fut`.
-    allow_notify_tx.send(()).expect("release post_commit gate");
-
-    let rel_res = a_release_task
         .await
-        .expect("join a release")
         .expect("a release succeeds");
     assert_eq!(rel_res.promoted_worker_id.as_deref(), Some("w-b"));
     let promoted_lease_b = rel_res
         .promoted_lease_id
         .expect("promoted lease id for w-b");
-    assert_eq!(promoted_lease_b, event_lease_b);
-    plan_fut.await.expect("commit planning run");
 
-    let b_resp = tokio::time::timeout(StdDuration::from_secs(2), b_bounded)
+    let ts_plan = now_str.clone();
+    store
+        .write(move |tx| {
+            let tid = new_uuid_v7();
+            let rid = new_uuid_v7();
+            tx.execute(
+                "INSERT INTO threads (
+                    thread_id, room_id, root_message_id, kind, title, status,
+                    moderator_type, moderator_id, max_turns, used_turns,
+                    require_plan_approval, plan_version, created_by, created_at, updated_at
+                 ) VALUES (
+                    ?1, 'general', NULL, 'mission', 'Reverse Order Plan Entry', 'planning',
+                    'worker', 'w-b', 10, 0, 1, 0, 'admin', ?2, ?2
+                 )",
+                rusqlite::params![tid, ts_plan],
+            )
+            .expect("insert planning thread");
+            tx.execute(
+                "INSERT INTO worker_runs (
+                    run_id, worker_id, generation, connection_id, adapter_kind, model_id,
+                    room_id, thread_id, trigger_kind, mission_phase,
+                    origin_actor_type, status, created_at
+                 ) VALUES (
+                    ?1, 'w-b', 1, NULL, 'claude_code', 'claude',
+                    'general', ?2, 'mission', 'planning',
+                    'orchestrator', 'running', ?3
+                 )",
+                rusqlite::params![rid, tid, ts_plan],
+            )
+            .expect("insert planning run");
+            Ok(())
+        })
         .await
-        .expect("b bounded wait must wake promptly")
-        .expect("join b")
+        .expect("commit planning run");
+
+    // Step 4: Resume `b_fut` — its woken `inspect_wait_state` is strictly guaranteed to run
+    // AFTER both promotion and planning committed (immune to 1s poll timer races).
+    let b_resp = tokio::time::timeout(StdDuration::from_secs(2), b_fut)
+        .await
+        .expect("b bounded wait must resolve promptly")
         .expect("already-promoted waiter must receive Acquired, not 409 ERR_PLAN_LOCKED");
     match b_resp {
         AcquireLockResponse::Acquired { lock } => {
@@ -2830,6 +2751,38 @@ async fn sql_abort_during_acquire_release_and_force_release_rolls_back_atomicall
     assert_eq!(
         waiters_after_force_fail, orig_waiters,
         "B and C FIFO waiter rows and seq numbers must remain untouched after force-release rollback"
+    );
+    // `REQ-037 R2`: Also assert persistent `lock_leases` history remained strictly `(active, NULL)`
+    // after the failed Admin force-release (never left as `force_released`).
+    let leases_after_force_fail: Vec<(u64, String, String, Option<String>)> = store
+        .read(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT lease_id, owner_worker_id, status, ended_at
+                     FROM lock_leases
+                     WHERE resource_name = 'res-rel-fail'
+                     ORDER BY lease_id ASC",
+                )
+                .unwrap();
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        u64::try_from(r.get::<_, i64>(0)?).unwrap(),
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                    ))
+                })
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            Ok(rows)
+        })
+        .await
+        .expect("query lock_leases after force-release rollback");
+    assert_eq!(
+        leases_after_force_fail,
+        vec![(lease_a, "w-a".to_owned(), "active".to_owned(), None)]
     );
 
     // Drop trigger and confirm normal release + promotion still works cleanly afterward.
