@@ -12,7 +12,7 @@
 | 역할 (Role ID) | 프로젝트 오너 (Master) |
 | 활성 Milestone | `MS-2` (`project_state.md` 기준) |
 | 마지막 갱신일 | 2026-12-03 |
-| 참조 세션 로그 | `session_2026-12-02_001.md` |
+| 참조 세션 로그 | `session_2026-12-03_001.md` |
 
 ---
 
@@ -23,7 +23,7 @@
 | `TASK-004` | 허브 HTTP/WS(`axum` + `tokio-rustls`) 방·메시지·스트리밍 파일·Human Presence·mDNS | `MS-1` | Done | 100% | 없음 (`REQ-029` 0/0/0 사인오프) |
 | `TASK-005` | 내장 Web UI(Preact + Signals + Vite → `rust-embed`, `T2` `embedded-ui` feature) | `MS-1` | Done | 100% | 없음 (`REQ-033` 0/0/0 사인오프) |
 | `TASK-006` | 공유 자원 락 · Fencing Token(`lease_id`) · FIFO 대기 큐 원자 승격 · 복구 엔진 | `MS-2` | Done | 100% | 없음 (`REQ-037` 0/0/2 사인오프 + R1·R2 보완 및 테스트 도메인 리네임 `199d15c`, Rust 98/98 통과) |
-| `TASK-007` | 동적 지휘자 · 멘션 파서 · 방 턴 예산 · Kill Switch/Resume · `DispatchFence`/`WorkerOutboundGate` · `admin` CLI | `MS-2` | Review | 100% | 없음 (`REQ-038`~`039` 전수 해소 `9458bce`, `REQ-040` 최종 재검증 대기, Rust 116/116 통과) |
+| `TASK-007` | 동적 지휘자 · 멘션 파서 · 방 턴 예산 · Kill Switch/Resume · `DispatchFence`/`WorkerOutboundGate` · `admin` CLI | `MS-2` | Review | 100% | 없음 (`REQ-038`~`040` 전수 해소 `880d74f`, `REQ-041` 최종 재검증 대기, Rust 117/117 통과) |
 
 ---
 
@@ -40,17 +40,20 @@
 | #007 | 2026-11-28 | `REQ-021` 사인오프(`TASK-002` `Done`), `TASK-003` 구현 및 `REQ-022`~`023` 전수 해소(66/66 통과), macOS CI·릴리즈 대상 추가(`DEC-020`, `T3`) 및 `REQ-024` 최종 재검증 발행 | `MS-1` | `TASK-002` (`Done`), `TASK-003` (`Review`) | 완료(인계) |
 | #008 | 2026-11-29 | `REQ-029` 사인오프(`TASK-004` `Done`), `TASK-005` 구현(`T2` 해소) 및 `REQ-030`~`033` 사인오프 → `MS-1` 완료 | `MS-1` | `TASK-004` (`Done`), `TASK-005` (`Done`) | 완료(마감) |
 | #009 | 2026-12-02 | `review_2026-11-30_001` 정리, `MS-2` `TASK-006` 구현 및 `REQ-034` R1~R3 전수 해소(Rust 95/95) → `REQ-035` 재검증 발행 | `MS-2` | `TASK-006` (`Review`) | 완료(마감) |
+| #010 | 2026-12-03 | `TASK-006` `REQ-035`~`037` 사인오프(`Done`) · 테스트 도메인 리네임(`199d15c`), `TASK-007` 구현(`55ed789`) 및 `REQ-038`~`040` 전수 해소(`880d74f`, Rust 117/117) → `REQ-041` 최종 재검증 발송 후 마감 | `MS-2` | `TASK-006` (`Done`), `TASK-007` (`Review`) | 완료(마감) |
 
 ---
 
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: **`REQ-040` 최종 재검증 결과 수신 및 사인오프** → `TASK-007` `Done` 확정 후 `TASK-008` 착수.
+- 다음 순서: **`REQ-041` 최종 재검증 결과 수신 및 사인오프** → `TASK-007` `Done` 확정 후 `TASK-008` 착수.
 
 ---
 
 ## 최근 결정/작업 메모
+
+- 2026-12-03: `REQ-040` (`review_2026-12-03_005.md`, Critical 0 · Major 1 · Minor 0) 반입 및 R1 해소(`880d74f`: `OutboundQueueInner` `pending_fail_run_ids` + 단일 종료 드레인 도입으로 포화/일반 해제/교체/수신부 Drop/명시적 `close`/`dispatch_start` 사멸 채널 모두 미전송 요청을 `ERR_DISPATCH_SEND_FAILED`로 마감하고 기인도 프레임은 `running` 보존; `fmt`/`clippy --locked` 양 feature 경고 0건 · **Rust 117/117** · `leader_budget_killswitch` **12/12** · CLI **7/7** 양 feature 통과) → `REQ-041` 최종 재검증 발행·발송 후 세션 마감(`session_2026-12-03_001.md`).
 
 - 2026-12-03: `REQ-039` (`review_2026-12-03_004.md`, Critical 0 · Major 2 · Minor 1) 반입 및 R1~R3 전수 해소(`9458bce`: 게이트 소유 `WorkerOutboundReceiver` + 필수 `CancellationToken` 포화 시 미전송 요청 퍼지·채널 폐쇄·강제 단절 및 타 실행 `ERR_DISPATCH_SEND_FAILED` 마감, CommonMark `commonmark_lines` 단독 CR(`\r`) 줄바꿈 지원, `review_2026-12-03_003.md`/`004.md` `> 처리 =` 표식 정합화; `fmt`/`clippy --locked` 양 feature 경고 0건 · **Rust 116/116** · `leader_budget_killswitch` **11/11** · CLI **7/7** 양 feature 통과) → `REQ-040` 최종 재검증 발행 및 Orca 리뷰어 직접 요청.
 
@@ -131,3 +134,4 @@
 | #007 | 2026-11-28 | `REQ-021` 사인오프(`TASK-002` `Done`), `TASK-003` 구현 및 `REQ-022`~`023` 전수 해소(`write_cancellable_delivery`+`DeliveryGuard`·유휴 WS 자동 만료·`windows-permissions` 핸들 ACL·단일 파일 원자 TLS SAN 갱신, 66/66 통과), macOS CI·릴리즈 반영(`DEC-020`, `T3`) → `REQ-024` 발행 (`session_2026-11-28_001.md`) |
 | #008 | 2026-11-29 | `REQ-029` 사인오프(`TASK-004` `Done`), `TASK-005` 내장 Preact Web UI + `T2` `embedded-ui` 구현 및 `REQ-030`~`033` 사인오프, `MS-1` 완료 (`session_2026-11-29_001.md`) |
 | #009 | 2026-12-02 | `review_2026-11-30_001` 정리, `MS-2` `TASK-006` 구현 및 `REQ-034` R1~R3 전수 해소(`v5` 영속 `lock_leases` · 트랜잭션 내부 시각 · 승격 계획 단계 검증, Rust 95/95) → `REQ-035` 발행 후 마감 (`session_2026-12-02_001.md`) |
+| #010 | 2026-12-03 | `TASK-006` `REQ-035`~`037` 사인오프(`Done`) · 테스트 도메인 리네임 규칙 도입, `TASK-007` 구현 및 `REQ-038`~`040` 전수 해소(Rust 117/117) → `REQ-041` 최종 재검증 발송 후 마감 (`session_2026-12-03_001.md`) |
