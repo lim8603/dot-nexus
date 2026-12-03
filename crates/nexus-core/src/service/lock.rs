@@ -1,6 +1,7 @@
 //! Shared resource lock, monotonic Fencing Token (`lease_id`), server-side FIFO waiter queue,
 //! atomic promotion, TTL/disconnect/restart recovery, and bounded wait service
-//! (`ADR-004`, `BR-004`, `US-003`, `TASK-006`, `REQ-034 R1~R3`, `interface_contract.md` §2.4 & §2.6).
+//! (`ADR-004`, `BR-004`, `US-003`, `TASK-006`, `REQ-034 R1~R3`, `REQ-035 R1~R2`,
+//! `interface_contract.md` §2.4 & §2.6).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -27,29 +28,95 @@ use crate::domain::model::{
 use crate::infra::store::{HubStore, format_utc_ts};
 use crate::ports::{Clock, EventPublisher};
 
-/// Shared per-resource `tokio::sync::Notify` registry allowing bounded-wait callers to wake
-/// immediately upon atomic FIFO promotion, cancellation, expiry, or disconnect (`ADR-004`).
-#[derive(Debug, Clone, Default)]
-pub(crate) struct LockNotifierRegistry {
-    notifiers: Arc<StdMutex<HashMap<String, Arc<Notify>>>>,
+#[derive(Debug)]
+struct NotifierEntry {
+    notify: Arc<Notify>,
+    active_waiters: usize,
 }
 
-impl LockNotifierRegistry {
-    /// Returns (or creates) the `Notify` handle for `resource_name`.
-    pub(crate) fn notifier_for(&self, resource_name: &str) -> Arc<Notify> {
+/// Shared per-resource `tokio::sync::Notify` registry allowing bounded-wait callers to wake
+/// immediately upon atomic FIFO promotion, cancellation, expiry, or disconnect (`ADR-004`).
+///
+/// Entries are strictly scoped to live bounded-wait subscriptions via RAII [`LockNotifierGuard`]
+/// (`REQ-035 R2`): when the last waiter for a resource exits (promotion, timeout, error, cancel,
+/// or dropped future), the entry is removed immediately while keeping concurrent waiters and
+/// in-flight notifications free of lost wakeups.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LockNotifierRegistry {
+    notifiers: Arc<StdMutex<HashMap<String, NotifierEntry>>>,
+}
+
+/// RAII subscription guard retaining a resource's `Notify` entry for the duration of a single
+/// bounded-wait loop (`REQ-035 R2`).
+pub(crate) struct LockNotifierGuard {
+    registry: LockNotifierRegistry,
+    resource_name: String,
+    notify: Arc<Notify>,
+}
+
+impl LockNotifierGuard {
+    /// Returns the shared `Notify` handle for this waiter's resource.
+    pub(crate) fn notify(&self) -> &Notify {
+        &self.notify
+    }
+}
+
+impl Drop for LockNotifierGuard {
+    fn drop(&mut self) {
         let mut guard = self
+            .registry
             .notifiers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = guard.get(resource_name) {
-            return Arc::clone(existing);
+        let should_remove = guard.get_mut(&self.resource_name).is_some_and(|entry| {
+            if Arc::ptr_eq(&entry.notify, &self.notify) {
+                entry.active_waiters = entry.active_waiters.saturating_sub(1);
+                entry.active_waiters == 0
+            } else {
+                false
+            }
+        });
+        if should_remove {
+            guard.remove(&self.resource_name);
+            if guard.is_empty() && guard.capacity() > 64 {
+                guard.shrink_to_fit();
+            }
         }
-        let created = Arc::new(Notify::new());
-        guard.insert(resource_name.to_owned(), Arc::clone(&created));
-        created
+    }
+}
+
+impl LockNotifierRegistry {
+    /// Registers an active bounded-wait subscription for `resource_name` and returns an RAII
+    /// guard that reclaims the entry once the last active waiter for that resource exits.
+    pub(crate) fn subscribe(&self, resource_name: &str) -> LockNotifierGuard {
+        let notify = {
+            let mut guard = self
+                .notifiers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = guard.get_mut(resource_name) {
+                entry.active_waiters = entry.active_waiters.saturating_add(1);
+                Arc::clone(&entry.notify)
+            } else {
+                let created = Arc::new(Notify::new());
+                guard.insert(
+                    resource_name.to_owned(),
+                    NotifierEntry {
+                        notify: Arc::clone(&created),
+                        active_waiters: 1,
+                    },
+                );
+                created
+            }
+        };
+        LockNotifierGuard {
+            registry: self.clone(),
+            resource_name: resource_name.to_owned(),
+            notify,
+        }
     }
 
-    /// Wakes all bounded-wait tasks waiting on any resource in `resources`.
+    /// Wakes all bounded-wait tasks currently subscribed to any resource in `resources`.
     pub(crate) fn notify_resources<'a>(&self, resources: impl IntoIterator<Item = &'a str>) {
         let targets: Vec<Arc<Notify>> = {
             let guard = self
@@ -58,12 +125,20 @@ impl LockNotifierRegistry {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             resources
                 .into_iter()
-                .filter_map(|res| guard.get(res).cloned())
+                .filter_map(|res| guard.get(res).map(|entry| Arc::clone(&entry.notify)))
                 .collect()
         };
         for notify in targets {
             notify.notify_waiters();
         }
+    }
+
+    /// Returns the number of distinct resources currently tracked with >= 1 active waiter.
+    pub(crate) fn active_resource_count(&self) -> usize {
+        self.notifiers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
     }
 }
 
@@ -143,6 +218,13 @@ impl LockService {
     #[must_use]
     pub(crate) fn notifier_registry(&self) -> LockNotifierRegistry {
         self.notifiers.clone()
+    }
+
+    /// Returns the number of distinct resources currently holding an active bounded-wait
+    /// notifier entry (`REQ-035 R2`). Always drops to `0` once all bounded waits finish.
+    #[must_use]
+    pub fn active_wait_notifier_count(&self) -> usize {
+        self.notifiers.active_resource_count()
     }
 
     /// Spawns the 1-second background lock/waiter expiry sweeper (`ADR-004` §Decision #1).
@@ -305,12 +387,12 @@ impl LockService {
         }
 
         let wait_deadline = tokio::time::Instant::now() + StdDuration::from_secs(wait_timeout_sec);
-        let notify = self.notifiers.notifier_for(resource);
+        let notifier = self.notifiers.subscribe(resource);
 
         loop {
             // Register notification BEFORE inspecting SQLite so no concurrent promotion/cancel
             // can slip between our DB read and waiting (lost-wakeup prevention).
-            let notified = notify.notified();
+            let notified = notifier.notify().notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
@@ -635,9 +717,27 @@ impl LockService {
                             conn_epoch,
                         )?;
 
-                        // If the waiting worker entered a gated mission `Planning`/`AwaitingApproval`
-                        // phase, purge its wait entry and abort bounded wait with `409 ERR_PLAN_LOCKED`
-                        // (`REQ-034 R3`, `R5`).
+                        // Promotion eligibility (including the gated mission
+                        // `Planning`/`AwaitingApproval` ban) is enforced atomically at the
+                        // promotion commit point (`promote_head_waiter_counting_in_tx`).
+                        // Once ownership has already committed while the worker was eligible,
+                        // `locks`, `lock_leases`, `ReleaseLockResponse`, and
+                        // `DomainEvent::LockPromoted` all reflect this worker as the active
+                        // owner; therefore we MUST check ownership first and return
+                        // `Promoted(lock)` even if the worker subsequently started a planning
+                        // run before this inspection executed (`REQ-035 R1`).
+                        let current_lock = query_lock_by_resource_in_tx(tx, &resource_owned)?;
+                        let other_owner_lock = match current_lock {
+                            Some(lock) if lock.owner_worker_id == worker_id_owned => {
+                                return Ok(WaitInspectOutcome::Promoted(lock));
+                            }
+                            other => other,
+                        };
+
+                        // Still not the active owner: if the waiting worker entered a gated
+                        // mission `Planning`/`AwaitingApproval` phase, purge any remaining wait
+                        // entry and abort bounded wait with `409 ERR_PLAN_LOCKED`
+                        // (`REQ-034 R3`, `REQ-035 R1`, `R5`).
                         if is_worker_in_gated_mission_plan_in_tx(tx, &worker_id_owned)? {
                             let pruned = tx
                                 .execute(
@@ -658,10 +758,7 @@ impl LockService {
                             ));
                         }
 
-                        if let Some(lock) = query_lock_by_resource_in_tx(tx, &resource_owned)? {
-                            if lock.owner_worker_id == worker_id_owned {
-                                return Ok(WaitInspectOutcome::Promoted(lock));
-                            }
+                        if let Some(lock) = other_owner_lock {
                             if let Some((seq, exp_str)) = tx
                                 .query_row(
                                     "SELECT seq, expires_at

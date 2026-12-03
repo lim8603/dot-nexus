@@ -2224,3 +2224,490 @@ async fn fifo_promotion_blocks_waiter_entering_gated_mission_plan_on_release_exp
         "no blocked waiter left behind on res-exp"
     );
 }
+
+/// Regression test for `REQ-035 R1` (reverse order):
+/// When waiter B is eligible at promotion commit time (A releases `res-rev` -> B promoted to
+/// `lease_b`), and B subsequently enters a gated mission `Planning` phase BEFORE B's bounded-wait
+/// `inspect_wait_state` runs, B's `acquire_lock` MUST return `Acquired { lock(lease_b) }` matching
+/// committed DB ownership and `DomainEvent::LockPromoted` rather than failing with `409 ERR_PLAN_LOCKED`
+/// while leaving a ghost lock held by B.
+#[tokio::test]
+async fn promoted_waiter_entering_plan_before_inspect_returns_acquired_matching_ownership() {
+    let start = Utc.with_ymd_and_hms(2026, 12, 3, 9, 0, 0).unwrap();
+    let clock = Arc::new(FixedClock::new(start));
+    let recorder = Arc::new(RecordingEventPublisher::new());
+    let store = Arc::new(HubStore::in_memory().expect("in-memory store"));
+    let state = Arc::new(AppState::new(
+        HubConfig::default(),
+        Arc::clone(&store),
+        clock.clone(),
+        recorder.clone(),
+    ));
+    let boot = state.auth.bootstrap().await.expect("bootstrap");
+    let worker_tok = boot.initial_worker_token.expect("worker token");
+    let now_str = format_utc_ts(start);
+    seed_workers(&store, &now_str, &["w-a", "w-b", "w-c"]).await;
+    let (actor_a, _) = connect_worker(&state, "w-a", "inst-a", &worker_tok).await;
+    let (actor_b, _) = connect_worker(&state, "w-b", "inst-b", &worker_tok).await;
+    let (actor_c, _) = connect_worker(&state, "w-c", "inst-c", &worker_tok).await;
+
+    let lease_a = match state
+        .lock
+        .acquire_lock(
+            &actor_a,
+            "res-rev",
+            AcquireLockRequest {
+                ttl_sec: Some(120),
+                wait_timeout_sec: Some(0),
+                ..AcquireLockRequest::default()
+            },
+        )
+        .await
+        .expect("a acquires res-rev")
+    {
+        AcquireLockResponse::Acquired { lock } => lock.lease_id,
+        AcquireLockResponse::Queued { .. } => panic!("expected acquire"),
+    };
+
+    // B enters bounded wait (`wait_timeout_sec = 10`) on `res-rev`.
+    let b_lock_svc = state.lock.clone();
+    let b_actor_clone = actor_b.clone();
+    let b_bounded = tokio::spawn(async move {
+        b_lock_svc
+            .acquire_lock(
+                &b_actor_clone,
+                "res-rev",
+                AcquireLockRequest {
+                    ttl_sec: Some(60),
+                    wait_timeout_sec: Some(10),
+                    queue_timeout_sec: Some(600),
+                    ..AcquireLockRequest::default()
+                },
+            )
+            .await
+    });
+
+    // Wait until B is subscribed to the notifier AND its initial `inspect_wait_state` has run.
+    for _ in 0..100 {
+        if state.lock.active_wait_notifier_count() == 1 {
+            break;
+        }
+        tokio::time::sleep(StdDuration::from_millis(5)).await;
+    }
+    assert_eq!(state.lock.active_wait_notifier_count(), 1);
+    // Queue C at position 2 (also drains the FIFO writer past B's initial `inspect_wait_state`).
+    assert!(matches!(
+        state
+            .lock
+            .acquire_lock(
+                &actor_c,
+                "res-rev",
+                AcquireLockRequest {
+                    ttl_sec: Some(60),
+                    wait_timeout_sec: Some(0),
+                    queue_timeout_sec: Some(600),
+                    ..AcquireLockRequest::default()
+                },
+            )
+            .await
+            .expect("c queues at pos 2"),
+        AcquireLockResponse::Queued { position: 2, .. }
+    ));
+
+    // Block the single SQLite writer so we can deterministically order:
+    //   1) A releases `res-rev` -> promotes eligible B (`lease_b`) and wakes B's notifier
+    //   2) B enters gated mission `planning` phase (already queued ahead of B's woken `inspect_wait_state`)
+    //   3) B's woken `inspect_wait_state` runs
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let store_blocker = Arc::clone(&store);
+    let blocker = tokio::spawn(async move {
+        store_blocker
+            .write(move |_tx| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                Ok(())
+            })
+            .await
+            .expect("writer blocker");
+    });
+    entered_rx.await.expect("writer blocked");
+
+    // Enqueue #1: A releases `res-rev` (B is eligible -> promoted!).
+    let lock_svc_a = state.lock.clone();
+    let actor_a_clone = actor_a.clone();
+    let a_release_task = tokio::spawn(async move {
+        lock_svc_a
+            .release_lock(
+                &actor_a_clone,
+                "res-rev",
+                ReleaseLockRequest { lease_id: lease_a },
+            )
+            .await
+    });
+    tokio::time::sleep(StdDuration::from_millis(25)).await;
+
+    // Enqueue #2: Record B entering a gated mission `planning` run immediately after A's release
+    // and strictly BEFORE B's woken `inspect_wait_state` can reach the writer thread.
+    let store_plan = Arc::clone(&store);
+    let ts_plan = now_str.clone();
+    let plan_task = tokio::spawn(async move {
+        let tid = new_uuid_v7();
+        let rid = new_uuid_v7();
+        store_plan
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO threads (
+                        thread_id, room_id, root_message_id, kind, title, status,
+                        moderator_type, moderator_id, max_turns, used_turns,
+                        require_plan_approval, plan_version, created_by, created_at, updated_at
+                     ) VALUES (
+                        ?1, 'general', NULL, 'mission', 'Reverse Order Plan Entry', 'planning',
+                        'worker', 'w-b', 10, 0, 1, 0, 'admin', ?2, ?2
+                     )",
+                    rusqlite::params![tid, ts_plan],
+                )
+                .expect("insert planning thread");
+                tx.execute(
+                    "INSERT INTO worker_runs (
+                        run_id, worker_id, generation, connection_id, adapter_kind, model_id,
+                        room_id, thread_id, trigger_kind, mission_phase,
+                        origin_actor_type, status, created_at
+                     ) VALUES (
+                        ?1, 'w-b', 1, NULL, 'claude_code', 'claude',
+                        'general', ?2, 'mission', 'planning',
+                        'orchestrator', 'running', ?3
+                     )",
+                    rusqlite::params![rid, tid, ts_plan],
+                )
+                .expect("insert planning run");
+                Ok(())
+            })
+            .await
+            .expect("commit planning run");
+    });
+    tokio::time::sleep(StdDuration::from_millis(25)).await;
+
+    // Unblock writer and verify ownership & response match 100%.
+    release_tx.send(()).expect("unblock writer");
+    blocker.await.expect("join blocker");
+
+    let rel_res = a_release_task
+        .await
+        .expect("join a release")
+        .expect("a release succeeds");
+    assert_eq!(rel_res.promoted_worker_id.as_deref(), Some("w-b"));
+    let promoted_lease_b = rel_res
+        .promoted_lease_id
+        .expect("promoted lease id for w-b");
+    plan_task.await.expect("join plan task");
+
+    let b_resp = tokio::time::timeout(StdDuration::from_secs(2), b_bounded)
+        .await
+        .expect("b bounded wait must wake promptly")
+        .expect("join b")
+        .expect("already-promoted waiter must receive Acquired, not 409 ERR_PLAN_LOCKED");
+    match b_resp {
+        AcquireLockResponse::Acquired { lock } => {
+            assert_eq!(lock.resource_name, "res-rev");
+            assert_eq!(lock.owner_worker_id, "w-b");
+            assert_eq!(lock.lease_id, promoted_lease_b);
+        }
+        AcquireLockResponse::Queued { .. } => panic!("expected Acquired for promoted waiter"),
+    }
+
+    // DB ownership matches the delivered response, and B can cleanly release to promote C.
+    let snap = state.lock.list_locks(&admin_actor()).await.expect("list");
+    assert_eq!(snap.locks.len(), 1);
+    assert_eq!(snap.locks[0].owner_worker_id, "w-b");
+    assert_eq!(snap.locks[0].lease_id, promoted_lease_b);
+    assert_eq!(snap.waiters.len(), 1);
+    assert_eq!(snap.waiters[0].worker_id, "w-c");
+    assert_eq!(state.lock.active_wait_notifier_count(), 0);
+
+    let rel_b = state
+        .lock
+        .release_lock(
+            &actor_b,
+            "res-rev",
+            ReleaseLockRequest {
+                lease_id: promoted_lease_b,
+            },
+        )
+        .await
+        .expect("b releases committed lease cleanly");
+    assert_eq!(rel_b.promoted_worker_id.as_deref(), Some("w-c"));
+}
+
+/// Regression test for `REQ-035 R2`:
+/// Verifies per-resource bounded-wait notifier entries are strictly reclaimed upon promotion,
+/// cancellation, future drop/abort, and wait timeout across many distinct resource names, while
+/// concurrent waiters on the same resource never lose wakeups when one waiter exits early.
+#[tokio::test]
+async fn bounded_wait_notifier_entries_reclaimed_and_concurrent_waiters_do_not_lose_wakeups() {
+    let start = Utc.with_ymd_and_hms(2026, 12, 3, 10, 0, 0).unwrap();
+    let clock = Arc::new(FixedClock::new(start));
+    let recorder = Arc::new(RecordingEventPublisher::new());
+    let store = Arc::new(HubStore::in_memory().expect("in-memory store"));
+    let state = Arc::new(AppState::new(
+        HubConfig::default(),
+        Arc::clone(&store),
+        clock.clone(),
+        recorder.clone(),
+    ));
+    let boot = state.auth.bootstrap().await.expect("bootstrap");
+    let worker_tok = boot.initial_worker_token.expect("worker token");
+    let now_str = format_utc_ts(start);
+    seed_workers(&store, &now_str, &["w-a", "w-b", "w-c"]).await;
+    let (actor_a, _) = connect_worker(&state, "w-a", "inst-a", &worker_tok).await;
+    let (actor_b, _) = connect_worker(&state, "w-b", "inst-b", &worker_tok).await;
+    let (actor_c, _) = connect_worker(&state, "w-c", "inst-c", &worker_tok).await;
+
+    assert_eq!(state.lock.active_wait_notifier_count(), 0);
+
+    // --- Part 1: Churn 30 distinct resource names across promote / cancel / task-abort paths ---
+    for i in 0..30_usize {
+        let res = format!("res-churn-{i}");
+        let lease_a = match state
+            .lock
+            .acquire_lock(
+                &actor_a,
+                &res,
+                AcquireLockRequest {
+                    ttl_sec: Some(60),
+                    wait_timeout_sec: Some(0),
+                    ..AcquireLockRequest::default()
+                },
+            )
+            .await
+            .expect("a acquires churn resource")
+        {
+            AcquireLockResponse::Acquired { lock } => lock.lease_id,
+            AcquireLockResponse::Queued { .. } => panic!("expected acquire"),
+        };
+
+        let svc_b = state.lock.clone();
+        let actor_b_clone = actor_b.clone();
+        let res_clone = res.clone();
+        let wait_task = tokio::spawn(async move {
+            svc_b
+                .acquire_lock(
+                    &actor_b_clone,
+                    &res_clone,
+                    AcquireLockRequest {
+                        ttl_sec: Some(60),
+                        wait_timeout_sec: Some(10),
+                        queue_timeout_sec: Some(600),
+                        ..AcquireLockRequest::default()
+                    },
+                )
+                .await
+        });
+
+        for _ in 0..100 {
+            if state.lock.active_wait_notifier_count() == 1 {
+                break;
+            }
+            tokio::time::sleep(StdDuration::from_millis(5)).await;
+        }
+        assert_eq!(state.lock.active_wait_notifier_count(), 1);
+
+        match i % 3 {
+            0 => {
+                // Exit via atomic promotion on release.
+                state
+                    .lock
+                    .release_lock(&actor_a, &res, ReleaseLockRequest { lease_id: lease_a })
+                    .await
+                    .expect("a releases");
+                let b_res = tokio::time::timeout(StdDuration::from_secs(2), wait_task)
+                    .await
+                    .expect("b wakes on promote")
+                    .expect("join b")
+                    .expect("b acquired");
+                let lease_b = match b_res {
+                    AcquireLockResponse::Acquired { lock } => lock.lease_id,
+                    AcquireLockResponse::Queued { .. } => panic!("expected promoted"),
+                };
+                state
+                    .lock
+                    .release_lock(&actor_b, &res, ReleaseLockRequest { lease_id: lease_b })
+                    .await
+                    .expect("b releases");
+            }
+            1 => {
+                // Exit via explicit wait cancellation.
+                state
+                    .lock
+                    .cancel_lock_wait(&actor_b, &res)
+                    .await
+                    .expect("b cancels wait");
+                let b_err = tokio::time::timeout(StdDuration::from_secs(2), wait_task)
+                    .await
+                    .expect("b wakes on cancel")
+                    .expect("join b")
+                    .expect_err("cancelled wait returns 404");
+                assert_eq!(b_err.code, ErrorCode::ErrNotFound);
+                state
+                    .lock
+                    .release_lock(&actor_a, &res, ReleaseLockRequest { lease_id: lease_a })
+                    .await
+                    .expect("a releases");
+            }
+            _ => {
+                // Exit via dropped / aborted future (RAII Drop must reclaim entry).
+                wait_task.abort();
+                let _ = wait_task.await;
+                let _ = state.lock.cancel_lock_wait(&actor_b, &res).await;
+                state
+                    .lock
+                    .release_lock(&actor_a, &res, ReleaseLockRequest { lease_id: lease_a })
+                    .await
+                    .expect("a releases");
+            }
+        }
+
+        assert_eq!(
+            state.lock.active_wait_notifier_count(),
+            0,
+            "notifier entry for {res} must be reclaimed immediately after waiter exit"
+        );
+    }
+
+    // --- Part 2: Concurrent waiters on the SAME resource do not lose wakeups ---
+    let lease_shared = match state
+        .lock
+        .acquire_lock(
+            &actor_a,
+            "res-shared",
+            AcquireLockRequest {
+                ttl_sec: Some(60),
+                wait_timeout_sec: Some(0),
+                ..AcquireLockRequest::default()
+            },
+        )
+        .await
+        .expect("a acquires res-shared")
+    {
+        AcquireLockResponse::Acquired { lock } => lock.lease_id,
+        AcquireLockResponse::Queued { .. } => panic!("expected acquire"),
+    };
+
+    let svc_b = state.lock.clone();
+    let actor_b_clone = actor_b.clone();
+    let wait_b = tokio::spawn(async move {
+        svc_b
+            .acquire_lock(
+                &actor_b_clone,
+                "res-shared",
+                AcquireLockRequest {
+                    ttl_sec: Some(60),
+                    wait_timeout_sec: Some(10),
+                    queue_timeout_sec: Some(600),
+                    ..AcquireLockRequest::default()
+                },
+            )
+            .await
+    });
+    for _ in 0..100 {
+        let snap = state.lock.list_locks(&admin_actor()).await.expect("list");
+        if snap.waiters.iter().any(|w| w.worker_id == "w-b")
+            && state.lock.active_wait_notifier_count() == 1
+        {
+            break;
+        }
+        tokio::time::sleep(StdDuration::from_millis(5)).await;
+    }
+
+    let svc_c = state.lock.clone();
+    let actor_c_clone = actor_c.clone();
+    let wait_c = tokio::spawn(async move {
+        svc_c
+            .acquire_lock(
+                &actor_c_clone,
+                "res-shared",
+                AcquireLockRequest {
+                    ttl_sec: Some(60),
+                    wait_timeout_sec: Some(10),
+                    queue_timeout_sec: Some(600),
+                    ..AcquireLockRequest::default()
+                },
+            )
+            .await
+    });
+    for _ in 0..100 {
+        let snap = state.lock.list_locks(&admin_actor()).await.expect("list");
+        if snap.waiters.iter().any(|w| w.worker_id == "w-c") {
+            break;
+        }
+        tokio::time::sleep(StdDuration::from_millis(5)).await;
+    }
+    // Single shared entry for `res-shared` with refcount 2.
+    assert_eq!(state.lock.active_wait_notifier_count(), 1);
+
+    // B cancels and exits early -> refcount drops 2 -> 1, entry MUST stay alive for C.
+    state
+        .lock
+        .cancel_lock_wait(&actor_b, "res-shared")
+        .await
+        .expect("b cancels");
+    let b_err = tokio::time::timeout(StdDuration::from_secs(2), wait_b)
+        .await
+        .expect("b wakes on cancel")
+        .expect("join b")
+        .expect_err("b cancelled");
+    assert_eq!(b_err.code, ErrorCode::ErrNotFound);
+    assert_eq!(
+        state.lock.active_wait_notifier_count(),
+        1,
+        "shared notifier entry must remain alive while waiter C is still active"
+    );
+
+    // A releases `res-shared` -> C MUST wake immediately (no lost wakeup) and acquire the lock.
+    let wake_started = tokio::time::Instant::now();
+    let rel_shared = state
+        .lock
+        .release_lock(
+            &actor_a,
+            "res-shared",
+            ReleaseLockRequest {
+                lease_id: lease_shared,
+            },
+        )
+        .await
+        .expect("a releases res-shared");
+    assert_eq!(rel_shared.promoted_worker_id.as_deref(), Some("w-c"));
+
+    let c_res = tokio::time::timeout(StdDuration::from_secs(2), wait_c)
+        .await
+        .expect("c must wake immediately without lost wakeup")
+        .expect("join c")
+        .expect("c promoted");
+    assert!(
+        wake_started.elapsed() < StdDuration::from_millis(500),
+        "c should wake via Notify rather than waiting for the 1s poll interval"
+    );
+    let lease_c = match c_res {
+        AcquireLockResponse::Acquired { lock } => {
+            assert_eq!(lock.owner_worker_id, "w-c");
+            lock.lease_id
+        }
+        AcquireLockResponse::Queued { .. } => panic!("expected c promoted"),
+    };
+    assert_eq!(state.lock.active_wait_notifier_count(), 0);
+
+    state
+        .lock
+        .release_lock(
+            &actor_c,
+            "res-shared",
+            ReleaseLockRequest { lease_id: lease_c },
+        )
+        .await
+        .expect("c releases");
+
+    let final_snap = state.lock.list_locks(&admin_actor()).await.expect("list");
+    assert!(final_snap.locks.is_empty());
+    assert!(final_snap.waiters.is_empty());
+    assert_eq!(state.lock.active_wait_notifier_count(), 0);
+}
