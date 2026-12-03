@@ -5,6 +5,7 @@
 
 pub mod ambient;
 pub mod auth;
+pub mod dispatch;
 pub mod eval;
 pub mod handoff;
 pub mod lock;

@@ -7,6 +7,7 @@ use crate::infra::store::HubStore;
 use crate::ports::{BroadcastEventPublisher, Clock, EventPublisher, SystemClock};
 use crate::service::ambient::AmbientService;
 use crate::service::auth::AuthService;
+use crate::service::dispatch::DispatchService;
 use crate::service::eval::EvalService;
 use crate::service::handoff::HandoffService;
 use crate::service::lock::LockService;
@@ -32,6 +33,8 @@ pub struct AppState {
     pub orchestrator: OrchestratorService,
     /// Shared resource lock and FIFO service.
     pub lock: LockService,
+    /// Dispatch serialization (`DispatchFence` + `WorkerOutboundGate`) and Kill Switch service.
+    pub dispatch: DispatchService,
     /// Ambient listener service.
     pub ambient: AmbientService,
     /// Two-phase context handoff service.
@@ -50,6 +53,8 @@ impl AppState {
         events: Arc<dyn EventPublisher>,
     ) -> Self {
         let lock = LockService::new(Arc::clone(&store), Arc::clone(&clock), Arc::clone(&events));
+        let dispatch =
+            DispatchService::new(Arc::clone(&store), Arc::clone(&clock), Arc::clone(&events));
         let auth = AuthService::with_lock_notifiers(
             config.clone(),
             Arc::clone(&store),
@@ -80,6 +85,7 @@ impl AppState {
             room,
             orchestrator,
             lock,
+            dispatch,
             ambient,
             handoff,
             eval,

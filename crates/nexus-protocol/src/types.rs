@@ -234,13 +234,18 @@ pub enum WorkerRunStatus {
     Failed,
     /// Cancelled via Kill Switch, timeout, or thread cancellation.
     Cancelled,
+    /// Blocked because room autonomous turn budget or fan-out cap was exceeded (`BR-006`, `ADR-006`).
+    BlockedBudget,
 }
 
 impl WorkerRunStatus {
     /// Returns `true` if the run has reached a terminal state.
     #[must_use]
     pub const fn is_terminal(self) -> bool {
-        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
+        matches!(
+            self,
+            Self::Succeeded | Self::Failed | Self::Cancelled | Self::BlockedBudget
+        )
     }
 }
 
@@ -887,12 +892,117 @@ pub struct MessageListResponse {
     pub has_more: bool,
 }
 
+/// Request body for `PUT /api/v1/admin/rooms/{room_id}/leader` (`interface_contract.md` §2.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetRoomLeaderRequest {
+    /// Target dynamic leader classification (`none`, `human`, or `worker`).
+    pub leader_type: LeaderType,
+    /// Target `human_id` or `worker_id` (`None` when `leader_type == LeaderType::None`).
+    #[serde(default)]
+    pub leader_id: Option<String>,
+    /// Optional human-readable reason recorded in the room system event.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Request body for `POST /api/v1/rooms/{room_id}/leader/transfer` (`interface_contract.md` §2.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferLeaderRequest {
+    /// Target leader classification (`human` or `worker`).
+    pub target_type: LeaderType,
+    /// Target `human_id` or `worker_id`.
+    pub target_id: String,
+    /// Optional human-readable reason recorded in the room system event.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Request body for `PUT /api/v1/admin/rooms/{room_id}/budget` (`interface_contract.md` §2.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetRoomBudgetRequest {
+    /// Room autonomous turn budget ceiling (`0..=50`).
+    pub turn_budget: u32,
+}
+
+/// Request body for `POST /api/v1/admin/kill-switch` (`interface_contract.md` §2.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KillSwitchRequest {
+    /// Kill Switch scope (`room` or `global`).
+    pub scope: KillSwitchScope,
+    /// Target room identifier (required when `scope == Room`, must be `None` when `scope == Global`).
+    #[serde(default)]
+    pub room_id: Option<String>,
+    /// Optional human-readable reason note.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Response body for `POST /api/v1/admin/kill-switch` (`interface_contract.md` §2.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KillSwitchResponse {
+    /// Updated hub Kill Switch snapshot.
+    pub state: KillSwitchStateDto,
+    /// Number of queued or running `worker_runs` transitioned to `cancelled`.
+    pub cancelled_runs: usize,
+    /// Number of active `threads` transitioned to `cancelled`.
+    pub cancelled_threads: usize,
+}
+
+/// Request body for `POST /api/v1/admin/resume` (`interface_contract.md` §2.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeKillSwitchRequest {
+    /// Resume scope (`room` or `global`).
+    pub scope: KillSwitchScope,
+    /// Target room identifier (required when `scope == Room`, must be `None` when `scope == Global`).
+    #[serde(default)]
+    pub room_id: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::{TimeZone, Utc};
     use serde_json::json;
 
-    use super::{AcquireLockRequest, AcquireLockResponse, ResourceLockDto};
+    use super::{
+        AcquireLockRequest, AcquireLockResponse, KillSwitchRequest, KillSwitchScope, LeaderType,
+        ResourceLockDto, SetRoomLeaderRequest, TransferLeaderRequest, WorkerRunStatus,
+    };
+
+    #[test]
+    fn leader_budget_killswitch_dtos_serialize_canonically() {
+        assert!(WorkerRunStatus::BlockedBudget.is_terminal());
+        assert_eq!(
+            serde_json::to_value(WorkerRunStatus::BlockedBudget).expect("encode blocked_budget"),
+            json!("blocked_budget")
+        );
+
+        let set_leader: SetRoomLeaderRequest = serde_json::from_value(json!({
+            "leader_type": "worker",
+            "leader_id": "claude-desk"
+        }))
+        .expect("decode set leader");
+        assert_eq!(set_leader.leader_type, LeaderType::Worker);
+        assert_eq!(set_leader.leader_id.as_deref(), Some("claude-desk"));
+        assert!(set_leader.reason.is_none());
+
+        let transfer: TransferLeaderRequest = serde_json::from_value(json!({
+            "target_type": "human",
+            "target_id": "alice",
+            "reason": "handoff review"
+        }))
+        .expect("decode transfer");
+        assert_eq!(transfer.target_type, LeaderType::Human);
+        assert_eq!(transfer.target_id, "alice");
+
+        let ks: KillSwitchRequest = serde_json::from_value(json!({
+            "scope": "room",
+            "room_id": "general",
+            "reason": "stop loop"
+        }))
+        .expect("decode kill switch");
+        assert_eq!(ks.scope, KillSwitchScope::Room);
+        assert_eq!(ks.room_id.as_deref(), Some("general"));
+    }
 
     #[test]
     fn lock_acquire_response_serializes_with_canonical_status_tag() {

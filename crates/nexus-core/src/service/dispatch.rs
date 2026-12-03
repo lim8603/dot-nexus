@@ -1,0 +1,1273 @@
+//! Dispatch serialization (`DispatchFence` + per-worker `WorkerOutboundGate`) and Admin Kill
+//! Switch / Resume coordinator (`ADR-006`, `BR-006`, `BR-007`, `REQ-009 R2`, `REQ-010 R1`,
+//! `TASK-007`).
+//!
+//! # Unidirectional Lock Hierarchy (Deadlock-Free)
+//!
+//! `DispatchFence (tokio::sync::RwLock)` -> `WorkerOutboundGate (tokio::sync::Mutex)` ->
+//! `HubStore` (single SQLite writer thread; leaf lock).
+//!
+//! Actual WebSocket I/O runs outside all locks in a dedicated per-connection outbound task
+//! draining the worker's single FIFO `mpsc::Receiver<WorkerServerFrame>`.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use chrono::{DateTime, Utc};
+use nexus_protocol::ws::{
+    CancelReason, DispatchCancelPayload, DispatchRequestPayload, WorkerServerFrame,
+};
+use nexus_protocol::{
+    AdapterKind, DomainError, ErrorCode, InternalReasonCode, KillSwitchRequest, KillSwitchResponse,
+    KillSwitchScope, KillSwitchStateDto, LeaderType, MessageDto, MissionPhase, MissionTaskOutcome,
+    ResumeKillSwitchRequest, RoomSummary, RunTriggerKind, SenderType, ThreadKind, ThreadStatus,
+    ThreadSummary, WorkerRunDto, WorkerRunStatus, new_uuid_v7,
+};
+use rusqlite::{OptionalExtension, Transaction, params};
+use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, mpsc};
+use tokio_util::sync::CancellationToken;
+
+use crate::domain::model::{ActorContext, DEFAULT_ROOM_ID, DomainEvent};
+use crate::infra::fs::NexusDataDir;
+use crate::infra::store::{HubStore, format_utc_ts};
+use crate::ports::{Clock, EventPublisher};
+
+/// Bounded single-FIFO outbound queue capacity per connected worker WebSocket (`REQ-009 R2`).
+pub const WORKER_OUTBOUND_QUEUE_CAPACITY: usize = 256;
+
+/// Bounded per-worker tombstone set size preventing late `dispatch.request` enqueue after
+/// cancellation (`REQ-009 R2`, `REQ-010 R1`).
+const MAX_CANCELLED_RUN_TOMBSTONES: usize = 4096;
+
+/// Maximum UTF-8 byte length for a Kill Switch reason note.
+const MAX_KILL_REASON_BYTES: usize = 512;
+
+/// Outcome of a single `DispatchService::dispatch_start` attempt (`REQ-009 R2`, `REQ-010 R1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchStartOutcome {
+    /// Atomically transitioned `queued -> running` in SQLite and enqueued `dispatch.request`
+    /// onto the worker's single FIFO outbound channel.
+    Dispatched,
+    /// Skipped because the run was already cancelled (via Kill Switch, timeout, or thread cancel)
+    /// either in `WorkerOutboundGate` or in SQLite; zero `dispatch.request` frames were sent.
+    SkippedCancelled,
+    /// Skipped because the run was marked `blocked_budget`.
+    SkippedBlockedBudget,
+    /// Skipped because the run was no longer in `queued` state.
+    SkippedNotQueued,
+    /// Worker outbound channel was detached, closed, or saturated; run was persisted as
+    /// `failed (ERR_DISPATCH_SEND_FAILED)` with zero automatic retries (`ADR-006` §4).
+    SendFailed,
+}
+
+#[derive(Debug, Default)]
+struct CancelledRunSet {
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl CancelledRunSet {
+    fn insert(&mut self, run_id: &str) {
+        if self.set.contains(run_id) {
+            return;
+        }
+        if self.order.len() >= MAX_CANCELLED_RUN_TOMBSTONES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            }
+        }
+        self.set.insert(run_id.to_owned());
+        self.order.push_back(run_id.to_owned());
+    }
+
+    fn contains(&self, run_id: &str) -> bool {
+        self.set.contains(run_id)
+    }
+}
+
+/// Per-worker outbound serialization gate holding the single FIFO WS frame channel and cancelled
+/// run tombstones (`REQ-009 R2`, `REQ-010 R1`).
+#[derive(Debug, Default)]
+struct WorkerGateState {
+    connection_id: Option<String>,
+    outbound_tx: Option<mpsc::Sender<WorkerServerFrame>>,
+    disconnect_token: Option<CancellationToken>,
+    cancelled_run_ids: CancelledRunSet,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateSendOutcome {
+    Sent,
+    Full,
+    Closed,
+}
+
+impl WorkerGateState {
+    fn is_cancelled(&self, run_id: &str) -> bool {
+        self.cancelled_run_ids.contains(run_id)
+    }
+
+    fn mark_cancelled(&mut self, run_id: &str) {
+        self.cancelled_run_ids.insert(run_id);
+    }
+
+    fn active_connection_id(&self) -> Option<&str> {
+        let tx = self.outbound_tx.as_ref()?;
+        if tx.is_closed() {
+            return None;
+        }
+        self.connection_id.as_deref()
+    }
+
+    fn try_send(&self, frame: WorkerServerFrame) -> GateSendOutcome {
+        match &self.outbound_tx {
+            Some(tx) => match tx.try_send(frame) {
+                Ok(()) => GateSendOutcome::Sent,
+                Err(mpsc::error::TrySendError::Full(_)) => GateSendOutcome::Full,
+                Err(mpsc::error::TrySendError::Closed(_)) => GateSendOutcome::Closed,
+            },
+            None => GateSendOutcome::Closed,
+        }
+    }
+
+    fn force_disconnect(&self) {
+        if let Some(tok) = &self.disconnect_token {
+            tok.cancel();
+        }
+    }
+}
+
+/// Registry mapping `worker_id` -> `Arc<AsyncMutex<WorkerGateState>>`.
+#[derive(Debug, Clone, Default)]
+pub struct WorkerGateRegistry {
+    gates: Arc<StdMutex<HashMap<String, Arc<AsyncMutex<WorkerGateState>>>>>,
+}
+
+impl WorkerGateRegistry {
+    fn gate_for(&self, worker_id: &str) -> Arc<AsyncMutex<WorkerGateState>> {
+        let mut guard = self
+            .gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard.get(worker_id) {
+            return Arc::clone(existing);
+        }
+        let created = Arc::new(AsyncMutex::new(WorkerGateState::default()));
+        guard.insert(worker_id.to_owned(), Arc::clone(&created));
+        created
+    }
+}
+
+/// Service owning `DispatchFence (RwLock)`, per-worker `WorkerOutboundGate`, and Admin
+/// Kill Switch / Resume lifecycle (`ADR-006`, `REQ-009 R2`, `REQ-010 R1`, `TASK-007`).
+#[derive(Clone)]
+pub struct DispatchService {
+    store: Arc<HubStore>,
+    clock: Arc<dyn Clock>,
+    events: Arc<dyn EventPublisher>,
+    dispatch_fence: Arc<AsyncRwLock<()>>,
+    gates: WorkerGateRegistry,
+}
+
+impl DispatchService {
+    /// Creates a new `DispatchService`.
+    #[must_use]
+    pub fn new(
+        store: Arc<HubStore>,
+        clock: Arc<dyn Clock>,
+        events: Arc<dyn EventPublisher>,
+    ) -> Self {
+        Self {
+            store,
+            clock,
+            events,
+            dispatch_fence: Arc::new(AsyncRwLock::new(())),
+            gates: WorkerGateRegistry::default(),
+        }
+    }
+
+    /// Returns a reference to the backing `HubStore`.
+    #[must_use]
+    pub fn store(&self) -> &Arc<HubStore> {
+        &self.store
+    }
+
+    /// Attaches a worker's live single-FIFO outbound channel to its `WorkerOutboundGate`.
+    ///
+    /// Called by `WS /ws/worker` (`TASK-009`) or integration tests upon successful registration.
+    pub async fn attach_worker_channel(
+        &self,
+        worker_id: &str,
+        connection_id: &str,
+        outbound_tx: mpsc::Sender<WorkerServerFrame>,
+        disconnect_token: Option<CancellationToken>,
+    ) {
+        let gate_arc = self.gates.gate_for(worker_id);
+        let mut gate = gate_arc.lock().await;
+        gate.connection_id = Some(connection_id.to_owned());
+        gate.outbound_tx = Some(outbound_tx);
+        gate.disconnect_token = disconnect_token;
+    }
+
+    /// Detaches a worker's outbound channel only if `connection_id` matches the currently attached
+    /// connection, preventing a stale disconnect from clearing a newer session.
+    pub async fn detach_worker_channel(&self, worker_id: &str, connection_id: &str) {
+        let gate_arc = self.gates.gate_for(worker_id);
+        let mut gate = gate_arc.lock().await;
+        if gate.connection_id.as_deref() == Some(connection_id) {
+            gate.connection_id = None;
+            gate.outbound_tx = None;
+            gate.disconnect_token = None;
+        }
+    }
+
+    /// Returns whether `run_id` is currently recorded as cancelled in `worker_id`'s outbound gate.
+    pub async fn is_run_cancelled_in_gate(&self, worker_id: &str, run_id: &str) -> bool {
+        let gate_arc = self.gates.gate_for(worker_id);
+        let gate = gate_arc.lock().await;
+        gate.is_cancelled(run_id)
+    }
+
+    /// Queries the current global and room-level Kill Switch snapshot from SQLite.
+    pub async fn kill_switch_state(&self) -> Result<KillSwitchStateDto, DomainError> {
+        self.store.read(query_kill_switch_state).await
+    }
+
+    /// Executes the `dispatch_start` critical section under `DispatchFence.read()` ->
+    /// `WorkerOutboundGate(worker_id)` -> `HubStore` (`REQ-009 R2`, `REQ-010 R1`, `ADR-006` §4):
+    ///
+    /// 1. Acquires `DispatchFence.read()` then `WorkerOutboundGate(worker_id)`.
+    /// 2. Rejects immediately if `run_id` is already tombstoned in `cancelled_run_ids`.
+    /// 3. Inside SQLite `BEGIN IMMEDIATE`, verifies `kill_switch == 0`, checks `status == 'queued'`,
+    ///    and atomically CAS-transitions `queued -> running` (or marks `cancelled` if Kill Switch is
+    ///    active, or `failed (ERR_DISPATCH_SEND_FAILED)` if no live channel is attached).
+    /// 4. While STILL holding `DispatchFence.read()` + `WorkerOutboundGate`, pushes
+    ///    `WorkerServerFrame::DispatchRequest` onto the worker's single FIFO outbound channel.
+    /// 5. If pushing fails (channel closed/full), transitions `running -> failed
+    ///    (ERR_DISPATCH_SEND_FAILED)` in SQLite while still holding the locks (no automatic retry).
+    pub async fn dispatch_start(
+        &self,
+        worker_id: &str,
+        run_id: &str,
+        payload: DispatchRequestPayload,
+    ) -> Result<DispatchStartOutcome, DomainError> {
+        if payload.run_id != run_id {
+            return Err(DomainError::validation(
+                "DispatchRequestPayload.run_id must match dispatch_start run_id.",
+            ));
+        }
+
+        // Unidirectional lock order: DispatchFence.read() -> WorkerOutboundGate -> HubStore.
+        let _fence_read = self.dispatch_fence.read().await;
+        let gate_arc = self.gates.gate_for(worker_id);
+        let mut gate = gate_arc.lock().await;
+
+        if gate.is_cancelled(run_id) {
+            return Ok(DispatchStartOutcome::SkippedCancelled);
+        }
+
+        let attached_conn_id = gate.active_connection_id().map(str::to_owned);
+        let worker_id_owned = worker_id.to_owned();
+        let run_id_owned = run_id.to_owned();
+        let clock_tx = Arc::clone(&self.clock);
+        let events_post = Arc::clone(&self.events);
+
+        enum CasStep {
+            PromotedToRunning,
+            AlreadyCancelled,
+            KillSwitchCancelled,
+            BlockedBudget,
+            NotQueued,
+            SendFailed,
+        }
+
+        let (step, _updated_run) = self
+            .store
+            .write_with_post_commit(
+                move |tx| {
+                    let now = clock_tx.now_utc();
+                    let now_str = format_utc_ts(now);
+
+                    let row: Option<(String, String, String)> = tx
+                        .query_row(
+                            "SELECT worker_id, room_id, status
+                             FROM worker_runs
+                             WHERE run_id = ?1",
+                            params![run_id_owned],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()
+                        .map_err(map_sqlite_err)?;
+
+                    let Some((db_worker_id, room_id, status)) = row else {
+                        return Err(DomainError::not_found(format!(
+                            "Worker run '{run_id_owned}' was not found."
+                        )));
+                    };
+                    if db_worker_id != worker_id_owned {
+                        return Err(DomainError::validation(format!(
+                            "Worker run '{run_id_owned}' belongs to '@{db_worker_id}', not '@{worker_id_owned}'."
+                        )));
+                    }
+
+                    match status.as_str() {
+                        "cancelled" => return Ok((CasStep::AlreadyCancelled, None)),
+                        "blocked_budget" => return Ok((CasStep::BlockedBudget, None)),
+                        "queued" => {}
+                        _ => return Ok((CasStep::NotQueued, None)),
+                    }
+
+                    let global_ks: bool = tx
+                        .query_row(
+                            "SELECT global_kill_switch FROM hub_state WHERE id = 1",
+                            [],
+                            |r| r.get::<_, i64>(0).map(|v| v != 0),
+                        )
+                        .optional()
+                        .map_err(map_sqlite_err)?
+                        .unwrap_or(false);
+                    let room_ks: bool = tx
+                        .query_row(
+                            "SELECT kill_switch FROM rooms WHERE room_id = ?1",
+                            params![room_id],
+                            |r| r.get::<_, i64>(0).map(|v| v != 0),
+                        )
+                        .optional()
+                        .map_err(map_sqlite_err)?
+                        .unwrap_or(false);
+
+                    if global_ks || room_ks {
+                        tx.execute(
+                            "UPDATE worker_runs
+                             SET status = 'cancelled',
+                                 finished_at = ?1,
+                                 error_message = 'kill_switch'
+                             WHERE run_id = ?2 AND status = 'queued'",
+                            params![now_str, run_id_owned],
+                        )
+                        .map_err(map_sqlite_err)?;
+                        let dto = query_worker_run_dto_in_tx(tx, &run_id_owned)?;
+                        return Ok((CasStep::KillSwitchCancelled, dto));
+                    }
+
+                    // Verify the worker has a live attached channel matching its active DB connection.
+                    let worker_db_conn: Option<(String, Option<String>)> = tx
+                        .query_row(
+                            "SELECT status, connection_id FROM workers WHERE worker_id = ?1",
+                            params![worker_id_owned],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()
+                        .map_err(map_sqlite_err)?;
+
+                    let live_conn_id = match (attached_conn_id, worker_db_conn) {
+                        (Some(cid), Some((w_status, Some(db_cid))))
+                            if w_status != "offline" && db_cid == cid =>
+                        {
+                            Some(cid)
+                        }
+                        _ => None,
+                    };
+
+                    let Some(conn_id) = live_conn_id else {
+                        tx.execute(
+                            "UPDATE worker_runs
+                             SET status = 'failed',
+                                 finished_at = ?1,
+                                 error_message = ?2
+                             WHERE run_id = ?3 AND status = 'queued'",
+                            params![
+                                now_str,
+                                InternalReasonCode::ErrDispatchSendFailed.as_str(),
+                                run_id_owned
+                            ],
+                        )
+                        .map_err(map_sqlite_err)?;
+                        let dto = query_worker_run_dto_in_tx(tx, &run_id_owned)?;
+                        return Ok((CasStep::SendFailed, dto));
+                    };
+
+                    let updated = tx
+                        .execute(
+                            "UPDATE worker_runs
+                             SET status = 'running',
+                                 connection_id = ?1,
+                                 started_at = ?2
+                             WHERE run_id = ?3 AND status = 'queued'",
+                            params![conn_id, now_str, run_id_owned],
+                        )
+                        .map_err(map_sqlite_err)?;
+                    if updated != 1 {
+                        return Ok((CasStep::NotQueued, None));
+                    }
+
+                    let dto = query_worker_run_dto_in_tx(tx, &run_id_owned)?;
+                    Ok((CasStep::PromotedToRunning, dto))
+                },
+                move |(_, maybe_dto)| {
+                    if let Some(dto) = maybe_dto {
+                        events_post.publish(DomainEvent::WorkerRunUpdated(dto.clone()));
+                    }
+                },
+            )
+            .await?;
+
+        match step {
+            CasStep::AlreadyCancelled | CasStep::KillSwitchCancelled => {
+                gate.mark_cancelled(run_id);
+                Ok(DispatchStartOutcome::SkippedCancelled)
+            }
+            CasStep::BlockedBudget => Ok(DispatchStartOutcome::SkippedBlockedBudget),
+            CasStep::NotQueued => Ok(DispatchStartOutcome::SkippedNotQueued),
+            CasStep::SendFailed => Ok(DispatchStartOutcome::SendFailed),
+            CasStep::PromotedToRunning => {
+                // STILL holding `DispatchFence.read()` + `WorkerOutboundGate`: push
+                // `dispatch.request` onto the worker's single FIFO outbound channel.
+                if gate.is_cancelled(run_id) {
+                    return Ok(DispatchStartOutcome::SkippedCancelled);
+                }
+                match gate.try_send(WorkerServerFrame::DispatchRequest(payload)) {
+                    GateSendOutcome::Sent => Ok(DispatchStartOutcome::Dispatched),
+                    GateSendOutcome::Full | GateSendOutcome::Closed => {
+                        let run_id_fail = run_id.to_owned();
+                        let clock_fail = Arc::clone(&self.clock);
+                        let events_fail = Arc::clone(&self.events);
+                        let _ = self
+                            .store
+                            .write_with_post_commit(
+                                move |tx| {
+                                    let now_str = format_utc_ts(clock_fail.now_utc());
+                                    tx.execute(
+                                        "UPDATE worker_runs
+                                         SET status = 'failed',
+                                             finished_at = ?1,
+                                             error_message = ?2
+                                         WHERE run_id = ?3 AND status = 'running'",
+                                        params![
+                                            now_str,
+                                            InternalReasonCode::ErrDispatchSendFailed.as_str(),
+                                            run_id_fail
+                                        ],
+                                    )
+                                    .map_err(map_sqlite_err)?;
+                                    query_worker_run_dto_in_tx(tx, &run_id_fail)
+                                },
+                                move |maybe_dto| {
+                                    if let Some(dto) = maybe_dto {
+                                        events_fail
+                                            .publish(DomainEvent::WorkerRunUpdated(dto.clone()));
+                                    }
+                                },
+                            )
+                            .await?;
+                        Ok(DispatchStartOutcome::SendFailed)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Cancels a single queued or running worker execution (`timeout` or `thread_cancelled`)
+    /// under `DispatchFence.read()` -> `WorkerOutboundGate(worker_id)` -> `HubStore`
+    /// (`ADR-006` §4, `interface_contract.md` §3.2).
+    pub async fn cancel_single_run(
+        &self,
+        worker_id: &str,
+        run_id: &str,
+        reason: CancelReason,
+    ) -> Result<bool, DomainError> {
+        let _fence_read = self.dispatch_fence.read().await;
+        let gate_arc = self.gates.gate_for(worker_id);
+        let mut gate = gate_arc.lock().await;
+
+        let worker_id_owned = worker_id.to_owned();
+        let run_id_owned = run_id.to_owned();
+        let reason_str = cancel_reason_str(reason);
+        let clock_tx = Arc::clone(&self.clock);
+        let events_post = Arc::clone(&self.events);
+
+        let (cancelled, was_running, _dto) = self
+            .store
+            .write_with_post_commit(
+                move |tx| {
+                    let now_str = format_utc_ts(clock_tx.now_utc());
+                    let current_status: Option<String> = tx
+                        .query_row(
+                            "SELECT status FROM worker_runs WHERE run_id = ?1 AND worker_id = ?2",
+                            params![run_id_owned, worker_id_owned],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(map_sqlite_err)?;
+
+                    let Some(status) = current_status else {
+                        return Ok((false, false, None));
+                    };
+                    if status != "queued" && status != "running" {
+                        return Ok((false, false, None));
+                    }
+
+                    let was_running = status == "running";
+                    tx.execute(
+                        "UPDATE worker_runs
+                         SET status = 'cancelled',
+                             finished_at = ?1,
+                             error_message = ?2
+                         WHERE run_id = ?3 AND status IN ('queued', 'running')",
+                        params![now_str, reason_str, run_id_owned],
+                    )
+                    .map_err(map_sqlite_err)?;
+                    let dto = query_worker_run_dto_in_tx(tx, &run_id_owned)?;
+                    Ok((true, was_running, dto))
+                },
+                move |(_, _, maybe_dto)| {
+                    if let Some(dto) = maybe_dto {
+                        events_post.publish(DomainEvent::WorkerRunUpdated(dto.clone()));
+                    }
+                },
+            )
+            .await?;
+
+        gate.mark_cancelled(run_id);
+        if was_running {
+            let frame = WorkerServerFrame::DispatchCancel(DispatchCancelPayload {
+                run_id: run_id.to_owned(),
+                reason,
+            });
+            if gate.try_send(frame) == GateSendOutcome::Full {
+                gate.force_disconnect();
+            }
+        }
+
+        Ok(cancelled)
+    }
+
+    /// Activates room-scoped or global Kill Switch (`POST /api/v1/admin/kill-switch`, `Admin` ONLY,
+    /// `BR-006`, `BR-007`, `REQ-009 R2`, `REQ-010 R1`).
+    ///
+    /// Holds `DispatchFence.write()` across BOTH the atomic SQLite cancel commit (runs + active
+    /// threads including `Summarizing`) AND per-worker `WorkerOutboundGate` tombstone registration
+    /// + `dispatch.cancel` FIFO enqueue.
+    pub async fn trigger_kill_switch(
+        &self,
+        actor: &ActorContext,
+        req: KillSwitchRequest,
+    ) -> Result<KillSwitchResponse, DomainError> {
+        actor.require_admin()?;
+        let admin_id = match actor {
+            ActorContext::Human { human_id, .. } => human_id.clone(),
+            ActorContext::Worker { .. } => {
+                return Err(DomainError::new(
+                    ErrorCode::ErrHumanPrivilegeRequired,
+                    "This endpoint requires Human Admin privileges.",
+                ));
+            }
+        };
+
+        let target_room = validate_kill_scope(req.scope, req.room_id)?;
+        let reason_clean = req
+            .reason
+            .map(|r| r.trim().to_owned())
+            .filter(|r| !r.is_empty());
+        if let Some(r) = reason_clean.as_deref() {
+            if r.len() > MAX_KILL_REASON_BYTES {
+                return Err(DomainError::validation(format!(
+                    "Kill Switch reason exceeds maximum length of {MAX_KILL_REASON_BYTES} bytes."
+                )));
+            }
+        }
+
+        // Hold `DispatchFence.write()` across BOTH SQLite cancel commit AND gate registration +
+        // `dispatch.cancel` FIFO enqueue (`REQ-010 R1`).
+        let _fence_write = self.dispatch_fence.write().await;
+
+        let clock_tx = Arc::clone(&self.clock);
+        let events_post = Arc::clone(&self.events);
+        let scope = req.scope;
+
+        struct KillCommitEnvelope {
+            state: KillSwitchStateDto,
+            changed_at: DateTime<Utc>,
+            updated_room: Option<RoomSummary>,
+            cancelled_runs: Vec<(String, String, bool)>,
+            updated_run_dtos: Vec<WorkerRunDto>,
+            updated_thread_dtos: Vec<ThreadSummary>,
+            system_message: Option<MessageDto>,
+        }
+
+        let commit = self
+            .store
+            .write_with_post_commit(
+                move |tx| {
+                    let now = clock_tx.now_utc();
+                    let now_str = format_utc_ts(now);
+
+                    match scope {
+                        KillSwitchScope::Global => {
+                            tx.execute(
+                                "UPDATE hub_state
+                                 SET global_kill_switch = 1,
+                                     kill_reason = ?1,
+                                     updated_at = ?2
+                                 WHERE id = 1",
+                                params![reason_clean, now_str],
+                            )
+                            .map_err(map_sqlite_err)?;
+                        }
+                        KillSwitchScope::Room => {
+                            let rid = target_room.as_deref().unwrap_or("");
+                            let updated = tx
+                                .execute(
+                                    "UPDATE rooms
+                                     SET kill_switch = 1, updated_at = ?1
+                                     WHERE room_id = ?2",
+                                    params![now_str, rid],
+                                )
+                                .map_err(map_sqlite_err)?;
+                            if updated == 0 {
+                                return Err(DomainError::not_found(format!(
+                                    "Room '{rid}' was not found."
+                                )));
+                            }
+                        }
+                    }
+
+                    // 1. Collect and cancel all `queued` and `running` worker_runs in scope.
+                    let cancelled_runs = collect_active_runs_in_tx(tx, target_room.as_deref())?;
+                    let mut updated_run_dtos = Vec::with_capacity(cancelled_runs.len());
+                    for (worker_id, run_id, _) in &cancelled_runs {
+                        let _ = worker_id;
+                        tx.execute(
+                            "UPDATE worker_runs
+                             SET status = 'cancelled',
+                                 finished_at = ?1,
+                                 error_message = 'kill_switch'
+                             WHERE run_id = ?2 AND status IN ('queued', 'running')",
+                            params![now_str, run_id],
+                        )
+                        .map_err(map_sqlite_err)?;
+                        if let Some(dto) = query_worker_run_dto_in_tx(tx, run_id)? {
+                            updated_run_dtos.push(dto);
+                        }
+                    }
+
+                    // 2. Collect and cancel all non-terminal threads (including `summarizing`, `R7`).
+                    let active_thread_ids =
+                        collect_active_thread_ids_in_tx(tx, target_room.as_deref())?;
+                    let mut updated_thread_dtos = Vec::with_capacity(active_thread_ids.len());
+                    for tid in &active_thread_ids {
+                        tx.execute(
+                            "UPDATE threads
+                             SET status = 'cancelled',
+                                 deadline_at = NULL,
+                                 updated_at = ?1
+                             WHERE thread_id = ?2
+                               AND status NOT IN ('completed', 'budget_exhausted', 'timed_out', 'cancelled')",
+                            params![now_str, tid],
+                        )
+                        .map_err(map_sqlite_err)?;
+                        tx.execute(
+                            "UPDATE thread_participants
+                             SET response_status = 'cancelled'
+                             WHERE thread_id = ?1 AND response_status = 'pending'",
+                            params![tid],
+                        )
+                        .map_err(map_sqlite_err)?;
+                        if let Some(dto) = query_thread_summary_in_tx(tx, tid)? {
+                            updated_thread_dtos.push(dto);
+                        }
+                    }
+
+                    // 3. Emit a system event in the target room (or `#general` for global scope).
+                    let sys_room = target_room.as_deref().unwrap_or(DEFAULT_ROOM_ID);
+                    let scope_label = match scope {
+                        KillSwitchScope::Global => "Global Kill Switch".to_owned(),
+                        KillSwitchScope::Room => format!("Room Kill Switch ({sys_room})"),
+                    };
+                    let reason_suffix = reason_clean
+                        .as_deref()
+                        .map(|r| format!(" Reason: {r}"))
+                        .unwrap_or_default();
+                    let body = format!(
+                        "{scope_label} activated by Admin ({admin_id}): cancelled {} run(s) and {} thread(s). Explicit Admin Resume required.{reason_suffix}",
+                        cancelled_runs.len(),
+                        active_thread_ids.len()
+                    );
+                    let system_message =
+                        insert_system_event_in_tx(tx, sys_room, &body, now, &now_str)?;
+
+                    let state = query_kill_switch_state(tx)?;
+                    let updated_room = match target_room.as_deref() {
+                        Some(rid) => query_room_summary_in_tx(tx, rid)?,
+                        None => None,
+                    };
+
+                    Ok(KillCommitEnvelope {
+                        state,
+                        changed_at: now,
+                        updated_room,
+                        cancelled_runs,
+                        updated_run_dtos,
+                        updated_thread_dtos,
+                        system_message,
+                    })
+                },
+                move |env| {
+                    events_post.publish(DomainEvent::KillSwitchChanged {
+                        state: env.state.clone(),
+                        changed_at: env.changed_at,
+                    });
+                    if let Some(room) = &env.updated_room {
+                        events_post.publish(DomainEvent::RoomUpdated(room.clone()));
+                    }
+                    for thread in &env.updated_thread_dtos {
+                        events_post.publish(DomainEvent::ThreadStateChanged(thread.clone()));
+                    }
+                    for run in &env.updated_run_dtos {
+                        events_post.publish(DomainEvent::WorkerRunUpdated(run.clone()));
+                    }
+                    if let Some(msg) = &env.system_message {
+                        events_post.publish(DomainEvent::MessagePosted(msg.clone()));
+                    }
+                },
+            )
+            .await?;
+
+        // STILL holding `DispatchFence.write()`: register every cancelled run in its worker's
+        // `WorkerOutboundGate` and enqueue `dispatch.cancel` onto the same single FIFO channel for
+        // runs that were `running` (`REQ-009 R2`, `REQ-010 R1`).
+        for (worker_id, run_id, was_running) in &commit.cancelled_runs {
+            let gate_arc = self.gates.gate_for(worker_id);
+            let mut gate = gate_arc.lock().await;
+            gate.mark_cancelled(run_id);
+            if *was_running {
+                let frame = WorkerServerFrame::DispatchCancel(DispatchCancelPayload {
+                    run_id: run_id.clone(),
+                    reason: CancelReason::KillSwitch,
+                });
+                if gate.try_send(frame) == GateSendOutcome::Full {
+                    gate.force_disconnect();
+                }
+            }
+        }
+
+        Ok(KillSwitchResponse {
+            state: commit.state,
+            cancelled_runs: commit.cancelled_runs.len(),
+            cancelled_threads: commit.updated_thread_dtos.len(),
+        })
+    }
+
+    /// Explicitly clears room-scoped or global Kill Switch (`POST /api/v1/admin/resume`, `Admin`
+    /// ONLY, `BR-006`, `BR-007`). Never auto-resumes previously cancelled runs or threads.
+    pub async fn resume_kill_switch(
+        &self,
+        actor: &ActorContext,
+        req: ResumeKillSwitchRequest,
+    ) -> Result<KillSwitchStateDto, DomainError> {
+        actor.require_admin()?;
+        let admin_id = match actor {
+            ActorContext::Human { human_id, .. } => human_id.clone(),
+            ActorContext::Worker { .. } => {
+                return Err(DomainError::new(
+                    ErrorCode::ErrHumanPrivilegeRequired,
+                    "This endpoint requires Human Admin privileges.",
+                ));
+            }
+        };
+
+        let target_room = validate_kill_scope(req.scope, req.room_id)?;
+        let _fence_write = self.dispatch_fence.write().await;
+
+        let clock_tx = Arc::clone(&self.clock);
+        let events_post = Arc::clone(&self.events);
+        let scope = req.scope;
+
+        let (state, _, _, _) = self
+            .store
+            .write_with_post_commit(
+                move |tx| {
+                    let now = clock_tx.now_utc();
+                    let now_str = format_utc_ts(now);
+
+                    match scope {
+                        KillSwitchScope::Global => {
+                            tx.execute(
+                                "UPDATE hub_state
+                                 SET global_kill_switch = 0,
+                                     kill_reason = NULL,
+                                     updated_at = ?1
+                                 WHERE id = 1",
+                                params![now_str],
+                            )
+                            .map_err(map_sqlite_err)?;
+                        }
+                        KillSwitchScope::Room => {
+                            let rid = target_room.as_deref().unwrap_or("");
+                            let updated = tx
+                                .execute(
+                                    "UPDATE rooms
+                                     SET kill_switch = 0, updated_at = ?1
+                                     WHERE room_id = ?2",
+                                    params![now_str, rid],
+                                )
+                                .map_err(map_sqlite_err)?;
+                            if updated == 0 {
+                                return Err(DomainError::not_found(format!(
+                                    "Room '{rid}' was not found."
+                                )));
+                            }
+                        }
+                    }
+
+                    let sys_room = target_room.as_deref().unwrap_or(DEFAULT_ROOM_ID);
+                    let scope_label = match scope {
+                        KillSwitchScope::Global => "Global Kill Switch".to_owned(),
+                        KillSwitchScope::Room => format!("Room Kill Switch ({sys_room})"),
+                    };
+                    let body = format!(
+                        "{scope_label} resumed by Admin ({admin_id}). Autonomous dispatch re-enabled."
+                    );
+                    let system_message =
+                        insert_system_event_in_tx(tx, sys_room, &body, now, &now_str)?;
+
+                    let state = query_kill_switch_state(tx)?;
+                    let updated_room = match target_room.as_deref() {
+                        Some(rid) => query_room_summary_in_tx(tx, rid)?,
+                        None => None,
+                    };
+
+                    Ok((state, now, updated_room, system_message))
+                },
+                move |(state, changed_at, updated_room, system_message)| {
+                    events_post.publish(DomainEvent::KillSwitchChanged {
+                        state: state.clone(),
+                        changed_at: *changed_at,
+                    });
+                    if let Some(room) = updated_room {
+                        events_post.publish(DomainEvent::RoomUpdated(room.clone()));
+                    }
+                    if let Some(msg) = system_message {
+                        events_post.publish(DomainEvent::MessagePosted(msg.clone()));
+                    }
+                },
+            )
+            .await?;
+
+        Ok(state)
+    }
+}
+
+fn validate_kill_scope(
+    scope: KillSwitchScope,
+    room_id: Option<String>,
+) -> Result<Option<String>, DomainError> {
+    match scope {
+        KillSwitchScope::Global => {
+            if room_id.is_some() {
+                return Err(DomainError::validation(
+                    "room_id must not be provided when scope is 'global'.",
+                ));
+            }
+            Ok(None)
+        }
+        KillSwitchScope::Room => {
+            let Some(rid) = room_id else {
+                return Err(DomainError::validation(
+                    "room_id is required when scope is 'room'.",
+                ));
+            };
+            NexusDataDir::validate_single_segment(&rid, "room_id")?;
+            Ok(Some(rid))
+        }
+    }
+}
+
+const fn cancel_reason_str(reason: CancelReason) -> &'static str {
+    match reason {
+        CancelReason::KillSwitch => "kill_switch",
+        CancelReason::Timeout => "timeout",
+        CancelReason::ThreadCancelled => "thread_cancelled",
+    }
+}
+
+fn query_kill_switch_state(conn: &rusqlite::Connection) -> Result<KillSwitchStateDto, DomainError> {
+    let global: bool = conn
+        .query_row(
+            "SELECT global_kill_switch FROM hub_state WHERE id = 1",
+            [],
+            |r| r.get::<_, i64>(0).map(|v| v != 0),
+        )
+        .optional()
+        .map_err(map_sqlite_err)?
+        .unwrap_or(false);
+
+    let mut stmt = conn
+        .prepare("SELECT room_id FROM rooms WHERE kill_switch = 1 ORDER BY room_id ASC")
+        .map_err(map_sqlite_err)?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(map_sqlite_err)?;
+    let mut rooms = Vec::new();
+    for row in rows {
+        rooms.push(row.map_err(map_sqlite_err)?);
+    }
+
+    Ok(KillSwitchStateDto { global, rooms })
+}
+
+fn collect_active_runs_in_tx(
+    tx: &Transaction<'_>,
+    room_id: Option<&str>,
+) -> Result<Vec<(String, String, bool)>, DomainError> {
+    let mut out = Vec::new();
+    if let Some(rid) = room_id {
+        let mut stmt = tx
+            .prepare(
+                "SELECT worker_id, run_id, status
+                 FROM worker_runs
+                 WHERE room_id = ?1 AND status IN ('queued', 'running')
+                 ORDER BY worker_id ASC, run_id ASC",
+            )
+            .map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map(params![rid], |r| {
+                let status: String = r.get(2)?;
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    status == "running",
+                ))
+            })
+            .map_err(map_sqlite_err)?;
+        for row in rows {
+            out.push(row.map_err(map_sqlite_err)?);
+        }
+    } else {
+        let mut stmt = tx
+            .prepare(
+                "SELECT worker_id, run_id, status
+                 FROM worker_runs
+                 WHERE status IN ('queued', 'running')
+                 ORDER BY worker_id ASC, run_id ASC",
+            )
+            .map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                let status: String = r.get(2)?;
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    status == "running",
+                ))
+            })
+            .map_err(map_sqlite_err)?;
+        for row in rows {
+            out.push(row.map_err(map_sqlite_err)?);
+        }
+    }
+    Ok(out)
+}
+
+fn collect_active_thread_ids_in_tx(
+    tx: &Transaction<'_>,
+    room_id: Option<&str>,
+) -> Result<Vec<String>, DomainError> {
+    let mut out = Vec::new();
+    if let Some(rid) = room_id {
+        let mut stmt = tx
+            .prepare(
+                "SELECT thread_id
+                 FROM threads
+                 WHERE room_id = ?1
+                   AND status NOT IN ('completed', 'budget_exhausted', 'timed_out', 'cancelled')
+                 ORDER BY thread_id ASC",
+            )
+            .map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map(params![rid], |r| r.get::<_, String>(0))
+            .map_err(map_sqlite_err)?;
+        for row in rows {
+            out.push(row.map_err(map_sqlite_err)?);
+        }
+    } else {
+        let mut stmt = tx
+            .prepare(
+                "SELECT thread_id
+                 FROM threads
+                 WHERE status NOT IN ('completed', 'budget_exhausted', 'timed_out', 'cancelled')
+                 ORDER BY thread_id ASC",
+            )
+            .map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(map_sqlite_err)?;
+        for row in rows {
+            out.push(row.map_err(map_sqlite_err)?);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn query_worker_run_dto_in_tx(
+    tx: &Transaction<'_>,
+    run_id: &str,
+) -> Result<Option<WorkerRunDto>, DomainError> {
+    let row = tx
+        .query_row(
+            "SELECT run_id, worker_id, generation, room_id, thread_id, trigger_kind,
+                    mission_phase, mission_task_id, mission_task_revision, mission_task_outcome,
+                    suppressed_no_reply, status, adapter_kind, model_id
+             FROM worker_runs
+             WHERE run_id = ?1",
+            params![run_id],
+            |r| {
+                let generation_i: i64 = r.get(2)?;
+                let trigger_s: String = r.get(5)?;
+                let phase_s: Option<String> = r.get(6)?;
+                let rev_i: Option<i64> = r.get(8)?;
+                let outcome_s: Option<String> = r.get(9)?;
+                let suppressed_i: i64 = r.get(10)?;
+                let status_s: String = r.get(11)?;
+                let adapter_s: String = r.get(12)?;
+                Ok(WorkerRunDto {
+                    run_id: r.get(0)?,
+                    worker_id: r.get(1)?,
+                    generation: u64::try_from(generation_i).unwrap_or(1),
+                    room_id: r.get(3)?,
+                    thread_id: r.get(4)?,
+                    trigger_kind: parse_trigger_kind(&trigger_s),
+                    mission_phase: phase_s.as_deref().and_then(parse_mission_phase),
+                    mission_task_id: r.get(7)?,
+                    mission_task_revision: rev_i.and_then(|v| u32::try_from(v).ok()),
+                    mission_task_outcome: outcome_s.as_deref().and_then(parse_mission_outcome),
+                    suppressed_no_reply: suppressed_i != 0,
+                    status: parse_run_status(&status_s),
+                    adapter_kind: parse_adapter_kind(&adapter_s),
+                    model_id: r.get(13)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(map_sqlite_err)?;
+    Ok(row)
+}
+
+fn query_thread_summary_in_tx(
+    tx: &Transaction<'_>,
+    thread_id: &str,
+) -> Result<Option<ThreadSummary>, DomainError> {
+    let row = tx
+        .query_row(
+            "SELECT t.thread_id, t.room_id, t.kind, t.status, t.created_by, t.moderator_id,
+                    t.plan_version, t.approved_plan_version, t.approved_by_human_id,
+                    h.display_name, t.approved_at, t.max_turns, t.used_turns
+             FROM threads t
+             LEFT JOIN humans h ON h.human_id = t.approved_by_human_id
+             WHERE t.thread_id = ?1",
+            params![thread_id],
+            |r| {
+                let kind_s: String = r.get(2)?;
+                let status_s: String = r.get(3)?;
+                let plan_ver: i64 = r.get(6)?;
+                let app_ver: Option<i64> = r.get(7)?;
+                let app_at: Option<String> = r.get(10)?;
+                let max_turns: Option<i64> = r.get(11)?;
+                let used_turns: i64 = r.get(12)?;
+                Ok(ThreadSummary {
+                    thread_id: r.get(0)?,
+                    room_id: r.get(1)?,
+                    kind: parse_thread_kind(&kind_s),
+                    status: parse_thread_status(&status_s),
+                    created_by: r.get(4)?,
+                    moderator_id: r.get(5)?,
+                    plan_version: u32::try_from(plan_ver).unwrap_or(0),
+                    approved_plan_version: app_ver.and_then(|v| u32::try_from(v).ok()),
+                    approved_by_human_id: r.get(8)?,
+                    approved_by_display_name: r.get(9)?,
+                    approved_at: app_at
+                        .as_deref()
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .map(|dt| dt.with_timezone(&Utc)),
+                    max_turns: max_turns.and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
+                    used_turns: u32::try_from(used_turns).unwrap_or(0),
+                })
+            },
+        )
+        .optional()
+        .map_err(map_sqlite_err)?;
+    Ok(row)
+}
+
+fn query_room_summary_in_tx(
+    tx: &Transaction<'_>,
+    room_id: &str,
+) -> Result<Option<RoomSummary>, DomainError> {
+    tx.query_row(
+        "SELECT r.room_id, r.name, r.description, r.leader_type, r.leader_id,
+                r.turn_budget, r.auto_turn_count, r.kill_switch,
+                COALESCE(a.cnt, 0)
+         FROM rooms r
+         LEFT JOIN (
+             SELECT room_id, COUNT(*) AS cnt
+             FROM room_ambient_workers
+             WHERE enabled = 1
+             GROUP BY room_id
+         ) a ON a.room_id = r.room_id
+         WHERE r.room_id = ?1",
+        params![room_id],
+        |row| {
+            let leader_s: String = row.get(3)?;
+            let turn_budget: i64 = row.get(5)?;
+            let auto_turn_count: i64 = row.get(6)?;
+            let ks: i64 = row.get(7)?;
+            let amb: i64 = row.get(8)?;
+            Ok(RoomSummary {
+                room_id: row.get(0)?,
+                name: row.get(1)?,
+                description: row.get(2)?,
+                leader_type: parse_leader_type(&leader_s),
+                leader_id: row.get(4)?,
+                turn_budget: u32::try_from(turn_budget).unwrap_or(6),
+                auto_turn_count: u32::try_from(auto_turn_count).unwrap_or(0),
+                kill_switch: ks != 0,
+                ambient_worker_count: u32::try_from(amb).unwrap_or(0),
+            })
+        },
+    )
+    .optional()
+    .map_err(map_sqlite_err)
+}
+
+fn insert_system_event_in_tx(
+    tx: &Transaction<'_>,
+    room_id: &str,
+    body_md: &str,
+    now: DateTime<Utc>,
+    now_str: &str,
+) -> Result<Option<MessageDto>, DomainError> {
+    let room_exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM rooms WHERE room_id = ?1)",
+            params![room_id],
+            |r| r.get::<_, i64>(0).map(|v| v != 0),
+        )
+        .map_err(map_sqlite_err)?;
+    if !room_exists {
+        return Ok(None);
+    }
+
+    let message_id = new_uuid_v7();
+    tx.execute(
+        "INSERT INTO messages (
+            message_id, room_id, thread_id, sender_type, sender_id,
+            kind, body_md, mentions_json, auto_fanout_used, created_at
+         ) VALUES (?1, ?2, NULL, 'system', 'system', 'system_event', ?3, '[]', 0, ?4)",
+        params![message_id, room_id, body_md, now_str],
+    )
+    .map_err(map_sqlite_err)?;
+    let seq_id = tx.last_insert_rowid();
+
+    Ok(Some(MessageDto {
+        message_id,
+        room_id: room_id.to_owned(),
+        thread_id: None,
+        seq_id,
+        sender_type: SenderType::System,
+        sender_id: "system".to_owned(),
+        sender_display_name: "System".to_owned(),
+        body_md: body_md.to_owned(),
+        attachments: Vec::new(),
+        created_at: now,
+    }))
+}
+
+fn parse_leader_type(raw: &str) -> LeaderType {
+    match raw {
+        "human" => LeaderType::Human,
+        "worker" => LeaderType::Worker,
+        _ => LeaderType::None,
+    }
+}
+
+fn parse_trigger_kind(raw: &str) -> RunTriggerKind {
+    match raw {
+        "parallel_ask" => RunTriggerKind::ParallelAsk,
+        "debate" => RunTriggerKind::Debate,
+        "mission" => RunTriggerKind::Mission,
+        "handoff" => RunTriggerKind::Handoff,
+        "ambient" => RunTriggerKind::Ambient,
+        _ => RunTriggerKind::Mention,
+    }
+}
+
+fn parse_mission_phase(raw: &str) -> Option<MissionPhase> {
+    match raw {
+        "planning" => Some(MissionPhase::Planning),
+        "executing" => Some(MissionPhase::Executing),
+        "summarizing" => Some(MissionPhase::Summarizing),
+        _ => None,
+    }
+}
+
+fn parse_mission_outcome(raw: &str) -> Option<MissionTaskOutcome> {
+    match raw {
+        "done" => Some(MissionTaskOutcome::Done),
+        "in_progress" => Some(MissionTaskOutcome::InProgress),
+        "blocked" => Some(MissionTaskOutcome::Blocked),
+        "invalid" => Some(MissionTaskOutcome::Invalid),
+        _ => None,
+    }
+}
+
+fn parse_run_status(raw: &str) -> WorkerRunStatus {
+    match raw {
+        "queued" => WorkerRunStatus::Queued,
+        "running" => WorkerRunStatus::Running,
+        "succeeded" => WorkerRunStatus::Succeeded,
+        "failed" => WorkerRunStatus::Failed,
+        "blocked_budget" => WorkerRunStatus::BlockedBudget,
+        _ => WorkerRunStatus::Cancelled,
+    }
+}
+
+fn parse_adapter_kind(raw: &str) -> AdapterKind {
+    match raw {
+        "claude_code" => AdapterKind::ClaudeCode,
+        "codex" => AdapterKind::Codex,
+        "gemini" => AdapterKind::Gemini,
+        "openai_compatible" => AdapterKind::OpenAiCompatible,
+        _ => AdapterKind::GenericCommand,
+    }
+}
+
+fn parse_thread_kind(raw: &str) -> ThreadKind {
+    match raw {
+        "parallel_ask" => ThreadKind::ParallelAsk,
+        "debate" => ThreadKind::Debate,
+        "mission" => ThreadKind::Mission,
+        _ => ThreadKind::Chat,
+    }
+}
+
+fn parse_thread_status(raw: &str) -> ThreadStatus {
+    match raw {
+        "open" => ThreadStatus::Open,
+        "planning" => ThreadStatus::Planning,
+        "awaiting_approval" => ThreadStatus::AwaitingApproval,
+        "executing" => ThreadStatus::Executing,
+        "paused" => ThreadStatus::Paused,
+        "summarizing" => ThreadStatus::Summarizing,
+        "completed" => ThreadStatus::Completed,
+        "budget_exhausted" => ThreadStatus::BudgetExhausted,
+        "timed_out" => ThreadStatus::TimedOut,
+        _ => ThreadStatus::Cancelled,
+    }
+}
+
+fn map_sqlite_err(err: rusqlite::Error) -> DomainError {
+    DomainError::new(
+        ErrorCode::ErrInternal,
+        format!("Dispatch database operation failed: {err}"),
+    )
+}

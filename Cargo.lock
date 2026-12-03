@@ -1241,6 +1241,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "rustls-pemfile",
+ "serde",
  "tokio",
  "tokio-util",
  "tracing",

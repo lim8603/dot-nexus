@@ -24,8 +24,10 @@ use nexus_core::{AppState, BoundHubServer, build_router};
 use nexus_mcp::{McpServerConfig, McpToolRegistry};
 use nexus_protocol::mcp::McpMilestoneGate;
 use nexus_protocol::{
-    AdapterKind, AuthModeResponse, DomainError, ErrorCode, HealthResponse, HumanWithTokenResponse,
-    LockListResponse, RoomListResponse, SecretToken,
+    AdapterKind, AuthModeResponse, DomainError, ErrorCode, ErrorEnvelope, HealthResponse,
+    HumanWithTokenResponse, KillSwitchRequest, KillSwitchResponse, KillSwitchScope,
+    KillSwitchStateDto, LeaderType, LockListResponse, ReleaseLockResponse, ResumeKillSwitchRequest,
+    RoomListResponse, RoomSummary, SecretToken, SetRoomBudgetRequest, SetRoomLeaderRequest,
 };
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
@@ -204,8 +206,17 @@ enum AdminCommand {
         #[command(subcommand)]
         action: AdminTlsCommand,
     },
-    /// Trigger room or global Kill Switch.
+    /// Trigger room or global Kill Switch (`POST /api/v1/admin/kill-switch`).
     Kill {
+        /// Hub base URL.
+        #[arg(long, default_value = "http://127.0.0.1:7700")]
+        hub: String,
+        /// Admin token (`dnx_h_<id>_...`), redacted in `Debug`.
+        #[arg(long)]
+        token: Option<SecretToken>,
+        /// Custom CA PEM path for hub TLS verification.
+        #[arg(long)]
+        tls_ca: Option<PathBuf>,
         /// Scope (`room` or `global`).
         #[arg(long, default_value = "global")]
         scope: String,
@@ -216,14 +227,113 @@ enum AdminCommand {
         #[arg(long)]
         reason: Option<String>,
     },
-    /// Explicitly resume from Kill Switch.
+    /// Explicitly resume from Kill Switch (`POST /api/v1/admin/resume`).
     Resume {
+        /// Hub base URL.
+        #[arg(long, default_value = "http://127.0.0.1:7700")]
+        hub: String,
+        /// Admin token (`dnx_h_<id>_...`), redacted in `Debug`.
+        #[arg(long)]
+        token: Option<SecretToken>,
+        /// Custom CA PEM path for hub TLS verification.
+        #[arg(long)]
+        tls_ca: Option<PathBuf>,
         /// Scope (`room` or `global`).
         #[arg(long, default_value = "global")]
         scope: String,
         /// Room identifier when `--scope room`.
         #[arg(long)]
         room_id: Option<String>,
+    },
+    /// Dynamic room leader management (`PUT /api/v1/admin/rooms/{room_id}/leader`).
+    Leader {
+        /// Leader action subcommand.
+        #[command(subcommand)]
+        action: AdminLeaderCommand,
+    },
+    /// Room autonomous turn budget management (`PUT /api/v1/admin/rooms/{room_id}/budget`).
+    Budget {
+        /// Budget action subcommand.
+        #[command(subcommand)]
+        action: AdminBudgetCommand,
+    },
+    /// Shared resource lock administrative overrides.
+    Lock {
+        /// Lock action subcommand.
+        #[command(subcommand)]
+        action: AdminLockCommand,
+    },
+}
+
+/// `dot-nexus admin leader <subcommand>` actions (`interface_contract.md` §6).
+#[derive(Debug, Subcommand)]
+enum AdminLeaderCommand {
+    /// Force-set or clear the dynamic leader of a room.
+    Set {
+        /// Hub base URL.
+        #[arg(long, default_value = "http://127.0.0.1:7700")]
+        hub: String,
+        /// Admin token (`dnx_h_<id>_...`), redacted in `Debug`.
+        #[arg(long)]
+        token: Option<SecretToken>,
+        /// Custom CA PEM path for hub TLS verification.
+        #[arg(long)]
+        tls_ca: Option<PathBuf>,
+        /// Target room identifier.
+        #[arg(long)]
+        room_id: String,
+        /// Target leader type (`none`, `human`, or `worker`).
+        #[arg(long)]
+        leader_type: String,
+        /// Target `human_id` or `worker_id` (omit when `--leader-type none`).
+        #[arg(long)]
+        leader_id: Option<String>,
+        /// Optional reason note.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+}
+
+/// `dot-nexus admin budget <subcommand>` actions (`interface_contract.md` §6).
+#[derive(Debug, Subcommand)]
+enum AdminBudgetCommand {
+    /// Set a room's autonomous turn budget (`0..=50`).
+    Set {
+        /// Hub base URL.
+        #[arg(long, default_value = "http://127.0.0.1:7700")]
+        hub: String,
+        /// Admin token (`dnx_h_<id>_...`), redacted in `Debug`.
+        #[arg(long)]
+        token: Option<SecretToken>,
+        /// Custom CA PEM path for hub TLS verification.
+        #[arg(long)]
+        tls_ca: Option<PathBuf>,
+        /// Target room identifier.
+        #[arg(long)]
+        room_id: String,
+        /// Autonomous turn budget ceiling (`0..=50`).
+        #[arg(long)]
+        turn_budget: u32,
+    },
+}
+
+/// `dot-nexus admin lock <subcommand>` actions (`interface_contract.md` §6).
+#[derive(Debug, Subcommand)]
+enum AdminLockCommand {
+    /// Force-release an active shared resource lock and promote the head FIFO waiter.
+    ForceRelease {
+        /// Hub base URL.
+        #[arg(long, default_value = "http://127.0.0.1:7700")]
+        hub: String,
+        /// Admin token (`dnx_h_<id>_...`), redacted in `Debug`.
+        #[arg(long)]
+        token: Option<SecretToken>,
+        /// Custom CA PEM path for hub TLS verification.
+        #[arg(long)]
+        tls_ca: Option<PathBuf>,
+        /// Target shared resource name.
+        #[arg(long)]
+        resource: String,
     },
 }
 
@@ -909,14 +1019,290 @@ async fn execute_admin(action: AdminCommand) -> Result<(), DomainError> {
             write_export_ca_output(&mut stdout, &info)
         }
         AdminCommand::User { .. } => Err(DomainError::feature_not_enabled(
-            "Remote `dot-nexus admin user` HTTP client commands will be wired in TASK-004.",
+            "Remote `dot-nexus admin user` HTTP client commands will be wired in a follow-up task.",
         )),
-        AdminCommand::Kill { .. } | AdminCommand::Resume { .. } => {
-            Err(DomainError::feature_not_enabled(
-                "dot-nexus admin kill/resume commands will be wired in TASK-007.",
-            ))
+        AdminCommand::Kill {
+            hub,
+            token,
+            tls_ca,
+            scope,
+            room_id,
+            reason,
+        } => {
+            let parsed_scope = parse_cli_kill_scope(&scope)?;
+            let client = build_cli_http_client(tls_ca.as_deref())?;
+            let url = format!("{}/api/v1/admin/kill-switch", hub.trim_end_matches('/'));
+            let resp: KillSwitchResponse = send_admin_json_request(
+                &client,
+                reqwest::Method::POST,
+                &url,
+                token.as_ref(),
+                &KillSwitchRequest {
+                    scope: parsed_scope,
+                    room_id,
+                    reason,
+                },
+            )
+            .await?;
+            let mut stdout = std::io::stdout().lock();
+            write_line_checked(
+                &mut stdout,
+                &format!(
+                    "Kill Switch active (global={}, rooms=[{}]): cancelled {} run(s), {} thread(s).",
+                    resp.state.global,
+                    resp.state.rooms.join(", "),
+                    resp.cancelled_runs,
+                    resp.cancelled_threads
+                ),
+            )
+        }
+        AdminCommand::Resume {
+            hub,
+            token,
+            tls_ca,
+            scope,
+            room_id,
+        } => {
+            let parsed_scope = parse_cli_kill_scope(&scope)?;
+            let client = build_cli_http_client(tls_ca.as_deref())?;
+            let url = format!("{}/api/v1/admin/resume", hub.trim_end_matches('/'));
+            let state: KillSwitchStateDto = send_admin_json_request(
+                &client,
+                reqwest::Method::POST,
+                &url,
+                token.as_ref(),
+                &ResumeKillSwitchRequest {
+                    scope: parsed_scope,
+                    room_id,
+                },
+            )
+            .await?;
+            let mut stdout = std::io::stdout().lock();
+            write_line_checked(
+                &mut stdout,
+                &format!(
+                    "Kill Switch resumed (global={}, rooms=[{}]).",
+                    state.global,
+                    state.rooms.join(", ")
+                ),
+            )
+        }
+        AdminCommand::Leader {
+            action:
+                AdminLeaderCommand::Set {
+                    hub,
+                    token,
+                    tls_ca,
+                    room_id,
+                    leader_type,
+                    leader_id,
+                    reason,
+                },
+        } => {
+            NexusDataDir::validate_single_segment(&room_id, "room_id")?;
+            let parsed_type = parse_cli_leader_type(&leader_type)?;
+            let client = build_cli_http_client(tls_ca.as_deref())?;
+            let url = format!(
+                "{}/api/v1/admin/rooms/{room_id}/leader",
+                hub.trim_end_matches('/')
+            );
+            let room: RoomSummary = send_admin_json_request(
+                &client,
+                reqwest::Method::PUT,
+                &url,
+                token.as_ref(),
+                &SetRoomLeaderRequest {
+                    leader_type: parsed_type,
+                    leader_id,
+                    reason,
+                },
+            )
+            .await?;
+            let mut stdout = std::io::stdout().lock();
+            write_line_checked(
+                &mut stdout,
+                &format!(
+                    "Room '{}' leader updated: {:?} ({}).",
+                    room.room_id,
+                    room.leader_type,
+                    room.leader_id.as_deref().unwrap_or("none")
+                ),
+            )
+        }
+        AdminCommand::Budget {
+            action:
+                AdminBudgetCommand::Set {
+                    hub,
+                    token,
+                    tls_ca,
+                    room_id,
+                    turn_budget,
+                },
+        } => {
+            NexusDataDir::validate_single_segment(&room_id, "room_id")?;
+            let client = build_cli_http_client(tls_ca.as_deref())?;
+            let url = format!(
+                "{}/api/v1/admin/rooms/{room_id}/budget",
+                hub.trim_end_matches('/')
+            );
+            let room: RoomSummary = send_admin_json_request(
+                &client,
+                reqwest::Method::PUT,
+                &url,
+                token.as_ref(),
+                &SetRoomBudgetRequest { turn_budget },
+            )
+            .await?;
+            let mut stdout = std::io::stdout().lock();
+            write_line_checked(
+                &mut stdout,
+                &format!(
+                    "Room '{}' turn budget updated: {}/{}.",
+                    room.room_id, room.auto_turn_count, room.turn_budget
+                ),
+            )
+        }
+        AdminCommand::Lock {
+            action:
+                AdminLockCommand::ForceRelease {
+                    hub,
+                    token,
+                    tls_ca,
+                    resource,
+                },
+        } => {
+            NexusDataDir::validate_single_segment(&resource, "resource")?;
+            let client = build_cli_http_client(tls_ca.as_deref())?;
+            let url = format!(
+                "{}/api/v1/admin/locks/{resource}/force-release",
+                hub.trim_end_matches('/')
+            );
+            let resp: ReleaseLockResponse = send_admin_json_request(
+                &client,
+                reqwest::Method::POST,
+                &url,
+                token.as_ref(),
+                &EmptyJsonBody {},
+            )
+            .await?;
+            let mut stdout = std::io::stdout().lock();
+            write_line_checked(
+                &mut stdout,
+                &format!(
+                    "Lock '{resource}' force-released (promoted={}).",
+                    resp.promoted_worker_id.as_deref().unwrap_or("none")
+                ),
+            )
         }
     }
+}
+
+#[derive(serde::Serialize)]
+struct EmptyJsonBody {}
+
+fn build_cli_http_client(tls_ca: Option<&Path>) -> Result<reqwest::Client, DomainError> {
+    let mut builder = reqwest::Client::builder()
+        .use_rustls_tls()
+        .timeout(Duration::from_secs(15));
+    if let Some(ca_path) = tls_ca {
+        let ca_bytes = std::fs::read(ca_path).map_err(|err| {
+            DomainError::validation(format!(
+                "Failed to read --tls-ca file '{}': {err}",
+                ca_path.display()
+            ))
+        })?;
+        let cert = reqwest::Certificate::from_pem(&ca_bytes).map_err(|err| {
+            DomainError::validation(format!(
+                "Failed to parse PEM CA certificate '{}': {err}",
+                ca_path.display()
+            ))
+        })?;
+        builder = builder.add_root_certificate(cert);
+    }
+    builder.build().map_err(|err| {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            format!("Failed to construct HTTP CLI client: {err}"),
+        )
+    })
+}
+
+fn parse_cli_kill_scope(raw: &str) -> Result<KillSwitchScope, DomainError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "global" => Ok(KillSwitchScope::Global),
+        "room" => Ok(KillSwitchScope::Room),
+        other => Err(DomainError::validation(format!(
+            "Invalid --scope '{other}'; expected 'global' or 'room'."
+        ))),
+    }
+}
+
+fn parse_cli_leader_type(raw: &str) -> Result<LeaderType, DomainError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" => Ok(LeaderType::None),
+        "human" => Ok(LeaderType::Human),
+        "worker" => Ok(LeaderType::Worker),
+        other => Err(DomainError::validation(format!(
+            "Invalid --leader-type '{other}'; expected 'none', 'human', or 'worker'."
+        ))),
+    }
+}
+
+async fn send_admin_json_request<B: serde::Serialize, R: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    url: &str,
+    token: Option<&SecretToken>,
+    body: &B,
+) -> Result<R, DomainError> {
+    let mut req = client.request(method, url).json(body);
+    if let Some(tok) = token {
+        req = req.bearer_auth(tok.expose());
+    }
+    let resp = req.send().await.map_err(|err| {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            format!("Failed to contact hub endpoint '{url}': {err}"),
+        )
+    })?;
+    let status = resp.status();
+    if !status.is_success() {
+        if let Ok(env) = resp.json::<ErrorEnvelope>().await {
+            return Err(DomainError::new(env.error.code, env.error.message));
+        }
+        return Err(DomainError::new(
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                ErrorCode::ErrUnauthorized
+            } else if status == reqwest::StatusCode::FORBIDDEN {
+                ErrorCode::ErrAdminPrivilegeRequired
+            } else if status == reqwest::StatusCode::NOT_FOUND {
+                ErrorCode::ErrNotFound
+            } else {
+                ErrorCode::ErrInternal
+            },
+            format!("Hub returned HTTP {status} for '{url}'."),
+        ));
+    }
+    resp.json::<R>().await.map_err(|err| {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            format!("Failed to decode hub response from '{url}': {err}"),
+        )
+    })
+}
+
+fn write_line_checked<W: Write>(writer: &mut W, line: &str) -> Result<(), DomainError> {
+    let res = (|| -> std::io::Result<()> {
+        writeln!(writer, "{line}")?;
+        writer.flush()?;
+        Ok(())
+    })();
+    res.map_err(|err| {
+        DomainError::new(
+            ErrorCode::ErrInternal,
+            format!("Failed to write CLI output to stdout: {err}"),
+        )
+    })
 }
 
 /// Writes and flushes the one-time rotated admin token to `writer`, returning a failure exit error
@@ -991,7 +1377,7 @@ mod tests {
     use nexus_core::infra::fs::NexusDataDir;
     use nexus_core::infra::store::HubStore;
     use nexus_core::infra::tls::{TlsConfig, prepare_tls_runtime};
-    use nexus_core::ports::{FixedClock, RecordingEventPublisher};
+    use nexus_core::ports::{Clock, FixedClock, RecordingEventPublisher};
     use nexus_core::service::auth::AuthService;
     use nexus_protocol::new_uuid_v7;
 
@@ -1315,5 +1701,233 @@ mod tests {
         assert!(banner.contains("dnx_h_admin_"));
 
         let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[tokio::test]
+    async fn cli_admin_leader_budget_kill_resume_and_force_release_end_to_end() {
+        use nexus_core::domain::model::ActorContext;
+        use nexus_core::{AppState, BoundHubServer, build_router};
+        use nexus_protocol::{AcquireLockRequest, ErrorCode, HumanRole, LeaderType};
+
+        let clock = Arc::new(FixedClock::new(
+            Utc.with_ymd_and_hms(2026, 12, 3, 18, 0, 0).unwrap(),
+        ));
+        let store = Arc::new(HubStore::in_memory().expect("in-memory store"));
+        let state = Arc::new(AppState::new(
+            HubConfig::default(),
+            Arc::clone(&store),
+            clock.clone(),
+            Arc::new(RecordingEventPublisher::new()),
+        ));
+        let boot = state.auth.bootstrap().await.expect("bootstrap");
+        let admin_tok = boot.initial_admin_token.expect("admin token");
+        let worker_tok = boot.initial_worker_token.expect("worker token");
+
+        // Seed worker `w-cli` and acquire a shared lock so `admin lock force-release` can clear it.
+        let ts = nexus_core::infra::store::format_utc_ts(clock.now_utc());
+        store
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO workers (
+                        worker_id, display_name, mode, adapter_kind, model_id,
+                        supports_readonly_plan, host_name, os_arch, worktree_path,
+                        status, active_generation, context_pct, context_metric_kind,
+                        turn_count_in_gen, handoff_requested, last_heartbeat_at, updated_at
+                     ) VALUES (
+                        'w-cli', 'CLI Worker', 'daemon', 'claude_code', 'claude',
+                        1, 'host', 'windows/x86_64', '', 'offline', 1, 0, 'exact', 0, 0, ?1, ?1
+                     )",
+                    [ts],
+                )
+                .expect("seed worker");
+                Ok(())
+            })
+            .await
+            .expect("seed");
+        let reg = state
+            .auth
+            .establish_worker_session("w-cli", "inst-cli", Some(&worker_tok), None)
+            .await
+            .expect("register worker");
+        let worker_actor = ActorContext::Worker {
+            worker_id: "w-cli".to_owned(),
+            connection_id: reg.connection_id,
+            conn_epoch: reg.conn_epoch,
+        };
+        state
+            .lock
+            .acquire_lock(
+                &worker_actor,
+                "cli-gpu",
+                AcquireLockRequest {
+                    ttl_sec: Some(120),
+                    wait_timeout_sec: Some(0),
+                    ..AcquireLockRequest::default()
+                },
+            )
+            .await
+            .expect("worker acquires lock");
+
+        let router = build_router(Arc::clone(&state));
+        let server = BoundHubServer::bind("127.0.0.1", 0, router, None)
+            .await
+            .expect("bind");
+        let addr = server.local_addr();
+        let base_url = format!("http://{addr}");
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let shutdown_srv = shutdown.clone();
+        let srv_task = tokio::spawn(async move { server.serve_until(shutdown_srv).await });
+
+        // 1. `dot-nexus admin leader set`
+        let leader_cmd = Cli::try_parse_from([
+            "dot-nexus",
+            "admin",
+            "leader",
+            "set",
+            "--hub",
+            &base_url,
+            "--token",
+            admin_tok.expose(),
+            "--room-id",
+            "general",
+            "--leader-type",
+            "worker",
+            "--leader-id",
+            "w-cli",
+            "--reason",
+            "cli test",
+        ])
+        .expect("parse leader set");
+        assert!(!format!("{leader_cmd:?}").contains(admin_tok.expose()));
+        execute(leader_cmd.command)
+            .await
+            .expect("admin leader set succeeds");
+
+        // 2. `dot-nexus admin budget set`
+        let budget_cmd = Cli::try_parse_from([
+            "dot-nexus",
+            "admin",
+            "budget",
+            "set",
+            "--hub",
+            &base_url,
+            "--token",
+            admin_tok.expose(),
+            "--room-id",
+            "general",
+            "--turn-budget",
+            "12",
+        ])
+        .expect("parse budget set");
+        execute(budget_cmd.command)
+            .await
+            .expect("admin budget set succeeds");
+
+        // 3. `dot-nexus admin kill --scope room` & `resume --scope room`
+        let kill_cmd = Cli::try_parse_from([
+            "dot-nexus",
+            "admin",
+            "kill",
+            "--hub",
+            &base_url,
+            "--token",
+            admin_tok.expose(),
+            "--scope",
+            "room",
+            "--room-id",
+            "general",
+            "--reason",
+            "emergency",
+        ])
+        .expect("parse admin kill");
+        assert!(!format!("{kill_cmd:?}").contains(admin_tok.expose()));
+        execute(kill_cmd.command)
+            .await
+            .expect("admin kill succeeds");
+        let ks_after_kill = state.dispatch.kill_switch_state().await.expect("ks state");
+        assert_eq!(ks_after_kill.rooms, vec!["general".to_owned()]);
+
+        let resume_cmd = Cli::try_parse_from([
+            "dot-nexus",
+            "admin",
+            "resume",
+            "--hub",
+            &base_url,
+            "--token",
+            admin_tok.expose(),
+            "--scope",
+            "room",
+            "--room-id",
+            "general",
+        ])
+        .expect("parse admin resume");
+        execute(resume_cmd.command)
+            .await
+            .expect("admin resume succeeds");
+        let ks_after_resume = state.dispatch.kill_switch_state().await.expect("ks state");
+        assert!(!ks_after_resume.global);
+        assert!(ks_after_resume.rooms.is_empty());
+
+        // 4. `dot-nexus admin lock force-release`
+        let force_cmd = Cli::try_parse_from([
+            "dot-nexus",
+            "admin",
+            "lock",
+            "force-release",
+            "--hub",
+            &base_url,
+            "--token",
+            admin_tok.expose(),
+            "--resource",
+            "cli-gpu",
+        ])
+        .expect("parse lock force-release");
+        execute(force_cmd.command)
+            .await
+            .expect("admin lock force-release succeeds");
+
+        // Verify persisted room state and lock state match CLI mutations.
+        let admin_actor = ActorContext::Human {
+            human_id: "admin".to_owned(),
+            display_name: "Admin".to_owned(),
+            role: HumanRole::Admin,
+        };
+        let room = state
+            .room
+            .get_room(&admin_actor, "general")
+            .await
+            .expect("get room");
+        assert_eq!(room.leader_type, LeaderType::Worker);
+        assert_eq!(room.leader_id.as_deref(), Some("w-cli"));
+        assert_eq!(room.turn_budget, 12);
+        let locks = state.lock.list_locks(&admin_actor).await.expect("locks");
+        assert!(locks.locks.is_empty());
+
+        // Path traversal on `--room-id` must be rejected client-side before sending HTTP.
+        let bad_cmd = Cli::try_parse_from([
+            "dot-nexus",
+            "admin",
+            "budget",
+            "set",
+            "--hub",
+            &base_url,
+            "--token",
+            admin_tok.expose(),
+            "--room-id",
+            "../evil",
+            "--turn-budget",
+            "3",
+        ])
+        .expect("parse bad budget");
+        let bad_err = execute(bad_cmd.command)
+            .await
+            .expect_err("traversal room_id must fail");
+        assert_eq!(bad_err.code, ErrorCode::ErrPathTraversal);
+
+        shutdown.cancel();
+        srv_task
+            .await
+            .expect("join server")
+            .expect("clean shutdown");
     }
 }

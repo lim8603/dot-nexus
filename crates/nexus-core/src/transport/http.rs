@@ -15,17 +15,19 @@ use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, delete, get, patch, post};
+use axum::routing::{any, delete, get, patch, post, put};
 use axum::{Json, Router};
 use cap_std::fs::Dir;
 use nexus_protocol::{
     AcquireLockRequest, AcquireLockResponse, AttachmentDto, AuthModeResponse,
     CancelLockWaitResponse, CreateHumanRequest, CreateRoomRequest, DomainError, ErrorCode,
     HealthResponse, HumanAccountDto, HumanIdentity, HumanListResponse, HumanWithTokenResponse,
-    HumansPresenceResponse, LockListResponse, LoginRequest, LogoutResponse, MessageDto,
-    MessageListResponse, NoAuthSessionRequest, PostMessageRequest, ReleaseLockRequest,
-    ReleaseLockResponse, RenewLockRequest, ResourceLockDto, RevokeHumanResponse, RoomListResponse,
-    RoomSummary, SecretToken, TakeoverTicketResponse, UpdateHumanRequest, WorkerKickResponse,
+    HumansPresenceResponse, KillSwitchRequest, KillSwitchResponse, KillSwitchStateDto,
+    LockListResponse, LoginRequest, LogoutResponse, MessageDto, MessageListResponse,
+    NoAuthSessionRequest, PostMessageRequest, ReleaseLockRequest, ReleaseLockResponse,
+    RenewLockRequest, ResourceLockDto, ResumeKillSwitchRequest, RevokeHumanResponse,
+    RoomListResponse, RoomSummary, SecretToken, SetRoomBudgetRequest, SetRoomLeaderRequest,
+    TakeoverTicketResponse, TransferLeaderRequest, UpdateHumanRequest, WorkerKickResponse,
     WorkerTokenResponse, new_uuid_v7,
 };
 use serde::Deserialize;
@@ -185,6 +187,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(list_messages_handler).post(post_message_handler),
         )
         .route(
+            "/api/v1/rooms/{room_id}/leader/transfer",
+            post(transfer_room_leader_handler),
+        )
+        .route(
             "/api/v1/rooms/{room_id}/files",
             post(upload_room_file_handler).layer(DefaultBodyLimit::disable()),
         )
@@ -241,6 +247,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/v1/admin/locks/{resource}/waiters/{worker_id}",
             delete(admin_remove_lock_waiter_handler),
         )
+        .route(
+            "/api/v1/admin/rooms/{room_id}/leader",
+            put(admin_set_room_leader_handler),
+        )
+        .route(
+            "/api/v1/admin/rooms/{room_id}/budget",
+            put(admin_set_room_budget_handler),
+        )
+        .route("/api/v1/admin/kill-switch", post(admin_kill_switch_handler))
+        .route("/api/v1/admin/resume", post(admin_resume_handler))
         .route("/api/v1/admin/tls/ca.pem", get(admin_export_ca_handler))
         // Protected catch-all fallbacks guaranteeing 100% `401` on all non-public `/api/v1/*` and `/ws/*`
         .route("/api/v1/admin/{*rest}", any(protected_admin_not_found))
@@ -1152,6 +1168,63 @@ async fn admin_issue_takeover_ticket_handler(
         .issue_takeover_ticket(&auth.actor, &worker_id)
         .await?;
     Ok(Json(ticket))
+}
+
+async fn transfer_room_leader_handler(
+    State(state): State<Arc<AppState>>,
+    SharedActor(auth): SharedActor,
+    Path(room_id): Path<String>,
+    Json(req): Json<TransferLeaderRequest>,
+) -> Result<Json<RoomSummary>, ApiError> {
+    let room = state
+        .room
+        .transfer_room_leader(&auth.actor, &room_id, req)
+        .await?;
+    Ok(Json(room))
+}
+
+async fn admin_set_room_leader_handler(
+    State(state): State<Arc<AppState>>,
+    AdminActor(auth): AdminActor,
+    Path(room_id): Path<String>,
+    Json(req): Json<SetRoomLeaderRequest>,
+) -> Result<Json<RoomSummary>, ApiError> {
+    let room = state
+        .room
+        .set_room_leader(&auth.actor, &room_id, req)
+        .await?;
+    Ok(Json(room))
+}
+
+async fn admin_set_room_budget_handler(
+    State(state): State<Arc<AppState>>,
+    AdminActor(auth): AdminActor,
+    Path(room_id): Path<String>,
+    Json(req): Json<SetRoomBudgetRequest>,
+) -> Result<Json<RoomSummary>, ApiError> {
+    let room = state
+        .room
+        .set_room_budget(&auth.actor, &room_id, req)
+        .await?;
+    Ok(Json(room))
+}
+
+async fn admin_kill_switch_handler(
+    State(state): State<Arc<AppState>>,
+    AdminActor(auth): AdminActor,
+    Json(req): Json<KillSwitchRequest>,
+) -> Result<Json<KillSwitchResponse>, ApiError> {
+    let res = state.dispatch.trigger_kill_switch(&auth.actor, req).await?;
+    Ok(Json(res))
+}
+
+async fn admin_resume_handler(
+    State(state): State<Arc<AppState>>,
+    AdminActor(auth): AdminActor,
+    Json(req): Json<ResumeKillSwitchRequest>,
+) -> Result<Json<KillSwitchStateDto>, ApiError> {
+    let state_dto = state.dispatch.resume_kill_switch(&auth.actor, req).await?;
+    Ok(Json(state_dto))
 }
 
 async fn admin_export_ca_handler(

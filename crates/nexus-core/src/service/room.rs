@@ -17,20 +17,23 @@ use nexus_protocol::{
     ActorScope, AdapterKind, AttachmentDto, ContextMetricKind, CreateRoomRequest, DomainError,
     ErrorCode, HumanIdentity, HumanPresenceDto, KillSwitchStateDto, LeaderType, LockWaiterDto,
     MessageDto, MessageListResponse, PostMessageRequest, ResourceLockDto, RoomSummary, SenderType,
-    ThreadKind, ThreadStatus, WorkerMode, WorkerStatus, WorkerSummary, new_uuid_v7,
+    SetRoomBudgetRequest, SetRoomLeaderRequest, ThreadKind, ThreadStatus, TransferLeaderRequest,
+    WorkerMode, WorkerRunDto, WorkerStatus, WorkerSummary, new_uuid_v7,
 };
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{OptionalExtension, params, params_from_iter};
 
 use crate::domain::blind_guard::{filter_blind_messages, is_blind_active};
 use crate::domain::media::sanitize_original_filename;
-use crate::domain::mention::validate_slug;
+use crate::domain::mention::{extract_dispatchable_mentions, validate_slug};
 use crate::domain::model::{
-    ActorContext, DEFAULT_ROOM_TURN_BUDGET, DomainEvent, MAX_MESSAGE_BYTES, MAX_ROOM_TURN_BUDGET,
+    ActorContext, DEFAULT_ROOM_TURN_BUDGET, DomainEvent, MAX_AUTO_FANOUT, MAX_MESSAGE_BYTES,
+    MAX_ROOM_TURN_BUDGET,
 };
 use crate::infra::fs::NexusDataDir;
 use crate::infra::store::{HubStore, InFlightUploadGuard, format_utc_ts};
 use crate::ports::{Clock, EventPublisher};
+use crate::service::dispatch::query_worker_run_dto_in_tx;
 
 /// Maximum number of messages returned in a single `GET /api/v1/rooms/{room_id}/messages` query.
 pub const MAX_MESSAGE_PAGE_LIMIT: usize = 200;
@@ -669,6 +672,351 @@ impl RoomService {
             .await
     }
 
+    /// Forces or clears the dynamic leader of a room (`PUT /api/v1/admin/rooms/{room_id}/leader`,
+    /// `Admin` ONLY, `BR-003`, `BR-007`, `US-004 AC-1`).
+    pub async fn set_room_leader(
+        &self,
+        actor: &ActorContext,
+        room_id: &str,
+        req: SetRoomLeaderRequest,
+    ) -> Result<RoomSummary, DomainError> {
+        actor.require_admin()?;
+        let admin_id = match actor {
+            ActorContext::Human { human_id, .. } => human_id.clone(),
+            ActorContext::Worker { .. } => {
+                return Err(DomainError::new(
+                    ErrorCode::ErrHumanPrivilegeRequired,
+                    "This endpoint requires Human Admin privileges.",
+                ));
+            }
+        };
+        NexusDataDir::validate_single_segment(room_id, "room_id")?;
+
+        let leader_id_clean = req
+            .leader_id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty());
+        match req.leader_type {
+            LeaderType::None => {
+                if leader_id_clean.is_some() {
+                    return Err(DomainError::validation(
+                        "leader_id must be omitted or null when leader_type is 'none'.",
+                    ));
+                }
+            }
+            LeaderType::Human => {
+                let Some(id) = leader_id_clean.as_deref() else {
+                    return Err(DomainError::validation(
+                        "leader_id is required when leader_type is 'human'.",
+                    ));
+                };
+                validate_slug(id, "leader_id")?;
+            }
+            LeaderType::Worker => {
+                let Some(id) = leader_id_clean.as_deref() else {
+                    return Err(DomainError::validation(
+                        "leader_id is required when leader_type is 'worker'.",
+                    ));
+                };
+                validate_slug(id, "leader_id")?;
+            }
+        }
+
+        let reason_clean = req
+            .reason
+            .map(|r| r.trim().to_owned())
+            .filter(|r| !r.is_empty());
+        if let Some(r) = reason_clean.as_deref() {
+            if r.len() > 512 {
+                return Err(DomainError::validation(
+                    "Leader change reason exceeds maximum length of 512 bytes.",
+                ));
+            }
+        }
+
+        let target_room = room_id.to_owned();
+        let leader_type = req.leader_type;
+        let clock_tx = Arc::clone(&self.clock);
+        let events = Arc::clone(&self.events);
+
+        let (room_summary, _) = self
+            .store
+            .write_with_post_commit(
+                move |tx| {
+                    let now = clock_tx.now_utc();
+                    let now_str = format_utc_ts(now);
+
+                    let exists: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM rooms WHERE room_id = ?1)",
+                            params![target_room],
+                            |r| r.get::<_, i64>(0).map(|v| v != 0),
+                        )
+                        .map_err(map_sqlite_err)?;
+                    if !exists {
+                        return Err(DomainError::not_found(format!(
+                            "Room '{target_room}' was not found."
+                        )));
+                    }
+
+                    verify_leader_target_in_tx(tx, leader_type, leader_id_clean.as_deref())?;
+
+                    let leader_type_sql = leader_type_to_sql(leader_type);
+                    tx.execute(
+                        "UPDATE rooms
+                         SET leader_type = ?1, leader_id = ?2, updated_at = ?3
+                         WHERE room_id = ?4",
+                        params![leader_type_sql, leader_id_clean, now_str, target_room],
+                    )
+                    .map_err(map_sqlite_err)?;
+
+                    let reason_suffix = reason_clean
+                        .as_deref()
+                        .map(|r| format!(" ({r})"))
+                        .unwrap_or_default();
+                    let sys_body = match (leader_type, leader_id_clean.as_deref()) {
+                        (LeaderType::None, _) => {
+                            format!("Room leader cleared by Admin ({admin_id}).{reason_suffix}")
+                        }
+                        (LeaderType::Human, Some(id)) => format!(
+                            "Room leader set to Human '{id}' by Admin ({admin_id}).{reason_suffix}"
+                        ),
+                        (LeaderType::Worker, Some(id)) => format!(
+                            "Room leader set to @{id} by Admin ({admin_id}).{reason_suffix}"
+                        ),
+                        _ => format!("Room leader updated by Admin ({admin_id}).{reason_suffix}"),
+                    };
+                    let sys_msg =
+                        insert_room_system_event_in_tx(tx, &target_room, &sys_body, now, &now_str)?;
+
+                    let room = query_room_by_id(tx, &target_room)?.ok_or_else(|| {
+                        DomainError::not_found(format!("Room '{target_room}' was not found."))
+                    })?;
+                    Ok((room, sys_msg))
+                },
+                move |(room, sys_msg)| {
+                    events.publish(DomainEvent::RoomUpdated(room.clone()));
+                    events.publish(DomainEvent::MessagePosted(sys_msg.clone()));
+                },
+            )
+            .await?;
+
+        Ok(room_summary)
+    }
+
+    /// Transfers dynamic room leadership from the authenticated **current leader** (Human or
+    /// connected Worker) to another Human or Worker (`POST /api/v1/rooms/{room_id}/leader/transfer`,
+    /// `BR-003`, `US-004 AC-1`, `R2`). Non-leaders are rejected with `403 ERR_NOT_LEADER`.
+    pub async fn transfer_room_leader(
+        &self,
+        actor: &ActorContext,
+        room_id: &str,
+        req: TransferLeaderRequest,
+    ) -> Result<RoomSummary, DomainError> {
+        NexusDataDir::validate_single_segment(room_id, "room_id")?;
+        if req.target_type == LeaderType::None {
+            return Err(DomainError::validation(
+                "target_type must be 'human' or 'worker' for leader transfer.",
+            ));
+        }
+        let target_id = req.target_id.trim().to_owned();
+        validate_slug(&target_id, "target_id")?;
+
+        let reason_clean = req
+            .reason
+            .map(|r| r.trim().to_owned())
+            .filter(|r| !r.is_empty());
+        if let Some(r) = reason_clean.as_deref() {
+            if r.len() > 512 {
+                return Err(DomainError::validation(
+                    "Leader transfer reason exceeds maximum length of 512 bytes.",
+                ));
+            }
+        }
+
+        let target_room = room_id.to_owned();
+        let target_type = req.target_type;
+        let actor_owned = actor.clone();
+        let clock_tx = Arc::clone(&self.clock);
+        let events = Arc::clone(&self.events);
+
+        let (room_summary, _) = self
+            .store
+            .write_with_post_commit(
+                move |tx| {
+                    let now = clock_tx.now_utc();
+                    let now_str = format_utc_ts(now);
+
+                    if let ActorContext::Worker {
+                        worker_id,
+                        connection_id,
+                        conn_epoch,
+                    } = &actor_owned
+                    {
+                        verify_active_worker_connection_in_tx(
+                            tx,
+                            worker_id,
+                            connection_id,
+                            *conn_epoch,
+                        )?;
+                    }
+
+                    let current_leader: Option<(String, Option<String>)> = tx
+                        .query_row(
+                            "SELECT leader_type, leader_id FROM rooms WHERE room_id = ?1",
+                            params![target_room],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()
+                        .map_err(map_sqlite_err)?;
+                    let Some((cur_type, cur_id)) = current_leader else {
+                        return Err(DomainError::not_found(format!(
+                            "Room '{target_room}' was not found."
+                        )));
+                    };
+
+                    let (is_current_leader, actor_label) = match &actor_owned {
+                        ActorContext::Human { human_id, .. } => (
+                            cur_type == "human" && cur_id.as_deref() == Some(human_id.as_str()),
+                            format!("Human '{human_id}'"),
+                        ),
+                        ActorContext::Worker { worker_id, .. } => (
+                            cur_type == "worker" && cur_id.as_deref() == Some(worker_id.as_str()),
+                            format!("@{worker_id}"),
+                        ),
+                    };
+
+                    if !is_current_leader {
+                        return Err(DomainError::new(
+                            ErrorCode::ErrNotLeader,
+                            format!(
+                                "{actor_label} is not the current dynamic leader of room '{target_room}'."
+                            ),
+                        ));
+                    }
+
+                    verify_leader_target_in_tx(tx, target_type, Some(&target_id))?;
+
+                    let target_type_sql = leader_type_to_sql(target_type);
+                    tx.execute(
+                        "UPDATE rooms
+                         SET leader_type = ?1, leader_id = ?2, updated_at = ?3
+                         WHERE room_id = ?4",
+                        params![target_type_sql, target_id, now_str, target_room],
+                    )
+                    .map_err(map_sqlite_err)?;
+
+                    let target_label = match target_type {
+                        LeaderType::Human => format!("Human '{target_id}'"),
+                        LeaderType::Worker => format!("@{target_id}"),
+                        LeaderType::None => "none".to_owned(),
+                    };
+                    let reason_suffix = reason_clean
+                        .as_deref()
+                        .map(|r| format!(" ({r})"))
+                        .unwrap_or_default();
+                    let sys_body = format!(
+                        "Room leader transferred from {actor_label} to {target_label}.{reason_suffix}"
+                    );
+                    let sys_msg =
+                        insert_room_system_event_in_tx(tx, &target_room, &sys_body, now, &now_str)?;
+
+                    let room = query_room_by_id(tx, &target_room)?.ok_or_else(|| {
+                        DomainError::not_found(format!("Room '{target_room}' was not found."))
+                    })?;
+                    Ok((room, sys_msg))
+                },
+                move |(room, sys_msg)| {
+                    events.publish(DomainEvent::RoomUpdated(room.clone()));
+                    events.publish(DomainEvent::MessagePosted(sys_msg.clone()));
+                },
+            )
+            .await?;
+
+        Ok(room_summary)
+    }
+
+    /// Updates a room's autonomous turn budget ceiling (`PUT /api/v1/admin/rooms/{room_id}/budget`,
+    /// `Admin` ONLY, `0..=50`, `ADR-006`, `BR-006`).
+    ///
+    /// If the updated `turn_budget` is now at or below `auto_turn_count`, any queued unstarted
+    /// worker-originated runs in this room are transitioned to `blocked_budget` while running
+    /// turns are allowed to finish and other rooms remain unaffected (`US-004 AC-2`).
+    pub async fn set_room_budget(
+        &self,
+        actor: &ActorContext,
+        room_id: &str,
+        req: SetRoomBudgetRequest,
+    ) -> Result<RoomSummary, DomainError> {
+        actor.require_admin()?;
+        NexusDataDir::validate_single_segment(room_id, "room_id")?;
+        if req.turn_budget > MAX_ROOM_TURN_BUDGET {
+            return Err(DomainError::validation(format!(
+                "turn_budget must be between 0 and {MAX_ROOM_TURN_BUDGET}."
+            )));
+        }
+
+        let target_room = room_id.to_owned();
+        let new_budget = req.turn_budget;
+        let clock_tx = Arc::clone(&self.clock);
+        let events = Arc::clone(&self.events);
+
+        let (room_summary, _) = self
+            .store
+            .write_with_post_commit(
+                move |tx| {
+                    let now = clock_tx.now_utc();
+                    let now_str = format_utc_ts(now);
+
+                    let current_auto: Option<i64> = tx
+                        .query_row(
+                            "SELECT auto_turn_count FROM rooms WHERE room_id = ?1",
+                            params![target_room],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(map_sqlite_err)?;
+                    let Some(auto_count_i) = current_auto else {
+                        return Err(DomainError::not_found(format!(
+                            "Room '{target_room}' was not found."
+                        )));
+                    };
+
+                    tx.execute(
+                        "UPDATE rooms
+                         SET turn_budget = ?1, updated_at = ?2
+                         WHERE room_id = ?3",
+                        params![i64::from(new_budget), now_str, target_room],
+                    )
+                    .map_err(map_sqlite_err)?;
+
+                    let mut blocked_runs = Vec::new();
+                    if u32::try_from(auto_count_i).unwrap_or(0) >= new_budget {
+                        blocked_runs = block_queued_autonomous_runs_in_room_tx(
+                            tx,
+                            &target_room,
+                            &[],
+                            &now_str,
+                        )?;
+                    }
+
+                    let room = query_room_by_id(tx, &target_room)?.ok_or_else(|| {
+                        DomainError::not_found(format!("Room '{target_room}' was not found."))
+                    })?;
+                    Ok((room, blocked_runs))
+                },
+                move |(room, blocked_runs)| {
+                    events.publish(DomainEvent::RoomUpdated(room.clone()));
+                    for run in blocked_runs {
+                        events.publish(DomainEvent::WorkerRunUpdated(run.clone()));
+                    }
+                },
+            )
+            .await?;
+
+        Ok(room_summary)
+    }
+
     /// Queries ordered messages for a room or thread (`GET /api/v1/rooms/{room_id}/messages`),
     /// enforcing same-room thread ownership (`R9`) and `BlindGuard` (`R8`).
     pub async fn list_messages(
@@ -850,26 +1198,42 @@ impl RoomService {
         let thread_id = req.thread_id;
         let body_md = req.body_md;
         let message_id = new_uuid_v7();
-        let created_at = self.clock.now_utc();
-        let created_at_str = format_utc_ts(created_at);
         let actor_owned = actor.clone();
+        let clock_tx = Arc::clone(&self.clock);
         let events = Arc::clone(&self.events);
 
-        self.store
+        struct PostMessageCommit {
+            message: MessageDto,
+            system_message: Option<MessageDto>,
+            updated_room: Option<RoomSummary>,
+            run_updates: Vec<WorkerRunDto>,
+        }
+
+        let commit = self
+            .store
             .write_with_post_commit(
                 move |tx| {
-                    let room_exists: bool = tx
+                    let created_at = clock_tx.now_utc();
+                    let created_at_str = format_utc_ts(created_at);
+
+                    let room_row: Option<(i64, i64, i64)> = tx
                         .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM rooms WHERE room_id = ?1)",
+                            "SELECT turn_budget, auto_turn_count, kill_switch
+                             FROM rooms
+                             WHERE room_id = ?1",
                             params![target_room],
-                            |row| row.get::<_, i64>(0).map(|v| v != 0),
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                         )
+                        .optional()
                         .map_err(map_sqlite_err)?;
-                    if !room_exists {
+                    let Some((room_budget_i, room_auto_count_i, room_ks_i)) = room_row else {
                         return Err(DomainError::not_found(format!(
                             "Room '{target_room}' was not found."
                         )));
-                    }
+                    };
+                    let room_budget = u32::try_from(room_budget_i).unwrap_or(DEFAULT_ROOM_TURN_BUDGET);
+                    let room_auto_count = u32::try_from(room_auto_count_i).unwrap_or(0);
+                    let room_kill_switch = room_ks_i != 0;
 
                     if let Some(tid) = thread_id.as_deref() {
                         let t_room: Option<String> = tx
@@ -907,7 +1271,17 @@ impl RoomService {
                                 human_id.clone(),
                                 display_name.clone(),
                             ),
-                            ActorContext::Worker { worker_id, .. } => {
+                            ActorContext::Worker {
+                                worker_id,
+                                connection_id,
+                                conn_epoch,
+                            } => {
+                                verify_active_worker_connection_in_tx(
+                                    tx,
+                                    worker_id,
+                                    connection_id,
+                                    *conn_epoch,
+                                )?;
                                 let display: Option<String> = tx
                                     .query_row(
                                         "SELECT display_name FROM workers WHERE worker_id = ?1",
@@ -989,11 +1363,59 @@ impl RoomService {
                         });
                     }
 
+                    // Parse valid Markdown `@worker-id` mentions excluding codeblocks, inline code,
+                    // blockquotes, self-mentions, and unregistered workers (`BR-006`, `TASK-007`).
+                    struct RegisteredWorkerMeta {
+                        mode: String,
+                        adapter_kind: String,
+                        model_id: String,
+                        active_generation: i64,
+                        connection_id: Option<String>,
+                    }
+                    let registered_map: HashMap<String, RegisteredWorkerMeta> = {
+                        let mut stmt = tx
+                            .prepare(
+                                "SELECT worker_id, mode, adapter_kind, model_id,
+                                        active_generation, connection_id
+                                 FROM workers",
+                            )
+                            .map_err(map_sqlite_err)?;
+                        let rows = stmt
+                            .query_map([], |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    RegisteredWorkerMeta {
+                                        mode: r.get(1)?,
+                                        adapter_kind: r.get(2)?,
+                                        model_id: r.get(3)?,
+                                        active_generation: r.get(4)?,
+                                        connection_id: r.get(5)?,
+                                    },
+                                ))
+                            })
+                            .map_err(map_sqlite_err)?;
+                        let mut map = HashMap::new();
+                        for row in rows {
+                            let (wid, meta) = row.map_err(map_sqlite_err)?;
+                            map.insert(wid, meta);
+                        }
+                        map
+                    };
+                    let registered_ids: HashSet<String> = registered_map.keys().cloned().collect();
+                    let self_worker_id = match sender_type {
+                        SenderType::Worker => Some(sender_id.as_str()),
+                        SenderType::Human | SenderType::System => None,
+                    };
+                    let valid_mentions =
+                        extract_dispatchable_mentions(&body_md, self_worker_id, &registered_ids);
+                    let mentions_json =
+                        serde_json::to_string(&valid_mentions).unwrap_or_else(|_| "[]".to_owned());
+
                     tx.execute(
                         "INSERT INTO messages (
                             message_id, room_id, thread_id, sender_type, sender_id,
                             kind, body_md, mentions_json, auto_fanout_used, created_at
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, 'text', ?6, '[]', 0, ?7)",
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, 'text', ?6, ?7, 0, ?8)",
                         params![
                             message_id,
                             target_room,
@@ -1001,6 +1423,7 @@ impl RoomService {
                             sender_type_sql,
                             sender_id,
                             body_md,
+                            mentions_json,
                             created_at_str
                         ],
                     )
@@ -1024,35 +1447,298 @@ impl RoomService {
                         }
                     }
 
-                    // Human intervention on main room timeline resets autonomous turn budget counter (`BR-006`).
-                    if sender_type == SenderType::Human && thread_id.is_none() {
-                        tx.execute(
-                            "UPDATE rooms
-                             SET auto_turn_count = 0, updated_at = ?1
-                             WHERE room_id = ?2",
-                            params![created_at_str, target_room],
-                        )
-                        .map_err(map_sqlite_err)?;
+                    let mut run_updates = Vec::new();
+                    let mut system_message = None;
+                    let mut room_changed = false;
+
+                    // Main-timeline turn budget and mention dispatch reservation (`BR-006`, `ADR-006`).
+                    if thread_id.is_none() {
+                        let global_kill_switch: bool = tx
+                            .query_row(
+                                "SELECT global_kill_switch FROM hub_state WHERE id = 1",
+                                [],
+                                |r| r.get::<_, i64>(0).map(|v| v != 0),
+                            )
+                            .optional()
+                            .map_err(map_sqlite_err)?
+                            .unwrap_or(false);
+                        let kill_switch_active = global_kill_switch || room_kill_switch;
+                        let prompt_preview: String = body_md.chars().take(240).collect();
+
+                        // Dispatch targets are registered `daemon` workers; `mcp_only` workers pull
+                        // mentions via `read_inbox` and are not auto-dispatched by the hub.
+                        let daemon_mentions: Vec<&String> = valid_mentions
+                            .iter()
+                            .filter(|wid| {
+                                registered_map
+                                    .get(wid.as_str())
+                                    .is_some_and(|meta| meta.mode == "daemon")
+                            })
+                            .collect();
+
+                        if sender_type == SenderType::Human {
+                            // Human intervention resets `auto_turn_count = 0` without resuming
+                            // previously blocked work or clearing Kill Switch (`BR-006`, `US-004`).
+                            tx.execute(
+                                "UPDATE rooms
+                                 SET auto_turn_count = 0, updated_at = ?1
+                                 WHERE room_id = ?2",
+                                params![created_at_str, target_room],
+                            )
+                            .map_err(map_sqlite_err)?;
+                            if room_auto_count > 0 {
+                                room_changed = true;
+                            }
+
+                            if !kill_switch_active {
+                                for wid in daemon_mentions {
+                                    if let Some(meta) = registered_map.get(wid.as_str()) {
+                                        let run_id = new_uuid_v7();
+                                        tx.execute(
+                                            "INSERT INTO worker_runs (
+                                                run_id, worker_id, generation, connection_id,
+                                                adapter_kind, model_id, room_id, thread_id,
+                                                trigger_message_id, result_message_id, trigger_kind,
+                                                mission_phase, mission_task_id, mission_task_revision,
+                                                mission_task_outcome, origin_actor_type, status,
+                                                suppressed_no_reply, prompt_preview, started_at,
+                                                finished_at, error_message, created_at
+                                             ) VALUES (
+                                                ?1, ?2, ?3, ?4,
+                                                ?5, ?6, ?7, NULL,
+                                                ?8, NULL, 'mention',
+                                                NULL, NULL, NULL,
+                                                NULL, 'human', 'queued',
+                                                0, ?9, NULL,
+                                                NULL, NULL, ?10
+                                             )",
+                                            params![
+                                                run_id,
+                                                wid,
+                                                meta.active_generation.max(1),
+                                                meta.connection_id,
+                                                meta.adapter_kind,
+                                                meta.model_id,
+                                                target_room,
+                                                message_id,
+                                                prompt_preview,
+                                                created_at_str
+                                            ],
+                                        )
+                                        .map_err(map_sqlite_err)?;
+                                        if let Some(dto) = query_worker_run_dto_in_tx(tx, &run_id)? {
+                                            run_updates.push(dto);
+                                        }
+                                    }
+                                }
+                            }
+                        } else if sender_type == SenderType::Worker
+                            && !kill_switch_active
+                            && !daemon_mentions.is_empty()
+                        {
+                            // Worker-authored message: apply Fan-out cap (4) AND room turn budget
+                            // Per-Dispatch 1:1 deduction (`ADR-006` §1 & §4, `REQ-006 R4`, `REQ-007 R5`).
+                            let remaining_budget = room_budget.saturating_sub(room_auto_count);
+                            let fanout_cap = MAX_AUTO_FANOUT as usize;
+                            let admitted_count = daemon_mentions
+                                .len()
+                                .min(fanout_cap)
+                                .min(remaining_budget as usize);
+
+                            let mut admitted_run_ids = Vec::with_capacity(admitted_count);
+                            for wid in &daemon_mentions[..admitted_count] {
+                                if let Some(meta) = registered_map.get(wid.as_str()) {
+                                    let run_id = new_uuid_v7();
+                                    tx.execute(
+                                        "INSERT INTO worker_runs (
+                                            run_id, worker_id, generation, connection_id,
+                                            adapter_kind, model_id, room_id, thread_id,
+                                            trigger_message_id, result_message_id, trigger_kind,
+                                            mission_phase, mission_task_id, mission_task_revision,
+                                            mission_task_outcome, origin_actor_type, status,
+                                            suppressed_no_reply, prompt_preview, started_at,
+                                            finished_at, error_message, created_at
+                                         ) VALUES (
+                                            ?1, ?2, ?3, ?4,
+                                            ?5, ?6, ?7, NULL,
+                                            ?8, NULL, 'mention',
+                                            NULL, NULL, NULL,
+                                            NULL, 'worker', 'queued',
+                                            0, ?9, NULL,
+                                            NULL, NULL, ?10
+                                         )",
+                                        params![
+                                            run_id,
+                                            *wid,
+                                            meta.active_generation.max(1),
+                                            meta.connection_id,
+                                            meta.adapter_kind,
+                                            meta.model_id,
+                                            target_room,
+                                            message_id,
+                                            prompt_preview,
+                                            created_at_str
+                                        ],
+                                    )
+                                    .map_err(map_sqlite_err)?;
+                                    if let Some(dto) = query_worker_run_dto_in_tx(tx, &run_id)? {
+                                        run_updates.push(dto);
+                                    }
+                                    admitted_run_ids.push(run_id);
+                                }
+                            }
+
+                            let new_auto_count = room_auto_count
+                                .saturating_add(u32::try_from(admitted_count).unwrap_or(0));
+                            if admitted_count > 0 {
+                                tx.execute(
+                                    "UPDATE messages
+                                     SET auto_fanout_used = ?1
+                                     WHERE message_id = ?2",
+                                    params![
+                                        i64::try_from(admitted_count).unwrap_or(0),
+                                        message_id
+                                    ],
+                                )
+                                .map_err(map_sqlite_err)?;
+                                tx.execute(
+                                    "UPDATE rooms
+                                     SET auto_turn_count = ?1, updated_at = ?2
+                                     WHERE room_id = ?3",
+                                    params![i64::from(new_auto_count), created_at_str, target_room],
+                                )
+                                .map_err(map_sqlite_err)?;
+                                room_changed = true;
+                            }
+
+                            let blocked_targets = &daemon_mentions[admitted_count..];
+                            let hit_budget_limit =
+                                !blocked_targets.is_empty() && new_auto_count >= room_budget;
+                            if !blocked_targets.is_empty() {
+                                let err_msg = if hit_budget_limit {
+                                    "ERR_TURN_BUDGET_EXHAUSTED: room autonomous turn budget reached."
+                                } else {
+                                    "ERR_TURN_BUDGET_EXHAUSTED: autonomous fan-out limit (4) exceeded."
+                                };
+                                for wid in blocked_targets {
+                                    if let Some(meta) = registered_map.get(wid.as_str()) {
+                                        let run_id = new_uuid_v7();
+                                        tx.execute(
+                                            "INSERT INTO worker_runs (
+                                                run_id, worker_id, generation, connection_id,
+                                                adapter_kind, model_id, room_id, thread_id,
+                                                trigger_message_id, result_message_id, trigger_kind,
+                                                mission_phase, mission_task_id, mission_task_revision,
+                                                mission_task_outcome, origin_actor_type, status,
+                                                suppressed_no_reply, prompt_preview, started_at,
+                                                finished_at, error_message, created_at
+                                             ) VALUES (
+                                                ?1, ?2, ?3, ?4,
+                                                ?5, ?6, ?7, NULL,
+                                                ?8, NULL, 'mention',
+                                                NULL, NULL, NULL,
+                                                NULL, 'worker', 'blocked_budget',
+                                                0, ?9, NULL,
+                                                ?10, ?11, ?10
+                                             )",
+                                            params![
+                                                run_id,
+                                                *wid,
+                                                meta.active_generation.max(1),
+                                                meta.connection_id,
+                                                meta.adapter_kind,
+                                                meta.model_id,
+                                                target_room,
+                                                message_id,
+                                                prompt_preview,
+                                                created_at_str,
+                                                err_msg
+                                            ],
+                                        )
+                                        .map_err(map_sqlite_err)?;
+                                        if let Some(dto) = query_worker_run_dto_in_tx(tx, &run_id)? {
+                                            run_updates.push(dto);
+                                        }
+                                    }
+                                }
+
+                                // When room budget is exhausted, block any other pre-existing queued
+                                // autonomous work in this room (leaving running turns untouched and
+                                // other rooms unaffected, `US-004 AC-2`).
+                                if hit_budget_limit {
+                                    let extra_blocked = block_queued_autonomous_runs_in_room_tx(
+                                        tx,
+                                        &target_room,
+                                        &admitted_run_ids,
+                                        &created_at_str,
+                                    )?;
+                                    run_updates.extend(extra_blocked);
+                                }
+
+                                let blocked_list: Vec<String> =
+                                    blocked_targets.iter().map(|w| format!("@{w}")).collect();
+                                let sys_body = if hit_budget_limit {
+                                    format!(
+                                        "Turn budget reached ({new_auto_count}/{room_budget}) — Human confirmation required. Blocked: {}.",
+                                        blocked_list.join(", ")
+                                    )
+                                } else {
+                                    format!(
+                                        "Autonomous fan-out limit ({MAX_AUTO_FANOUT}) reached for message; skipped: {}.",
+                                        blocked_list.join(", ")
+                                    )
+                                };
+                                system_message = Some(insert_room_system_event_in_tx(
+                                    tx,
+                                    &target_room,
+                                    &sys_body,
+                                    created_at,
+                                    &created_at_str,
+                                )?);
+                            }
+                        }
                     }
 
-                    Ok(MessageDto {
-                        message_id,
-                        room_id: target_room,
-                        thread_id,
-                        seq_id,
-                        sender_type,
-                        sender_id,
-                        sender_display_name,
-                        body_md,
-                        attachments: linked_attachments,
-                        created_at,
+                    let updated_room = if room_changed {
+                        query_room_by_id(tx, &target_room)?
+                    } else {
+                        None
+                    };
+
+                    Ok(PostMessageCommit {
+                        message: MessageDto {
+                            message_id,
+                            room_id: target_room,
+                            thread_id,
+                            seq_id,
+                            sender_type,
+                            sender_id,
+                            sender_display_name,
+                            body_md,
+                            attachments: linked_attachments,
+                            created_at,
+                        },
+                        system_message,
+                        updated_room,
+                        run_updates,
                     })
                 },
-                move |msg| {
-                    events.publish(DomainEvent::MessagePosted(msg.clone()));
+                move |commit| {
+                    events.publish(DomainEvent::MessagePosted(commit.message.clone()));
+                    if let Some(sys_msg) = &commit.system_message {
+                        events.publish(DomainEvent::MessagePosted(sys_msg.clone()));
+                    }
+                    if let Some(room) = &commit.updated_room {
+                        events.publish(DomainEvent::RoomUpdated(room.clone()));
+                    }
+                    for run in &commit.run_updates {
+                        events.publish(DomainEvent::WorkerRunUpdated(run.clone()));
+                    }
                 },
             )
-            .await
+            .await?;
+
+        Ok(commit.message)
     }
 
     /// Validates that `room_id` exists and prepares its capability-verified attachment storage
@@ -1835,6 +2521,171 @@ fn parse_utc_ts_sql(raw: &str, col_idx: usize) -> Result<DateTime<Utc>, rusqlite
                 Box::new(err),
             )
         })
+}
+
+const fn leader_type_to_sql(leader_type: LeaderType) -> &'static str {
+    match leader_type {
+        LeaderType::None => "none",
+        LeaderType::Human => "human",
+        LeaderType::Worker => "worker",
+    }
+}
+
+fn verify_leader_target_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    leader_type: LeaderType,
+    leader_id: Option<&str>,
+) -> Result<(), DomainError> {
+    match (leader_type, leader_id) {
+        (LeaderType::None, _) => Ok(()),
+        (LeaderType::Human, Some(human_id)) => {
+            let active: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM humans WHERE human_id = ?1 AND is_active = 1)",
+                    params![human_id],
+                    |r| r.get::<_, i64>(0).map(|v| v != 0),
+                )
+                .map_err(map_sqlite_err)?;
+            if !active {
+                return Err(DomainError::not_found(format!(
+                    "Active Human account '{human_id}' was not found."
+                )));
+            }
+            Ok(())
+        }
+        (LeaderType::Worker, Some(worker_id)) => {
+            let exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workers WHERE worker_id = ?1)",
+                    params![worker_id],
+                    |r| r.get::<_, i64>(0).map(|v| v != 0),
+                )
+                .map_err(map_sqlite_err)?;
+            if !exists {
+                return Err(DomainError::not_found(format!(
+                    "Registered worker '@{worker_id}' was not found."
+                )));
+            }
+            Ok(())
+        }
+        _ => Err(DomainError::validation(
+            "leader_id is required when leader_type is 'human' or 'worker'.",
+        )),
+    }
+}
+
+fn verify_active_worker_connection_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    worker_id: &str,
+    connection_id: &str,
+    conn_epoch: u64,
+) -> Result<(), DomainError> {
+    let row: Option<(String, Option<String>, i64)> = tx
+        .query_row(
+            "SELECT status, connection_id, conn_epoch FROM workers WHERE worker_id = ?1",
+            params![worker_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(map_sqlite_err)?;
+
+    let active = matches!(
+        row,
+        Some((status, Some(db_cid), db_epoch))
+            if status != "offline"
+                && db_cid == connection_id
+                && u64::try_from(db_epoch).ok() == Some(conn_epoch)
+    );
+    if !active {
+        return Err(DomainError::new(
+            ErrorCode::ErrStaleConnection,
+            "Worker connection has been superseded, kicked, or disconnected.",
+        ));
+    }
+    Ok(())
+}
+
+fn insert_room_system_event_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    room_id: &str,
+    body_md: &str,
+    now: DateTime<Utc>,
+    now_str: &str,
+) -> Result<MessageDto, DomainError> {
+    let message_id = new_uuid_v7();
+    tx.execute(
+        "INSERT INTO messages (
+            message_id, room_id, thread_id, sender_type, sender_id,
+            kind, body_md, mentions_json, auto_fanout_used, created_at
+         ) VALUES (?1, ?2, NULL, 'system', 'system', 'system_event', ?3, '[]', 0, ?4)",
+        params![message_id, room_id, body_md, now_str],
+    )
+    .map_err(map_sqlite_err)?;
+    let seq_id = tx.last_insert_rowid();
+
+    Ok(MessageDto {
+        message_id,
+        room_id: room_id.to_owned(),
+        thread_id: None,
+        seq_id,
+        sender_type: SenderType::System,
+        sender_id: "system".to_owned(),
+        sender_display_name: "System".to_owned(),
+        body_md: body_md.to_owned(),
+        attachments: Vec::new(),
+        created_at: now,
+    })
+}
+
+/// Transitions any remaining queued worker-originated autonomous runs in `room_id` (excluding
+/// `exclude_run_ids`) to `blocked_budget`, leaving `running` runs and other rooms untouched
+/// (`US-004 AC-2`, `BR-006`).
+fn block_queued_autonomous_runs_in_room_tx(
+    tx: &rusqlite::Transaction<'_>,
+    room_id: &str,
+    exclude_run_ids: &[String],
+    now_str: &str,
+) -> Result<Vec<WorkerRunDto>, DomainError> {
+    let queued_ids: Vec<String> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT run_id
+                 FROM worker_runs
+                 WHERE room_id = ?1
+                   AND status = 'queued'
+                   AND origin_actor_type = 'worker'
+                 ORDER BY created_at ASC, run_id ASC",
+            )
+            .map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map(params![room_id], |r| r.get::<_, String>(0))
+            .map_err(map_sqlite_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let rid = row.map_err(map_sqlite_err)?;
+            if !exclude_run_ids.contains(&rid) {
+                out.push(rid);
+            }
+        }
+        out
+    };
+
+    let mut updated_dtos = Vec::with_capacity(queued_ids.len());
+    for rid in queued_ids {
+        tx.execute(
+            "UPDATE worker_runs
+             SET status = 'blocked_budget',
+                 finished_at = ?1,
+                 error_message = 'ERR_TURN_BUDGET_EXHAUSTED: room autonomous turn budget reached.'
+             WHERE run_id = ?2 AND status = 'queued'",
+            params![now_str, rid],
+        )
+        .map_err(map_sqlite_err)?;
+        if let Some(dto) = query_worker_run_dto_in_tx(tx, &rid)? {
+            updated_dtos.push(dto);
+        }
+    }
+    Ok(updated_dtos)
 }
 
 fn map_sqlite_err(err: rusqlite::Error) -> DomainError {
