@@ -889,6 +889,25 @@ impl Drop for QueryOnlyGuard<'_> {
     }
 }
 
+/// RAII guard pinning a single SQLite `BEGIN DEFERRED` read transaction for the full duration of
+/// `HubStore::read`, ensuring multi-query snapshots on file-backed WAL databases never observe
+/// torn states across concurrent writes (`REQ-045 R1`).
+struct ReadTxGuard<'a>(&'a Connection);
+
+impl<'a> ReadTxGuard<'a> {
+    fn enter(conn: &'a Connection) -> Result<Self, DomainError> {
+        conn.execute_batch("BEGIN DEFERRED;")
+            .map_err(map_sqlite_error)?;
+        Ok(Self(conn))
+    }
+}
+
+impl Drop for ReadTxGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.execute_batch("ROLLBACK;");
+    }
+}
+
 /// Concrete Unit-of-Work SQLite persistence boundary directly injected into `service` modules
 /// (`ADR-001`, `REQ-006 R5`).
 #[derive(Clone)]
@@ -1502,7 +1521,8 @@ impl HubStore {
         })?
     }
 
-    /// Executes a strictly read-only query without blocking Tokio async worker threads.
+    /// Executes a strictly read-only query inside a single SQLite `BEGIN DEFERRED` snapshot
+    /// transaction without blocking Tokio async worker threads (`REQ-045 R1`).
     pub async fn read<T, F>(&self, op: F) -> Result<T, DomainError>
     where
         T: Send + 'static,
@@ -1513,6 +1533,7 @@ impl HubStore {
                 let db_path = canonical_path.clone();
                 tokio::task::spawn_blocking(move || {
                     let conn = open_readonly_connection(&db_path)?;
+                    let _tx_guard = ReadTxGuard::enter(&conn)?;
                     op(&conn)
                 })
                 .await
@@ -1527,6 +1548,7 @@ impl HubStore {
                 let db_path = path.clone();
                 tokio::task::spawn_blocking(move || {
                     let conn = open_readonly_connection(&db_path)?;
+                    let _tx_guard = ReadTxGuard::enter(&conn)?;
                     op(&conn)
                 })
                 .await
@@ -1541,7 +1563,10 @@ impl HubStore {
                 let (reply_tx, reply_rx) = oneshot::channel();
                 let job: WriterJob = Box::new(move |conn: &mut Connection| {
                     let outcome = match QueryOnlyGuard::enter(conn) {
-                        Ok(_guard) => op(conn),
+                        Ok(_guard) => match ReadTxGuard::enter(conn) {
+                            Ok(_tx_guard) => op(conn),
+                            Err(err) => Err(err),
+                        },
                         Err(err) => Err(err),
                     };
                     let _ = reply_tx.send(outcome);
@@ -1657,6 +1682,17 @@ impl HubStore {
                 params![now_str],
             )
             .map_err(map_sqlite_error)?;
+
+            if cleared_waiters > 0 || expired_locks > 0 {
+                tx.execute(
+                    "UPDATE hub_state
+                     SET lock_revision = lock_revision + 1,
+                         updated_at = ?1
+                     WHERE id = 1",
+                    params![now_str],
+                )
+                .map_err(map_sqlite_error)?;
+            }
 
             tx.execute(
                 "UPDATE pending_file_deletions
@@ -2940,6 +2976,26 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), DomainError> {
             .map_err(map_sqlite_error)?;
         }
 
+        // v7: monotonic `hub_state.lock_revision` so REST `GET /locks`, WS `lock.updated`, and
+        // `snapshot.init` share a strict total commit order across clients and restarts (`REQ-045 R2`).
+        if !applied.contains(&7) {
+            if !table_has_column(tx, "hub_state", "lock_revision")? {
+                tx.execute(
+                    "ALTER TABLE hub_state
+                     ADD COLUMN lock_revision INTEGER NOT NULL DEFAULT 0
+                     CHECK (lock_revision >= 0)",
+                    [],
+                )
+                .map_err(map_sqlite_error)?;
+            }
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at)
+                 VALUES (7, '0007_lock_revision', ?1)",
+                params![now_str],
+            )
+            .map_err(map_sqlite_error)?;
+        }
+
         let fk_violations: usize = tx
             .prepare("PRAGMA foreign_key_check")
             .map_err(map_sqlite_error)?
@@ -3529,7 +3585,7 @@ mod tests {
 
             assert!(journal_mode.eq_ignore_ascii_case("wal"));
             assert_eq!(foreign_keys, 1);
-            assert_eq!(mig_count, 6);
+            assert_eq!(mig_count, 7);
 
             let writer_sync: i64 = store
                 .write(|tx| {
@@ -3550,7 +3606,7 @@ mod tests {
                 })
                 .await
                 .expect("read migration count after reopen");
-            assert_eq!(mig_count, 6);
+            assert_eq!(mig_count, 7);
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -3819,7 +3875,7 @@ mod tests {
                 })
                 .await
                 .expect("migration count");
-            assert_eq!(mig_count, 6);
+            assert_eq!(mig_count, 7);
 
             // Existing quarantined row metadata (attempts=3, last_error) must be preserved.
             let (q_attempts, q_err): (i64, String) = store
@@ -3881,7 +3937,7 @@ mod tests {
                 })
                 .await
                 .expect("verify idempotent reopen");
-            assert_eq!(mig_count, 6);
+            assert_eq!(mig_count, 7);
             assert_eq!(row_count, 1, "only preserved quarantined row remains");
         }
 
@@ -5386,7 +5442,7 @@ mod tests {
             })
             .await
             .expect("read migration count");
-        assert_eq!(mig_count, 6);
+        assert_eq!(mig_count, 7);
 
         seed_base_fixtures(&store).await;
         let t0 = Utc.with_ymd_and_hms(2026, 11, 27, 14, 30, 0).unwrap();

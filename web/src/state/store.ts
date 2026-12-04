@@ -428,10 +428,16 @@ let authGeneration = 0;
 let wsConnectionGeneration = 0;
 /**
  * Monotonic lock fetch epoch incremented on every new `GET /locks` request, lock mutation start,
- * WS `lock.updated`/`snapshot.init`, and session reset so out-of-order REST or WS snapshots can
- * never restore an older lock owner or queue (`REQ-044 R1`).
+ * accepted WS `lock.updated`/`snapshot.init`, and session reset (`REQ-044 R1`).
  */
 let lockFetchEpoch = 0;
+/**
+ * Highest server-authoritative `hub_state.lock_revision` applied in the current session,
+ * rejecting older REST responses, delayed WS `lock.updated` frames, and stale `snapshot.init`
+ * frames in BOTH directions (`REQ-045 R2`).
+ */
+let appliedLockRevision = 0;
+let hasAuthoritativeLocks = false;
 /**
  * Highest server-authoritative `hub_state.kill_switch_revision` applied in the current session,
  * rejecting older REST responses or delayed WS `kill_switch.updated` frames in BOTH directions
@@ -477,6 +483,8 @@ function invalidateAuthSessionState(): void {
   authGeneration += 1;
   wsConnectionGeneration += 1;
   lockFetchEpoch += 1;
+  appliedLockRevision = 0;
+  hasAuthoritativeLocks = false;
   appliedKillSwitchRevision = 0;
   hasAuthoritativeKillSwitch = false;
   roomSyncVersion.clear();
@@ -575,6 +583,53 @@ function applyKillSwitchState(state: KillSwitchStateDto): void {
   });
 }
 
+function applyLockSnapshot(
+  nextLocks: ResourceLockDto[],
+  nextWaiters: LockWaiterDto[],
+  revision: number | undefined,
+  source: "rest" | "ws",
+  expectedRestEpoch?: number,
+): boolean {
+  if (typeof revision === "number") {
+    if (hasAuthoritativeLocks && revision < appliedLockRevision) {
+      // Discard older REST snapshot, delayed WS `lock.updated`, or stale `snapshot.init` (`REQ-045 R2`).
+      return false;
+    }
+    if (
+      source === "rest" &&
+      hasAuthoritativeLocks &&
+      revision === appliedLockRevision &&
+      expectedRestEpoch !== undefined &&
+      lockFetchEpoch !== expectedRestEpoch
+    ) {
+      return false;
+    }
+    hasAuthoritativeLocks = true;
+    appliedLockRevision = revision;
+    locks.value = nextLocks;
+    waiters.value = nextWaiters;
+    if (source === "ws") {
+      lockFetchEpoch += 1;
+    }
+    return true;
+  }
+
+  // Fallback for minimal mock payloads without `revision`: enforce local fetch epoch ordering (`REQ-044 R1`).
+  if (source === "rest") {
+    if (expectedRestEpoch !== undefined && lockFetchEpoch !== expectedRestEpoch) {
+      return false;
+    }
+    locks.value = nextLocks;
+    waiters.value = nextWaiters;
+    return true;
+  }
+
+  lockFetchEpoch += 1;
+  locks.value = nextLocks;
+  waiters.value = nextWaiters;
+  return true;
+}
+
 export function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void {
   switch (frame.type) {
     case "snapshot.init": {
@@ -585,16 +640,26 @@ export function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void 
         workers: WorkerSummary[];
         locks: ResourceLockDto[];
         waiters: LockWaiterDto[];
+        lock_revision?: number;
         kill_switch: KillSwitchStateDto;
       };
       me.value = snap.me;
       humansOnline.value = snap.humans_online;
-      rooms.value = snap.rooms;
-      workers.value = snap.workers;
-      locks.value = snap.locks;
-      waiters.value = snap.waiters;
-      lockFetchEpoch += 1;
+      // Adopt or reject `snap.kill_switch` BEFORE applying `snap.rooms`, then normalize every
+      // room's `kill_switch` flag against the adopted authoritative revision so a stale reconnect
+      // snapshot never reverts Stop/Resume indicators (`REQ-045 R1`).
       applyKillSwitchState(snap.kill_switch);
+      const authoritativeKilledRooms = hasAuthoritativeKillSwitch
+        ? new Set(killSwitch.value.rooms)
+        : null;
+      rooms.value = authoritativeKilledRooms
+        ? snap.rooms.map((r) => {
+            const nextKilled = authoritativeKilledRooms.has(r.room_id);
+            return r.kill_switch === nextKilled ? r : { ...r, kill_switch: nextKilled };
+          })
+        : snap.rooms;
+      workers.value = snap.workers;
+      applyLockSnapshot(snap.locks, snap.waiters, snap.lock_revision, "ws");
       for (const r of snap.rooms) {
         roomSyncVersion.set(r.room_id, (roomSyncVersion.get(r.room_id) ?? 0) + 1);
       }
@@ -664,10 +729,9 @@ export function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void 
       const p = frame.payload as {
         locks: ResourceLockDto[];
         waiters: LockWaiterDto[];
+        revision?: number;
       };
-      lockFetchEpoch += 1;
-      locks.value = p.locks;
-      waiters.value = p.waiters;
+      applyLockSnapshot(p.locks, p.waiters, p.revision, "ws");
       break;
     }
     case "kill_switch.updated": {
@@ -1134,10 +1198,7 @@ async function refreshLocksInternal(
   try {
     const snap = await fetchLocksFn();
     if (authGeneration !== startAuthGen || me.value === null) return;
-    if (lockFetchEpoch === reqEpoch) {
-      locks.value = snap.locks;
-      waiters.value = snap.waiters;
-    }
+    applyLockSnapshot(snap.locks, snap.waiters, snap.revision, "rest", reqEpoch);
   } catch (err) {
     if (swallowNonAuthErrors) {
       handleSecondaryAuthFailure(err, startAuthGen);

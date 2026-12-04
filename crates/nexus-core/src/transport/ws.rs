@@ -499,9 +499,15 @@ fn domain_event_to_ui_frame(event: DomainEvent) -> Option<UiServerFrame> {
         DomainEvent::ThreadStateChanged(thread) => Some(UiServerFrame::ThreadUpdated(thread)),
         DomainEvent::WorkerPresenceChanged(worker) => Some(UiServerFrame::WorkerUpdated(worker)),
         DomainEvent::WorkerRunUpdated(run) => Some(UiServerFrame::WorkerRunUpdated(run)),
-        DomainEvent::LockStateChanged { locks, waiters } => {
-            Some(UiServerFrame::LockUpdated { locks, waiters })
-        }
+        DomainEvent::LockStateChanged {
+            locks,
+            waiters,
+            revision,
+        } => Some(UiServerFrame::LockUpdated {
+            locks,
+            waiters,
+            revision,
+        }),
         DomainEvent::LockPromoted { .. } => None,
         DomainEvent::KillSwitchChanged { state, .. } => {
             Some(UiServerFrame::KillSwitchUpdated(state))

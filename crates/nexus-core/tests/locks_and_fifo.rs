@@ -991,11 +991,16 @@ async fn http_rest_rbac_no_auth_isolation_and_ws_lock_updated_end_to_end() {
         AcquireLockResponse::Queued { .. } => panic!("expected acquired"),
     };
 
-    // WS /ws/ui MUST receive `lock.updated` containing `docker` owned by `worker-a`.
+    // WS /ws/ui MUST receive `lock.updated` containing `docker` owned by `worker-a` with monotonic `revision` (`REQ-045 R2`).
     let lock_event = tokio::time::timeout(StdDuration::from_secs(2), async {
         while let Some(Ok(WsMessage::Text(txt))) = ws_stream.next().await {
-            if let Ok(UiServerFrame::LockUpdated { locks, waiters }) = serde_json::from_str(&txt) {
-                return (locks, waiters);
+            if let Ok(UiServerFrame::LockUpdated {
+                locks,
+                waiters,
+                revision,
+            }) = serde_json::from_str(&txt)
+            {
+                return (locks, waiters, revision);
             }
         }
         panic!("ws closed without lock.updated");
@@ -1004,6 +1009,11 @@ async fn http_rest_rbac_no_auth_isolation_and_ws_lock_updated_end_to_end() {
     .expect("receive lock.updated");
     assert_eq!(lock_event.0.len(), 1);
     assert_eq!(lock_event.0[0].owner_worker_id, "worker-a");
+    let rev_after_acquire = lock_event.2;
+    assert!(
+        rev_after_acquire >= 1,
+        "initial lock acquire must bump lock_revision"
+    );
 
     // Worker A renews `docker`.
     let renewed: ResourceLockDto = client
@@ -1183,6 +1193,12 @@ async fn http_rest_rbac_no_auth_isolation_and_ws_lock_updated_end_to_end() {
     assert_eq!(locks_resp.locks.len(), 1);
     assert_eq!(locks_resp.locks[0].owner_worker_id, "worker-b");
     assert!(locks_resp.waiters.is_empty());
+    assert!(
+        locks_resp.revision > rev_after_acquire,
+        "force-release + promotion must advance lock_revision beyond acquire revision ({} > {})",
+        locks_resp.revision,
+        rev_after_acquire
+    );
 
     drop(ws_stream);
     shutdown.cancel();

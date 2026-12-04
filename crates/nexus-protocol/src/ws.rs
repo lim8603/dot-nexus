@@ -78,6 +78,9 @@ pub enum UiServerFrame {
         locks: Vec<ResourceLockDto>,
         /// All active FIFO waiters.
         waiters: Vec<LockWaiterDto>,
+        /// Monotonic SQLite commit revision (`hub_state.lock_revision`, `REQ-045 R2`).
+        #[serde(default)]
+        revision: u64,
     },
     /// Global or room Kill Switch changed.
     #[serde(rename = "kill_switch.updated")]
@@ -122,6 +125,10 @@ pub struct UiSnapshotInit {
     pub locks: Vec<ResourceLockDto>,
     /// Active FIFO lock waiters.
     pub waiters: Vec<LockWaiterDto>,
+    /// Monotonic SQLite commit revision for `(locks, waiters)` (`hub_state.lock_revision`,
+    /// `REQ-045 R2`).
+    #[serde(default)]
+    pub lock_revision: u64,
     /// Current global and room Kill Switch state.
     pub kill_switch: KillSwitchStateDto,
 }

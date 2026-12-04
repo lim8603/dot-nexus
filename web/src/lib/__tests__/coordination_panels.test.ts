@@ -761,4 +761,152 @@ describe("TASK-008 UI panels jsdom rendering & RBAC enforcement", () => {
       container.remove();
     }
   });
+
+  it("REQ-045 R1: stale reconnect snapshot.init never reverts room kill_switch flag or Stop/Resume button", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    try {
+      me.value = ADMIN;
+      rooms.value = [sampleRoom({ room_id: "general", name: "general", kill_switch: true })];
+      activeRoomId.value = "general";
+      killSwitch.value = { global: false, rooms: ["general"], revision: 6 };
+
+      // 1. Admin resumes `#general` via REST (`revision = 7`, room cleared).
+      const resumed = await resumeKillSwitchAction(
+        { scope: "room", room_id: "general" },
+        async () => ({
+          global: false,
+          rooms: [],
+          revision: 7,
+        }),
+      );
+      expect(resumed?.revision).toBe(7);
+      expect(killSwitch.value.rooms).toEqual([]);
+      expect(rooms.value[0]?.kill_switch).toBe(false);
+
+      // 2. Stale reconnect `snapshot.init` (`revision = 6`, `#general` still `kill_switch = true`) arrives.
+      handleWsFrame(
+        {
+          type: "snapshot.init",
+          payload: {
+            me: ADMIN,
+            humans_online: [],
+            rooms: [sampleRoom({ room_id: "general", name: "general", kill_switch: true })],
+            workers: [],
+            locks: [],
+            waiters: [],
+            lock_revision: 0,
+            kill_switch: { global: false, rooms: ["general"], revision: 6 },
+          },
+        },
+        true,
+      );
+
+      // Authoritative revision 7 MUST survive AND `rooms[0].kill_switch` MUST remain `false`.
+      expect(killSwitch.value.revision).toBe(7);
+      expect(killSwitch.value.rooms).toEqual([]);
+      expect(rooms.value[0]?.kill_switch).toBe(false);
+
+      render(h(GuardrailBar, {}), container);
+      await flushMicrotasks();
+      expect(container.textContent).toContain("Stop Room");
+      expect(container.textContent).not.toContain("Resume Room");
+    } finally {
+      render(null, container);
+      container.remove();
+    }
+  });
+
+  it("REQ-045 R2: delayed lock.updated and stale snapshot.init never overwrite newer REST lock revision", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    try {
+      me.value = ADMIN;
+      locks.value = [sampleLock({ resource_name: "docker", owner_worker_id: "w-a", lease_id: 41 })];
+      waiters.value = [sampleWaiter({ resource_name: "docker", seq: 1, worker_id: "w-b" })];
+
+      // 1. Admin force-releases `docker` -> server promotes `w-b` to lease #42 at `revision = 42`.
+      //    Post-mutation `GET /locks` returns revision 42 immediately.
+      const res = await forceReleaseLockAction(
+        "docker",
+        async () => ({
+          released: true,
+          promoted_worker_id: "w-b",
+          promoted_lease_id: 42,
+        }),
+        async () => ({
+          locks: [sampleLock({ resource_name: "docker", owner_worker_id: "w-b", lease_id: 42 })],
+          waiters: [],
+          revision: 42,
+        }),
+      );
+      expect(res?.promoted_lease_id).toBe(42);
+      expect(locks.value[0]?.owner_worker_id).toBe("w-b");
+      expect(locks.value[0]?.lease_id).toBe(42);
+      expect(waiters.value).toHaveLength(0);
+
+      // 2. Delayed WS `lock.updated` from BEFORE force release (`revision = 41`, owner `w-a` lease 41, waiter `w-b`) arrives.
+      handleWsFrame(
+        {
+          type: "lock.updated",
+          payload: {
+            locks: [sampleLock({ resource_name: "docker", owner_worker_id: "w-a", lease_id: 41 })],
+            waiters: [sampleWaiter({ resource_name: "docker", seq: 1, worker_id: "w-b" })],
+            revision: 41,
+          },
+        },
+        false,
+      );
+
+      // Delayed frame MUST be discarded; lease #42 (`w-b`) and empty queue remain authoritative.
+      expect(locks.value[0]?.owner_worker_id).toBe("w-b");
+      expect(locks.value[0]?.lease_id).toBe(42);
+      expect(waiters.value).toHaveLength(0);
+
+      // 3. Stale reconnect `snapshot.init` (`lock_revision = 41`) MUST also be discarded.
+      handleWsFrame(
+        {
+          type: "snapshot.init",
+          payload: {
+            me: ADMIN,
+            humans_online: [],
+            rooms: [sampleRoom({ room_id: "general", name: "general" })],
+            workers: [],
+            locks: [sampleLock({ resource_name: "docker", owner_worker_id: "w-a", lease_id: 41 })],
+            waiters: [sampleWaiter({ resource_name: "docker", seq: 1, worker_id: "w-b" })],
+            lock_revision: 41,
+            kill_switch: { global: false, rooms: [], revision: 0 },
+          },
+        },
+        true,
+      );
+      expect(locks.value[0]?.owner_worker_id).toBe("w-b");
+      expect(locks.value[0]?.lease_id).toBe(42);
+      expect(waiters.value).toHaveLength(0);
+
+      render(h(LocksPanel, {}), container);
+      await flushMicrotasks();
+      expect(container.textContent).toContain("@w-b");
+      expect(container.textContent).toContain("lease #42");
+      expect(container.textContent).not.toContain("@w-a");
+      expect(container.textContent).not.toContain("lease #41");
+
+      // 4. Subsequent newer WS `lock.updated` (`revision = 43`) applies normally.
+      handleWsFrame(
+        {
+          type: "lock.updated",
+          payload: {
+            locks: [sampleLock({ resource_name: "docker", owner_worker_id: "w-b", lease_id: 42 })],
+            waiters: [sampleWaiter({ resource_name: "docker", seq: 2, worker_id: "w-c" })],
+            revision: 43,
+          },
+        },
+        false,
+      );
+      expect(waiters.value.map((w) => w.worker_id)).toEqual(["w-c"]);
+    } finally {
+      render(null, container);
+      container.remove();
+    }
+  });
 });

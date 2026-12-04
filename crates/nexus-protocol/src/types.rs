@@ -612,6 +612,10 @@ pub struct LockListResponse {
     pub locks: Vec<ResourceLockDto>,
     /// Active FIFO queue waiters ordered by resource name and sequence number.
     pub waiters: Vec<LockWaiterDto>,
+    /// Monotonic SQLite commit revision (`hub_state.lock_revision`) shared by REST and WS lock
+    /// snapshots so delayed frames never revert newer lock ownership (`REQ-045 R2`).
+    #[serde(default)]
+    pub revision: u64,
 }
 
 /// Request body for `POST /api/v1/locks/{resource}/acquire` (`interface_contract.md` §2.4).

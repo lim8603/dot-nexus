@@ -5107,3 +5107,140 @@ async fn receiver_drop_outside_tokio_runtime_automatically_fails_unsent_runs_and
         assert_eq!(failed_event_count(&r_deliv), 0);
     }
 }
+
+/// Regression test for `REQ-045 R1`:
+/// On a file-backed SQLite WAL database, `RoomService::build_ui_snapshot` MUST read `rooms` and
+/// `hub_state.kill_switch_revision` (and `lock_revision`) inside ONE consistent SQLite read
+/// transaction (`BEGIN DEFERRED`). If another connection commits `resume_kill_switch` right after
+/// `build_ui_snapshot` queries `rooms` and before it queries `hub_state`, the snapshot MUST still
+/// observe the pre-resume revision paired with the pre-resume room flag — never the new revision
+/// paired with the stale `kill_switch = true` room flag.
+#[tokio::test]
+async fn file_db_ui_snapshot_reads_rooms_and_kill_switch_revision_from_single_wal_snapshot() {
+    let tmp_dir = std::env::temp_dir().join(format!("dot-nexus-snapshot-wal-{}", new_uuid_v7()));
+    let data_dir = nexus_core::infra::fs::NexusDataDir::new(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir temp dir");
+
+    let start = Utc.with_ymd_and_hms(2026, 12, 4, 10, 0, 0).unwrap();
+    let clock = Arc::new(FixedClock::new(start));
+    let recorder = Arc::new(RecordingEventPublisher::new());
+    let store = Arc::new(HubStore::open_file(data_dir.db_path()).expect("open file store"));
+    let cfg = HubConfig {
+        data_dir: tmp_dir.clone(),
+        ..HubConfig::default()
+    };
+    let state = Arc::new(AppState::new(
+        cfg,
+        Arc::clone(&store),
+        clock.clone(),
+        recorder.clone(),
+    ));
+    state.auth.bootstrap().await.expect("bootstrap");
+
+    // Step 1: Kill `#general` so `rooms.kill_switch = true` at `revision = 1`.
+    let killed = state
+        .dispatch
+        .trigger_kill_switch(
+            &admin_actor(),
+            KillSwitchRequest {
+                scope: KillSwitchScope::Room,
+                room_id: Some("general".to_owned()),
+                reason: Some("wal snapshot isolation test".to_owned()),
+            },
+        )
+        .await
+        .expect("kill #general");
+    assert_eq!(killed.state.revision, 1);
+    assert_eq!(killed.state.rooms, vec!["general".to_owned()]);
+
+    // Step 2: Start `build_ui_snapshot` on the file DB and pause RIGHT AFTER `query_all_rooms`
+    // before reading `hub_state`.
+    let (rooms_read_tx, rooms_read_rx) = tokio::sync::oneshot::channel::<()>();
+    let (resume_done_tx, resume_done_rx) = std::sync::mpsc::channel::<()>();
+
+    let state_snap = Arc::clone(&state);
+    let me = nexus_protocol::HumanIdentity {
+        human_id: "admin".to_owned(),
+        display_name: "Admin".to_owned(),
+        role: HumanRole::Admin,
+    };
+    let me_for_first = me.clone();
+    let snap_task = tokio::spawn(async move {
+        state_snap
+            .room
+            .build_ui_snapshot_with_hook_for_test(
+                &admin_actor(),
+                me_for_first,
+                Vec::new(),
+                move || {
+                    let _ = rooms_read_tx.send(());
+                    resume_done_rx
+                        .recv_timeout(StdDuration::from_secs(5))
+                        .expect("wait for concurrent resume commit");
+                },
+            )
+            .await
+    });
+
+    // Wait until the file-DB read connection has executed `query_all_rooms` (pinning the WAL read mark).
+    tokio::time::timeout(StdDuration::from_secs(5), rooms_read_rx)
+        .await
+        .expect("snapshot reached after-rooms hook")
+        .expect("hook signal");
+
+    // Step 3: While the snapshot read is paused mid-flight, commit `resume_kill_switch` (`revision = 2`).
+    let resumed = state
+        .dispatch
+        .resume_kill_switch(
+            &admin_actor(),
+            ResumeKillSwitchRequest {
+                scope: KillSwitchScope::Room,
+                room_id: Some("general".to_owned()),
+            },
+        )
+        .await
+        .expect("resume #general");
+    assert_eq!(resumed.revision, 2);
+    assert!(resumed.rooms.is_empty());
+
+    // Step 4: Let the paused snapshot finish reading `hub_state`.
+    resume_done_tx.send(()).expect("release snapshot hook");
+
+    let snap_mid = snap_task
+        .await
+        .expect("join snapshot task")
+        .expect("mid-flight snapshot ok");
+    let general_mid = snap_mid
+        .rooms
+        .iter()
+        .find(|r| r.room_id == "general")
+        .expect("general room");
+    assert!(
+        general_mid.kill_switch,
+        "mid-flight snapshot read #general before resume"
+    );
+    assert_eq!(
+        snap_mid.kill_switch.revision, 1,
+        "single-transaction WAL snapshot MUST pair pre-resume rooms with pre-resume revision=1 (never torn revision=2)"
+    );
+    assert_eq!(snap_mid.kill_switch.rooms, vec!["general".to_owned()]);
+
+    // Step 5: Subsequent snapshot observes the committed post-resume state (`revision = 2`, `kill_switch = false`).
+    let snap_after = state
+        .room
+        .build_ui_snapshot(&admin_actor(), me, Vec::new())
+        .await
+        .expect("post-resume snapshot");
+    let general_after = snap_after
+        .rooms
+        .iter()
+        .find(|r| r.room_id == "general")
+        .expect("general room after");
+    assert!(!general_after.kill_switch);
+    assert_eq!(snap_after.kill_switch.revision, 2);
+    assert!(snap_after.kill_switch.rooms.is_empty());
+
+    drop(state);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

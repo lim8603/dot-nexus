@@ -276,6 +276,8 @@ pub enum DomainEvent {
         locks: Vec<ResourceLockDto>,
         /// All active FIFO queue waiters.
         waiters: Vec<LockWaiterDto>,
+        /// Monotonic SQLite commit revision (`hub_state.lock_revision`, `REQ-045 R2`).
+        revision: u64,
     },
     /// A queued FIFO waiter was atomically promoted to lock owner (`ADR-004`, `interface_contract.md` §3.2).
     LockPromoted {

@@ -269,7 +269,7 @@ impl LockService {
                     let mut side_effects = TxSideEffects::default();
                     let report = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
                     let snapshot = if report.any_changed() {
-                        Some(query_lock_snapshot_in_tx(tx)?)
+                        Some(bump_and_query_lock_snapshot_in_tx(tx, &now_str)?)
                     } else {
                         None
                     };
@@ -314,7 +314,11 @@ impl LockService {
                     let now_str = format_utc_ts(now);
                     let mut side_effects = TxSideEffects::default();
                     let report = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
-                    let snapshot = query_lock_snapshot_in_tx(tx)?;
+                    let snapshot = if report.any_changed() {
+                        bump_and_query_lock_snapshot_in_tx(tx, &now_str)?
+                    } else {
+                        query_lock_snapshot_in_tx(tx)?
+                    };
                     Ok((snapshot, report, side_effects))
                 },
                 move |(snapshot, report, side_effects)| {
@@ -673,7 +677,7 @@ impl LockService {
                         };
 
                     let snapshot = if changed {
-                        Some(query_lock_snapshot_in_tx(tx)?)
+                        Some(bump_and_query_lock_snapshot_in_tx(tx, &now_str)?)
                     } else {
                         None
                     };
@@ -816,7 +820,7 @@ impl LockService {
                         };
 
                     let snapshot = if changed {
-                        Some(query_lock_snapshot_in_tx(tx)?)
+                        Some(bump_and_query_lock_snapshot_in_tx(tx, &now_str)?)
                     } else {
                         None
                     };
@@ -942,7 +946,7 @@ impl LockService {
                         };
 
                     let snapshot = if changed {
-                        Some(query_lock_snapshot_in_tx(tx)?)
+                        Some(bump_and_query_lock_snapshot_in_tx(tx, &now_str)?)
                     } else {
                         None
                     };
@@ -1080,7 +1084,7 @@ impl LockService {
                         };
 
                     let snapshot = if changed {
-                        Some(query_lock_snapshot_in_tx(tx)?)
+                        Some(bump_and_query_lock_snapshot_in_tx(tx, &now_str)?)
                     } else {
                         None
                     };
@@ -1164,7 +1168,7 @@ impl LockService {
                         };
 
                     let snapshot = if changed {
-                        Some(query_lock_snapshot_in_tx(tx)?)
+                        Some(bump_and_query_lock_snapshot_in_tx(tx, &now_str)?)
                     } else {
                         None
                     };
@@ -1293,7 +1297,7 @@ impl LockService {
                         };
 
                     let snapshot = if changed {
-                        Some(query_lock_snapshot_in_tx(tx)?)
+                        Some(bump_and_query_lock_snapshot_in_tx(tx, &now_str)?)
                     } else {
                         None
                     };
@@ -1374,7 +1378,7 @@ impl LockService {
                         };
 
                     let snapshot = if changed {
-                        Some(query_lock_snapshot_in_tx(tx)?)
+                        Some(bump_and_query_lock_snapshot_in_tx(tx, &now_str)?)
                     } else {
                         None
                     };
@@ -1432,7 +1436,7 @@ impl LockService {
                     }
                     let changed = sweep.any_changed() || deleted > 0;
                     let snapshot = if changed {
-                        Some(query_lock_snapshot_in_tx(tx)?)
+                        Some(bump_and_query_lock_snapshot_in_tx(tx, &now_str)?)
                     } else {
                         None
                     };
@@ -1574,6 +1578,7 @@ fn commit_post_effects(
         events.publish(DomainEvent::LockStateChanged {
             locks: snap.locks.clone(),
             waiters: snap.waiters.clone(),
+            revision: snap.revision,
         });
     }
 
@@ -2240,7 +2245,25 @@ fn query_lock_by_resource_in_tx(
     .map_err(map_sqlite_err)
 }
 
-/// Queries the complete ordered `(locks, waiters)` snapshot inside an active SQLite transaction.
+/// Increments `hub_state.lock_revision` inside an active write transaction and returns the
+/// matching `(locks, waiters, revision)` snapshot (`REQ-045 R2`).
+pub(crate) fn bump_and_query_lock_snapshot_in_tx(
+    tx: &Transaction<'_>,
+    now_str: &str,
+) -> Result<LockListResponse, DomainError> {
+    tx.execute(
+        "UPDATE hub_state
+         SET lock_revision = lock_revision + 1,
+             updated_at = ?1
+         WHERE id = 1",
+        params![now_str],
+    )
+    .map_err(map_sqlite_err)?;
+    query_lock_snapshot_in_tx(tx)
+}
+
+/// Queries the complete ordered `(locks, waiters, revision)` snapshot inside an active SQLite
+/// transaction.
 pub(crate) fn query_lock_snapshot_in_tx(
     tx: &Transaction<'_>,
 ) -> Result<LockListResponse, DomainError> {
@@ -2276,7 +2299,21 @@ pub(crate) fn query_lock_snapshot_in_tx(
         list
     };
 
-    Ok(LockListResponse { locks, waiters })
+    let revision: u64 = tx
+        .query_row(
+            "SELECT lock_revision FROM hub_state WHERE id = 1",
+            [],
+            |r| r.get::<_, i64>(0).map(|v| u64::try_from(v).unwrap_or(0)),
+        )
+        .optional()
+        .map_err(map_sqlite_err)?
+        .unwrap_or(0);
+
+    Ok(LockListResponse {
+        locks,
+        waiters,
+        revision,
+    })
 }
 
 pub(crate) fn collect_waiter_resources_by_conn_in_tx(

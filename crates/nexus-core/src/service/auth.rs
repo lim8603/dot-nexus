@@ -34,8 +34,8 @@ use crate::infra::store::{HubStore, StoreBackend, format_utc_ts};
 use crate::infra::tls::{ExportedCaInfo, export_ca_pem};
 use crate::ports::{Clock, EventPublisher};
 use crate::service::lock::{
-    LockNotifierRegistry, collect_waiter_resources_by_conn_in_tx,
-    collect_waiter_resources_by_worker_in_tx, query_lock_snapshot_in_tx,
+    LockNotifierRegistry, bump_and_query_lock_snapshot_in_tx,
+    collect_waiter_resources_by_conn_in_tx, collect_waiter_resources_by_worker_in_tx,
 };
 
 /// Maximum number of revoked/superseded `dnx_c_` hashes retained for deterministic `409 ERR_STALE_CONNECTION`.
@@ -1812,7 +1812,7 @@ impl AuthService {
                         )
                         .map_err(map_sqlite_err)?;
                     let lock_snapshot = if removed_waiters > 0 {
-                        Some(query_lock_snapshot_in_tx(tx)?)
+                        Some(bump_and_query_lock_snapshot_in_tx(tx, &now_str)?)
                     } else {
                         None
                     };
@@ -1841,6 +1841,7 @@ impl AuthService {
                         events_post.publish(DomainEvent::LockStateChanged {
                             locks: snap.locks.clone(),
                             waiters: snap.waiters.clone(),
+                            revision: snap.revision,
                         });
                     }
                     if !affected_resources.is_empty() {
@@ -1907,7 +1908,7 @@ impl AuthService {
                         )
                         .map_err(map_sqlite_err)?;
                     let lock_snapshot = if removed_waiters > 0 {
-                        Some(query_lock_snapshot_in_tx(tx)?)
+                        Some(bump_and_query_lock_snapshot_in_tx(tx, &now_str)?)
                     } else {
                         None
                     };
@@ -1936,6 +1937,7 @@ impl AuthService {
                         events_post.publish(DomainEvent::LockStateChanged {
                             locks: snap.locks.clone(),
                             waiters: snap.waiters.clone(),
+                            revision: snap.revision,
                         });
                     }
                     if !affected_resources.is_empty() {
@@ -2218,7 +2220,7 @@ impl AuthService {
                         )
                         .map_err(map_sqlite_err)?;
                     let lock_snapshot = if removed_waiters > 0 {
-                        Some(query_lock_snapshot_in_tx(tx)?)
+                        Some(bump_and_query_lock_snapshot_in_tx(tx, &now_str)?)
                     } else {
                         None
                     };
@@ -2267,6 +2269,7 @@ impl AuthService {
                         events_post.publish(DomainEvent::LockStateChanged {
                             locks: snap.locks.clone(),
                             waiters: snap.waiters.clone(),
+                            revision: snap.revision,
                         });
                     }
                     if !res.affected_lock_resources.is_empty() {
@@ -2374,7 +2377,7 @@ impl AuthService {
                         )
                         .map_err(map_sqlite_err)?;
                     let lock_snapshot = if removed_waiters > 0 {
-                        Some(query_lock_snapshot_in_tx(tx)?)
+                        Some(bump_and_query_lock_snapshot_in_tx(tx, &now_str)?)
                     } else {
                         None
                     };
@@ -2391,6 +2394,7 @@ impl AuthService {
                         events_post.publish(DomainEvent::LockStateChanged {
                             locks: snap.locks.clone(),
                             waiters: snap.waiters.clone(),
+                            revision: snap.revision,
                         });
                     }
                     if !affected_resources.is_empty() {

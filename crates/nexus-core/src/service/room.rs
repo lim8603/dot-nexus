@@ -2023,33 +2023,72 @@ impl RoomService {
     }
 
     /// Builds the initial `snapshot.init` payload for a newly authenticated `WS /ws/ui` client
-    /// (`interface_contract.md` §3.1).
+    /// inside a single SQLite `BEGIN DEFERRED` read transaction (`interface_contract.md` §3.1,
+    /// `REQ-045 R1/R2`).
     pub async fn build_ui_snapshot(
         &self,
         actor: &ActorContext,
         me: HumanIdentity,
         humans_online: Vec<HumanPresenceDto>,
     ) -> Result<UiSnapshotInit, DomainError> {
+        self.build_ui_snapshot_inner(actor, me, humans_online, None)
+            .await
+    }
+
+    /// Test helper allowing integration tests to pause deterministically between querying `rooms`
+    /// and querying `hub_state` inside `build_ui_snapshot` to verify single-transaction WAL
+    /// snapshot isolation on file-backed stores (`REQ-045 R1`).
+    #[doc(hidden)]
+    pub async fn build_ui_snapshot_with_hook_for_test<F>(
+        &self,
+        actor: &ActorContext,
+        me: HumanIdentity,
+        humans_online: Vec<HumanPresenceDto>,
+        after_rooms_hook: F,
+    ) -> Result<UiSnapshotInit, DomainError>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.build_ui_snapshot_inner(actor, me, humans_online, Some(Box::new(after_rooms_hook)))
+            .await
+    }
+
+    async fn build_ui_snapshot_inner(
+        &self,
+        actor: &ActorContext,
+        me: HumanIdentity,
+        humans_online: Vec<HumanPresenceDto>,
+        after_rooms_hook: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<UiSnapshotInit, DomainError> {
         actor.require_human()?;
         self.store
             .read(move |conn| {
                 let rooms = query_all_rooms(conn)?;
+                if let Some(hook) = after_rooms_hook {
+                    hook();
+                }
                 let workers = query_all_workers(conn)?;
                 let locks = query_all_locks(conn)?;
                 let waiters = query_all_lock_waiters(conn)?;
-                let (global_ks, ks_revision): (bool, u64) = conn
+                let (global_ks, ks_revision, lock_revision): (bool, u64, u64) = conn
                     .query_row(
-                        "SELECT global_kill_switch, kill_switch_revision FROM hub_state WHERE id = 1",
+                        "SELECT global_kill_switch, kill_switch_revision, lock_revision
+                         FROM hub_state WHERE id = 1",
                         [],
                         |row| {
                             let g: i64 = row.get(0)?;
-                            let rev: i64 = row.get(1)?;
-                            Ok((g != 0, u64::try_from(rev).unwrap_or(0)))
+                            let ks_rev: i64 = row.get(1)?;
+                            let lock_rev: i64 = row.get(2)?;
+                            Ok((
+                                g != 0,
+                                u64::try_from(ks_rev).unwrap_or(0),
+                                u64::try_from(lock_rev).unwrap_or(0),
+                            ))
                         },
                     )
                     .optional()
                     .map_err(map_sqlite_err)?
-                    .unwrap_or((false, 0));
+                    .unwrap_or((false, 0, 0));
                 let killed_rooms: Vec<String> = rooms
                     .iter()
                     .filter(|r| r.kill_switch)
@@ -2063,6 +2102,7 @@ impl RoomService {
                     workers,
                     locks,
                     waiters,
+                    lock_revision,
                     kill_switch: KillSwitchStateDto {
                         global: global_ks,
                         rooms: killed_rooms,

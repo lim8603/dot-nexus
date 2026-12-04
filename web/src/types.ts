@@ -178,6 +178,7 @@ export interface KillSwitchStateDto {
 export interface LockListResponse {
   locks: ResourceLockDto[];
   waiters: LockWaiterDto[];
+  revision?: number;
 }
 
 export interface ReleaseLockResponse {
