@@ -4798,14 +4798,30 @@ async fn kill_switch_isolates_unrelated_worker_cleanup_errors_and_avoids_duplica
 #[tokio::test]
 async fn receiver_drop_outside_tokio_runtime_automatically_fails_unsent_runs_and_recovers_after_sqlite_abort()
  {
+    struct CountingClock {
+        inner: FixedClock,
+        ticks: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl nexus_core::ports::Clock for CountingClock {
+        fn now_utc(&self) -> chrono::DateTime<Utc> {
+            self.ticks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.now_utc()
+        }
+    }
+
     let start = Utc.with_ymd_and_hms(2026, 12, 4, 11, 0, 0).unwrap();
-    let clock = Arc::new(FixedClock::new(start));
+    let clock_ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let clock: Arc<dyn nexus_core::ports::Clock> = Arc::new(CountingClock {
+        inner: FixedClock::new(start),
+        ticks: Arc::clone(&clock_ticks),
+    });
     let recorder = Arc::new(RecordingEventPublisher::new());
     let store = Arc::new(HubStore::in_memory().expect("store"));
     let state = Arc::new(AppState::new(
         HubConfig::default(),
         Arc::clone(&store),
-        clock.clone(),
+        clock,
         recorder.clone(),
     ));
     let boot = state.auth.bootstrap().await.expect("bootstrap");
@@ -5022,6 +5038,7 @@ async fn receiver_drop_outside_tokio_runtime_automatically_fails_unsent_runs_and
                 .expect("install trigger");
         }
 
+        let ticks_before_drop = clock_ticks.load(std::sync::atomic::Ordering::SeqCst);
         std::thread::spawn(move || {
             assert!(tokio::runtime::Handle::try_current().is_err());
             drop(rx);
@@ -5029,8 +5046,20 @@ async fn receiver_drop_outside_tokio_runtime_automatically_fails_unsent_runs_and
         .join()
         .expect("join drop thread");
 
-        // Let the scheduled cleanup hit ABORT and arm background retry while fault is active.
-        tokio::time::sleep(StdDuration::from_millis(60)).await;
+        // Deterministically wait for BOTH the initial Drop cleanup SQLite tx (tick +1) AND at
+        // least one background reconciliation retry attempt (tick +2) to hit the active ABORT
+        // trigger before clearing the fault (`REQ-043 R1`), without calling reconnect/reconcile/count.
+        let abort_deadline = tokio::time::Instant::now() + StdDuration::from_secs(3);
+        loop {
+            if clock_ticks.load(std::sync::atomic::Ordering::SeqCst) >= ticks_before_drop + 2 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < abort_deadline,
+                "scheduled Drop cleanup + background retry did not execute against active ABORT trigger in time"
+            );
+            tokio::time::sleep(StdDuration::from_millis(5)).await;
+        }
         assert_eq!(
             read_run(r_unsent.clone()).await,
             ("running".to_owned(), None)
