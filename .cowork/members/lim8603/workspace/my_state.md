@@ -24,7 +24,7 @@
 | `TASK-005` | 내장 Web UI(Preact + Signals + Vite → `rust-embed`, `T2` `embedded-ui` feature) | `MS-1` | Done | 100% | 없음 (`REQ-033` 0/0/0 사인오프) |
 | `TASK-006` | 공유 자원 락 · Fencing Token(`lease_id`) · FIFO 대기 큐 원자 승격 · 복구 엔진 | `MS-2` | Done | 100% | 없음 (`REQ-037` 0/0/2 사인오프 + R1·R2 보완 및 테스트 도메인 리네임 `199d15c`, Rust 98/98 통과) |
 | `TASK-007` | 동적 지휘자 · 멘션 파서 · 방 턴 예산 · Kill Switch/Resume · `DispatchFence`/`WorkerOutboundGate` · `admin` CLI | `MS-2` | Done | 100% | 없음 (`REQ-043` 통과 권고 0/0/1 · 기준점 `1a6cd8c` 전진 · Minor 1 보완 `41ee246`, Rust 120/120 통과) |
-| `TASK-008` | Web UI 좌측 락/FIFO 패널 · 상단 지휘자/턴예산/Kill Switch 바 · 우측 워커 기본 패널 연동 | `MS-2` | Review | 100% | 없음 (`237499e`, Web 23/23 · 52.1 KB gzip · Rust 120/120, `REQ-044` 리뷰 대기) |
+| `TASK-008` | Web UI 좌측 락/FIFO 패널 · 상단 지휘자/턴예산/Kill Switch 바 · 우측 워커 기본 패널 연동 | `MS-2` | Review | 100% | 없음 (`5a3c629` `REQ-044` R1~R3 해소, Web 25/25 · 52.2 KB gzip · Rust 120/120, `REQ-045` 최종 재검증 대기) |
 
 ---
 
@@ -48,11 +48,13 @@
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: **`REQ-044` 독립 리뷰 결과 수신 및 사인오프** → `TASK-008` `Done` · `MS-2` 완료 후 `MS-3` (`TASK-009`) 착수.
+- 다음 순서: **`REQ-045` 최종 재검증 결과 수신 및 사인오프** → `TASK-008` `Done` · `MS-2` 완료 후 `MS-3` (`TASK-009`) 착수.
 
 ---
 
 ## 최근 결정/작업 메모
+
+- 2026-12-04: `REQ-044` (`review_2026-12-04_003.md`, Critical 0 · Major 2 · Minor 1) 반입 및 R1~R3 전수 해소(`5a3c629`: 수동·변경 후 `GET /locks`를 `refreshLocksInternal` + 단조 `lockFetchEpoch` 단일 경로로 통합해 역순 덮어쓰기 차단, SQLite additive `v6` `0006_kill_switch_revision` + `KillSwitchStateDto.revision`으로 REST·WS `kill_switch.updated`·`snapshot.init`·`room.updated` 양방향 리비전 순서 보장, 보조 `GET /locks` 및 `loadActiveAdminHumans` `401`을 `authGeneration` 검증과 함께 공통 세션 종료로 전달 + 종료된 세션 지연 `401` 격리; **Vitest 25/25** · `web/dist/` **52.2 KB gzip** · 외부 URL 0건 · `fmt`/`clippy --locked`/`--offline check` 양 feature 경고 0건 · 양 feature **Rust 120/120 통과**) → `REQ-045` 최종 재검증 발행 및 Orca 리뷰어(`6773c870-b64d-40cb-951c-23e2ebf21637`) 직접 요청.
 
 - 2026-12-04: **`TASK-008` 구현 및 검증 완료(`237499e`)** — 좌측 공유 자원 락/FIFO 패널(`LocksPanel`, 1s TTL 카운트다운 · Admin `[Force Release]`/대기자 제거), 상단 지휘자/턴예산/Kill Switch 바(`GuardrailBar`/`GuardrailBanners`, Admin 지휘자·예산 `0..50`·방/전역 중단 및 재개, 현재 지휘자 `Member` 위임), 우측 워커 패널(`WorkersPanel`, 정렬·컨텍스트 임계 색상·지휘자 배지·`@Mention`·`Set Leader`/`Transfer`/`Kick`), WS 버전 가드(`lock`/`room`/`killSwitch`/`worker`) 및 `authGeneration` 차단. **Vitest 23/23** · `web/dist/` **52.1 KB gzip** · 외부 URL 0건 · `fmt`/`clippy --locked`/`--offline check` 경고 0건 · 양 feature **Rust 120/120 통과** → `REQ-044` 독립 리뷰 발행 및 Orca 리뷰어(`6773c870-b64d-40cb-951c-23e2ebf21637`) 직접 요청.
 

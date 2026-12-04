@@ -45,6 +45,7 @@
 | `global_kill_switch` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (global_kill_switch IN (0,1))` | 허브 전역 Kill Switch 활성 여부 |
 | `kill_reason` | `TEXT` | `NULL` | 전역 중단 사유 |
 | `next_lease_id` | `INTEGER` | `NOT NULL DEFAULT 1 CHECK (next_lease_id >= 1)` | 락 점유 세대(Fencing Token) 단조 증가 카운터 (`R3`) |
+| `kill_switch_revision` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (kill_switch_revision >= 0)` | Kill Switch(전역/방별 중단·재개) 커밋 단조 리비전 — REST·WS `kill_switch.updated`·`snapshot.init` 양방향 순서 보장 (`v6`, `REQ-044 R2`) |
 | `updated_at` | `TEXT` | `NOT NULL` | 마지막 갱신 시각 |
 
 ### 1.3 `rooms`
@@ -515,7 +516,8 @@ erDiagram
 | `v3` (`0003_outbox_job_id_lease_and_reuse_guards`) | 구 `v1`/`v2` DB 업그레이드 경로: `pending_file_deletions`에 `job_id`/`claim_token`/`lease_expires_at`/`typeof` 제약 보강(`ValueRef` 무패닉 바이트 디코딩으로 비유효 UTF-8 `TEXT`·`BLOB`·활성 `rooms`/`attachments` 참조 행 격리 및 기존 격리 이력 보존) + 미종결 아웃박스 존재 중 동일 `room_id`/저장 경로 재사용 차단 트리거(`trg_rooms_block_pending_deletion_reuse`, `trg_attachments_block_pending_deletion_reuse`) 설치 (`REQ-015 R2~R4`, `REQ-016 R2~R4`) | Forward-compatible |
 | `v4` (`0004_outbox_update_reuse_guards`) | 기존 `v3` DB 업그레이드 경로: `rooms(room_id)` 및 `attachments(attachment_id, room_id, stored_rel_path)`에 `BEFORE UPDATE` 재사용 차단 트리거(`trg_rooms_block_pending_deletion_reuse_update`, `trg_attachments_block_pending_deletion_reuse_update`) 추가 — 경로 외 메타데이터 갱신은 유지하면서 미종결 아웃박스 경로로의 식별자·경로 이동 차단 (`REQ-017 R2`) | Forward-compatible |
 | `v5` (`0005_lock_leases_history`) | 영속 Fencing Token 이력 테이블 `lock_leases`(`lease_id PK`, `resource_name`, `owner_worker_id`, `status`, `acquired_at`, `ended_at`) + 인덱스 추가 및 기존 활성 `locks` 백필 — 허브 재기동·대량 종료 리스 누적 후에도 구 소유자 `409 ERR_STALE_LEASE` vs 비소유자 `403 ERR_NOT_LOCK_OWNER` 판정을 영속 단일 권위로 보장 (`REQ-034 R2`) | Forward-compatible |
-| 향후 `v6+` | `nexus-core` 내장 SQL 파일(`include_str!`)을 부팅 시 트랜잭션 내 순차 적용, `schema_migrations`로 버전 추적. 파괴적 컬럼 삭제 없이 Additive 마이그레이션 원칙 준수 | Forward-compatible |
+| `v6` (`0006_kill_switch_revision`) | `hub_state.kill_switch_revision` (`INTEGER NOT NULL DEFAULT 0 CHECK (kill_switch_revision >= 0)`) 추가 — 전역/방별 Kill Switch 및 Resume 커밋마다 트랜잭션 내에서 단조 증가시켜 REST 응답·`WS /ws/ui` `kill_switch.updated`·`snapshot.init` 및 허브 재기동 간 엄격한 전순서를 보장 (`REQ-044 R2`) | Forward-compatible |
+| 향후 `v7+` | `nexus-core` 내장 SQL 파일(`include_str!`)을 부팅 시 트랜잭션 내 순차 적용, `schema_migrations`로 버전 추적. 파괴적 컬럼 삭제 없이 Additive 마이그레이션 원칙 준수 | Forward-compatible |
 
 ---
 
