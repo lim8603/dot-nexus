@@ -24,7 +24,7 @@
 | `TASK-005` | 내장 Web UI(Preact + Signals + Vite → `rust-embed`, `T2` `embedded-ui` feature) | `MS-1` | Done | 100% | 없음 (`REQ-033` 0/0/0 사인오프) |
 | `TASK-006` | 공유 자원 락 · Fencing Token(`lease_id`) · FIFO 대기 큐 원자 승격 · 복구 엔진 | `MS-2` | Done | 100% | 없음 (`REQ-037` 0/0/2 사인오프 + R1·R2 보완 및 테스트 도메인 리네임 `199d15c`, Rust 98/98 통과) |
 | `TASK-007` | 동적 지휘자 · 멘션 파서 · 방 턴 예산 · Kill Switch/Resume · `DispatchFence`/`WorkerOutboundGate` · `admin` CLI | `MS-2` | Done | 100% | 없음 (`REQ-043` 통과 권고 0/0/1 · 기준점 `1a6cd8c` 전진 · Minor 1 보완 `41ee246`, Rust 120/120 통과) |
-| `TASK-008` | Web UI 좌측 락/FIFO 패널 · 상단 지휘자/턴예산/Kill Switch 바 · 우측 워커 기본 패널 연동 | `MS-2` | In Progress | 0% | 없음 |
+| `TASK-008` | Web UI 좌측 락/FIFO 패널 · 상단 지휘자/턴예산/Kill Switch 바 · 우측 워커 기본 패널 연동 | `MS-2` | Review | 100% | 없음 (`237499e`, Web 23/23 · 52.1 KB gzip · Rust 120/120, `REQ-044` 리뷰 대기) |
 
 ---
 
@@ -48,11 +48,13 @@
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: **`TASK-008` 구현 및 검증** (Web UI 락/FIFO · 지휘자/턴예산/Kill Switch · 워커 기본 패널 연동) → `REQ-044` 발행 → `MS-2` 완료.
+- 다음 순서: **`REQ-044` 독립 리뷰 결과 수신 및 사인오프** → `TASK-008` `Done` · `MS-2` 완료 후 `MS-3` (`TASK-009`) 착수.
 
 ---
 
 ## 최근 결정/작업 메모
+
+- 2026-12-04: **`TASK-008` 구현 및 검증 완료(`237499e`)** — 좌측 공유 자원 락/FIFO 패널(`LocksPanel`, 1s TTL 카운트다운 · Admin `[Force Release]`/대기자 제거), 상단 지휘자/턴예산/Kill Switch 바(`GuardrailBar`/`GuardrailBanners`, Admin 지휘자·예산 `0..50`·방/전역 중단 및 재개, 현재 지휘자 `Member` 위임), 우측 워커 패널(`WorkersPanel`, 정렬·컨텍스트 임계 색상·지휘자 배지·`@Mention`·`Set Leader`/`Transfer`/`Kick`), WS 버전 가드(`lock`/`room`/`killSwitch`/`worker`) 및 `authGeneration` 차단. **Vitest 23/23** · `web/dist/` **52.1 KB gzip** · 외부 URL 0건 · `fmt`/`clippy --locked`/`--offline check` 경고 0건 · 양 feature **Rust 120/120 통과** → `REQ-044` 독립 리뷰 발행 및 Orca 리뷰어(`6773c870-b64d-40cb-951c-23e2ebf21637`) 직접 요청.
 
 - 2026-12-04: `REQ-043` (`review_2026-12-04_002.md`, 통과 권고 · Critical 0 · Major 0 · Minor 1 · 기준점 `1a6cd8c` 전진) 반입 및 사인오프 수락 → **`TASK-007` `Done` 확정**. Minor 1(`CountingClock` 기반 결정론적 `Drop` `ABORT` 진입 + 백그라운드 재시도 확인) 즉시 보완(`41ee246`, `fmt`/`clippy --locked` 양 feature 경고 0건 · **Rust 120/120** · `leader_budget_killswitch` **15/15** 양 feature 통과). 다음은 `MS-2` 마지막 태스크 `TASK-008`.
 
