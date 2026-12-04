@@ -23,7 +23,7 @@
 | `TASK-004` | 허브 HTTP/WS(`axum` + `tokio-rustls`) 방·메시지·스트리밍 파일·Human Presence·mDNS | `MS-1` | Done | 100% | 없음 (`REQ-029` 0/0/0 사인오프) |
 | `TASK-005` | 내장 Web UI(Preact + Signals + Vite → `rust-embed`, `T2` `embedded-ui` feature) | `MS-1` | Done | 100% | 없음 (`REQ-033` 0/0/0 사인오프) |
 | `TASK-006` | 공유 자원 락 · Fencing Token(`lease_id`) · FIFO 대기 큐 원자 승격 · 복구 엔진 | `MS-2` | Done | 100% | 없음 (`REQ-037` 0/0/2 사인오프 + R1·R2 보완 및 테스트 도메인 리네임 `199d15c`, Rust 98/98 통과) |
-| `TASK-007` | 동적 지휘자 · 멘션 파서 · 방 턴 예산 · Kill Switch/Resume · `DispatchFence`/`WorkerOutboundGate` · `admin` CLI | `MS-2` | Review | 100% | 없음 (`REQ-038`~`041` 전수 해소 `eb7c7e5`, `REQ-042` 최종 재검증 대기, Rust 118/118 통과) |
+| `TASK-007` | 동적 지휘자 · 멘션 파서 · 방 턴 예산 · Kill Switch/Resume · `DispatchFence`/`WorkerOutboundGate` · `admin` CLI | `MS-2` | Review | 100% | 없음 (`REQ-038`~`042` 전수 해소 `c7d926e`, `REQ-043` 최종 재검증 대기, Rust 120/120 통과) |
 
 ---
 
@@ -47,11 +47,13 @@
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: **`REQ-042` 최종 재검증 결과 수신 및 사인오프** → `TASK-007` `Done` 확정 후 `TASK-008` 착수.
+- 다음 순서: **`REQ-043` 최종 재검증 결과 수신 및 사인오프** → `TASK-007` `Done` 확정 후 `TASK-008` 착수.
 
 ---
 
 ## 최근 결정/작업 메모
+
+- 2026-12-04: `REQ-042` (`review_2026-12-04_001.md`, Critical 0 · Major 2 · Minor 0) 반입 및 R1~R2 전수 해소(`c7d926e`: `trigger_kill_switch` 커밋 후 정리를 관여 워커 게이트별(`touched_workers`)로 격리하고 정리 실패 시 커밋 응답 유지+백그라운드 재조정 이관, `WorkerOutboundReceiver` 허브 Tokio `Handle` 캡처로 비-Tokio OS 스레드 `Drop` 자동 정리·재조정 보장, 교차방/다중 게이트 격리·비-Tokio `Drop` 정상/롤백·post-CAS FIFO-full 회귀 테스트 추가; `fmt`/`clippy --locked` 양 feature 경고 0건 · **Rust 120/120** · `leader_budget_killswitch` **15/15** · CLI **7/7** 양 feature 통과) → `REQ-043` 최종 재검증 발행 및 Orca 리뷰어(`6773c870-b64d-40cb-951c-23e2ebf21637`) 직접 요청.
 
 - 2026-12-04: `REQ-041` (`review_2026-12-03_006.md`, Critical 0 · Major 1 · Minor 0) 반입 및 R1 해소(`eb7c7e5`: `WorkerGateState`에 `PendingSendFailSet` 도입으로 미전송 `run_id`를 SQLite `COMMIT` 전까지 보존하고 `attach`/`detach`/`close`/포화 취소/사멸 채널 감지 전 경로 오류 전파·재시도 복구, `Drop` 실패 시 단일 플라이트 백그라운드 재조정 및 7경로 SQLite `ABORT` 롤백 회귀 테스트 추가; `fmt`/`clippy --locked` 양 feature 경고 0건 · **Rust 118/118** · `leader_budget_killswitch` **13/13** · CLI **7/7** 양 feature 통과) → `REQ-042` 최종 재검증 발행.
 
