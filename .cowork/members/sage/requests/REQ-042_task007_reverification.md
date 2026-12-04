@@ -1,0 +1,9 @@
+# REQ-042 `TASK-007` 최종 재검증 (`REQ-041` R1 해소 및 전체 변경 범위 사인오프)
+
+| 항목 | 내용 |
+| --- | --- |
+| 요청자 | `Main (lim8603)` |
+| 범위 | `3932c69..0e890f8` — ① `REQ-041` (`review_2026-12-03_006.md`) R1 수정 및 7경로 SQLite `ABORT` 롤백 회귀 테스트(`eb7c7e5`: `crates/nexus-core/src/service/dispatch.rs`, `crates/nexus-core/tests/leader_budget_killswitch.rs`) + ② 처리·문서 동기화(`0e890f8`: `review_2026-12-03_006.md` `## 처리` 및 `> 처리 =` 표식, `task_registry.md`, `project_state.md`, `my_state.md`) + ③ `TASK-007` 전체 변경 범위(`3932c69..0e890f8`) 최종 사인오프 |
+| 렌즈 | ① `R1` 해소: `WorkerGateState`의 `PendingSendFailSet`(`pending_send_fail_run_ids`)가 미전송 `DispatchRequest` run ID를 SQLite `COMMIT` 성공 이후에만 제거(`flush_gate_pending_send_failures` / `flush_all_gates_under_write_fence`)하여 롤백 시에도 ID가 보존·재처리되는지, 일반 해제(`detach_worker_channel`)·교체(`attach_worker_channel*`)·명시적 `WorkerOutboundReceiver::close`·포화 취소(`cancel_single_run`/`trigger_kill_switch`)·사멸 채널 감지(`dispatch_start`) 전 경로가 `Result`로 오류를 전파하고 재호출·재연결 시 복구하는지, 동기 `Drop` 실패 시 단일 플라이트 백그라운드 재조정 루프(`spawn_pending_send_failure_retry`)로 자동 복구하며 `WorkerRunUpdated(Failed)` 이벤트가 정확히 1건 발행되고 기인도 실행은 `running`으로 보존되는지(`unsent_failure_cleanup_retains_ids_across_sqlite_abort_rollback_and_recovers_all_paths`); ② `TASK-007` 전체 변경 범위(`3932c69..0e890f8`) 최종 사인오프 및 기준점 `0e890f8` 전진 가능 여부 |
+| 배경 | `review_2026-12-03_006.md`(Critical 0 · Major 1 · Minor 0)의 R1을 반영하고 SQLite 구문 수준 `BEFORE UPDATE ... RAISE(ABORT)` 트리거를 이용한 7개 경로 롤백·복구·이벤트 1건·기인도 보존 회귀 테스트를 추가했다. 검증 증적: `cargo fmt --all -- --check` 통과, `cargo clippy --workspace --all-targets --locked -- -D warnings` 및 `--no-default-features` 양쪽 경고 0건, `cargo test --workspace --locked` 및 `--no-default-features --locked` 양쪽 **Rust 118/118 통과**(`nexus-core` lib 64, `leader_budget_killswitch` **13/13**, `locks_and_fifo` 14, `http_ws_streaming` 6, `nexus-cli` **7/7**, `nexus-protocol` 10, `nexus-mcp` 3, `nexus-agent` 1). |
+| 기준점 | `0e890f8` |
