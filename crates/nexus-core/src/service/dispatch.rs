@@ -11,6 +11,7 @@
 //! draining the worker's single FIFO `mpsc::Receiver<WorkerServerFrame>`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use chrono::{DateTime, Utc};
@@ -82,6 +83,57 @@ impl CancelledRunSet {
 
     fn contains(&self, run_id: &str) -> bool {
         self.set.contains(run_id)
+    }
+}
+
+/// Insertion-order-preserving deduplicated set of unsent `DispatchRequest` run IDs whose
+/// `running -> failed (ERR_DISPATCH_SEND_FAILED)` SQLite transition has not yet committed.
+///
+/// Entries are NEVER dropped before SQLite `COMMIT` succeeds (`REQ-041 R1`).
+#[derive(Debug, Default)]
+struct PendingSendFailSet {
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl PendingSendFailSet {
+    fn insert(&mut self, run_id: String) {
+        if self.set.insert(run_id.clone()) {
+            self.order.push_back(run_id);
+        }
+    }
+
+    fn extend<I: IntoIterator<Item = String>>(&mut self, iter: I) {
+        for run_id in iter {
+            self.insert(run_id);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    fn snapshot(&self) -> Vec<String> {
+        self.order.iter().cloned().collect()
+    }
+
+    fn remove_all(&mut self, committed: &[String]) {
+        if committed.is_empty() {
+            return;
+        }
+        let mut removed_any = false;
+        for rid in committed {
+            if self.set.remove(rid) {
+                removed_any = true;
+            }
+        }
+        if removed_any {
+            self.order.retain(|rid| self.set.contains(rid));
+        }
     }
 }
 
@@ -318,12 +370,16 @@ impl WorkerOutboundReceiver {
     }
 
     /// Gracefully closes this receiver and awaits failure rollup (`ERR_DISPATCH_SEND_FAILED`) for
-    /// any unsent `DispatchRequest` frames still buffered in the FIFO (`REQ-040 R1`).
-    pub async fn close(self) {
+    /// any unsent `DispatchRequest` frames still buffered in the FIFO (`REQ-040 R1`, `REQ-041 R1`).
+    ///
+    /// If the SQLite transition rolls back or fails, the unsent run IDs remain retained in the
+    /// worker's `WorkerOutboundGate` pending failure queue for retry and the error is returned to
+    /// the caller.
+    pub async fn close(self) -> Result<(), DomainError> {
         let _ = self.shared.mark_receiver_dropped_preserving_unsent();
         self.service
             .finalize_closed_outbound(&self.worker_id, &self.shared)
-            .await;
+            .await
     }
 
     /// Returns `true` if this outbound channel has been closed or disconnected.
@@ -348,20 +404,31 @@ impl Drop for WorkerOutboundReceiver {
                 let worker_id = self.worker_id.clone();
                 let shared = self.shared.clone();
                 rt.spawn(async move {
-                    service.finalize_closed_outbound(&worker_id, &shared).await;
+                    if let Err(err) = service.finalize_closed_outbound(&worker_id, &shared).await {
+                        tracing::warn!(
+                            worker_id = %worker_id,
+                            error = %err,
+                            "unsent dispatch failure cleanup after receiver drop failed; scheduling background reconciliation"
+                        );
+                        service.spawn_pending_send_failure_retry();
+                    }
                 });
             }
         }
     }
 }
 
-/// Per-worker outbound serialization gate holding the single FIFO WS frame channel and cancelled
-/// run tombstones (`REQ-009 R2`, `REQ-010 R1`, `REQ-039 R1`).
+/// Per-worker outbound serialization gate holding the single FIFO WS frame channel, cancelled
+/// run tombstones, and durable retryable pending send-failure run IDs (`REQ-009 R2`, `REQ-010 R1`,
+/// `REQ-039 R1`, `REQ-041 R1`).
 #[derive(Debug, Default)]
 struct WorkerGateState {
     connection_id: Option<String>,
     outbound: Option<OutboundQueueShared>,
     cancelled_run_ids: CancelledRunSet,
+    /// Unsent `DispatchRequest` run IDs whose `running -> failed (ERR_DISPATCH_SEND_FAILED)` DB
+    /// transition has not yet committed. Cleared ONLY after SQLite `COMMIT` succeeds (`REQ-041 R1`).
+    pending_send_fail_run_ids: PendingSendFailSet,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -380,6 +447,53 @@ impl WorkerGateState {
         self.cancelled_run_ids.insert(run_id);
     }
 
+    fn record_pending_send_failures<I: IntoIterator<Item = String>>(&mut self, run_ids: I) {
+        self.pending_send_fail_run_ids.extend(run_ids);
+    }
+
+    fn harvest_dead_outbound(&mut self) {
+        if self.outbound.as_ref().is_some_and(|o| !o.is_live()) {
+            self.connection_id = None;
+            if let Some(dead) = self.outbound.take() {
+                let purged = dead.close_and_disconnect();
+                self.record_pending_send_failures(purged);
+            }
+        }
+    }
+
+    fn detach_matching_outbound(&mut self, connection_id: &str) {
+        if self.connection_id.as_deref() == Some(connection_id) {
+            self.connection_id = None;
+            if let Some(outbound) = self.outbound.take() {
+                let purged = outbound.close_and_disconnect();
+                self.record_pending_send_failures(purged);
+            }
+        } else {
+            self.harvest_dead_outbound();
+        }
+    }
+
+    fn detach_specific_outbound(&mut self, shared: &OutboundQueueShared) {
+        if self
+            .outbound
+            .as_ref()
+            .is_some_and(|current| current.ptr_eq(shared))
+        {
+            self.connection_id = None;
+            self.outbound = None;
+        }
+        let purged = shared.close_and_disconnect();
+        self.record_pending_send_failures(purged);
+    }
+
+    fn take_previous_outbound_for_replace(&mut self) {
+        if let Some(previous) = self.outbound.take() {
+            self.connection_id = None;
+            let purged = previous.close_and_disconnect();
+            self.record_pending_send_failures(purged);
+        }
+    }
+
     fn active_connection_id(&self) -> Option<&str> {
         let outbound = self.outbound.as_ref()?;
         if !outbound.is_live() {
@@ -395,16 +509,23 @@ impl WorkerGateState {
         }
     }
 
-    fn enqueue_cancel_or_disconnect(&mut self, frame: WorkerServerFrame) -> Vec<String> {
+    fn enqueue_cancel_or_disconnect(
+        &mut self,
+        frame: WorkerServerFrame,
+        exclude_run_ids: &HashSet<&str>,
+    ) {
         let Some(outbound) = self.outbound.as_ref() else {
-            return Vec::new();
+            return;
         };
         if let Some(purged) = outbound.enqueue_cancel_or_purge_disconnect(frame) {
             self.connection_id = None;
             self.outbound = None;
-            return purged;
+            self.record_pending_send_failures(
+                purged
+                    .into_iter()
+                    .filter(|rid| !exclude_run_ids.contains(rid.as_str())),
+            );
         }
-        Vec::new()
     }
 }
 
@@ -412,6 +533,7 @@ impl WorkerGateState {
 #[derive(Debug, Clone, Default)]
 pub struct WorkerGateRegistry {
     gates: Arc<StdMutex<HashMap<String, Arc<AsyncMutex<WorkerGateState>>>>>,
+    retry_running: Arc<AtomicBool>,
 }
 
 impl WorkerGateRegistry {
@@ -426,6 +548,19 @@ impl WorkerGateRegistry {
         let created = Arc::new(AsyncMutex::new(WorkerGateState::default()));
         guard.insert(worker_id.to_owned(), Arc::clone(&created));
         created
+    }
+
+    fn all_gates_sorted(&self) -> Vec<(String, Arc<AsyncMutex<WorkerGateState>>)> {
+        let guard = self
+            .gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut entries: Vec<_> = guard
+            .iter()
+            .map(|(wid, gate)| (wid.clone(), Arc::clone(gate)))
+            .collect();
+        entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+        entries
     }
 }
 
@@ -465,7 +600,8 @@ impl DispatchService {
 
     /// Attaches a worker's live single-FIFO outbound channel (with default capacity
     /// [`WORKER_OUTBOUND_QUEUE_CAPACITY`]) and mandatory [`CancellationToken`] to its
-    /// `WorkerOutboundGate`, returning the paired [`WorkerOutboundReceiver`] (`REQ-039 R1`).
+    /// `WorkerOutboundGate`, returning the paired [`WorkerOutboundReceiver`] (`REQ-039 R1`,
+    /// `REQ-041 R1`).
     ///
     /// Called by `WS /ws/worker` (`TASK-009`) or integration tests upon successful registration.
     pub async fn attach_worker_channel(
@@ -473,7 +609,7 @@ impl DispatchService {
         worker_id: &str,
         connection_id: &str,
         disconnect_token: CancellationToken,
-    ) -> WorkerOutboundReceiver {
+    ) -> Result<WorkerOutboundReceiver, DomainError> {
         self.attach_worker_channel_with_capacity(
             worker_id,
             connection_id,
@@ -484,69 +620,63 @@ impl DispatchService {
     }
 
     /// Attaches a worker's live single-FIFO outbound channel with an explicit request capacity
-    /// (`>= 1`) and mandatory [`CancellationToken`] (`REQ-039 R1`, `REQ-040 R1`).
+    /// (`>= 1`) and mandatory [`CancellationToken`] (`REQ-039 R1`, `REQ-040 R1`, `REQ-041 R1`).
     ///
-    /// If a previous channel was attached to `worker_id`, it is closed and any unsent
-    /// `DispatchRequest` runs buffered in the replaced FIFO are transitioned to
-    /// `failed (ERR_DISPATCH_SEND_FAILED)` inside the same critical section.
+    /// If a previous channel was attached to `worker_id` (or prior unsent-failure cleanups are
+    /// pending), it is closed/detached and all unsent `DispatchRequest` runs are flushed to
+    /// `failed (ERR_DISPATCH_SEND_FAILED)` in SQLite before installing the new channel. On DB
+    /// failure, the unsent run IDs remain retained in `WorkerOutboundGate` for retry and `Err` is
+    /// returned without attaching the replacement channel.
     pub async fn attach_worker_channel_with_capacity(
         &self,
         worker_id: &str,
         connection_id: &str,
         request_capacity: usize,
         disconnect_token: CancellationToken,
-    ) -> WorkerOutboundReceiver {
+    ) -> Result<WorkerOutboundReceiver, DomainError> {
         let svc = self.clone();
         let worker_id = worker_id.to_owned();
         let connection_id = connection_id.to_owned();
         let shared = OutboundQueueShared::new(request_capacity, disconnect_token);
-        let fallback_shared = shared.clone();
-        let fallback_worker_id = worker_id.clone();
-        let fallback_service = self.clone();
 
         let handle = tokio::spawn(async move {
-            // Construct the receiver inside the owned task so if the caller aborts mid-await,
-            // dropping the JoinHandle drops the receiver and closes the new channel cleanly.
-            let rx = WorkerOutboundReceiver {
-                worker_id: worker_id.clone(),
-                shared: shared.clone(),
-                service: svc.clone(),
-            };
             // Unidirectional lock order: DispatchFence.read() -> WorkerOutboundGate -> HubStore.
             let _fence_read = svc.dispatch_fence.read().await;
             let gate_arc = svc.gates.gate_for(&worker_id);
             let mut gate = gate_arc.lock().await;
-            let purged_unsent = gate
-                .outbound
-                .take()
-                .map(|previous| previous.close_and_disconnect())
-                .unwrap_or_default();
+            gate.take_previous_outbound_for_replace();
+            flush_gate_pending_send_failures(&mut gate, &svc.store, &svc.clock, &svc.events)
+                .await?;
             gate.connection_id = Some(connection_id);
-            gate.outbound = Some(shared);
-            if !purged_unsent.is_empty() {
-                let _ = mark_purged_runs_send_failed(
-                    &svc.store,
-                    &svc.clock,
-                    &svc.events,
-                    purged_unsent,
-                )
-                .await;
-            }
-            rx
+            gate.outbound = Some(shared.clone());
+            // Construct the receiver inside the owned task after flush succeeds so if the caller
+            // aborts mid-await, dropping the JoinHandle drops the receiver and closes the new
+            // channel cleanly.
+            Ok(WorkerOutboundReceiver {
+                worker_id,
+                shared,
+                service: svc.clone(),
+            })
         });
 
-        handle.await.unwrap_or_else(|_| WorkerOutboundReceiver {
-            worker_id: fallback_worker_id,
-            shared: fallback_shared,
-            service: fallback_service,
-        })
+        handle.await.map_err(|err| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                format!("attach_worker_channel critical task terminated unexpectedly: {err}"),
+            )
+        })?
     }
 
     /// Detaches a worker's outbound channel only if `connection_id` matches the currently attached
     /// connection, preventing a stale disconnect from clearing a newer session. Any unsent
-    /// `DispatchRequest` runs still buffered in the detached FIFO are transitioned to
-    /// `failed (ERR_DISPATCH_SEND_FAILED)` inside the same critical section (`REQ-040 R1`).
-    pub async fn detach_worker_channel(&self, worker_id: &str, connection_id: &str) {
+    /// `DispatchRequest` runs still buffered in the detached FIFO (or retained from a prior failed
+    /// cleanup) are transitioned to `failed (ERR_DISPATCH_SEND_FAILED)` inside the same critical
+    /// section (`REQ-040 R1`, `REQ-041 R1`).
+    pub async fn detach_worker_channel(
+        &self,
+        worker_id: &str,
+        connection_id: &str,
+    ) -> Result<(), DomainError> {
         let svc = self.clone();
         let worker_id = worker_id.to_owned();
         let connection_id = connection_id.to_owned();
@@ -554,47 +684,186 @@ impl DispatchService {
             let _fence_read = svc.dispatch_fence.read().await;
             let gate_arc = svc.gates.gate_for(&worker_id);
             let mut gate = gate_arc.lock().await;
-            if gate.connection_id.as_deref() == Some(connection_id.as_str()) {
-                gate.connection_id = None;
-                if let Some(outbound) = gate.outbound.take() {
-                    let purged_unsent = outbound.close_and_disconnect();
-                    if !purged_unsent.is_empty() {
-                        let _ = mark_purged_runs_send_failed(
-                            &svc.store,
-                            &svc.clock,
-                            &svc.events,
-                            purged_unsent,
-                        )
-                        .await;
-                    }
-                }
-            }
+            gate.detach_matching_outbound(&connection_id);
+            flush_gate_pending_send_failures(&mut gate, &svc.store, &svc.clock, &svc.events)
+                .await?;
+            Ok(())
         });
-        let _ = handle.await;
+        handle.await.map_err(|err| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                format!("detach_worker_channel critical task terminated unexpectedly: {err}"),
+            )
+        })?
     }
 
     /// Finalizes a closed receiver's outbound channel under `DispatchFence.read()` ->
     /// `WorkerOutboundGate` -> `HubStore`, detaching the gate entry if it still points to `shared`
     /// and transitioning any unsent `DispatchRequest` runs to `failed (ERR_DISPATCH_SEND_FAILED)`
-    /// (`REQ-040 R1`).
-    async fn finalize_closed_outbound(&self, worker_id: &str, shared: &OutboundQueueShared) {
+    /// (`REQ-040 R1`, `REQ-041 R1`). Runs in a cancellation-safe owned task.
+    async fn finalize_closed_outbound(
+        &self,
+        worker_id: &str,
+        shared: &OutboundQueueShared,
+    ) -> Result<(), DomainError> {
+        let svc = self.clone();
+        let worker_id = worker_id.to_owned();
+        let shared = shared.clone();
+        let handle = tokio::spawn(async move {
+            let _fence_read = svc.dispatch_fence.read().await;
+            let gate_arc = svc.gates.gate_for(&worker_id);
+            let mut gate = gate_arc.lock().await;
+            gate.detach_specific_outbound(&shared);
+            flush_gate_pending_send_failures(&mut gate, &svc.store, &svc.clock, &svc.events)
+                .await?;
+            Ok(())
+        });
+        handle.await.map_err(|err| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                format!("finalize_closed_outbound critical task terminated unexpectedly: {err}"),
+            )
+        })?
+    }
+
+    /// Returns the number of unsent `DispatchRequest` run IDs currently retained in `worker_id`'s
+    /// gate awaiting a committed `failed (ERR_DISPATCH_SEND_FAILED)` SQLite transition (`REQ-041 R1`).
+    pub async fn pending_send_failure_count(&self, worker_id: &str) -> usize {
         let _fence_read = self.dispatch_fence.read().await;
         let gate_arc = self.gates.gate_for(worker_id);
         let mut gate = gate_arc.lock().await;
-        if gate
-            .outbound
-            .as_ref()
-            .is_some_and(|current| current.ptr_eq(shared))
+        gate.harvest_dead_outbound();
+        gate.pending_send_fail_run_ids.len()
+    }
+
+    /// Reconciles all retained unsent `DispatchRequest` failure cleanups across every worker gate
+    /// under `DispatchFence.read()` -> `WorkerOutboundGate` -> `HubStore` (`REQ-041 R1`).
+    ///
+    /// Returns the total number of run IDs committed to `failed (ERR_DISPATCH_SEND_FAILED)` (or
+    /// already no longer `running`), or the first SQLite error encountered while retaining all
+    /// uncommitted IDs for subsequent retry.
+    pub async fn reconcile_pending_send_failures(&self) -> Result<usize, DomainError> {
+        let svc = self.clone();
+        let handle = tokio::spawn(async move {
+            let all_gates = svc.gates.all_gates_sorted();
+            let mut total_flushed = 0usize;
+            let mut first_err: Option<DomainError> = None;
+            for (_worker_id, gate_arc) in all_gates {
+                let _fence_read = svc.dispatch_fence.read().await;
+                let mut gate = gate_arc.lock().await;
+                gate.harvest_dead_outbound();
+                match flush_gate_pending_send_failures(
+                    &mut gate,
+                    &svc.store,
+                    &svc.clock,
+                    &svc.events,
+                )
+                .await
+                {
+                    Ok(flushed) => total_flushed += flushed,
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                Err(err)
+            } else {
+                Ok(total_flushed)
+            }
+        });
+        handle.await.map_err(|err| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                format!("reconcile_pending_send_failures task terminated unexpectedly: {err}"),
+            )
+        })?
+    }
+
+    async fn has_any_pending_send_failures(&self) -> bool {
+        let all_gates = self.gates.all_gates_sorted();
+        for (_worker_id, gate_arc) in all_gates {
+            let _fence_read = self.dispatch_fence.read().await;
+            let mut gate = gate_arc.lock().await;
+            gate.harvest_dead_outbound();
+            if !gate.pending_send_fail_run_ids.is_empty() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Spawns at most one background reconciliation loop when a non-fallible synchronous receiver
+    /// `Drop` encounters a transient SQLite failure (`REQ-041 R1`).
+    fn spawn_pending_send_failure_retry(&self) {
+        if self
+            .gates
+            .retry_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
         {
-            gate.connection_id = None;
-            gate.outbound = None;
+            return;
         }
-        let purged_unsent = shared.close_and_disconnect();
-        if !purged_unsent.is_empty() {
-            let _ =
-                mark_purged_runs_send_failed(&self.store, &self.clock, &self.events, purged_unsent)
-                    .await;
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            self.gates.retry_running.store(false, Ordering::SeqCst);
+            return;
+        };
+
+        struct RetryGuard {
+            flag: Arc<AtomicBool>,
+            armed: bool,
         }
+        impl Drop for RetryGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.flag.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let svc = self.clone();
+        let flag = Arc::clone(&self.gates.retry_running);
+        rt.spawn(async move {
+            let mut guard = RetryGuard { flag, armed: true };
+            let mut backoff_ms: u64 = 25;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                match svc.reconcile_pending_send_failures().await {
+                    Ok(_) => {
+                        if !svc.has_any_pending_send_failures().await {
+                            svc.gates.retry_running.store(false, Ordering::SeqCst);
+                            if svc.has_any_pending_send_failures().await
+                                && svc
+                                    .gates
+                                    .retry_running
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        Ordering::SeqCst,
+                                        Ordering::SeqCst,
+                                    )
+                                    .is_ok()
+                            {
+                                backoff_ms = 25;
+                                continue;
+                            }
+                            guard.armed = false;
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            backoff_ms,
+                            "retrying pending unsent dispatch failure SQLite reconciliation"
+                        );
+                    }
+                }
+                backoff_ms = (backoff_ms.saturating_mul(2)).min(500);
+            }
+        });
     }
 
     /// Returns whether `run_id` is currently recorded as cancelled in `worker_id`'s outbound gate.
@@ -649,24 +918,12 @@ impl DispatchService {
                 return Ok(DispatchStartOutcome::SkippedCancelled);
             }
 
-            // If the previously attached outbound channel died (e.g., receiver dropped synchronously
-            // before its background cleanup ran), detach it and flush its unsent runs first
-            // (`REQ-040 R1`).
-            if gate.outbound.as_ref().is_some_and(|o| !o.is_live()) {
-                gate.connection_id = None;
-                if let Some(dead) = gate.outbound.take() {
-                    let purged_unsent = dead.close_and_disconnect();
-                    if !purged_unsent.is_empty() {
-                        mark_purged_runs_send_failed(
-                            &svc.store,
-                            &svc.clock,
-                            &svc.events,
-                            purged_unsent,
-                        )
-                        .await?;
-                    }
-                }
-            }
+            // Harvest any dead attached outbound channel and flush all pending unsent-failure
+            // cleanups (including retries from prior DB rollbacks) before new dispatch work
+            // (`REQ-040 R1`, `REQ-041 R1`).
+            gate.harvest_dead_outbound();
+            flush_gate_pending_send_failures(&mut gate, &svc.store, &svc.clock, &svc.events)
+                .await?;
 
             let attached_conn_id = gate.active_connection_id().map(str::to_owned);
             let worker_id_owned = worker_id.clone();
@@ -831,38 +1088,14 @@ impl DispatchService {
                     match gate.try_send_request(WorkerServerFrame::DispatchRequest(payload)) {
                         GateSendOutcome::Sent => Ok(DispatchStartOutcome::Dispatched),
                         GateSendOutcome::Full | GateSendOutcome::Closed => {
-                            let run_id_fail = run_id.clone();
-                            let clock_fail = Arc::clone(&svc.clock);
-                            let events_fail = Arc::clone(&svc.events);
-                            let _ = svc
-                                .store
-                                .write_with_post_commit(
-                                    move |tx| {
-                                        let now_str = format_utc_ts(clock_fail.now_utc());
-                                        tx.execute(
-                                            "UPDATE worker_runs
-                                             SET status = 'failed',
-                                                 finished_at = ?1,
-                                                 error_message = ?2
-                                             WHERE run_id = ?3 AND status = 'running'",
-                                            params![
-                                                now_str,
-                                                InternalReasonCode::ErrDispatchSendFailed.as_str(),
-                                                run_id_fail
-                                            ],
-                                        )
-                                        .map_err(map_sqlite_err)?;
-                                        query_worker_run_dto_in_tx(tx, &run_id_fail)
-                                    },
-                                    move |maybe_dto| {
-                                        if let Some(dto) = maybe_dto {
-                                            events_fail.publish(DomainEvent::WorkerRunUpdated(
-                                                dto.clone(),
-                                            ));
-                                        }
-                                    },
-                                )
-                                .await?;
+                            gate.record_pending_send_failures(std::iter::once(run_id.clone()));
+                            flush_gate_pending_send_failures(
+                                &mut gate,
+                                &svc.store,
+                                &svc.clock,
+                                &svc.events,
+                            )
+                            .await?;
                             Ok(DispatchStartOutcome::SendFailed)
                         }
                     }
@@ -949,27 +1182,18 @@ impl DispatchService {
             if cancelled || already_cancelled {
                 gate.mark_cancelled(&run_id);
             }
-            let mut purged_other_runs = Vec::new();
             if was_running {
                 let frame = WorkerServerFrame::DispatchCancel(DispatchCancelPayload {
                     run_id: run_id.clone(),
                     reason,
                 });
-                purged_other_runs = gate
-                    .enqueue_cancel_or_disconnect(frame)
-                    .into_iter()
-                    .filter(|rid| rid != &run_id)
-                    .collect();
+                let exclude = HashSet::from([run_id.as_str()]);
+                gate.enqueue_cancel_or_disconnect(frame, &exclude);
+            } else {
+                gate.harvest_dead_outbound();
             }
-            if !purged_other_runs.is_empty() {
-                mark_purged_runs_send_failed(
-                    &svc.store,
-                    &svc.clock,
-                    &svc.events,
-                    purged_other_runs,
-                )
+            flush_gate_pending_send_failures(&mut gate, &svc.store, &svc.clock, &svc.events)
                 .await?;
-            }
 
             Ok(cancelled)
         });
@@ -1175,14 +1399,14 @@ impl DispatchService {
                 .await?;
 
             // STILL holding `DispatchFence.write()`: register every cancelled run in its worker's
-            // `WorkerOutboundGate` and enqueue `dispatch.cancel` onto the same single FIFO channel
-            // for runs that were `running` (`REQ-009 R2`, `REQ-010 R1`, `REQ-038 R1`, `REQ-039 R1`).
+            // `WorkerOutboundGate`, enqueue `dispatch.cancel` onto the same single FIFO channel
+            // for runs that were `running`, and flush any unsent runs purged from saturated/closed
+            // channels (`REQ-009 R2`, `REQ-010 R1`, `REQ-038 R1`, `REQ-039 R1`, `REQ-041 R1`).
             let cancelled_run_set: HashSet<&str> = commit
                 .cancelled_runs
                 .iter()
                 .map(|(_, rid, _)| rid.as_str())
                 .collect();
-            let mut purged_other_runs = Vec::new();
             for (worker_id, run_id, was_running) in &commit.cancelled_runs {
                 let gate_arc = svc.gates.gate_for(worker_id);
                 let mut gate = gate_arc.lock().await;
@@ -1192,22 +1416,11 @@ impl DispatchService {
                         run_id: run_id.clone(),
                         reason: CancelReason::KillSwitch,
                     });
-                    for purged_id in gate.enqueue_cancel_or_disconnect(frame) {
-                        if !cancelled_run_set.contains(purged_id.as_str()) {
-                            purged_other_runs.push(purged_id);
-                        }
-                    }
+                    gate.enqueue_cancel_or_disconnect(frame, &cancelled_run_set);
                 }
             }
-            if !purged_other_runs.is_empty() {
-                mark_purged_runs_send_failed(
-                    &svc.store,
-                    &svc.clock,
-                    &svc.events,
-                    purged_other_runs,
-                )
+            flush_all_gates_under_write_fence(&svc.gates, &svc.store, &svc.clock, &svc.events)
                 .await?;
-            }
 
             Ok(KillSwitchResponse {
                 state: commit.state,
@@ -1334,9 +1547,62 @@ impl DispatchService {
     }
 }
 
-/// Marks any unsent `DispatchRequest` runs that were purged during forced saturation disconnect as
-/// `failed (ERR_DISPATCH_SEND_FAILED)` so they are never stranded in `running` without a frame
-/// (`REQ-039 R1`).
+/// Flushes a single worker gate's retained unsent `DispatchRequest` run IDs to SQLite
+/// `failed (ERR_DISPATCH_SEND_FAILED)` and removes them from `gate.pending_send_fail_run_ids`
+/// ONLY after SQLite `COMMIT` succeeds (`REQ-041 R1`).
+async fn flush_gate_pending_send_failures(
+    gate: &mut WorkerGateState,
+    store: &Arc<HubStore>,
+    clock: &Arc<dyn Clock>,
+    events: &Arc<dyn EventPublisher>,
+) -> Result<usize, DomainError> {
+    if gate.pending_send_fail_run_ids.is_empty() {
+        return Ok(0);
+    }
+    let snapshot = gate.pending_send_fail_run_ids.snapshot();
+    let count = snapshot.len();
+    mark_purged_runs_send_failed(store, clock, events, snapshot.clone()).await?;
+    gate.pending_send_fail_run_ids.remove_all(&snapshot);
+    Ok(count)
+}
+
+/// Flushes retained unsent `DispatchRequest` run IDs across every worker gate in a single atomic
+/// SQLite transaction while the caller holds `DispatchFence.write()` (`REQ-041 R1`).
+///
+/// IDs are cleared from each gate ONLY after SQLite `COMMIT` succeeds.
+async fn flush_all_gates_under_write_fence(
+    gates: &WorkerGateRegistry,
+    store: &Arc<HubStore>,
+    clock: &Arc<dyn Clock>,
+    events: &Arc<dyn EventPublisher>,
+) -> Result<usize, DomainError> {
+    let all_gates = gates.all_gates_sorted();
+    let mut per_worker_snapshots: Vec<(Arc<AsyncMutex<WorkerGateState>>, Vec<String>)> = Vec::new();
+    let mut all_run_ids = Vec::new();
+    for (_worker_id, gate_arc) in all_gates {
+        let mut gate = gate_arc.lock().await;
+        gate.harvest_dead_outbound();
+        if !gate.pending_send_fail_run_ids.is_empty() {
+            let snap = gate.pending_send_fail_run_ids.snapshot();
+            all_run_ids.extend(snap.iter().cloned());
+            per_worker_snapshots.push((Arc::clone(&gate_arc), snap));
+        }
+    }
+    if all_run_ids.is_empty() {
+        return Ok(0);
+    }
+    let count = all_run_ids.len();
+    mark_purged_runs_send_failed(store, clock, events, all_run_ids).await?;
+    for (gate_arc, snap) in per_worker_snapshots {
+        let mut gate = gate_arc.lock().await;
+        gate.pending_send_fail_run_ids.remove_all(&snap);
+    }
+    Ok(count)
+}
+
+/// Marks any unsent `DispatchRequest` runs that were purged during channel termination or forced
+/// saturation disconnect as `failed (ERR_DISPATCH_SEND_FAILED)` so they are never stranded in
+/// `running` without a frame (`REQ-039 R1`, `REQ-040 R1`, `REQ-041 R1`).
 async fn mark_purged_runs_send_failed(
     store: &Arc<HubStore>,
     clock: &Arc<dyn Clock>,

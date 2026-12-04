@@ -774,7 +774,8 @@ async fn kill_switch_cancels_runs_and_summarizing_threads_and_requires_explicit_
     let mut out_rx = state
         .dispatch
         .attach_worker_channel("w-a", &conn_a, CancellationToken::new())
-        .await;
+        .await
+        .expect("attach w-a");
 
     let room2 = state
         .room
@@ -1147,7 +1148,8 @@ async fn dispatch_fence_boundary_a_cancel_wins_even_paused_after_db_commit_befor
     let mut out_rx = state
         .dispatch
         .attach_worker_channel("w-target", &target_conn, CancellationToken::new())
-        .await;
+        .await
+        .expect("attach w-target");
 
     // Worker `@w-sender` mentions `@w-target`, atomically creating 1 `queued` run + 1 fanout + 1 budget.
     let msg = state
@@ -1341,7 +1343,8 @@ async fn dispatch_fence_boundary_b_request_wins_and_cancel_follows_in_strict_fif
     let mut out_rx = state
         .dispatch
         .attach_worker_channel("w-target", &target_conn, CancellationToken::new())
-        .await;
+        .await
+        .expect("attach w-target");
 
     let msg = state
         .room
@@ -1491,7 +1494,8 @@ async fn dispatch_start_closed_channel_marks_failed_without_retry_and_http_ws_ui
     let dead_rx = state
         .dispatch
         .attach_worker_channel("w-dead", &conn_dead, CancellationToken::new())
-        .await;
+        .await
+        .expect("attach w-dead");
     drop(dead_rx);
 
     let msg = state
@@ -1799,7 +1803,8 @@ async fn kill_switch_caller_abort_after_db_commit_still_completes_tombstones_and
     let mut out_rx = state
         .dispatch
         .attach_worker_channel("w-target", &target_conn, CancellationToken::new())
-        .await;
+        .await
+        .expect("attach w-target");
 
     // Seed run 1 (`running`, already dispatched) and run 2 (`queued`).
     let m1 = state
@@ -2011,7 +2016,8 @@ async fn dispatch_start_caller_abort_completes_fifo_push_or_send_failed_rollup()
         let mut out_rx = state
             .dispatch
             .attach_worker_channel("w-target", &target_conn, CancellationToken::new())
-            .await;
+            .await
+            .expect("attach w-target");
 
         let msg = state
             .room
@@ -2139,7 +2145,8 @@ async fn dispatch_start_caller_abort_completes_fifo_push_or_send_failed_rollup()
         let out_rx = state
             .dispatch
             .attach_worker_channel("w-target", &target_conn, CancellationToken::new())
-            .await;
+            .await
+            .expect("attach w-target");
 
         let msg = state
             .room
@@ -2259,7 +2266,8 @@ async fn exact_turn_budget_reach_blocks_preexisting_queued_autonomous_runs_and_p
     let _w1_rx = state
         .dispatch
         .attach_worker_channel("w-1", &w1_conn, CancellationToken::new())
-        .await;
+        .await
+        .expect("attach w-1");
 
     let wrun_conn = match &actor_wrun {
         ActorContext::Worker { connection_id, .. } => connection_id.clone(),
@@ -2268,7 +2276,8 @@ async fn exact_turn_budget_reach_blocks_preexisting_queued_autonomous_runs_and_p
     let _wrun_rx = state
         .dispatch
         .attach_worker_channel("w-run", &wrun_conn, CancellationToken::new())
-        .await;
+        .await
+        .expect("attach w-run");
 
     // Create a second room to verify room isolation.
     let room2 = state
@@ -2751,7 +2760,8 @@ async fn saturated_worker_fifo_purges_unsent_requests_and_forces_disconnect_on_k
         let mut out_rx = state
             .dispatch
             .attach_worker_channel_with_capacity("w-target", &conn_id, 1, disconnect_token.clone())
-            .await;
+            .await
+            .expect("attach capacity 1");
 
         let m1 = state
             .room
@@ -2844,7 +2854,8 @@ async fn saturated_worker_fifo_purges_unsent_requests_and_forces_disconnect_on_k
         let mut out_rx = state
             .dispatch
             .attach_worker_channel_with_capacity("w-target", &conn_id, 1, disconnect_token.clone())
-            .await;
+            .await
+            .expect("attach capacity 1");
 
         let m1 = state
             .room
@@ -3128,7 +3139,8 @@ async fn normal_detach_replace_and_receiver_drop_fail_unsent_runs_while_preservi
         let mut rx = state
             .dispatch
             .attach_worker_channel("w-term", &conn_id, CancellationToken::new())
-            .await;
+            .await
+            .expect("attach w-term");
 
         let (r_deliv, r_unsent) = seed_two_runs("detach").await;
         assert_eq!(
@@ -3163,7 +3175,8 @@ async fn normal_detach_replace_and_receiver_drop_fail_unsent_runs_while_preservi
         state
             .dispatch
             .detach_worker_channel("w-term", &conn_id)
-            .await;
+            .await
+            .expect("detach w-term");
         assert_eq!(rx.try_recv(), Err(WorkerRecvError::Disconnected));
 
         assert_eq!(
@@ -3190,7 +3203,8 @@ async fn normal_detach_replace_and_receiver_drop_fail_unsent_runs_while_preservi
         let mut rx1 = state
             .dispatch
             .attach_worker_channel("w-term", &conn1, CancellationToken::new())
-            .await;
+            .await
+            .expect("attach rx1");
 
         let (r_deliv, r_unsent) = seed_two_runs("replace").await;
         assert_eq!(
@@ -3231,7 +3245,8 @@ async fn normal_detach_replace_and_receiver_drop_fail_unsent_runs_while_preservi
         let mut rx2 = state
             .dispatch
             .attach_worker_channel("w-term", &conn2, CancellationToken::new())
-            .await;
+            .await
+            .expect("attach rx2");
 
         assert_eq!(rx1.try_recv(), Err(WorkerRecvError::Disconnected));
         assert_eq!(
@@ -3275,7 +3290,8 @@ async fn normal_detach_replace_and_receiver_drop_fail_unsent_runs_while_preservi
         let mut rx = state
             .dispatch
             .attach_worker_channel("w-term", &conn_id, CancellationToken::new())
-            .await;
+            .await
+            .expect("attach w-term");
 
         let (r_deliv, r_unsent) = seed_two_runs("drop").await;
         assert_eq!(
@@ -3349,7 +3365,8 @@ async fn normal_detach_replace_and_receiver_drop_fail_unsent_runs_while_preservi
         let mut rx = state
             .dispatch
             .attach_worker_channel("w-term", &conn_id, CancellationToken::new())
-            .await;
+            .await
+            .expect("attach w-term");
 
         let (r_deliv, r_unsent) = seed_two_runs("close").await;
         assert_eq!(
@@ -3381,7 +3398,7 @@ async fn normal_detach_replace_and_receiver_drop_fail_unsent_runs_while_preservi
             DispatchStartOutcome::Dispatched
         );
 
-        rx.close().await;
+        rx.close().await.expect("close rx");
 
         assert_eq!(
             read_run(r_deliv.clone()).await,
@@ -3395,5 +3412,793 @@ async fn normal_detach_replace_and_receiver_drop_fail_unsent_runs_while_preservi
             )
         );
         assert_failed_event_published(&r_unsent);
+    }
+}
+
+/// Regression test for `REQ-041 R1`:
+/// When `mark_purged_runs_send_failed` rolls back due to a SQLite statement-level `ABORT`
+/// failure, unsent `DispatchRequest` run IDs MUST remain retained in `WorkerOutboundGate`
+/// (never discarded before `COMMIT`), the failure MUST be observable by callers (or handled by
+/// background reconciliation for synchronous receiver `Drop`), and once the fault clears, recovery
+/// MUST transition the unsent run to `failed (ERR_DISPATCH_SEND_FAILED)` with exactly ONE
+/// `WorkerRunUpdated(Failed)` event while preserving any already-delivered run as `running`.
+#[tokio::test]
+async fn unsent_failure_cleanup_retains_ids_across_sqlite_abort_rollback_and_recovers_all_paths() {
+    let start = Utc.with_ymd_and_hms(2026, 12, 4, 9, 0, 0).unwrap();
+    let clock = Arc::new(FixedClock::new(start));
+    let recorder = Arc::new(RecordingEventPublisher::new());
+    let store = Arc::new(HubStore::in_memory().expect("store"));
+    let state = Arc::new(AppState::new(
+        HubConfig::default(),
+        Arc::clone(&store),
+        clock.clone(),
+        recorder.clone(),
+    ));
+    let boot = state.auth.bootstrap().await.expect("bootstrap");
+    let worker_tok = boot.initial_worker_token.expect("worker token");
+    let ts = format_utc_ts(start);
+    seed_daemon_workers(&store, &ts, &["w-rb"]).await;
+
+    let room2 = state
+        .room
+        .create_room(
+            &admin_actor(),
+            CreateRoomRequest {
+                name: "rb-room-2".to_owned(),
+                description: None,
+                turn_budget: Some(6),
+            },
+        )
+        .await
+        .expect("create room2");
+
+    let seed_run_in_room = |room_id: String, label: &str| {
+        let state = Arc::clone(&state);
+        let store = Arc::clone(&store);
+        let label = label.to_owned();
+        async move {
+            let msg = state
+                .room
+                .post_message(
+                    &admin_actor(),
+                    &room_id,
+                    PostMessageRequest {
+                        body_md: format!("{label} @w-rb"),
+                        thread_id: None,
+                        attachment_ids: Vec::new(),
+                    },
+                )
+                .await
+                .expect("post mention");
+            store
+                .read({
+                    let mid = msg.message_id;
+                    move |conn| {
+                        Ok(conn
+                            .query_row(
+                                "SELECT run_id FROM worker_runs WHERE trigger_message_id = ?1",
+                                rusqlite::params![mid],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .unwrap())
+                    }
+                })
+                .await
+                .expect("fetch run_id")
+        }
+    };
+
+    let read_run = |run_id: String| {
+        let store = Arc::clone(&store);
+        async move {
+            store
+                .read(move |conn| {
+                    Ok(conn
+                        .query_row(
+                            "SELECT status, error_message FROM worker_runs WHERE run_id = ?1",
+                            rusqlite::params![run_id],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+                        )
+                        .unwrap())
+                })
+                .await
+                .expect("read run")
+        }
+    };
+
+    let failed_event_count = |run_id: &str| -> usize {
+        recorder
+            .snapshot()
+            .into_iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    DomainEvent::WorkerRunUpdated(dto)
+                        if dto.run_id == run_id && dto.status == WorkerRunStatus::Failed
+                )
+            })
+            .count()
+    };
+
+    let install_abort_trigger = |target_run_id: String| {
+        let store = Arc::clone(&store);
+        async move {
+            store
+                .write(move |tx| {
+                    let sql = format!(
+                        "CREATE TRIGGER trg_inject_fail_abort
+                         BEFORE UPDATE ON worker_runs
+                         WHEN NEW.run_id = '{}' AND NEW.status = 'failed'
+                         BEGIN
+                             SELECT RAISE(ABORT, 'injected_send_failed_abort');
+                         END;",
+                        target_run_id.replace('\'', "''")
+                    );
+                    tx.execute_batch(&sql).expect("create abort trigger");
+                    Ok(())
+                })
+                .await
+                .expect("install trigger");
+        }
+    };
+
+    let drop_abort_trigger = || {
+        let store = Arc::clone(&store);
+        async move {
+            store
+                .write(|tx| {
+                    tx.execute_batch("DROP TRIGGER IF EXISTS trg_inject_fail_abort;")
+                        .expect("drop abort trigger");
+                    Ok(())
+                })
+                .await
+                .expect("drop trigger");
+        }
+    };
+
+    // 1. Normal `detach_worker_channel` rolls back on SQLite ABORT -> retrying `detach_worker_channel`
+    //    recovers the retained unsent run with exactly 1 Failed event while preserving delivered run.
+    {
+        let (actor, _) = connect_worker(&state, "w-rb", "inst-rb", &worker_tok).await;
+        let conn_id = match &actor {
+            ActorContext::Worker { connection_id, .. } => connection_id.clone(),
+            ActorContext::Human { .. } => unreachable!(),
+        };
+        let mut rx = state
+            .dispatch
+            .attach_worker_channel("w-rb", &conn_id, CancellationToken::new())
+            .await
+            .expect("attach");
+        let r_deliv = seed_run_in_room("general".to_owned(), "detach-deliv").await;
+        let r_unsent = seed_run_in_room("general".to_owned(), "detach-unsent").await;
+
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-rb",
+                    &r_deliv,
+                    sample_dispatch_payload(&r_deliv, "general")
+                )
+                .await
+                .expect("dispatch deliv"),
+            DispatchStartOutcome::Dispatched
+        );
+        match rx.try_recv().expect("deliver r_deliv") {
+            WorkerServerFrame::DispatchRequest(req) => assert_eq!(req.run_id, r_deliv),
+            other => panic!("expected DispatchRequest, got {other:?}"),
+        }
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-rb",
+                    &r_unsent,
+                    sample_dispatch_payload(&r_unsent, "general")
+                )
+                .await
+                .expect("dispatch unsent"),
+            DispatchStartOutcome::Dispatched
+        );
+
+        install_abort_trigger(r_unsent.clone()).await;
+        let err = state
+            .dispatch
+            .detach_worker_channel("w-rb", &conn_id)
+            .await
+            .expect_err("detach must surface SQLite rollback error");
+        assert_eq!(err.code, ErrorCode::ErrInternal);
+        assert_eq!(rx.try_recv(), Err(WorkerRecvError::Disconnected));
+        assert_eq!(
+            read_run(r_unsent.clone()).await,
+            ("running".to_owned(), None)
+        );
+        assert_eq!(
+            read_run(r_deliv.clone()).await,
+            ("running".to_owned(), None)
+        );
+        assert_eq!(failed_event_count(&r_unsent), 0);
+        assert_eq!(state.dispatch.pending_send_failure_count("w-rb").await, 1);
+
+        drop_abort_trigger().await;
+        state
+            .dispatch
+            .detach_worker_channel("w-rb", &conn_id)
+            .await
+            .expect("retry detach must commit retained unsent run");
+
+        assert_eq!(
+            read_run(r_unsent.clone()).await,
+            (
+                "failed".to_owned(),
+                Some("ERR_DISPATCH_SEND_FAILED".to_owned())
+            )
+        );
+        assert_eq!(
+            read_run(r_deliv.clone()).await,
+            ("running".to_owned(), None)
+        );
+        assert_eq!(failed_event_count(&r_unsent), 1);
+        assert_eq!(failed_event_count(&r_deliv), 0);
+        assert_eq!(state.dispatch.pending_send_failure_count("w-rb").await, 0);
+    }
+
+    // 2. Explicit `WorkerOutboundReceiver::close()` rolls back on SQLite ABORT -> subsequent
+    //    reconnect `attach_worker_channel` recovers the retained run and activates the new channel.
+    {
+        let (actor1, _) = connect_worker(&state, "w-rb", "inst-rb", &worker_tok).await;
+        let conn1 = match &actor1 {
+            ActorContext::Worker { connection_id, .. } => connection_id.clone(),
+            ActorContext::Human { .. } => unreachable!(),
+        };
+        let mut rx1 = state
+            .dispatch
+            .attach_worker_channel("w-rb", &conn1, CancellationToken::new())
+            .await
+            .expect("attach rx1");
+        let r_deliv = seed_run_in_room("general".to_owned(), "close-deliv").await;
+        let r_unsent = seed_run_in_room("general".to_owned(), "close-unsent").await;
+
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-rb",
+                    &r_deliv,
+                    sample_dispatch_payload(&r_deliv, "general")
+                )
+                .await
+                .expect("dispatch deliv"),
+            DispatchStartOutcome::Dispatched
+        );
+        let _ = rx1.try_recv().expect("deliver r_deliv");
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-rb",
+                    &r_unsent,
+                    sample_dispatch_payload(&r_unsent, "general")
+                )
+                .await
+                .expect("dispatch unsent"),
+            DispatchStartOutcome::Dispatched
+        );
+
+        install_abort_trigger(r_unsent.clone()).await;
+        let err = rx1
+            .close()
+            .await
+            .expect_err("explicit close must surface SQLite rollback error");
+        assert_eq!(err.code, ErrorCode::ErrInternal);
+        assert_eq!(
+            read_run(r_unsent.clone()).await,
+            ("running".to_owned(), None)
+        );
+        assert_eq!(failed_event_count(&r_unsent), 0);
+        assert_eq!(state.dispatch.pending_send_failure_count("w-rb").await, 1);
+
+        drop_abort_trigger().await;
+        let (actor2, _) = connect_worker(&state, "w-rb", "inst-rb", &worker_tok).await;
+        let conn2 = match &actor2 {
+            ActorContext::Worker { connection_id, .. } => connection_id.clone(),
+            ActorContext::Human { .. } => unreachable!(),
+        };
+        let mut rx2 = state
+            .dispatch
+            .attach_worker_channel("w-rb", &conn2, CancellationToken::new())
+            .await
+            .expect("reconnect attach must flush retained unsent run");
+
+        assert_eq!(
+            read_run(r_unsent.clone()).await,
+            (
+                "failed".to_owned(),
+                Some("ERR_DISPATCH_SEND_FAILED".to_owned())
+            )
+        );
+        assert_eq!(
+            read_run(r_deliv.clone()).await,
+            ("running".to_owned(), None)
+        );
+        assert_eq!(failed_event_count(&r_unsent), 1);
+        assert_eq!(failed_event_count(&r_deliv), 0);
+        assert_eq!(state.dispatch.pending_send_failure_count("w-rb").await, 0);
+
+        // Fresh dispatch on the reconnected channel works normally.
+        let r_fresh = seed_run_in_room("general".to_owned(), "after-close-reconnect").await;
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-rb",
+                    &r_fresh,
+                    sample_dispatch_payload(&r_fresh, "general")
+                )
+                .await
+                .expect("dispatch fresh"),
+            DispatchStartOutcome::Dispatched
+        );
+        match rx2.try_recv().expect("recv fresh") {
+            WorkerServerFrame::DispatchRequest(req) => assert_eq!(req.run_id, r_fresh),
+            other => panic!("expected DispatchRequest(r_fresh), got {other:?}"),
+        }
+        rx2.close().await.expect("clean close rx2");
+    }
+
+    // 3. Replacement `attach_worker_channel` rolls back on SQLite ABORT -> retrying replacement
+    //    `attach_worker_channel` commits the retained unsent run and installs the new channel.
+    {
+        let (actor1, _) = connect_worker(&state, "w-rb", "inst-rb", &worker_tok).await;
+        let conn1 = match &actor1 {
+            ActorContext::Worker { connection_id, .. } => connection_id.clone(),
+            ActorContext::Human { .. } => unreachable!(),
+        };
+        let mut rx1 = state
+            .dispatch
+            .attach_worker_channel("w-rb", &conn1, CancellationToken::new())
+            .await
+            .expect("attach rx1");
+        let r_deliv = seed_run_in_room("general".to_owned(), "replace-deliv").await;
+        let r_unsent = seed_run_in_room("general".to_owned(), "replace-unsent").await;
+
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-rb",
+                    &r_deliv,
+                    sample_dispatch_payload(&r_deliv, "general")
+                )
+                .await
+                .expect("dispatch deliv"),
+            DispatchStartOutcome::Dispatched
+        );
+        let _ = rx1.try_recv().expect("deliver r_deliv");
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-rb",
+                    &r_unsent,
+                    sample_dispatch_payload(&r_unsent, "general")
+                )
+                .await
+                .expect("dispatch unsent"),
+            DispatchStartOutcome::Dispatched
+        );
+
+        let (actor2, _) = connect_worker(&state, "w-rb", "inst-rb", &worker_tok).await;
+        let conn2 = match &actor2 {
+            ActorContext::Worker { connection_id, .. } => connection_id.clone(),
+            ActorContext::Human { .. } => unreachable!(),
+        };
+
+        install_abort_trigger(r_unsent.clone()).await;
+        let err = state
+            .dispatch
+            .attach_worker_channel("w-rb", &conn2, CancellationToken::new())
+            .await
+            .expect_err("replacement attach must surface SQLite rollback error");
+        assert_eq!(err.code, ErrorCode::ErrInternal);
+        assert_eq!(rx1.try_recv(), Err(WorkerRecvError::Disconnected));
+        assert_eq!(
+            read_run(r_unsent.clone()).await,
+            ("running".to_owned(), None)
+        );
+        assert_eq!(failed_event_count(&r_unsent), 0);
+        assert_eq!(state.dispatch.pending_send_failure_count("w-rb").await, 1);
+
+        drop_abort_trigger().await;
+        let rx2 = state
+            .dispatch
+            .attach_worker_channel("w-rb", &conn2, CancellationToken::new())
+            .await
+            .expect("retry replacement attach must succeed");
+
+        assert_eq!(
+            read_run(r_unsent.clone()).await,
+            (
+                "failed".to_owned(),
+                Some("ERR_DISPATCH_SEND_FAILED".to_owned())
+            )
+        );
+        assert_eq!(
+            read_run(r_deliv.clone()).await,
+            ("running".to_owned(), None)
+        );
+        assert_eq!(failed_event_count(&r_unsent), 1);
+        assert_eq!(state.dispatch.pending_send_failure_count("w-rb").await, 0);
+        rx2.close().await.expect("close rx2");
+    }
+
+    // 4. Saturated `cancel_single_run` rolls back on purged sibling run -> re-calling
+    //    `cancel_single_run` recovers the retained unsent sibling run.
+    {
+        let (actor, _) = connect_worker(&state, "w-rb", "inst-rb", &worker_tok).await;
+        let conn_id = match &actor {
+            ActorContext::Worker { connection_id, .. } => connection_id.clone(),
+            ActorContext::Human { .. } => unreachable!(),
+        };
+        let mut rx = state
+            .dispatch
+            .attach_worker_channel_with_capacity("w-rb", &conn_id, 1, CancellationToken::new())
+            .await
+            .expect("attach cap 1");
+        let r_cancel = seed_run_in_room("general".to_owned(), "sat-cancel-target").await;
+        let r_unsent = seed_run_in_room("general".to_owned(), "sat-cancel-unsent").await;
+
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-rb",
+                    &r_cancel,
+                    sample_dispatch_payload(&r_cancel, "general")
+                )
+                .await
+                .expect("dispatch r_cancel"),
+            DispatchStartOutcome::Dispatched
+        );
+        let _ = rx.try_recv().expect("deliver r_cancel");
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-rb",
+                    &r_unsent,
+                    sample_dispatch_payload(&r_unsent, "general")
+                )
+                .await
+                .expect("dispatch r_unsent"),
+            DispatchStartOutcome::Dispatched
+        );
+
+        install_abort_trigger(r_unsent.clone()).await;
+        let err = state
+            .dispatch
+            .cancel_single_run("w-rb", &r_cancel, CancelReason::Timeout)
+            .await
+            .expect_err("saturated cancel must surface purged-run rollback error");
+        assert_eq!(err.code, ErrorCode::ErrInternal);
+        assert_eq!(
+            read_run(r_cancel.clone()).await,
+            ("cancelled".to_owned(), Some("timeout".to_owned()))
+        );
+        assert_eq!(
+            read_run(r_unsent.clone()).await,
+            ("running".to_owned(), None)
+        );
+        assert_eq!(failed_event_count(&r_unsent), 0);
+        assert_eq!(state.dispatch.pending_send_failure_count("w-rb").await, 1);
+
+        drop_abort_trigger().await;
+        let second = state
+            .dispatch
+            .cancel_single_run("w-rb", &r_cancel, CancelReason::Timeout)
+            .await
+            .expect("re-calling cancel_single_run must flush retained unsent sibling run");
+        assert!(!second, "r_cancel was already cancelled in first call");
+        assert_eq!(
+            read_run(r_unsent.clone()).await,
+            (
+                "failed".to_owned(),
+                Some("ERR_DISPATCH_SEND_FAILED".to_owned())
+            )
+        );
+        assert_eq!(failed_event_count(&r_unsent), 1);
+        assert_eq!(state.dispatch.pending_send_failure_count("w-rb").await, 0);
+    }
+
+    // 5. Saturated room-scoped `trigger_kill_switch` rolls back on cross-room purged sibling ->
+    //    re-calling `trigger_kill_switch` recovers the retained cross-room unsent run.
+    {
+        let (actor, _) = connect_worker(&state, "w-rb", "inst-rb", &worker_tok).await;
+        let conn_id = match &actor {
+            ActorContext::Worker { connection_id, .. } => connection_id.clone(),
+            ActorContext::Human { .. } => unreachable!(),
+        };
+        let mut rx = state
+            .dispatch
+            .attach_worker_channel_with_capacity("w-rb", &conn_id, 1, CancellationToken::new())
+            .await
+            .expect("attach cap 1");
+        let r_ks = seed_run_in_room("general".to_owned(), "sat-ks-general").await;
+        let r_other = seed_run_in_room(room2.room_id.clone(), "sat-ks-other-room").await;
+
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start("w-rb", &r_ks, sample_dispatch_payload(&r_ks, "general"))
+                .await
+                .expect("dispatch r_ks"),
+            DispatchStartOutcome::Dispatched
+        );
+        let _ = rx.try_recv().expect("deliver r_ks");
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-rb",
+                    &r_other,
+                    sample_dispatch_payload(&r_other, &room2.room_id)
+                )
+                .await
+                .expect("dispatch r_other"),
+            DispatchStartOutcome::Dispatched
+        );
+
+        install_abort_trigger(r_other.clone()).await;
+        let err = state
+            .dispatch
+            .trigger_kill_switch(
+                &admin_actor(),
+                KillSwitchRequest {
+                    scope: KillSwitchScope::Room,
+                    room_id: Some("general".to_owned()),
+                    reason: Some("saturated ks rollback".to_owned()),
+                },
+            )
+            .await
+            .expect_err("saturated kill switch must surface purged-run rollback error");
+        assert_eq!(err.code, ErrorCode::ErrInternal);
+        assert_eq!(
+            read_run(r_ks.clone()).await,
+            ("cancelled".to_owned(), Some("kill_switch".to_owned()))
+        );
+        assert_eq!(
+            read_run(r_other.clone()).await,
+            ("running".to_owned(), None)
+        );
+        assert_eq!(failed_event_count(&r_other), 0);
+        assert_eq!(state.dispatch.pending_send_failure_count("w-rb").await, 1);
+
+        drop_abort_trigger().await;
+        state
+            .dispatch
+            .trigger_kill_switch(
+                &admin_actor(),
+                KillSwitchRequest {
+                    scope: KillSwitchScope::Room,
+                    room_id: Some("general".to_owned()),
+                    reason: Some("saturated ks retry".to_owned()),
+                },
+            )
+            .await
+            .expect("re-calling kill switch must flush retained cross-room unsent run");
+        assert_eq!(
+            read_run(r_other.clone()).await,
+            (
+                "failed".to_owned(),
+                Some("ERR_DISPATCH_SEND_FAILED".to_owned())
+            )
+        );
+        assert_eq!(failed_event_count(&r_other), 1);
+        assert_eq!(state.dispatch.pending_send_failure_count("w-rb").await, 0);
+
+        state
+            .dispatch
+            .resume_kill_switch(
+                &admin_actor(),
+                ResumeKillSwitchRequest {
+                    scope: KillSwitchScope::Room,
+                    room_id: Some("general".to_owned()),
+                },
+            )
+            .await
+            .expect("resume general");
+    }
+
+    // 6. Dead channel detected inside `dispatch_start` rolls back -> retrying `dispatch_start`
+    //    recovers the retained unsent run while preserving the already-delivered run.
+    {
+        let (actor, _) = connect_worker(&state, "w-rb", "inst-rb", &worker_tok).await;
+        let conn_id = match &actor {
+            ActorContext::Worker { connection_id, .. } => connection_id.clone(),
+            ActorContext::Human { .. } => unreachable!(),
+        };
+        let token = CancellationToken::new();
+        let mut rx = state
+            .dispatch
+            .attach_worker_channel("w-rb", &conn_id, token.clone())
+            .await
+            .expect("attach");
+        let r_deliv = seed_run_in_room("general".to_owned(), "dead-ds-deliv").await;
+        let r_unsent = seed_run_in_room("general".to_owned(), "dead-ds-unsent").await;
+        let r_next = seed_run_in_room("general".to_owned(), "dead-ds-next").await;
+
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-rb",
+                    &r_deliv,
+                    sample_dispatch_payload(&r_deliv, "general")
+                )
+                .await
+                .expect("dispatch deliv"),
+            DispatchStartOutcome::Dispatched
+        );
+        let _ = rx.try_recv().expect("deliver r_deliv");
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-rb",
+                    &r_unsent,
+                    sample_dispatch_payload(&r_unsent, "general")
+                )
+                .await
+                .expect("dispatch unsent"),
+            DispatchStartOutcome::Dispatched
+        );
+
+        // Kill channel via disconnect token without dropping `rx` yet so `dispatch_start` is the
+        // first path to observe `!o.is_live()`.
+        token.cancel();
+
+        install_abort_trigger(r_unsent.clone()).await;
+        let err = state
+            .dispatch
+            .dispatch_start("w-rb", &r_next, sample_dispatch_payload(&r_next, "general"))
+            .await
+            .expect_err("dead-channel flush inside dispatch_start must surface rollback error");
+        assert_eq!(err.code, ErrorCode::ErrInternal);
+        assert_eq!(
+            read_run(r_unsent.clone()).await,
+            ("running".to_owned(), None)
+        );
+        assert_eq!(read_run(r_next.clone()).await, ("queued".to_owned(), None));
+        assert_eq!(failed_event_count(&r_unsent), 0);
+        assert_eq!(state.dispatch.pending_send_failure_count("w-rb").await, 1);
+
+        drop_abort_trigger().await;
+        let outcome = state
+            .dispatch
+            .dispatch_start("w-rb", &r_next, sample_dispatch_payload(&r_next, "general"))
+            .await
+            .expect("retrying dispatch_start must flush retained unsent run and fail r_next");
+        assert_eq!(outcome, DispatchStartOutcome::SendFailed);
+        assert_eq!(
+            read_run(r_unsent.clone()).await,
+            (
+                "failed".to_owned(),
+                Some("ERR_DISPATCH_SEND_FAILED".to_owned())
+            )
+        );
+        assert_eq!(
+            read_run(r_next.clone()).await,
+            (
+                "failed".to_owned(),
+                Some("ERR_DISPATCH_SEND_FAILED".to_owned())
+            )
+        );
+        assert_eq!(
+            read_run(r_deliv.clone()).await,
+            ("running".to_owned(), None)
+        );
+        assert_eq!(failed_event_count(&r_unsent), 1);
+        assert_eq!(failed_event_count(&r_deliv), 0);
+        assert_eq!(state.dispatch.pending_send_failure_count("w-rb").await, 0);
+        drop(rx);
+    }
+
+    // 7. Direct receiver `Drop` rolls back on SQLite ABORT -> background reconciliation loop
+    //    retains the ID across rollback and automatically recovers once the fault clears.
+    {
+        let (actor, _) = connect_worker(&state, "w-rb", "inst-rb", &worker_tok).await;
+        let conn_id = match &actor {
+            ActorContext::Worker { connection_id, .. } => connection_id.clone(),
+            ActorContext::Human { .. } => unreachable!(),
+        };
+        let mut rx = state
+            .dispatch
+            .attach_worker_channel("w-rb", &conn_id, CancellationToken::new())
+            .await
+            .expect("attach");
+        let r_deliv = seed_run_in_room("general".to_owned(), "drop-rb-deliv").await;
+        let r_unsent = seed_run_in_room("general".to_owned(), "drop-rb-unsent").await;
+
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-rb",
+                    &r_deliv,
+                    sample_dispatch_payload(&r_deliv, "general")
+                )
+                .await
+                .expect("dispatch deliv"),
+            DispatchStartOutcome::Dispatched
+        );
+        let _ = rx.try_recv().expect("deliver r_deliv");
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-rb",
+                    &r_unsent,
+                    sample_dispatch_payload(&r_unsent, "general")
+                )
+                .await
+                .expect("dispatch unsent"),
+            DispatchStartOutcome::Dispatched
+        );
+
+        install_abort_trigger(r_unsent.clone()).await;
+        drop(rx);
+
+        // Wait until Drop's task harvests the unsent ID into `WorkerOutboundGate` (and hits ABORT).
+        let harvest_deadline = tokio::time::Instant::now() + StdDuration::from_secs(2);
+        loop {
+            if state.dispatch.pending_send_failure_count("w-rb").await == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < harvest_deadline,
+                "receiver Drop did not retain unsent run in pending_send_fail_run_ids"
+            );
+            tokio::task::yield_now().await;
+        }
+        // Give Drop's spawned cleanup task time to execute against the active ABORT trigger and
+        // arm the background reconciliation retry loop while the fault is still injected.
+        tokio::time::sleep(StdDuration::from_millis(50)).await;
+        assert_eq!(state.dispatch.pending_send_failure_count("w-rb").await, 1);
+        assert_eq!(
+            read_run(r_unsent.clone()).await,
+            ("running".to_owned(), None)
+        );
+        assert_eq!(failed_event_count(&r_unsent), 0);
+
+        // Remove the fault WITHOUT calling any manual reconcile/detach/attach; the background
+        // retry loop spawned on Drop's rollback must automatically commit the transition.
+        drop_abort_trigger().await;
+        let recover_deadline = tokio::time::Instant::now() + StdDuration::from_secs(3);
+        loop {
+            let (status, _) = read_run(r_unsent.clone()).await;
+            if status == "failed" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < recover_deadline,
+                "background reconciliation after Drop rollback did not recover unsent run in time"
+            );
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+
+        assert_eq!(
+            read_run(r_unsent.clone()).await,
+            (
+                "failed".to_owned(),
+                Some("ERR_DISPATCH_SEND_FAILED".to_owned())
+            )
+        );
+        assert_eq!(
+            read_run(r_deliv.clone()).await,
+            ("running".to_owned(), None)
+        );
+        assert_eq!(failed_event_count(&r_unsent), 1);
+        assert_eq!(failed_event_count(&r_deliv), 0);
+        assert_eq!(state.dispatch.pending_send_failure_count("w-rb").await, 0);
     }
 }
