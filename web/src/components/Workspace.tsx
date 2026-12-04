@@ -15,10 +15,8 @@ import {
   cancelRoomUpload,
   createNewRoom,
   globalError,
-  humansOnline,
   killSwitch,
   loadOlderMessages,
-  locks,
   me,
   removeStagedAttachment,
   resyncRoomAfterLag,
@@ -30,12 +28,13 @@ import {
   theme,
   toggleTheme,
   uploadFilesForRoom,
-  waiters,
-  workers,
   wsState,
 } from "../state/store";
 import type { AttachmentDto, MessageDto } from "../types";
 import { AdminUsersModal } from "./AdminUsersModal";
+import { GuardrailBanners, GuardrailBar } from "./GuardrailBar";
+import { LocksPanel } from "./LocksPanel";
+import { WorkersPanel } from "./WorkersPanel";
 
 type MobileTab = "rooms" | "chat" | "workers";
 
@@ -138,6 +137,7 @@ export function Workspace() {
   const [dragActive, setDragActive] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const composerInputRef = useRef<HTMLTextAreaElement>(null);
   const feedEndRef = useRef<HTMLDivElement>(null);
   const lastRenderedSeqRef = useRef<number>(0);
 
@@ -148,12 +148,6 @@ export function Workspace() {
   const composer = activeComposer.value;
   const mode = authMode.value;
   const ks = killSwitch.value;
-  const isRoomKilled =
-    ks.global || (currentRoom !== null && ks.rooms.includes(currentRoom.room_id));
-  const isBudgetReached =
-    currentRoom !== null &&
-    currentRoom.turn_budget > 0 &&
-    currentRoom.auto_turn_count >= currentRoom.turn_budget;
 
   // Auto-scroll to bottom when a newer message arrives in the active room.
   useEffect(() => {
@@ -220,17 +214,7 @@ export function Workspace() {
             <>
               <span class="topbar-sep">/</span>
               <span class="topbar-room">#{currentRoom.name}</span>
-              <span class="badge badge-muted">
-                Leader:{" "}
-                {currentRoom.leader_type === "none"
-                  ? "Unassigned"
-                  : currentRoom.leader_type === "worker"
-                    ? `@${currentRoom.leader_id ?? ""}`
-                    : (currentRoom.leader_id ?? "Human")}
-              </span>
-              <span class="badge badge-muted">
-                Turns: {currentRoom.auto_turn_count}/{currentRoom.turn_budget}
-              </span>
+              <GuardrailBar />
             </>
           )}
         </div>
@@ -271,19 +255,7 @@ export function Workspace() {
         </div>
       </header>
 
-      {isRoomKilled && (
-        <div class="banner banner-error" role="alert">
-          Kill Switch active ({ks.global ? "Global" : `#${currentRoom?.name ?? ""}`}) — autonomous
-          dispatches are paused until an Admin resumes.
-        </div>
-      )}
-
-      {!isRoomKilled && isBudgetReached && (
-        <div class="banner banner-warn" role="status">
-          Autonomous turn budget reached ({currentRoom?.auto_turn_count}/{currentRoom?.turn_budget}
-          ) — send a Human message to reset the counter.
-        </div>
-      )}
+      <GuardrailBanners />
 
       {timeline.resyncError && (
         <div class="banner banner-warn" role="alert">
@@ -360,6 +332,7 @@ export function Workspace() {
             <ul class="room-list">
               {rooms.value.map((room) => {
                 const selected = room.room_id === currentRoomId;
+                const roomStopped = room.kill_switch || ks.rooms.includes(room.room_id);
                 return (
                   <li key={room.room_id}>
                     <button
@@ -371,9 +344,14 @@ export function Workspace() {
                       }}
                     >
                       <span class="room-item-name">#{room.name}</span>
-                      {room.ambient_worker_count > 0 && (
-                        <span class="badge badge-muted">{room.ambient_worker_count} ambient</span>
-                      )}
+                      <span class="room-item-badges">
+                        {roomStopped && <span class="badge badge-error">Stopped</span>}
+                        {room.ambient_worker_count > 0 && (
+                          <span class="badge badge-muted">
+                            {room.ambient_worker_count} ambient
+                          </span>
+                        )}
+                      </span>
                     </button>
                   </li>
                 );
@@ -381,35 +359,7 @@ export function Workspace() {
             </ul>
           </section>
 
-          <section class="panel-section">
-            <div class="panel-head">
-              <h3>Shared Locks ({locks.value.length})</h3>
-            </div>
-            {locks.value.length === 0 ? (
-              <p class="muted small-note">No active resource locks.</p>
-            ) : (
-              <ul class="lock-list">
-                {locks.value.map((lk) => {
-                  const q = waiters.value.filter((w) => w.resource_name === lk.resource_name);
-                  return (
-                    <li key={lk.resource_name} class="lock-card">
-                      <div class="lock-title">
-                        <strong>{lk.resource_name}</strong>
-                        <span class="muted">lease #{lk.lease_id}</span>
-                      </div>
-                      <div class="muted">Owner: @{lk.owner_worker_id}</div>
-                      {lk.reason && <div class="lock-reason">{lk.reason}</div>}
-                      {q.length > 0 && (
-                        <div class="muted">
-                          Queue: {q.map((w) => `@${w.worker_id}`).join(", ")}
-                        </div>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </section>
+          <LocksPanel />
         </aside>
 
         {/* Center Pane: Timeline & Composer */}
@@ -528,6 +478,7 @@ export function Workspace() {
                 Attach
               </button>
               <textarea
+                ref={composerInputRef}
                 class="composer-input"
                 rows={2}
                 placeholder={`Message #${currentRoom?.name ?? "general"} (Markdown supported, Enter to send)...`}
@@ -555,87 +506,12 @@ export function Workspace() {
 
         {/* Right Sidebar: Multi-Human Presence & Active Workers */}
         <aside class={`pane pane-right ${mobileTab === "workers" ? "mobile-active" : ""}`}>
-          <section class="panel-section">
-            <div class="panel-head">
-              <h3>Online Humans ({humansOnline.value.length})</h3>
-            </div>
-            <ul class="presence-list">
-              {humansOnline.value.map((h) => (
-                <li key={h.human_id} class="presence-item">
-                  <span class="status-dot dot-online" />
-                  <span class="presence-name">{h.display_name}</span>
-                  <span class={`badge ${h.role === "admin" ? "badge-accent" : "badge-muted"}`}>
-                    {h.role}
-                  </span>
-                  {h.active_room_id && (
-                    <span class="muted presence-room">
-                      #
-                      {rooms.value.find((r) => r.room_id === h.active_room_id)?.name ??
-                        h.active_room_id}
-                    </span>
-                  )}
-                </li>
-              ))}
-            </ul>
-          </section>
-
-          <section class="panel-section">
-            <div class="panel-head">
-              <h3>Workers ({workers.value.length})</h3>
-            </div>
-            {workers.value.length === 0 ? (
-              <p class="muted small-note">
-                No workers connected yet. Connect a daemon with <code>dot-nexus agent</code>.
-              </p>
-            ) : (
-              <ul class="worker-list">
-                {workers.value.map((w) => {
-                  const dotClass =
-                    w.status === "idle"
-                      ? "dot-online"
-                      : w.status === "busy"
-                        ? "dot-busy"
-                        : "dot-offline";
-                  const ctxPct =
-                    w.context_pct !== null
-                      ? Math.min(100, Math.max(0, Math.round(w.context_pct)))
-                      : null;
-                  return (
-                    <li key={w.worker_id} class="worker-card">
-                      <div class="worker-head">
-                        <span class={`status-dot ${dotClass}`} />
-                        <strong>@{w.worker_id}</strong>
-                        <span class="badge badge-muted">{w.status}</span>
-                      </div>
-                      <div class="muted worker-sub">
-                        {w.adapter_kind} · {w.model_id} · {w.host_name}
-                      </div>
-                      {ctxPct !== null && (
-                        <div class="ctx-wrap">
-                          <div class="ctx-label">
-                            <span>Context ({w.context_metric_kind ?? "est"})</span>
-                            <span>{ctxPct}%</span>
-                          </div>
-                          <div class="ctx-bar">
-                            <div class="ctx-fill" style={{ width: `${ctxPct}%` }} />
-                          </div>
-                        </div>
-                      )}
-                      {w.skills.length > 0 && (
-                        <div class="skill-chips">
-                          {w.skills.map((s) => (
-                            <span key={s} class="badge badge-muted">
-                              {s}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </section>
+          <WorkersPanel
+            onMentionInserted={() => {
+              setMobileTab("chat");
+              composerInputRef.current?.focus();
+            }}
+          />
         </aside>
       </main>
 

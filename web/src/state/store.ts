@@ -1,17 +1,27 @@
 import { computed, signal } from "@preact/signals";
 import {
   ApiClientError,
+  adminForceReleaseLock,
+  adminKickWorker,
+  adminRemoveLockWaiter,
+  adminResumeKillSwitch,
+  adminSetRoomBudget,
+  adminSetRoomLeader,
+  adminTriggerKillSwitch,
   createNoAuthSession,
   createRoom,
   getAuthMe,
   getAuthMode,
+  listLocks,
   listMessages,
   loginWithToken,
   logoutSession,
   postMessage,
+  transferRoomLeader,
   uploadRoomFile,
   type ListMessagesOptions,
 } from "../lib/api";
+import { appendWorkerMentionToDraft } from "../lib/guardrails";
 import { UiWsClient, type SessionProbeResult, type WsConnectionState } from "../lib/ws";
 import type {
   AttachmentDto,
@@ -19,13 +29,20 @@ import type {
   CreateRoomRequest,
   HumanIdentity,
   HumanPresenceDto,
+  KillSwitchRequest,
+  KillSwitchResponse,
   KillSwitchStateDto,
   LockWaiterDto,
   MessageDto,
   MessageListResponse,
+  ReleaseLockResponse,
   ResourceLockDto,
+  ResumeKillSwitchRequest,
   RoomSummary,
+  SetRoomLeaderRequest,
+  TransferLeaderRequest,
   UiServerFrame,
+  WorkerKickResponse,
   WorkerSummary,
 } from "../types";
 
@@ -347,6 +364,8 @@ export const killSwitch = signal<KillSwitchStateDto>({ global: false, rooms: [] 
 
 export const adminUsersModalOpen = signal<boolean>(false);
 export const globalError = signal<string | null>(null);
+export const actionNotice = signal<string | null>(null);
+export const pendingControlAction = signal<string | null>(null);
 
 export const activeRoom = computed<RoomSummary | null>(() => {
   const list = rooms.value;
@@ -405,6 +424,11 @@ export async function probeSessionStatus(): Promise<SessionProbeResult> {
 let authGeneration = 0;
 /** Monotonic WS connection generation incremented on every disconnect so in-flight room loads know they crossed a gap (`REQ-031 R1`). */
 let wsConnectionGeneration = 0;
+/** Monotonic WS state versions preventing slower REST responses from clobbering fresher WS frames (`TASK-008`). */
+let lockSyncVersion = 0;
+let killSwitchSyncVersion = 0;
+const roomSyncVersion = new Map<string, number>();
+const workerSyncVersion = new Map<string, number>();
 /** Batch-level AbortControllers for every active multi-file upload loop (`REQ-031 R2`). */
 const activeUploadBatchAborts = new Set<AbortController>();
 /** Shared in-flight initial room load promises so reconnect resyncs await completion instead of dropping (`REQ-032 R1`). */
@@ -440,6 +464,10 @@ const wsClient = new UiWsClient({
 function invalidateAuthSessionState(): void {
   authGeneration += 1;
   wsConnectionGeneration += 1;
+  lockSyncVersion += 1;
+  killSwitchSyncVersion += 1;
+  roomSyncVersion.clear();
+  workerSyncVersion.clear();
   inFlightRoomLoads.clear();
   for (const batchAbort of activeUploadBatchAborts) {
     batchAbort.abort();
@@ -461,6 +489,10 @@ function clearSessionSignals(notice: string | null): void {
   workers.value = [];
   locks.value = [];
   waiters.value = [];
+  killSwitch.value = { global: false, rooms: [] };
+  globalError.value = null;
+  actionNotice.value = null;
+  pendingControlAction.value = null;
   adminUsersModalOpen.value = false;
   sessionNotice.value = notice;
 }
@@ -507,7 +539,16 @@ function upsertRoom(updated: RoomSummary): void {
   }
 }
 
-function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void {
+function applyKillSwitchState(state: KillSwitchStateDto): void {
+  killSwitch.value = state;
+  const killedSet = new Set(state.rooms);
+  rooms.value = rooms.value.map((r) => {
+    const nextKilled = killedSet.has(r.room_id);
+    return r.kill_switch === nextKilled ? r : { ...r, kill_switch: nextKilled };
+  });
+}
+
+export function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void {
   switch (frame.type) {
     case "snapshot.init": {
       const snap = frame.payload as {
@@ -525,7 +566,15 @@ function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void {
       workers.value = snap.workers;
       locks.value = snap.locks;
       waiters.value = snap.waiters;
-      killSwitch.value = snap.kill_switch;
+      applyKillSwitchState(snap.kill_switch);
+      lockSyncVersion += 1;
+      killSwitchSyncVersion += 1;
+      for (const r of snap.rooms) {
+        roomSyncVersion.set(r.room_id, (roomSyncVersion.get(r.room_id) ?? 0) + 1);
+      }
+      for (const w of snap.workers) {
+        workerSyncVersion.set(w.worker_id, (workerSyncVersion.get(w.worker_id) ?? 0) + 1);
+      }
 
       const currentId = activeRoomId.value;
       const validId = snap.rooms.some((r) => r.room_id === currentId)
@@ -549,7 +598,9 @@ function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void {
       break;
     }
     case "room.updated": {
-      upsertRoom(frame.payload as RoomSummary);
+      const updated = frame.payload as RoomSummary;
+      roomSyncVersion.set(updated.room_id, (roomSyncVersion.get(updated.room_id) ?? 0) + 1);
+      upsertRoom(updated);
       break;
     }
     case "ambient.updated": {
@@ -568,6 +619,10 @@ function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void {
     }
     case "worker.updated": {
       const updated = frame.payload as WorkerSummary;
+      workerSyncVersion.set(
+        updated.worker_id,
+        (workerSyncVersion.get(updated.worker_id) ?? 0) + 1,
+      );
       const list = workers.value;
       const idx = list.findIndex((w) => w.worker_id === updated.worker_id);
       if (idx === -1) {
@@ -584,12 +639,14 @@ function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void {
         locks: ResourceLockDto[];
         waiters: LockWaiterDto[];
       };
+      lockSyncVersion += 1;
       locks.value = p.locks;
       waiters.value = p.waiters;
       break;
     }
     case "kill_switch.updated": {
-      killSwitch.value = frame.payload as KillSwitchStateDto;
+      killSwitchSyncVersion += 1;
+      applyKillSwitchState(frame.payload as KillSwitchStateDto);
       break;
     }
     case "resync.required": {
@@ -1032,6 +1089,327 @@ export async function createNewRoom(req: CreateRoomRequest): Promise<RoomSummary
   upsertRoom(room);
   await selectRoom(room.room_id);
   return room;
+}
+
+// --- Coordination panel actions (`TASK-008`: Locks/FIFO, Leader, Budget, Kill Switch, Workers) ---
+
+export function insertWorkerMention(roomId: string, workerId: string): void {
+  updateComposer(roomId, (prev) => ({
+    ...prev,
+    draft: appendWorkerMentionToDraft(prev.draft, workerId),
+  }));
+}
+
+export async function refreshLocks(
+  fetchLocksFn: typeof listLocks = listLocks,
+): Promise<void> {
+  if (me.value === null) return;
+  const startAuthGen = authGeneration;
+  const startLockVer = lockSyncVersion;
+  try {
+    const res = await fetchLocksFn();
+    if (authGeneration !== startAuthGen || me.value === null) return;
+    if (lockSyncVersion === startLockVer) {
+      locks.value = res.locks;
+      waiters.value = res.waiters;
+    }
+  } catch (err) {
+    handleApiFailure(err, startAuthGen);
+  }
+}
+
+export async function forceReleaseLockAction(
+  resourceName: string,
+  forceReleaseFn: typeof adminForceReleaseLock = adminForceReleaseLock,
+  fetchLocksFn: typeof listLocks = listLocks,
+): Promise<ReleaseLockResponse | null> {
+  if (me.value?.role !== "admin") return null;
+  const actionKey = `lock:${resourceName}`;
+  if (pendingControlAction.value !== null) return null;
+
+  const startAuthGen = authGeneration;
+  pendingControlAction.value = actionKey;
+  globalError.value = null;
+  actionNotice.value = null;
+  try {
+    const res = await forceReleaseFn(resourceName);
+    if (authGeneration !== startAuthGen || me.value === null) return null;
+    actionNotice.value = res.promoted_worker_id
+      ? `Lock '${resourceName}' force-released — promoted @${res.promoted_worker_id} (lease #${res.promoted_lease_id ?? "?"}).`
+      : `Lock '${resourceName}' force-released (queue empty).`;
+    // Refresh authoritatively in case a WS `lock.updated` frame has not arrived yet, without
+    // overwriting any fresher WS `lock.updated` frame that arrives while GET is in flight.
+    const startLockVer = lockSyncVersion;
+    try {
+      const snap = await fetchLocksFn();
+      if (
+        authGeneration === startAuthGen &&
+        me.value !== null &&
+        lockSyncVersion === startLockVer
+      ) {
+        locks.value = snap.locks;
+        waiters.value = snap.waiters;
+      }
+    } catch {
+      // Ignore secondary refresh errors; WS `lock.updated` will converge.
+    }
+    return res;
+  } catch (err) {
+    handleApiFailure(err, startAuthGen);
+    return null;
+  } finally {
+    if (authGeneration === startAuthGen && pendingControlAction.value === actionKey) {
+      pendingControlAction.value = null;
+    }
+  }
+}
+
+export async function removeLockWaiterAction(
+  resourceName: string,
+  workerId: string,
+  removeFn: typeof adminRemoveLockWaiter = adminRemoveLockWaiter,
+  fetchLocksFn: typeof listLocks = listLocks,
+): Promise<boolean> {
+  if (me.value?.role !== "admin") return false;
+  const actionKey = `waiter:${resourceName}:${workerId}`;
+  if (pendingControlAction.value !== null) return false;
+
+  const startAuthGen = authGeneration;
+  pendingControlAction.value = actionKey;
+  globalError.value = null;
+  actionNotice.value = null;
+  try {
+    const res = await removeFn(resourceName, workerId);
+    if (authGeneration !== startAuthGen || me.value === null) return false;
+    actionNotice.value = res.cancelled
+      ? `Removed @${workerId} from '${resourceName}' lock queue.`
+      : `@${workerId} was no longer queued on '${resourceName}'.`;
+    const startLockVer = lockSyncVersion;
+    try {
+      const snap = await fetchLocksFn();
+      if (
+        authGeneration === startAuthGen &&
+        me.value !== null &&
+        lockSyncVersion === startLockVer
+      ) {
+        locks.value = snap.locks;
+        waiters.value = snap.waiters;
+      }
+    } catch {
+      // Ignore secondary refresh errors; WS `lock.updated` will converge.
+    }
+    return res.cancelled;
+  } catch (err) {
+    handleApiFailure(err, startAuthGen);
+    return false;
+  } finally {
+    if (authGeneration === startAuthGen && pendingControlAction.value === actionKey) {
+      pendingControlAction.value = null;
+    }
+  }
+}
+
+export async function setRoomLeaderAction(
+  roomId: string,
+  req: SetRoomLeaderRequest,
+  setLeaderFn: typeof adminSetRoomLeader = adminSetRoomLeader,
+): Promise<RoomSummary | null> {
+  if (me.value?.role !== "admin") return null;
+  const actionKey = `leader:${roomId}`;
+  if (pendingControlAction.value !== null) return null;
+
+  const startAuthGen = authGeneration;
+  const startRoomVer = roomSyncVersion.get(roomId) ?? 0;
+  pendingControlAction.value = actionKey;
+  globalError.value = null;
+  actionNotice.value = null;
+  try {
+    const updated = await setLeaderFn(roomId, req);
+    if (authGeneration !== startAuthGen || me.value === null) return null;
+    if ((roomSyncVersion.get(roomId) ?? 0) === startRoomVer) {
+      upsertRoom(updated);
+    }
+    const label =
+      updated.leader_type === "none"
+        ? "Unassigned"
+        : updated.leader_type === "worker"
+          ? `@${updated.leader_id ?? ""}`
+          : (updated.leader_id ?? "Human");
+    actionNotice.value = `Updated #${updated.name} leader to ${label}.`;
+    return updated;
+  } catch (err) {
+    handleApiFailure(err, startAuthGen);
+    return null;
+  } finally {
+    if (authGeneration === startAuthGen && pendingControlAction.value === actionKey) {
+      pendingControlAction.value = null;
+    }
+  }
+}
+
+export async function transferRoomLeaderAction(
+  roomId: string,
+  req: TransferLeaderRequest,
+  transferFn: typeof transferRoomLeader = transferRoomLeader,
+): Promise<RoomSummary | null> {
+  if (me.value === null) return null;
+  const actionKey = `leader:${roomId}`;
+  if (pendingControlAction.value !== null) return null;
+
+  const startAuthGen = authGeneration;
+  const startRoomVer = roomSyncVersion.get(roomId) ?? 0;
+  pendingControlAction.value = actionKey;
+  globalError.value = null;
+  actionNotice.value = null;
+  try {
+    const updated = await transferFn(roomId, req);
+    if (authGeneration !== startAuthGen || me.value === null) return null;
+    if ((roomSyncVersion.get(roomId) ?? 0) === startRoomVer) {
+      upsertRoom(updated);
+    }
+    const label =
+      updated.leader_type === "worker"
+        ? `@${updated.leader_id ?? ""}`
+        : (updated.leader_id ?? "Human");
+    actionNotice.value = `Transferred #${updated.name} leadership to ${label}.`;
+    return updated;
+  } catch (err) {
+    handleApiFailure(err, startAuthGen);
+    return null;
+  } finally {
+    if (authGeneration === startAuthGen && pendingControlAction.value === actionKey) {
+      pendingControlAction.value = null;
+    }
+  }
+}
+
+export async function setRoomBudgetAction(
+  roomId: string,
+  turnBudget: number,
+  setBudgetFn: typeof adminSetRoomBudget = adminSetRoomBudget,
+): Promise<RoomSummary | null> {
+  if (me.value?.role !== "admin") return null;
+  const actionKey = `budget:${roomId}`;
+  if (pendingControlAction.value !== null) return null;
+
+  const startAuthGen = authGeneration;
+  const startRoomVer = roomSyncVersion.get(roomId) ?? 0;
+  pendingControlAction.value = actionKey;
+  globalError.value = null;
+  actionNotice.value = null;
+  try {
+    const updated = await setBudgetFn(roomId, { turn_budget: turnBudget });
+    if (authGeneration !== startAuthGen || me.value === null) return null;
+    if ((roomSyncVersion.get(roomId) ?? 0) === startRoomVer) {
+      upsertRoom(updated);
+    }
+    actionNotice.value = `Updated #${updated.name} turn budget to ${updated.auto_turn_count}/${updated.turn_budget}.`;
+    return updated;
+  } catch (err) {
+    handleApiFailure(err, startAuthGen);
+    return null;
+  } finally {
+    if (authGeneration === startAuthGen && pendingControlAction.value === actionKey) {
+      pendingControlAction.value = null;
+    }
+  }
+}
+
+export async function triggerKillSwitchAction(
+  req: KillSwitchRequest,
+  triggerFn: typeof adminTriggerKillSwitch = adminTriggerKillSwitch,
+): Promise<KillSwitchResponse | null> {
+  if (me.value?.role !== "admin") return null;
+  const actionKey = `kill:${req.scope}:${req.room_id ?? "global"}`;
+  if (pendingControlAction.value !== null) return null;
+
+  const startAuthGen = authGeneration;
+  const startKsVer = killSwitchSyncVersion;
+  pendingControlAction.value = actionKey;
+  globalError.value = null;
+  actionNotice.value = null;
+  try {
+    const res = await triggerFn(req);
+    if (authGeneration !== startAuthGen || me.value === null) return null;
+    if (killSwitchSyncVersion === startKsVer) {
+      applyKillSwitchState(res.state);
+    }
+    const scopeLabel = req.scope === "global" ? "Global" : `#${req.room_id ?? ""}`;
+    actionNotice.value = `${scopeLabel} Kill Switch activated: cancelled ${res.cancelled_runs} run(s) and ${res.cancelled_threads} thread(s).`;
+    return res;
+  } catch (err) {
+    handleApiFailure(err, startAuthGen);
+    return null;
+  } finally {
+    if (authGeneration === startAuthGen && pendingControlAction.value === actionKey) {
+      pendingControlAction.value = null;
+    }
+  }
+}
+
+export async function resumeKillSwitchAction(
+  req: ResumeKillSwitchRequest,
+  resumeFn: typeof adminResumeKillSwitch = adminResumeKillSwitch,
+): Promise<KillSwitchStateDto | null> {
+  if (me.value?.role !== "admin") return null;
+  const actionKey = `resume:${req.scope}:${req.room_id ?? "global"}`;
+  if (pendingControlAction.value !== null) return null;
+
+  const startAuthGen = authGeneration;
+  const startKsVer = killSwitchSyncVersion;
+  pendingControlAction.value = actionKey;
+  globalError.value = null;
+  actionNotice.value = null;
+  try {
+    const stateDto = await resumeFn(req);
+    if (authGeneration !== startAuthGen || me.value === null) return null;
+    if (killSwitchSyncVersion === startKsVer) {
+      applyKillSwitchState(stateDto);
+    }
+    const scopeLabel = req.scope === "global" ? "Global" : `#${req.room_id ?? ""}`;
+    actionNotice.value = `${scopeLabel} Kill Switch resumed.`;
+    return stateDto;
+  } catch (err) {
+    handleApiFailure(err, startAuthGen);
+    return null;
+  } finally {
+    if (authGeneration === startAuthGen && pendingControlAction.value === actionKey) {
+      pendingControlAction.value = null;
+    }
+  }
+}
+
+export async function kickWorkerAction(
+  workerId: string,
+  kickFn: typeof adminKickWorker = adminKickWorker,
+): Promise<WorkerKickResponse | null> {
+  if (me.value?.role !== "admin") return null;
+  const actionKey = `kick:${workerId}`;
+  if (pendingControlAction.value !== null) return null;
+
+  const startAuthGen = authGeneration;
+  const startWorkerVer = workerSyncVersion.get(workerId) ?? 0;
+  pendingControlAction.value = actionKey;
+  globalError.value = null;
+  actionNotice.value = null;
+  try {
+    const res = await kickFn(workerId);
+    if (authGeneration !== startAuthGen || me.value === null) return null;
+    if ((workerSyncVersion.get(workerId) ?? 0) === startWorkerVer) {
+      workers.value = workers.value.map((w) =>
+        w.worker_id === workerId ? { ...w, status: "offline" } : w,
+      );
+    }
+    actionNotice.value = `Disconnected @${workerId} (epoch #${res.conn_epoch}).`;
+    return res;
+  } catch (err) {
+    handleApiFailure(err, startAuthGen);
+    return null;
+  } finally {
+    if (authGeneration === startAuthGen && pendingControlAction.value === actionKey) {
+      pendingControlAction.value = null;
+    }
+  }
 }
 
 function handleApiFailure(err: unknown, expectedAuthGen?: number): void {

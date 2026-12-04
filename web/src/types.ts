@@ -167,9 +167,65 @@ export interface LockWaiterDto {
   expires_at: string;
 }
 
+export type KillSwitchScope = "room" | "global";
+
 export interface KillSwitchStateDto {
   global: boolean;
   rooms: string[];
+}
+
+export interface LockListResponse {
+  locks: ResourceLockDto[];
+  waiters: LockWaiterDto[];
+}
+
+export interface ReleaseLockResponse {
+  released: boolean;
+  promoted_worker_id: string | null;
+  promoted_lease_id: number | null;
+}
+
+export interface CancelLockWaitResponse {
+  cancelled: boolean;
+}
+
+export interface SetRoomLeaderRequest {
+  leader_type: LeaderType;
+  leader_id: string | null;
+  reason?: string;
+}
+
+export interface TransferLeaderRequest {
+  target_type: Exclude<LeaderType, "none">;
+  target_id: string;
+  reason?: string;
+}
+
+export interface SetRoomBudgetRequest {
+  turn_budget: number;
+}
+
+export interface KillSwitchRequest {
+  scope: KillSwitchScope;
+  room_id?: string | null;
+  reason?: string;
+}
+
+export interface KillSwitchResponse {
+  state: KillSwitchStateDto;
+  cancelled_runs: number;
+  cancelled_threads: number;
+}
+
+export interface ResumeKillSwitchRequest {
+  scope: KillSwitchScope;
+  room_id?: string | null;
+}
+
+export interface WorkerKickResponse {
+  worker_id: string;
+  conn_epoch: number;
+  kicked: boolean;
 }
 
 export interface UiSnapshotInit {

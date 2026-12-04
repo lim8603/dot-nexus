@@ -1,19 +1,30 @@
 import type {
   AttachmentDto,
   AuthModeResponse,
+  CancelLockWaitResponse,
   CreateHumanRequest,
   CreateRoomRequest,
   ErrorEnvelope,
   HumanIdentity,
   HumanListResponse,
   HumanWithTokenResponse,
+  KillSwitchRequest,
+  KillSwitchResponse,
+  KillSwitchStateDto,
+  LockListResponse,
   MessageDto,
   MessageListResponse,
   PostMessageRequest,
+  ReleaseLockResponse,
+  ResumeKillSwitchRequest,
   RevokeHumanResponse,
   RoomListResponse,
   RoomSummary,
+  SetRoomBudgetRequest,
+  SetRoomLeaderRequest,
+  TransferLeaderRequest,
   UpdateHumanRequest,
+  WorkerKickResponse,
 } from "../types";
 
 export class ApiClientError extends Error {
@@ -264,6 +275,95 @@ export function adminRotateHumanToken(
 export function adminRevokeHuman(humanId: string): Promise<RevokeHumanResponse> {
   return requestJson<RevokeHumanResponse>(
     `/api/v1/admin/humans/${encodeURIComponent(humanId)}/revoke`,
+    { method: "POST" },
+  );
+}
+
+// --- Shared resource locks & FIFO (`TASK-006`, `TASK-008`, `interface_contract.md` §2.4/§2.6) ---
+
+export function listLocks(): Promise<LockListResponse> {
+  return requestJson<LockListResponse>("/api/v1/locks");
+}
+
+export function adminForceReleaseLock(resourceName: string): Promise<ReleaseLockResponse> {
+  return requestJson<ReleaseLockResponse>(
+    `/api/v1/admin/locks/${encodeURIComponent(resourceName)}/force-release`,
+    { method: "POST" },
+  );
+}
+
+export function adminRemoveLockWaiter(
+  resourceName: string,
+  workerId: string,
+): Promise<CancelLockWaitResponse> {
+  return requestJson<CancelLockWaitResponse>(
+    `/api/v1/admin/locks/${encodeURIComponent(resourceName)}/waiters/${encodeURIComponent(workerId)}`,
+    { method: "DELETE" },
+  );
+}
+
+// --- Dynamic leader, room turn budget, Kill Switch & Resume (`TASK-007`, `TASK-008`) ---
+
+export function adminSetRoomLeader(
+  roomId: string,
+  req: SetRoomLeaderRequest,
+): Promise<RoomSummary> {
+  return requestJson<RoomSummary>(
+    `/api/v1/admin/rooms/${encodeURIComponent(roomId)}/leader`,
+    {
+      method: "PUT",
+      body: JSON.stringify(req),
+    },
+  );
+}
+
+export function transferRoomLeader(
+  roomId: string,
+  req: TransferLeaderRequest,
+): Promise<RoomSummary> {
+  return requestJson<RoomSummary>(
+    `/api/v1/rooms/${encodeURIComponent(roomId)}/leader/transfer`,
+    {
+      method: "POST",
+      body: JSON.stringify(req),
+    },
+  );
+}
+
+export function adminSetRoomBudget(
+  roomId: string,
+  req: SetRoomBudgetRequest,
+): Promise<RoomSummary> {
+  return requestJson<RoomSummary>(
+    `/api/v1/admin/rooms/${encodeURIComponent(roomId)}/budget`,
+    {
+      method: "PUT",
+      body: JSON.stringify(req),
+    },
+  );
+}
+
+export function adminTriggerKillSwitch(
+  req: KillSwitchRequest,
+): Promise<KillSwitchResponse> {
+  return requestJson<KillSwitchResponse>("/api/v1/admin/kill-switch", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+export function adminResumeKillSwitch(
+  req: ResumeKillSwitchRequest,
+): Promise<KillSwitchStateDto> {
+  return requestJson<KillSwitchStateDto>("/api/v1/admin/resume", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+export function adminKickWorker(workerId: string): Promise<WorkerKickResponse> {
+  return requestJson<WorkerKickResponse>(
+    `/api/v1/admin/workers/${encodeURIComponent(workerId)}/kick`,
     { method: "POST" },
   );
 }

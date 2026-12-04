@@ -119,6 +119,12 @@ pre {
   color: var(--error);
 }
 
+.btn-ok {
+  background: var(--ok-bg);
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
 .btn-ghost {
   background: transparent;
 }
@@ -357,6 +363,185 @@ pre {
   background: var(--warn-bg);
   color: var(--warn);
   border-bottom: 1px solid var(--warn);
+}
+
+.banner-ok {
+  background: var(--ok-bg);
+  color: var(--ok);
+  border-bottom: 1px solid var(--ok);
+}
+
+.banner-muted {
+  background: var(--bg-hover);
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border);
+}
+
+.banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* Guardrail Topbar Controls (`TASK-008`) */
+.guardrail-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.popover-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.guardrail-pill-active {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.badge-btn {
+  border: 1px solid var(--border);
+  cursor: pointer;
+}
+
+.badge-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.control-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 40;
+  min-width: 240px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.popover-title {
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.popover-error {
+  font-size: 11px;
+  color: var(--error);
+}
+
+.popover-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.kill-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.room-item-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* Shared Locks & FIFO Panel (`TASK-008`) */
+.lock-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.lock-lease {
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.lock-reason {
+  color: var(--text);
+  word-break: break-word;
+}
+
+.lock-queue {
+  margin-top: 2px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--border);
+}
+
+.lock-queue-label {
+  font-size: 11px;
+  margin-bottom: 3px;
+}
+
+.lock-waiter-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.lock-waiter-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.lock-waiter-ttl {
+  margin-left: auto;
+  font-family: var(--font-mono);
+}
+
+.lock-actions {
+  margin-top: 4px;
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* Worker Panel Enhancements (`TASK-008`) */
+.worker-card-leader {
+  border-color: var(--warn);
+}
+
+.worker-identity {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.worker-sub {
+  font-size: 11px;
+  word-break: break-word;
+}
+
+.ctx-fill-warn {
+  background: var(--warn);
+}
+
+.ctx-fill-error {
+  background: var(--error);
+}
+
+.worker-actions {
+  margin-top: 4px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
 }
 
 .workspace-grid {
