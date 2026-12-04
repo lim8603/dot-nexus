@@ -26,7 +26,7 @@
 | 공식 산출물 문서 언어 | 영어 (소스코드·주석 영어) |
 | 마지막 갱신일 | 2026-12-04 |
 | 마지막 갱신자 | AI |
-| 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-12-03_001.md` |
+| 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-12-04_001.md` |
 
 ### 한 줄 상태
 - **`MS-2` (`v0.1` 조율) 완료 (`TASK-006`~`TASK-008` 전부 `Done`, `REQ-046` 통과 권고 0/0/1 · 기준점 `d458d51` 전진 · Minor 1 `interface_contract.md` 즉시 반영, Web Vitest 27/27 · `web/dist/` 52.40 kB gzip · 양 feature Rust 121/121 통과) → 다음 마일스톤 `MS-3` (`TASK-009`: `dot-nexus agent` 데몬) 착수 대기.**
