@@ -3910,8 +3910,10 @@ async fn unsent_failure_cleanup_retains_ids_across_sqlite_abort_rollback_and_rec
         assert_eq!(state.dispatch.pending_send_failure_count("w-rb").await, 0);
     }
 
-    // 5. Saturated room-scoped `trigger_kill_switch` rolls back on cross-room purged sibling ->
-    //    re-calling `trigger_kill_switch` recovers the retained cross-room unsent run.
+    // 5. Saturated room-scoped `trigger_kill_switch` hits ABORT on cross-room purged sibling ->
+    //    returns the already-committed `Ok(KillSwitchResponse)` (no error, no duplicate audit
+    //    event/message), retains the sibling ID in `w-rb`'s gate, and background reconciliation
+    //    recovers the sibling once the fault clears (`REQ-042 R1`).
     {
         let (actor, _) = connect_worker(&state, "w-rb", "inst-rb", &worker_tok).await;
         let conn_id = match &actor {
@@ -3948,8 +3950,39 @@ async fn unsent_failure_cleanup_retains_ids_across_sqlite_abort_rollback_and_rec
             DispatchStartOutcome::Dispatched
         );
 
+        let ks_events_before = recorder
+            .snapshot()
+            .into_iter()
+            .filter(|ev| matches!(ev, DomainEvent::KillSwitchChanged { .. }))
+            .count();
+        let ks_sys_msgs_before = recorder
+            .snapshot()
+            .into_iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    DomainEvent::MessagePosted(m)
+                        if m.room_id == "general" && m.body_md.contains("Room Kill Switch (general) activated")
+                )
+            })
+            .count();
+
+        let expected_cancelled_runs: usize = store
+            .read(|conn| {
+                let cnt: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM worker_runs WHERE room_id = 'general' AND status IN ('queued', 'running')",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                Ok(usize::try_from(cnt).unwrap())
+            })
+            .await
+            .expect("count active general runs");
+
         install_abort_trigger(r_other.clone()).await;
-        let err = state
+        let ks_resp = state
             .dispatch
             .trigger_kill_switch(
                 &admin_actor(),
@@ -3960,8 +3993,11 @@ async fn unsent_failure_cleanup_retains_ids_across_sqlite_abort_rollback_and_rec
                 },
             )
             .await
-            .expect_err("saturated kill switch must surface purged-run rollback error");
-        assert_eq!(err.code, ErrorCode::ErrInternal);
+            .expect(
+                "committed kill switch must return Ok even when post-commit sibling flush fails",
+            );
+        assert_eq!(ks_resp.cancelled_runs, expected_cancelled_runs);
+        assert_eq!(ks_resp.state.rooms, vec!["general".to_owned()]);
         assert_eq!(
             read_run(r_ks.clone()).await,
             ("cancelled".to_owned(), Some("kill_switch".to_owned()))
@@ -3973,19 +4009,21 @@ async fn unsent_failure_cleanup_retains_ids_across_sqlite_abort_rollback_and_rec
         assert_eq!(failed_event_count(&r_other), 0);
         assert_eq!(state.dispatch.pending_send_failure_count("w-rb").await, 1);
 
+        // Clear the fault WITHOUT re-calling `trigger_kill_switch`; background reconciliation must
+        // commit `r_other -> failed` while Kill Switch audit events stay at exactly 1.
         drop_abort_trigger().await;
-        state
-            .dispatch
-            .trigger_kill_switch(
-                &admin_actor(),
-                KillSwitchRequest {
-                    scope: KillSwitchScope::Room,
-                    room_id: Some("general".to_owned()),
-                    reason: Some("saturated ks retry".to_owned()),
-                },
-            )
-            .await
-            .expect("re-calling kill switch must flush retained cross-room unsent run");
+        let recover_deadline = tokio::time::Instant::now() + StdDuration::from_secs(3);
+        loop {
+            let (status, _) = read_run(r_other.clone()).await;
+            if status == "failed" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < recover_deadline,
+                "background reconciliation after saturated kill switch did not recover r_other"
+            );
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
         assert_eq!(
             read_run(r_other.clone()).await,
             (
@@ -3995,6 +4033,25 @@ async fn unsent_failure_cleanup_retains_ids_across_sqlite_abort_rollback_and_rec
         );
         assert_eq!(failed_event_count(&r_other), 1);
         assert_eq!(state.dispatch.pending_send_failure_count("w-rb").await, 0);
+
+        let ks_events_after = recorder
+            .snapshot()
+            .into_iter()
+            .filter(|ev| matches!(ev, DomainEvent::KillSwitchChanged { .. }))
+            .count();
+        let ks_sys_msgs_after = recorder
+            .snapshot()
+            .into_iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    DomainEvent::MessagePosted(m)
+                        if m.room_id == "general" && m.body_md.contains("Room Kill Switch (general) activated")
+                )
+            })
+            .count();
+        assert_eq!(ks_events_after - ks_events_before, 1);
+        assert_eq!(ks_sys_msgs_after - ks_sys_msgs_before, 1);
 
         state
             .dispatch
@@ -4200,5 +4257,821 @@ async fn unsent_failure_cleanup_retains_ids_across_sqlite_abort_rollback_and_rec
         assert_eq!(failed_event_count(&r_unsent), 1);
         assert_eq!(failed_event_count(&r_deliv), 0);
         assert_eq!(state.dispatch.pending_send_failure_count("w-rb").await, 0);
+    }
+
+    // 8. Post-CAS FIFO `GateSendOutcome::Full` rollback inside `dispatch_start`:
+    //    `r_overflow` promotes `queued -> running`, fails to push onto full capacity=1 FIFO,
+    //    and hits SQLite ABORT during `failed` rollup -> ID is retained and recovered cleanly
+    //    without touching the buffered `r_fill` frame.
+    {
+        let (actor, _) = connect_worker(&state, "w-rb", "inst-rb", &worker_tok).await;
+        let conn_id = match &actor {
+            ActorContext::Worker { connection_id, .. } => connection_id.clone(),
+            ActorContext::Human { .. } => unreachable!(),
+        };
+        let mut rx = state
+            .dispatch
+            .attach_worker_channel_with_capacity("w-rb", &conn_id, 1, CancellationToken::new())
+            .await
+            .expect("attach cap 1");
+        let r_fill = seed_run_in_room("general".to_owned(), "full-cas-fill").await;
+        let r_overflow = seed_run_in_room("general".to_owned(), "full-cas-overflow").await;
+
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start("w-rb", &r_fill, sample_dispatch_payload(&r_fill, "general"))
+                .await
+                .expect("dispatch fill"),
+            DispatchStartOutcome::Dispatched
+        );
+
+        install_abort_trigger(r_overflow.clone()).await;
+        let err = state
+            .dispatch
+            .dispatch_start(
+                "w-rb",
+                &r_overflow,
+                sample_dispatch_payload(&r_overflow, "general"),
+            )
+            .await
+            .expect_err("post-CAS FIFO-full rollback must surface error");
+        assert_eq!(err.code, ErrorCode::ErrInternal);
+        assert_eq!(
+            read_run(r_overflow.clone()).await,
+            ("running".to_owned(), None)
+        );
+        assert_eq!(failed_event_count(&r_overflow), 0);
+        assert_eq!(state.dispatch.pending_send_failure_count("w-rb").await, 1);
+
+        drop_abort_trigger().await;
+        let reconciled = state
+            .dispatch
+            .reconcile_pending_send_failures()
+            .await
+            .expect("reconcile post-CAS full run");
+        assert_eq!(reconciled, 1);
+        assert_eq!(
+            read_run(r_overflow.clone()).await,
+            (
+                "failed".to_owned(),
+                Some("ERR_DISPATCH_SEND_FAILED".to_owned())
+            )
+        );
+        assert_eq!(failed_event_count(&r_overflow), 1);
+        assert_eq!(state.dispatch.pending_send_failure_count("w-rb").await, 0);
+
+        // `r_fill` remained intact in the live FIFO and delivers cleanly.
+        match rx.try_recv().expect("deliver r_fill") {
+            WorkerServerFrame::DispatchRequest(req) => assert_eq!(req.run_id, r_fill),
+            other => panic!("expected DispatchRequest(r_fill), got {other:?}"),
+        }
+        assert_eq!(read_run(r_fill).await, ("running".to_owned(), None));
+        rx.close().await.expect("close rx");
+    }
+}
+
+/// Regression test for `REQ-042 R1`:
+/// 1. A pending send-failure cleanup error on an unrelated worker in Room B MUST NOT cause a Room A
+///    Kill Switch to return an API error or force a retry that duplicates audit messages/events;
+///    Room B's pending ID stays retained until reconciliation.
+/// 2. When a Kill Switch touches multiple workers whose FIFOs purge sibling runs, a SQLite rollback
+///    on one worker gate MUST NOT roll back the other worker gate's cleanup.
+#[tokio::test]
+async fn kill_switch_isolates_unrelated_worker_cleanup_errors_and_avoids_duplicate_audit_events() {
+    let start = Utc.with_ymd_and_hms(2026, 12, 4, 10, 0, 0).unwrap();
+    let clock = Arc::new(FixedClock::new(start));
+    let recorder = Arc::new(RecordingEventPublisher::new());
+    let store = Arc::new(HubStore::in_memory().expect("store"));
+    let state = Arc::new(AppState::new(
+        HubConfig::default(),
+        Arc::clone(&store),
+        clock.clone(),
+        recorder.clone(),
+    ));
+    let boot = state.auth.bootstrap().await.expect("bootstrap");
+    let worker_tok = boot.initial_worker_token.expect("worker token");
+    let ts = format_utc_ts(start);
+    seed_daemon_workers(&store, &ts, &["w-a", "w-b", "w-c"]).await;
+
+    let room_a = state
+        .room
+        .create_room(
+            &admin_actor(),
+            CreateRoomRequest {
+                name: "iso-room-a".to_owned(),
+                description: None,
+                turn_budget: Some(6),
+            },
+        )
+        .await
+        .expect("create room_a");
+    let room_b = state
+        .room
+        .create_room(
+            &admin_actor(),
+            CreateRoomRequest {
+                name: "iso-room-b".to_owned(),
+                description: None,
+                turn_budget: Some(6),
+            },
+        )
+        .await
+        .expect("create room_b");
+    let room_a2 = state
+        .room
+        .create_room(
+            &admin_actor(),
+            CreateRoomRequest {
+                name: "iso-room-a2".to_owned(),
+                description: None,
+                turn_budget: Some(6),
+            },
+        )
+        .await
+        .expect("create room_a2");
+
+    let seed_run = |room_id: String, worker_id: &str, label: &str| {
+        let state = Arc::clone(&state);
+        let store = Arc::clone(&store);
+        let worker_id = worker_id.to_owned();
+        let label = label.to_owned();
+        async move {
+            let msg = state
+                .room
+                .post_message(
+                    &admin_actor(),
+                    &room_id,
+                    PostMessageRequest {
+                        body_md: format!("{label} @{worker_id}"),
+                        thread_id: None,
+                        attachment_ids: Vec::new(),
+                    },
+                )
+                .await
+                .expect("post mention");
+            store
+                .read({
+                    let mid = msg.message_id;
+                    move |conn| {
+                        Ok(conn
+                            .query_row(
+                                "SELECT run_id FROM worker_runs WHERE trigger_message_id = ?1",
+                                rusqlite::params![mid],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .unwrap())
+                    }
+                })
+                .await
+                .expect("fetch run_id")
+        }
+    };
+
+    let read_run = |run_id: String| {
+        let store = Arc::clone(&store);
+        async move {
+            store
+                .read(move |conn| {
+                    Ok(conn
+                        .query_row(
+                            "SELECT status, error_message FROM worker_runs WHERE run_id = ?1",
+                            rusqlite::params![run_id],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+                        )
+                        .unwrap())
+                })
+                .await
+                .expect("read run")
+        }
+    };
+
+    let failed_event_count = |run_id: &str| -> usize {
+        recorder
+            .snapshot()
+            .into_iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    DomainEvent::WorkerRunUpdated(dto)
+                        if dto.run_id == run_id && dto.status == WorkerRunStatus::Failed
+                )
+            })
+            .count()
+    };
+
+    let install_abort_trigger = |target_run_id: String| {
+        let store = Arc::clone(&store);
+        async move {
+            store
+                .write(move |tx| {
+                    let sql = format!(
+                        "CREATE TRIGGER trg_iso_fail_abort
+                         BEFORE UPDATE ON worker_runs
+                         WHEN NEW.run_id = '{}' AND NEW.status = 'failed'
+                         BEGIN
+                             SELECT RAISE(ABORT, 'injected_iso_abort');
+                         END;",
+                        target_run_id.replace('\'', "''")
+                    );
+                    tx.execute_batch(&sql).expect("create abort trigger");
+                    Ok(())
+                })
+                .await
+                .expect("install trigger");
+        }
+    };
+
+    let drop_abort_trigger = || {
+        let store = Arc::clone(&store);
+        async move {
+            store
+                .write(|tx| {
+                    tx.execute_batch("DROP TRIGGER IF EXISTS trg_iso_fail_abort;")
+                        .expect("drop abort trigger");
+                    Ok(())
+                })
+                .await
+                .expect("drop trigger");
+        }
+    };
+
+    // Part A: Room B worker `w-b` fails detach cleanup -> unrelated Room A Kill Switch succeeds
+    // cleanly with exact committed count and 1 audit message/event, preserving `w-b`'s pending ID.
+    {
+        let (actor_b, _) = connect_worker(&state, "w-b", "inst-b", &worker_tok).await;
+        let conn_b = match &actor_b {
+            ActorContext::Worker { connection_id, .. } => connection_id.clone(),
+            ActorContext::Human { .. } => unreachable!(),
+        };
+        let _rx_b = state
+            .dispatch
+            .attach_worker_channel("w-b", &conn_b, CancellationToken::new())
+            .await
+            .expect("attach w-b");
+        let r_b_unsent = seed_run(room_b.room_id.clone(), "w-b", "room-b-unsent").await;
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-b",
+                    &r_b_unsent,
+                    sample_dispatch_payload(&r_b_unsent, &room_b.room_id)
+                )
+                .await
+                .expect("dispatch r_b_unsent"),
+            DispatchStartOutcome::Dispatched
+        );
+
+        install_abort_trigger(r_b_unsent.clone()).await;
+        let detach_err = state
+            .dispatch
+            .detach_worker_channel("w-b", &conn_b)
+            .await
+            .expect_err("w-b detach hits injected ABORT");
+        assert_eq!(detach_err.code, ErrorCode::ErrInternal);
+        assert_eq!(state.dispatch.pending_send_failure_count("w-b").await, 1);
+
+        // Now set up Room A with independent worker `w-a`.
+        let (actor_a, _) = connect_worker(&state, "w-a", "inst-a", &worker_tok).await;
+        let conn_a = match &actor_a {
+            ActorContext::Worker { connection_id, .. } => connection_id.clone(),
+            ActorContext::Human { .. } => unreachable!(),
+        };
+        let mut rx_a = state
+            .dispatch
+            .attach_worker_channel("w-a", &conn_a, CancellationToken::new())
+            .await
+            .expect("attach w-a");
+        let r_a = seed_run(room_a.room_id.clone(), "w-a", "room-a-running").await;
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start("w-a", &r_a, sample_dispatch_payload(&r_a, &room_a.room_id))
+                .await
+                .expect("dispatch r_a"),
+            DispatchStartOutcome::Dispatched
+        );
+        let _ = rx_a.try_recv().expect("deliver r_a");
+
+        // Trigger Kill Switch on Room A while `w-b`'s ABORT trigger is STILL active!
+        let ks_a = state
+            .dispatch
+            .trigger_kill_switch(
+                &admin_actor(),
+                KillSwitchRequest {
+                    scope: KillSwitchScope::Room,
+                    room_id: Some(room_a.room_id.clone()),
+                    reason: Some("halt room A only".to_owned()),
+                },
+            )
+            .await
+            .expect(
+                "Room A kill switch must not fail due to unrelated Room B worker pending error",
+            );
+        assert_eq!(ks_a.cancelled_runs, 1);
+        assert_eq!(ks_a.state.rooms, vec![room_a.room_id.clone()]);
+        assert_eq!(
+            read_run(r_a.clone()).await,
+            ("cancelled".to_owned(), Some("kill_switch".to_owned()))
+        );
+        // `w-b`'s pending ID stays intact and untouched.
+        assert_eq!(state.dispatch.pending_send_failure_count("w-b").await, 1);
+        assert_eq!(
+            read_run(r_b_unsent.clone()).await,
+            ("running".to_owned(), None)
+        );
+
+        // Clear fault and reconcile `w-b`; Room A audit events/messages must stay at exactly 1.
+        drop_abort_trigger().await;
+        assert_eq!(
+            state
+                .dispatch
+                .reconcile_pending_send_failures()
+                .await
+                .expect("reconcile w-b"),
+            1
+        );
+        assert_eq!(
+            read_run(r_b_unsent.clone()).await,
+            (
+                "failed".to_owned(),
+                Some("ERR_DISPATCH_SEND_FAILED".to_owned())
+            )
+        );
+        assert_eq!(failed_event_count(&r_b_unsent), 1);
+        assert_eq!(state.dispatch.pending_send_failure_count("w-b").await, 0);
+
+        let room_a_ks_msgs = recorder
+            .snapshot()
+            .into_iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    DomainEvent::MessagePosted(m)
+                        if m.room_id == room_a.room_id
+                            && m.body_md.contains("Room Kill Switch")
+                )
+            })
+            .count();
+        let room_a_ks_events = recorder
+            .snapshot()
+            .into_iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    DomainEvent::KillSwitchChanged { state, .. }
+                        if state.rooms.contains(&room_a.room_id)
+                )
+            })
+            .count();
+        assert_eq!(room_a_ks_msgs, 1);
+        assert_eq!(room_a_ks_events, 1);
+
+        rx_a.close().await.expect("close rx_a");
+    }
+
+    // Part B: Two touched workers (`w-a`, `w-c`) in Room A2 both have saturated capacity=1 FIFOs
+    // holding cross-room sibling runs. Blocking `w-a`'s sibling with ABORT must NOT roll back
+    // `w-c`'s sibling cleanup or fail the Kill Switch response.
+    {
+        let (actor_a, _) = connect_worker(&state, "w-a", "inst-a", &worker_tok).await;
+        let conn_a = match &actor_a {
+            ActorContext::Worker { connection_id, .. } => connection_id.clone(),
+            ActorContext::Human { .. } => unreachable!(),
+        };
+        let mut rx_a = state
+            .dispatch
+            .attach_worker_channel_with_capacity("w-a", &conn_a, 1, CancellationToken::new())
+            .await
+            .expect("attach w-a cap 1");
+
+        let (actor_c, _) = connect_worker(&state, "w-c", "inst-c2", &worker_tok).await;
+        let conn_c = match &actor_c {
+            ActorContext::Worker { connection_id, .. } => connection_id.clone(),
+            ActorContext::Human { .. } => unreachable!(),
+        };
+        let mut rx_c = state
+            .dispatch
+            .attach_worker_channel_with_capacity("w-c", &conn_c, 1, CancellationToken::new())
+            .await
+            .expect("attach w-c cap 1");
+
+        let r_a_ks = seed_run(room_a2.room_id.clone(), "w-a", "a2-ks-wa").await;
+        let r_a_sib = seed_run(room_b.room_id.clone(), "w-a", "a2-sib-wa").await;
+        let r_c_ks = seed_run(room_a2.room_id.clone(), "w-c", "a2-ks-wc").await;
+        let r_c_sib = seed_run(room_b.room_id.clone(), "w-c", "a2-sib-wc").await;
+
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-a",
+                    &r_a_ks,
+                    sample_dispatch_payload(&r_a_ks, &room_a2.room_id)
+                )
+                .await
+                .expect("dispatch r_a_ks"),
+            DispatchStartOutcome::Dispatched
+        );
+        let _ = rx_a.try_recv().expect("deliver r_a_ks");
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-a",
+                    &r_a_sib,
+                    sample_dispatch_payload(&r_a_sib, &room_b.room_id)
+                )
+                .await
+                .expect("dispatch r_a_sib"),
+            DispatchStartOutcome::Dispatched
+        );
+
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-c",
+                    &r_c_ks,
+                    sample_dispatch_payload(&r_c_ks, &room_a2.room_id)
+                )
+                .await
+                .expect("dispatch r_c_ks"),
+            DispatchStartOutcome::Dispatched
+        );
+        let _ = rx_c.try_recv().expect("deliver r_c_ks");
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-c",
+                    &r_c_sib,
+                    sample_dispatch_payload(&r_c_sib, &room_b.room_id)
+                )
+                .await
+                .expect("dispatch r_c_sib"),
+            DispatchStartOutcome::Dispatched
+        );
+
+        install_abort_trigger(r_a_sib.clone()).await;
+        let ks_a2 = state
+            .dispatch
+            .trigger_kill_switch(
+                &admin_actor(),
+                KillSwitchRequest {
+                    scope: KillSwitchScope::Room,
+                    room_id: Some(room_a2.room_id.clone()),
+                    reason: Some("per-gate isolation".to_owned()),
+                },
+            )
+            .await
+            .expect("Kill Switch must succeed even when one touched gate hits ABORT");
+        assert_eq!(ks_a2.cancelled_runs, 2);
+
+        // `w-c`'s sibling committed immediately (NOT rolled back by `w-a`'s ABORT!).
+        assert_eq!(
+            read_run(r_c_sib.clone()).await,
+            (
+                "failed".to_owned(),
+                Some("ERR_DISPATCH_SEND_FAILED".to_owned())
+            )
+        );
+        assert_eq!(failed_event_count(&r_c_sib), 1);
+        assert_eq!(state.dispatch.pending_send_failure_count("w-c").await, 0);
+
+        // `w-a`'s sibling stays retained and recovers automatically once the ABORT trigger clears.
+        assert_eq!(
+            read_run(r_a_sib.clone()).await,
+            ("running".to_owned(), None)
+        );
+        assert_eq!(failed_event_count(&r_a_sib), 0);
+        assert_eq!(state.dispatch.pending_send_failure_count("w-a").await, 1);
+
+        drop_abort_trigger().await;
+        let deadline = tokio::time::Instant::now() + StdDuration::from_secs(3);
+        loop {
+            let (status, _) = read_run(r_a_sib.clone()).await;
+            if status == "failed" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "background reconciliation did not recover w-a sibling run"
+            );
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+        assert_eq!(
+            read_run(r_a_sib.clone()).await,
+            (
+                "failed".to_owned(),
+                Some("ERR_DISPATCH_SEND_FAILED".to_owned())
+            )
+        );
+        assert_eq!(failed_event_count(&r_a_sib), 1);
+        assert_eq!(state.dispatch.pending_send_failure_count("w-a").await, 0);
+
+        let room_a2_ks_msgs = recorder
+            .snapshot()
+            .into_iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    DomainEvent::MessagePosted(m)
+                        if m.room_id == room_a2.room_id
+                            && m.body_md.contains("Room Kill Switch")
+                )
+            })
+            .count();
+        assert_eq!(room_a2_ks_msgs, 1);
+    }
+}
+
+/// Regression test for `REQ-042 R2`:
+/// Dropping a [`WorkerOutboundReceiver`] on a plain OS thread OUTSIDE any Tokio runtime context
+/// (`std::thread::spawn(move || drop(rx))`) MUST still schedule cleanup onto the hub's captured
+/// Tokio runtime handle without any reconnect, manual reconciliation, or pending-count poll:
+/// - Part A: healthy SQLite -> unsent run transitions to `failed (ERR_DISPATCH_SEND_FAILED)` with
+///   exactly 1 `WorkerRunUpdated(Failed)` event while the already-delivered run stays `running`.
+/// - Part B: active SQLite `ABORT` -> unsent run stays `running` with 0 events while fault is
+///   active, then automatically recovers to `failed` with 1 event once the fault clears.
+#[tokio::test]
+async fn receiver_drop_outside_tokio_runtime_automatically_fails_unsent_runs_and_recovers_after_sqlite_abort()
+ {
+    let start = Utc.with_ymd_and_hms(2026, 12, 4, 11, 0, 0).unwrap();
+    let clock = Arc::new(FixedClock::new(start));
+    let recorder = Arc::new(RecordingEventPublisher::new());
+    let store = Arc::new(HubStore::in_memory().expect("store"));
+    let state = Arc::new(AppState::new(
+        HubConfig::default(),
+        Arc::clone(&store),
+        clock.clone(),
+        recorder.clone(),
+    ));
+    let boot = state.auth.bootstrap().await.expect("bootstrap");
+    let worker_tok = boot.initial_worker_token.expect("worker token");
+    let ts = format_utc_ts(start);
+    seed_daemon_workers(&store, &ts, &["w-osdrop"]).await;
+
+    let seed_run = |label: &str| {
+        let state = Arc::clone(&state);
+        let store = Arc::clone(&store);
+        let label = label.to_owned();
+        async move {
+            let msg = state
+                .room
+                .post_message(
+                    &admin_actor(),
+                    "general",
+                    PostMessageRequest {
+                        body_md: format!("{label} @w-osdrop"),
+                        thread_id: None,
+                        attachment_ids: Vec::new(),
+                    },
+                )
+                .await
+                .expect("post mention");
+            store
+                .read({
+                    let mid = msg.message_id;
+                    move |conn| {
+                        Ok(conn
+                            .query_row(
+                                "SELECT run_id FROM worker_runs WHERE trigger_message_id = ?1",
+                                rusqlite::params![mid],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .unwrap())
+                    }
+                })
+                .await
+                .expect("fetch run_id")
+        }
+    };
+
+    let read_run = |run_id: String| {
+        let store = Arc::clone(&store);
+        async move {
+            store
+                .read(move |conn| {
+                    Ok(conn
+                        .query_row(
+                            "SELECT status, error_message FROM worker_runs WHERE run_id = ?1",
+                            rusqlite::params![run_id],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+                        )
+                        .unwrap())
+                })
+                .await
+                .expect("read run")
+        }
+    };
+
+    let failed_event_count = |run_id: &str| -> usize {
+        recorder
+            .snapshot()
+            .into_iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    DomainEvent::WorkerRunUpdated(dto)
+                        if dto.run_id == run_id && dto.status == WorkerRunStatus::Failed
+                )
+            })
+            .count()
+    };
+
+    // Part A: Healthy SQLite + drop on plain OS thread outside Tokio.
+    {
+        let (actor, _) = connect_worker(&state, "w-osdrop", "inst-os-1", &worker_tok).await;
+        let conn_id = match &actor {
+            ActorContext::Worker { connection_id, .. } => connection_id.clone(),
+            ActorContext::Human { .. } => unreachable!(),
+        };
+        let mut rx = state
+            .dispatch
+            .attach_worker_channel("w-osdrop", &conn_id, CancellationToken::new())
+            .await
+            .expect("attach");
+
+        let r_deliv = seed_run("osdrop-ok-deliv").await;
+        let r_unsent = seed_run("osdrop-ok-unsent").await;
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-osdrop",
+                    &r_deliv,
+                    sample_dispatch_payload(&r_deliv, "general")
+                )
+                .await
+                .expect("dispatch deliv"),
+            DispatchStartOutcome::Dispatched
+        );
+        let _ = rx.try_recv().expect("deliver r_deliv");
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-osdrop",
+                    &r_unsent,
+                    sample_dispatch_payload(&r_unsent, "general")
+                )
+                .await
+                .expect("dispatch unsent"),
+            DispatchStartOutcome::Dispatched
+        );
+
+        // Drop `rx` on a completely detached OS thread with NO Tokio runtime context.
+        std::thread::spawn(move || {
+            assert!(
+                tokio::runtime::Handle::try_current().is_err(),
+                "drop thread must be outside any Tokio runtime context"
+            );
+            drop(rx);
+        })
+        .join()
+        .expect("join drop thread");
+
+        // Observe ONLY SQLite + events (zero reconnect, zero reconcile, zero pending_count calls).
+        let deadline = tokio::time::Instant::now() + StdDuration::from_secs(2);
+        loop {
+            let (status, _) = read_run(r_unsent.clone()).await;
+            if status == "failed" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "non-Tokio receiver Drop did not automatically fail unsent run"
+            );
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+        assert_eq!(
+            read_run(r_unsent.clone()).await,
+            (
+                "failed".to_owned(),
+                Some("ERR_DISPATCH_SEND_FAILED".to_owned())
+            )
+        );
+        assert_eq!(
+            read_run(r_deliv.clone()).await,
+            ("running".to_owned(), None)
+        );
+        assert_eq!(failed_event_count(&r_unsent), 1);
+        assert_eq!(failed_event_count(&r_deliv), 0);
+    }
+
+    // Part B: SQLite ABORT active during non-Tokio OS-thread drop -> automatic background recovery.
+    {
+        let (actor, _) = connect_worker(&state, "w-osdrop", "inst-os-1", &worker_tok).await;
+        let conn_id = match &actor {
+            ActorContext::Worker { connection_id, .. } => connection_id.clone(),
+            ActorContext::Human { .. } => unreachable!(),
+        };
+        let mut rx = state
+            .dispatch
+            .attach_worker_channel("w-osdrop", &conn_id, CancellationToken::new())
+            .await
+            .expect("attach");
+
+        let r_deliv = seed_run("osdrop-rb-deliv").await;
+        let r_unsent = seed_run("osdrop-rb-unsent").await;
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-osdrop",
+                    &r_deliv,
+                    sample_dispatch_payload(&r_deliv, "general")
+                )
+                .await
+                .expect("dispatch deliv"),
+            DispatchStartOutcome::Dispatched
+        );
+        let _ = rx.try_recv().expect("deliver r_deliv");
+        assert_eq!(
+            state
+                .dispatch
+                .dispatch_start(
+                    "w-osdrop",
+                    &r_unsent,
+                    sample_dispatch_payload(&r_unsent, "general")
+                )
+                .await
+                .expect("dispatch unsent"),
+            DispatchStartOutcome::Dispatched
+        );
+
+        {
+            let target = r_unsent.clone();
+            store
+                .write(move |tx| {
+                    let sql = format!(
+                        "CREATE TRIGGER trg_osdrop_abort
+                         BEFORE UPDATE ON worker_runs
+                         WHEN NEW.run_id = '{}' AND NEW.status = 'failed'
+                         BEGIN
+                             SELECT RAISE(ABORT, 'injected_osdrop_abort');
+                         END;",
+                        target.replace('\'', "''")
+                    );
+                    tx.execute_batch(&sql).expect("create trigger");
+                    Ok(())
+                })
+                .await
+                .expect("install trigger");
+        }
+
+        std::thread::spawn(move || {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            drop(rx);
+        })
+        .join()
+        .expect("join drop thread");
+
+        // Let the scheduled cleanup hit ABORT and arm background retry while fault is active.
+        tokio::time::sleep(StdDuration::from_millis(60)).await;
+        assert_eq!(
+            read_run(r_unsent.clone()).await,
+            ("running".to_owned(), None)
+        );
+        assert_eq!(failed_event_count(&r_unsent), 0);
+
+        // Drop the trigger WITHOUT calling reconnect/reconcile/pending_count.
+        store
+            .write(|tx| {
+                tx.execute_batch("DROP TRIGGER IF EXISTS trg_osdrop_abort;")
+                    .expect("drop trigger");
+                Ok(())
+            })
+            .await
+            .expect("drop trigger");
+
+        let deadline = tokio::time::Instant::now() + StdDuration::from_secs(3);
+        loop {
+            let (status, _) = read_run(r_unsent.clone()).await;
+            if status == "failed" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "non-Tokio receiver Drop background retry did not recover unsent run after ABORT cleared"
+            );
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+
+        assert_eq!(
+            read_run(r_unsent.clone()).await,
+            (
+                "failed".to_owned(),
+                Some("ERR_DISPATCH_SEND_FAILED".to_owned())
+            )
+        );
+        assert_eq!(
+            read_run(r_deliv.clone()).await,
+            ("running".to_owned(), None)
+        );
+        assert_eq!(failed_event_count(&r_unsent), 1);
+        assert_eq!(failed_event_count(&r_deliv), 0);
     }
 }

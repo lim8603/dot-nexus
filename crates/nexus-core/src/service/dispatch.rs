@@ -10,7 +10,7 @@
 //! Actual WebSocket I/O runs outside all locks in a dedicated per-connection outbound task
 //! draining the worker's single FIFO `mpsc::Receiver<WorkerServerFrame>`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -309,15 +309,16 @@ impl OutboundQueueShared {
 }
 
 /// Gate-owned single-FIFO receiver drained by a worker's WebSocket outbound pump (`REQ-009 R2`,
-/// `REQ-010 R1`, `REQ-039 R1`, `REQ-040 R1`).
+/// `REQ-010 R1`, `REQ-039 R1`, `REQ-040 R1`, `REQ-042 R2`).
 ///
-/// Paired with a mandatory [`CancellationToken`] so saturation, detach, replacement, or receiver
-/// drop uniformly purges unsent requests and transitions their DB rows to
-/// `failed (ERR_DISPATCH_SEND_FAILED)`.
+/// Paired with a mandatory [`CancellationToken`] and the hub's Tokio [`tokio::runtime::Handle`]
+/// so saturation, detach, replacement, or receiver drop (even on a non-Tokio OS thread) uniformly
+/// purges unsent requests and transitions their DB rows to `failed (ERR_DISPATCH_SEND_FAILED)`.
 pub struct WorkerOutboundReceiver {
     worker_id: String,
     shared: OutboundQueueShared,
     service: DispatchService,
+    runtime_handle: tokio::runtime::Handle,
 }
 
 impl std::fmt::Debug for WorkerOutboundReceiver {
@@ -399,21 +400,23 @@ impl Drop for WorkerOutboundReceiver {
     fn drop(&mut self) {
         let has_pending = self.shared.mark_receiver_dropped_preserving_unsent();
         if has_pending {
-            if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                let service = self.service.clone();
-                let worker_id = self.worker_id.clone();
-                let shared = self.shared.clone();
-                rt.spawn(async move {
-                    if let Err(err) = service.finalize_closed_outbound(&worker_id, &shared).await {
-                        tracing::warn!(
-                            worker_id = %worker_id,
-                            error = %err,
-                            "unsent dispatch failure cleanup after receiver drop failed; scheduling background reconciliation"
-                        );
-                        service.spawn_pending_send_failure_retry();
-                    }
-                });
-            }
+            let service = self.service.clone();
+            let worker_id = self.worker_id.clone();
+            let shared = self.shared.clone();
+            let rt = self.runtime_handle.clone();
+            // Always schedule on the captured hub Tokio runtime handle so dropping this receiver
+            // outside a Tokio thread context (e.g. `std::thread::spawn`) still runs cleanup and
+            // background reconciliation (`REQ-042 R2`).
+            self.runtime_handle.spawn(async move {
+                if let Err(err) = service.finalize_closed_outbound(&worker_id, &shared).await {
+                    tracing::warn!(
+                        worker_id = %worker_id,
+                        error = %err,
+                        "unsent dispatch failure cleanup after receiver drop failed; scheduling background reconciliation"
+                    );
+                    service.spawn_pending_send_failure_retry_on(&rt);
+                }
+            });
         }
     }
 }
@@ -651,11 +654,13 @@ impl DispatchService {
             gate.outbound = Some(shared.clone());
             // Construct the receiver inside the owned task after flush succeeds so if the caller
             // aborts mid-await, dropping the JoinHandle drops the receiver and closes the new
-            // channel cleanly.
+            // channel cleanly. Capture the hub's Tokio handle so synchronous Drop works from any
+            // thread (`REQ-042 R2`).
             Ok(WorkerOutboundReceiver {
                 worker_id,
                 shared,
                 service: svc.clone(),
+                runtime_handle: tokio::runtime::Handle::current(),
             })
         });
 
@@ -795,9 +800,10 @@ impl DispatchService {
         false
     }
 
-    /// Spawns at most one background reconciliation loop when a non-fallible synchronous receiver
-    /// `Drop` encounters a transient SQLite failure (`REQ-041 R1`).
-    fn spawn_pending_send_failure_retry(&self) {
+    /// Spawns at most one background reconciliation loop on `rt` when an already-committed path
+    /// (such as synchronous receiver `Drop` or post-commit Kill Switch cleanup) encounters a
+    /// transient SQLite failure (`REQ-041 R1`, `REQ-042 R1/R2`).
+    fn spawn_pending_send_failure_retry_on(&self, rt: &tokio::runtime::Handle) {
         if self
             .gates
             .retry_running
@@ -806,10 +812,6 @@ impl DispatchService {
         {
             return;
         }
-        let Ok(rt) = tokio::runtime::Handle::try_current() else {
-            self.gates.retry_running.store(false, Ordering::SeqCst);
-            return;
-        };
 
         struct RetryGuard {
             flag: Arc<AtomicBool>,
@@ -1400,13 +1402,21 @@ impl DispatchService {
 
             // STILL holding `DispatchFence.write()`: register every cancelled run in its worker's
             // `WorkerOutboundGate`, enqueue `dispatch.cancel` onto the same single FIFO channel
-            // for runs that were `running`, and flush any unsent runs purged from saturated/closed
-            // channels (`REQ-009 R2`, `REQ-010 R1`, `REQ-038 R1`, `REQ-039 R1`, `REQ-041 R1`).
+            // for runs that were `running`, and flush purged unsent runs strictly per touched
+            // worker gate (`REQ-009 R2`, `REQ-010 R1`, `REQ-038 R1`, `REQ-039 R1`, `REQ-041 R1`,
+            // `REQ-042 R1`).
+            //
+            // Because the Kill Switch state, cancellations, and audit message have ALREADY
+            // committed above, a post-commit failure while flushing a worker's purged sibling runs
+            // MUST NOT turn this committed Kill Switch response into an API error (nor roll back
+            // other workers' gates); affected run IDs stay retained in their worker gate and are
+            // recovered by background/explicit reconciliation.
             let cancelled_run_set: HashSet<&str> = commit
                 .cancelled_runs
                 .iter()
                 .map(|(_, rid, _)| rid.as_str())
                 .collect();
+            let mut touched_workers = BTreeSet::new();
             for (worker_id, run_id, was_running) in &commit.cancelled_runs {
                 let gate_arc = svc.gates.gate_for(worker_id);
                 let mut gate = gate_arc.lock().await;
@@ -1418,9 +1428,27 @@ impl DispatchService {
                     });
                     gate.enqueue_cancel_or_disconnect(frame, &cancelled_run_set);
                 }
+                touched_workers.insert(worker_id.clone());
             }
-            flush_all_gates_under_write_fence(&svc.gates, &svc.store, &svc.clock, &svc.events)
-                .await?;
+            let mut any_flush_failed = false;
+            for worker_id in touched_workers {
+                let gate_arc = svc.gates.gate_for(&worker_id);
+                let mut gate = gate_arc.lock().await;
+                if let Err(err) =
+                    flush_gate_pending_send_failures(&mut gate, &svc.store, &svc.clock, &svc.events)
+                        .await
+                {
+                    tracing::warn!(
+                        worker_id = %worker_id,
+                        error = %err,
+                        "purged unsent run cleanup failed after kill switch commit; retained in worker gate for reconciliation"
+                    );
+                    any_flush_failed = true;
+                }
+            }
+            if any_flush_failed {
+                svc.spawn_pending_send_failure_retry_on(&tokio::runtime::Handle::current());
+            }
 
             Ok(KillSwitchResponse {
                 state: commit.state,
@@ -1563,40 +1591,6 @@ async fn flush_gate_pending_send_failures(
     let count = snapshot.len();
     mark_purged_runs_send_failed(store, clock, events, snapshot.clone()).await?;
     gate.pending_send_fail_run_ids.remove_all(&snapshot);
-    Ok(count)
-}
-
-/// Flushes retained unsent `DispatchRequest` run IDs across every worker gate in a single atomic
-/// SQLite transaction while the caller holds `DispatchFence.write()` (`REQ-041 R1`).
-///
-/// IDs are cleared from each gate ONLY after SQLite `COMMIT` succeeds.
-async fn flush_all_gates_under_write_fence(
-    gates: &WorkerGateRegistry,
-    store: &Arc<HubStore>,
-    clock: &Arc<dyn Clock>,
-    events: &Arc<dyn EventPublisher>,
-) -> Result<usize, DomainError> {
-    let all_gates = gates.all_gates_sorted();
-    let mut per_worker_snapshots: Vec<(Arc<AsyncMutex<WorkerGateState>>, Vec<String>)> = Vec::new();
-    let mut all_run_ids = Vec::new();
-    for (_worker_id, gate_arc) in all_gates {
-        let mut gate = gate_arc.lock().await;
-        gate.harvest_dead_outbound();
-        if !gate.pending_send_fail_run_ids.is_empty() {
-            let snap = gate.pending_send_fail_run_ids.snapshot();
-            all_run_ids.extend(snap.iter().cloned());
-            per_worker_snapshots.push((Arc::clone(&gate_arc), snap));
-        }
-    }
-    if all_run_ids.is_empty() {
-        return Ok(0);
-    }
-    let count = all_run_ids.len();
-    mark_purged_runs_send_failed(store, clock, events, all_run_ids).await?;
-    for (gate_arc, snap) in per_worker_snapshots {
-        let mut gate = gate_arc.lock().await;
-        gate.pending_send_fail_run_ids.remove_all(&snap);
-    }
     Ok(count)
 }
 
