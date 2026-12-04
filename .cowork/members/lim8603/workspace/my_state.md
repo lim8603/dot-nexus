@@ -11,7 +11,7 @@
 | 이름 | lim8603 |
 | 역할 (Role ID) | 프로젝트 오너 (Master) |
 | 활성 Milestone | `MS-2` (`project_state.md` 기준) |
-| 마지막 갱신일 | 2026-12-03 |
+| 마지막 갱신일 | 2026-12-04 |
 | 참조 세션 로그 | `session_2026-12-03_001.md` |
 
 ---
@@ -23,7 +23,7 @@
 | `TASK-004` | 허브 HTTP/WS(`axum` + `tokio-rustls`) 방·메시지·스트리밍 파일·Human Presence·mDNS | `MS-1` | Done | 100% | 없음 (`REQ-029` 0/0/0 사인오프) |
 | `TASK-005` | 내장 Web UI(Preact + Signals + Vite → `rust-embed`, `T2` `embedded-ui` feature) | `MS-1` | Done | 100% | 없음 (`REQ-033` 0/0/0 사인오프) |
 | `TASK-006` | 공유 자원 락 · Fencing Token(`lease_id`) · FIFO 대기 큐 원자 승격 · 복구 엔진 | `MS-2` | Done | 100% | 없음 (`REQ-037` 0/0/2 사인오프 + R1·R2 보완 및 테스트 도메인 리네임 `199d15c`, Rust 98/98 통과) |
-| `TASK-007` | 동적 지휘자 · 멘션 파서 · 방 턴 예산 · Kill Switch/Resume · `DispatchFence`/`WorkerOutboundGate` · `admin` CLI | `MS-2` | Review | 100% | 없음 (`REQ-038`~`040` 전수 해소 `880d74f`, `REQ-041` 최종 재검증 대기, Rust 117/117 통과) |
+| `TASK-007` | 동적 지휘자 · 멘션 파서 · 방 턴 예산 · Kill Switch/Resume · `DispatchFence`/`WorkerOutboundGate` · `admin` CLI | `MS-2` | Review | 100% | 없음 (`REQ-038`~`041` 전수 해소 `eb7c7e5`, `REQ-042` 최종 재검증 대기, Rust 118/118 통과) |
 
 ---
 
@@ -47,11 +47,13 @@
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: **`REQ-041` 최종 재검증 결과 수신 및 사인오프** → `TASK-007` `Done` 확정 후 `TASK-008` 착수.
+- 다음 순서: **`REQ-042` 최종 재검증 결과 수신 및 사인오프** → `TASK-007` `Done` 확정 후 `TASK-008` 착수.
 
 ---
 
 ## 최근 결정/작업 메모
+
+- 2026-12-04: `REQ-041` (`review_2026-12-03_006.md`, Critical 0 · Major 1 · Minor 0) 반입 및 R1 해소(`eb7c7e5`: `WorkerGateState`에 `PendingSendFailSet` 도입으로 미전송 `run_id`를 SQLite `COMMIT` 전까지 보존하고 `attach`/`detach`/`close`/포화 취소/사멸 채널 감지 전 경로 오류 전파·재시도 복구, `Drop` 실패 시 단일 플라이트 백그라운드 재조정 및 7경로 SQLite `ABORT` 롤백 회귀 테스트 추가; `fmt`/`clippy --locked` 양 feature 경고 0건 · **Rust 118/118** · `leader_budget_killswitch` **13/13** · CLI **7/7** 양 feature 통과) → `REQ-042` 최종 재검증 발행.
 
 - 2026-12-03: `REQ-040` (`review_2026-12-03_005.md`, Critical 0 · Major 1 · Minor 0) 반입 및 R1 해소(`880d74f`: `OutboundQueueInner` `pending_fail_run_ids` + 단일 종료 드레인 도입으로 포화/일반 해제/교체/수신부 Drop/명시적 `close`/`dispatch_start` 사멸 채널 모두 미전송 요청을 `ERR_DISPATCH_SEND_FAILED`로 마감하고 기인도 프레임은 `running` 보존; `fmt`/`clippy --locked` 양 feature 경고 0건 · **Rust 117/117** · `leader_budget_killswitch` **12/12** · CLI **7/7** 양 feature 통과) → `REQ-041` 최종 재검증 발행·발송 후 세션 마감(`session_2026-12-03_001.md`).
 
