@@ -172,6 +172,7 @@ export type KillSwitchScope = "room" | "global";
 export interface KillSwitchStateDto {
   global: boolean;
   rooms: string[];
+  revision?: number;
 }
 
 export interface LockListResponse {

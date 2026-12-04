@@ -927,6 +927,7 @@ async fn kill_switch_cancels_runs_and_summarizing_threads_and_requires_explicit_
         .expect("room kill switch");
     assert!(!ks_res.state.global);
     assert_eq!(ks_res.state.rooms, vec!["general".to_owned()]);
+    assert_eq!(ks_res.state.revision, 1);
     assert_eq!(ks_res.cancelled_runs, 2);
     assert_eq!(ks_res.cancelled_threads, 1);
 
@@ -1038,6 +1039,7 @@ async fn kill_switch_cancels_runs_and_summarizing_threads_and_requires_explicit_
         .await
         .expect("resume general");
     assert!(resumed.rooms.is_empty());
+    assert_eq!(resumed.revision, 2);
 
     let m_after_resume = state
         .room
@@ -1083,6 +1085,7 @@ async fn kill_switch_cancels_runs_and_summarizing_threads_and_requires_explicit_
         .await
         .expect("global kill switch");
     assert!(gks.state.global);
+    assert_eq!(gks.state.revision, 3);
     assert_eq!(gks.cancelled_runs, 2); // `r_r2_running` + `m_after_resume`'s queued run
     assert_eq!(gks.cancelled_threads, 1); // `t_r2_exec`
 }

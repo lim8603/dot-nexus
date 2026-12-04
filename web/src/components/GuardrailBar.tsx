@@ -1,5 +1,4 @@
 import { useEffect, useState } from "preact/hooks";
-import { adminListHumans } from "../lib/api";
 import {
   MAX_ROOM_TURN_BUDGET,
   classifyRoomBudget,
@@ -12,6 +11,7 @@ import {
   activeRoom,
   humansOnline,
   killSwitch,
+  loadActiveAdminHumans,
   me,
   pendingControlAction,
   resumeKillSwitchAction,
@@ -76,21 +76,19 @@ export function GuardrailBar() {
   useEffect(() => {
     setPopover("none");
     setBudgetError(null);
+    setAdminHumans([]);
   }, [currentRoom?.room_id, currentMe?.human_id, currentMe?.role]);
 
   // Lazily load persisted active Human accounts when Admin opens the leader selector.
+  // Routes `401` through `loadActiveAdminHumans` so expired sessions sign out immediately (`REQ-044 R3`).
   useEffect(() => {
     if (popover !== "leader" || !isAdmin) return;
     let cancelled = false;
-    void adminListHumans()
-      .then((res) => {
-        if (!cancelled) {
-          setAdminHumans(res.humans.filter((h) => h.is_active));
-        }
-      })
-      .catch(() => {
-        // Fallback cleanly to `humansOnline` + `me` if listing fails.
-      });
+    void loadActiveAdminHumans().then((activeList) => {
+      if (!cancelled && activeList !== null) {
+        setAdminHumans(activeList);
+      }
+    });
     return () => {
       cancelled = true;
     };

@@ -1276,6 +1276,7 @@ impl DispatchService {
                                     "UPDATE hub_state
                                      SET global_kill_switch = 1,
                                          kill_reason = ?1,
+                                         kill_switch_revision = kill_switch_revision + 1,
                                          updated_at = ?2
                                      WHERE id = 1",
                                     params![reason_clean, now_str],
@@ -1297,6 +1298,14 @@ impl DispatchService {
                                         "Room '{rid}' was not found."
                                     )));
                                 }
+                                tx.execute(
+                                    "UPDATE hub_state
+                                     SET kill_switch_revision = kill_switch_revision + 1,
+                                         updated_at = ?1
+                                     WHERE id = 1",
+                                    params![now_str],
+                                )
+                                .map_err(map_sqlite_err)?;
                             }
                         }
 
@@ -1505,6 +1514,7 @@ impl DispatchService {
                                     "UPDATE hub_state
                                      SET global_kill_switch = 0,
                                          kill_reason = NULL,
+                                         kill_switch_revision = kill_switch_revision + 1,
                                          updated_at = ?1
                                      WHERE id = 1",
                                     params![now_str],
@@ -1526,6 +1536,14 @@ impl DispatchService {
                                         "Room '{rid}' was not found."
                                     )));
                                 }
+                                tx.execute(
+                                    "UPDATE hub_state
+                                     SET kill_switch_revision = kill_switch_revision + 1,
+                                         updated_at = ?1
+                                     WHERE id = 1",
+                                    params![now_str],
+                                )
+                                .map_err(map_sqlite_err)?;
                             }
                         }
 
@@ -1680,15 +1698,19 @@ const fn cancel_reason_str(reason: CancelReason) -> &'static str {
 }
 
 fn query_kill_switch_state(conn: &rusqlite::Connection) -> Result<KillSwitchStateDto, DomainError> {
-    let global: bool = conn
+    let (global, revision): (bool, u64) = conn
         .query_row(
-            "SELECT global_kill_switch FROM hub_state WHERE id = 1",
+            "SELECT global_kill_switch, kill_switch_revision FROM hub_state WHERE id = 1",
             [],
-            |r| r.get::<_, i64>(0).map(|v| v != 0),
+            |r| {
+                let g: i64 = r.get(0)?;
+                let rev: i64 = r.get(1)?;
+                Ok((g != 0, u64::try_from(rev).unwrap_or(0)))
+            },
         )
         .optional()
         .map_err(map_sqlite_err)?
-        .unwrap_or(false);
+        .unwrap_or((false, 0));
 
     let mut stmt = conn
         .prepare("SELECT room_id FROM rooms WHERE kill_switch = 1 ORDER BY room_id ASC")
@@ -1701,7 +1723,11 @@ fn query_kill_switch_state(conn: &rusqlite::Connection) -> Result<KillSwitchStat
         rooms.push(row.map_err(map_sqlite_err)?);
     }
 
-    Ok(KillSwitchStateDto { global, rooms })
+    Ok(KillSwitchStateDto {
+        global,
+        rooms,
+        revision,
+    })
 }
 
 fn collect_active_runs_in_tx(

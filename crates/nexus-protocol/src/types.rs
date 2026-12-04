@@ -703,13 +703,17 @@ pub struct SkillMetadataDto {
     pub sha256: String,
 }
 
-/// Kill Switch state snapshot (`BR-006`).
+/// Kill Switch state snapshot (`BR-006`, `REQ-044 R2`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct KillSwitchStateDto {
     /// Whether the global hub Kill Switch is active.
     pub global: bool,
     /// Room IDs currently under a room-scoped Kill Switch.
     pub rooms: Vec<String>,
+    /// Monotonic server-authoritative SQLite commit revision incremented on every room or global
+    /// Kill Switch / Resume transition so UI clients reject older REST or WS frames (`REQ-044 R2`).
+    #[serde(default)]
+    pub revision: u64,
 }
 
 /// Request body for `POST /api/v1/auth/login` (`interface_contract.md` §2.1).

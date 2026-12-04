@@ -2902,6 +2902,44 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), DomainError> {
             .map_err(map_sqlite_error)?;
         }
 
+        // v6: monotonic `hub_state.kill_switch_revision` so REST and WS Kill Switch snapshots share
+        // a strict total commit order across clients and restarts (`REQ-044 R2`).
+        if !applied.contains(&6) {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS hub_state (
+                     id INTEGER PRIMARY KEY NOT NULL CHECK (id = 1),
+                     global_kill_switch INTEGER NOT NULL DEFAULT 0 CHECK (global_kill_switch IN (0, 1)),
+                     kill_reason TEXT NULL,
+                     next_lease_id INTEGER NOT NULL DEFAULT 1 CHECK (next_lease_id >= 1),
+                     kill_switch_revision INTEGER NOT NULL DEFAULT 0 CHECK (kill_switch_revision >= 0),
+                     updated_at TEXT NOT NULL
+                 );",
+            )
+            .map_err(map_sqlite_error)?;
+            if !table_has_column(tx, "hub_state", "kill_switch_revision")? {
+                tx.execute(
+                    "ALTER TABLE hub_state
+                     ADD COLUMN kill_switch_revision INTEGER NOT NULL DEFAULT 0
+                     CHECK (kill_switch_revision >= 0)",
+                    [],
+                )
+                .map_err(map_sqlite_error)?;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO hub_state
+                    (id, global_kill_switch, kill_reason, next_lease_id, kill_switch_revision, updated_at)
+                 VALUES (1, 0, NULL, 1, 0, '1970-01-01T00:00:00Z')",
+                [],
+            )
+            .map_err(map_sqlite_error)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at)
+                 VALUES (6, '0006_kill_switch_revision', ?1)",
+                params![now_str],
+            )
+            .map_err(map_sqlite_error)?;
+        }
+
         let fk_violations: usize = tx
             .prepare("PRAGMA foreign_key_check")
             .map_err(map_sqlite_error)?
@@ -3491,7 +3529,7 @@ mod tests {
 
             assert!(journal_mode.eq_ignore_ascii_case("wal"));
             assert_eq!(foreign_keys, 1);
-            assert_eq!(mig_count, 5);
+            assert_eq!(mig_count, 6);
 
             let writer_sync: i64 = store
                 .write(|tx| {
@@ -3512,7 +3550,7 @@ mod tests {
                 })
                 .await
                 .expect("read migration count after reopen");
-            assert_eq!(mig_count, 5);
+            assert_eq!(mig_count, 6);
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -3781,7 +3819,7 @@ mod tests {
                 })
                 .await
                 .expect("migration count");
-            assert_eq!(mig_count, 5);
+            assert_eq!(mig_count, 6);
 
             // Existing quarantined row metadata (attempts=3, last_error) must be preserved.
             let (q_attempts, q_err): (i64, String) = store
@@ -3843,7 +3881,7 @@ mod tests {
                 })
                 .await
                 .expect("verify idempotent reopen");
-            assert_eq!(mig_count, 5);
+            assert_eq!(mig_count, 6);
             assert_eq!(row_count, 1, "only preserved quarantined row remains");
         }
 
@@ -5348,7 +5386,7 @@ mod tests {
             })
             .await
             .expect("read migration count");
-        assert_eq!(mig_count, 5);
+        assert_eq!(mig_count, 6);
 
         seed_base_fixtures(&store).await;
         let t0 = Utc.with_ymd_and_hms(2026, 11, 27, 14, 30, 0).unwrap();

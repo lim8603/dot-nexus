@@ -25,14 +25,17 @@ import {
   humansOnline,
   kickWorkerAction,
   killSwitch,
+  loadActiveAdminHumans,
   locks,
   me,
   pendingControlAction,
+  refreshLocks,
   removeLockWaiterAction,
   resumeKillSwitchAction,
   rooms,
   setRoomBudgetAction,
   setRoomLeaderAction,
+  signInWithHumanToken,
   signOut,
   transferRoomLeaderAction,
   triggerKillSwitchAction,
@@ -198,51 +201,259 @@ describe("Guardrail & coordination pure helpers (TASK-008)", () => {
 });
 
 describe("Coordination store actions, WS sync, and race guards (TASK-008)", () => {
-  it("keeps room.kill_switch synchronized with live kill_switch.updated WS events and prevents stale REST overwrite", async () => {
+  it("enforces bidirectional Kill Switch server revision ordering across REST, delayed WS frames, and delayed room.updated (REQ-044 R2)", async () => {
     me.value = ADMIN;
     rooms.value = [sampleRoom({ room_id: "general", name: "general", kill_switch: false })];
     activeRoomId.value = "general";
 
-    let resolveTrigger!: (val: {
-      state: { global: boolean; rooms: string[] };
-      cancelled_runs: number;
-      cancelled_threads: number;
-    }) => void;
-    const triggerPromise = triggerKillSwitchAction(
-      { scope: "room", room_id: "general" },
-      () =>
-        new Promise((resolve) => {
-          resolveTrigger = resolve;
-        }),
-    );
-
-    // A fresher WS `kill_switch.updated` arrives (e.g. another Admin already resumed) BEFORE
-    // our older REST response resolves.
+    // Initial snapshot establishes revision 1 (`global=false`).
     handleWsFrame(
-      { type: "kill_switch.updated", payload: { global: false, rooms: ["general"] } },
+      {
+        type: "snapshot.init",
+        payload: {
+          me: ADMIN,
+          humans_online: [],
+          rooms: [sampleRoom({ room_id: "general", name: "general", kill_switch: false })],
+          workers: [],
+          locks: [],
+          waiters: [],
+          kill_switch: { global: false, rooms: [], revision: 1 },
+        },
+      },
       false,
     );
-    expect(killSwitch.value.rooms).toEqual(["general"]);
+    expect(killSwitch.value).toEqual({ global: false, rooms: [], revision: 1 });
+
+    // Direction A (REQ-044 R2): REST `Kill All` commits rev=4 and returns BEFORE delayed earlier WS
+    // frames (rev=2 kill, rev=3 resume) arrive on the socket.
+    const killResp = await triggerKillSwitchAction({ scope: "global" }, async () => ({
+      state: { global: true, rooms: [], revision: 4 },
+      cancelled_runs: 1,
+      cancelled_threads: 0,
+    }));
+    expect(killResp?.state.revision).toBe(4);
+    expect(killSwitch.value).toEqual({ global: true, rooms: [], revision: 4 });
+
+    // Delayed earlier WS frames (rev=2, rev=3 `global=false`) MUST be discarded.
+    handleWsFrame(
+      { type: "kill_switch.updated", payload: { global: true, rooms: [], revision: 2 } },
+      false,
+    );
+    handleWsFrame(
+      { type: "kill_switch.updated", payload: { global: false, rooms: [], revision: 3 } },
+      false,
+    );
+    expect(killSwitch.value).toEqual({ global: true, rooms: [], revision: 4 });
+
+    // Room Kill Switch commits rev=5 (`rooms: ["general"]`), followed by a delayed `room.updated`
+    // carrying stale `kill_switch: false` -> authoritative rev=5 room state MUST be preserved.
+    await triggerKillSwitchAction({ scope: "room", room_id: "general" }, async () => ({
+      state: { global: true, rooms: ["general"], revision: 5 },
+      cancelled_runs: 0,
+      cancelled_threads: 0,
+    }));
+    expect(killSwitch.value).toEqual({ global: true, rooms: ["general"], revision: 5 });
     expect(rooms.value[0]?.kill_switch).toBe(true);
 
     handleWsFrame(
-      { type: "kill_switch.updated", payload: { global: false, rooms: [] } },
+      {
+        type: "room.updated",
+        payload: sampleRoom({ room_id: "general", name: "general", kill_switch: false }),
+      },
       false,
     );
-    expect(killSwitch.value.rooms).toEqual([]);
+    expect(rooms.value[0]?.kill_switch).toBe(true);
+
+    // Direction B (reverse race): delayed REST rev=6 resolves AFTER fresher WS rev=7 arrived.
+    let resolveDelayedRest!: (val: {
+      state: { global: boolean; rooms: string[]; revision: number };
+      cancelled_runs: number;
+      cancelled_threads: number;
+    }) => void;
+    const delayedRestPromise = triggerKillSwitchAction(
+      { scope: "room", room_id: "general" },
+      () =>
+        new Promise((resolve) => {
+          resolveDelayedRest = resolve;
+        }),
+    );
+
+    handleWsFrame(
+      { type: "kill_switch.updated", payload: { global: true, rooms: ["general"], revision: 6 } },
+      false,
+    );
+    handleWsFrame(
+      { type: "kill_switch.updated", payload: { global: false, rooms: [], revision: 7 } },
+      false,
+    );
+    expect(killSwitch.value).toEqual({ global: false, rooms: [], revision: 7 });
     expect(rooms.value[0]?.kill_switch).toBe(false);
 
-    // Resolving the older trigger response MUST NOT clobber the fresher WS state.
-    resolveTrigger({
-      state: { global: false, rooms: ["general"] },
+    resolveDelayedRest({
+      state: { global: true, rooms: ["general"], revision: 6 },
       cancelled_runs: 1,
       cancelled_threads: 0,
     });
-    await triggerPromise;
+    await delayedRestPromise;
 
-    expect(killSwitch.value.rooms).toEqual([]);
+    expect(killSwitch.value).toEqual({ global: false, rooms: [], revision: 7 });
     expect(rooms.value[0]?.kill_switch).toBe(false);
     expect(pendingControlAction.value).toBeNull();
+  });
+
+  it("discards late manual GET /locks responses that resolve after force-release or a newer GET /locks (REQ-044 R1)", async () => {
+    me.value = ADMIN;
+    locks.value = [sampleLock({ resource_name: "docker", owner_worker_id: "w-owner-a", lease_id: 3 })];
+    waiters.value = [sampleWaiter({ resource_name: "docker", seq: 1, worker_id: "w-waiter-b" })];
+
+    // 1. Start manual Refresh A (reads stale owner A + waiter B, delayed in network).
+    let resolveManualA!: (v: { locks: ResourceLockDto[]; waiters: LockWaiterDto[] }) => void;
+    const manualRefreshA = refreshLocks(
+      () =>
+        new Promise((resolve) => {
+          resolveManualA = resolve;
+        }),
+    );
+
+    // 2. While Refresh A is in flight (WS disconnected), execute Force Release + post-release Refresh B.
+    let resolveRefreshB!: (v: { locks: ResourceLockDto[]; waiters: LockWaiterDto[] }) => void;
+    const forceReleasePromise = forceReleaseLockAction(
+      "docker",
+      async () => ({
+        released: true,
+        promoted_worker_id: "w-waiter-b",
+        promoted_lease_id: 4,
+      }),
+      () =>
+        new Promise((resolve) => {
+          resolveRefreshB = resolve;
+        }),
+    );
+    await flushMicrotasks();
+
+    // Refresh B completes FIRST with promoted owner B (lease #4, empty queue).
+    resolveRefreshB({
+      locks: [sampleLock({ resource_name: "docker", owner_worker_id: "w-waiter-b", lease_id: 4 })],
+      waiters: [],
+    });
+    await forceReleasePromise;
+    expect(locks.value[0]?.owner_worker_id).toBe("w-waiter-b");
+    expect(locks.value[0]?.lease_id).toBe(4);
+    expect(waiters.value).toEqual([]);
+
+    // 3. Delayed manual Refresh A resolves LATE with old owner A (lease #3) + waiter B -> MUST be discarded!
+    resolveManualA({
+      locks: [sampleLock({ resource_name: "docker", owner_worker_id: "w-owner-a", lease_id: 3 })],
+      waiters: [sampleWaiter({ resource_name: "docker", seq: 1, worker_id: "w-waiter-b" })],
+    });
+    await manualRefreshA;
+    expect(locks.value[0]?.owner_worker_id).toBe("w-waiter-b");
+    expect(locks.value[0]?.lease_id).toBe(4);
+    expect(waiters.value).toEqual([]);
+
+    // 4. Two overlapping manual refreshes completing in reverse order keep only the newer request.
+    let resolveOld!: (v: { locks: ResourceLockDto[]; waiters: LockWaiterDto[] }) => void;
+    let resolveNew!: (v: { locks: ResourceLockDto[]; waiters: LockWaiterDto[] }) => void;
+    const reqOld = refreshLocks(
+      () =>
+        new Promise((resolve) => {
+          resolveOld = resolve;
+        }),
+    );
+    const reqNew = refreshLocks(
+      () =>
+        new Promise((resolve) => {
+          resolveNew = resolve;
+        }),
+    );
+    resolveNew({
+      locks: [sampleLock({ resource_name: "docker", owner_worker_id: "w-newer", lease_id: 9 })],
+      waiters: [],
+    });
+    await reqNew;
+    resolveOld({
+      locks: [sampleLock({ resource_name: "docker", owner_worker_id: "w-older", lease_id: 2 })],
+      waiters: [],
+    });
+    await reqOld;
+    expect(locks.value[0]?.owner_worker_id).toBe("w-newer");
+    expect(locks.value[0]?.lease_id).toBe(9);
+  });
+
+  it("forces sign-out on 401 from auxiliary lock refreshes and admin human listing, while ignoring stale 401s from ended sessions (REQ-044 R3)", async () => {
+    // 1. Secondary GET /locks returns 401 after force-release -> immediate sign-out.
+    me.value = ADMIN;
+    locks.value = [sampleLock()];
+    await forceReleaseLockAction(
+      "docker",
+      async () => ({ released: true, promoted_worker_id: null, promoted_lease_id: null }),
+      async () => {
+        throw new ApiClientError(401, "ERR_UNAUTHORIZED", "Session revoked");
+      },
+    );
+    expect(me.value).toBeNull();
+    expect(locks.value).toEqual([]);
+
+    // 2. Secondary GET /locks returns 401 after waiter removal -> immediate sign-out.
+    me.value = ADMIN;
+    waiters.value = [sampleWaiter()];
+    await removeLockWaiterAction(
+      "docker",
+      "w-gemini",
+      async () => ({ cancelled: true }),
+      async () => {
+        throw new ApiClientError(401, "ERR_UNAUTHORIZED", "Session expired");
+      },
+    );
+    expect(me.value).toBeNull();
+    expect(waiters.value).toEqual([]);
+
+    // 3. Auxiliary `loadActiveAdminHumans` returns 401 -> immediate sign-out; non-401 falls back cleanly.
+    me.value = ADMIN;
+    const fallback = await loadActiveAdminHumans(async () => {
+      throw new ApiClientError(503, "ERR_UNAVAILABLE", "Transient");
+    });
+    expect(fallback).toBeNull();
+    expect(me.value).toEqual(ADMIN);
+    expect(globalError.value).toBeNull();
+
+    const expired = await loadActiveAdminHumans(async () => {
+      throw new ApiClientError(401, "ERR_UNAUTHORIZED", "Expired");
+    });
+    expect(expired).toBeNull();
+    expect(me.value).toBeNull();
+
+    // 4. Stale 401 from an ended session MUST NOT terminate a newly signed-in session.
+    me.value = ADMIN;
+    let rejectStaleHumans!: (err: unknown) => void;
+    let rejectStaleLocks!: (err: unknown) => void;
+    const staleHumansPromise = loadActiveAdminHumans(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectStaleHumans = reject;
+        }),
+    );
+    const staleForcePromise = forceReleaseLockAction(
+      "docker",
+      async () => ({ released: true, promoted_worker_id: null, promoted_lease_id: null }),
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectStaleLocks = reject;
+        }),
+    );
+    await flushMicrotasks();
+
+    // End session 1 and sign in fresh session 2.
+    await signOut(async () => ({ logged_out: true }));
+    const ADMIN2: HumanIdentity = { human_id: "admin2", display_name: "Admin 2", role: "admin" };
+    await signInWithHumanToken("dnx_h_admin2_fresh", async () => ADMIN2);
+    expect(me.value).toEqual(ADMIN2);
+
+    // Late 401s from session 1 settle -> session 2 MUST stay active!
+    rejectStaleHumans(new ApiClientError(401, "ERR_UNAUTHORIZED", "Old session revoked"));
+    rejectStaleLocks(new ApiClientError(401, "ERR_UNAUTHORIZED", "Old session revoked"));
+    await Promise.all([staleHumansPromise, staleForcePromise]);
+    expect(me.value).toEqual(ADMIN2);
   });
 
   it("blocks Member from Admin mutations and prevents stale lock GET from clobbering newer lock.updated WS frames", async () => {
@@ -447,7 +658,7 @@ describe("TASK-008 UI panels jsdom rendering & RBAC enforcement", () => {
       expect(container.textContent).toContain("Kill All");
 
       handleWsFrame(
-        { type: "kill_switch.updated", payload: { global: true, rooms: ["general"] } },
+        { type: "kill_switch.updated", payload: { global: true, rooms: ["general"], revision: 2 } },
         false,
       );
       render(h("div", {}, [h(GuardrailBar, {}), h(GuardrailBanners, {})]), container);
@@ -456,6 +667,19 @@ describe("TASK-008 UI panels jsdom rendering & RBAC enforcement", () => {
       expect(container.textContent).toContain("Kill Switch active (Global + #general)");
       expect(container.textContent).toContain("Resume #general");
       expect(container.textContent).toContain("Resume Global");
+
+      // Delayed earlier WS frame (rev=1, global=false) MUST NOT revert Stop/Resume buttons in DOM.
+      handleWsFrame(
+        { type: "kill_switch.updated", payload: { global: false, rooms: [], revision: 1 } },
+        false,
+      );
+      render(h("div", {}, [h(GuardrailBar, {}), h(GuardrailBanners, {})]), container);
+      await flushMicrotasks();
+
+      expect(container.textContent).toContain("Kill Switch active (Global + #general)");
+      expect(container.textContent).toContain("Resume #general");
+      expect(container.textContent).toContain("Resume Global");
+      expect(container.textContent).not.toContain("Kill All");
     } finally {
       render(null, container);
       container.remove();

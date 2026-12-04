@@ -2037,15 +2037,19 @@ impl RoomService {
                 let workers = query_all_workers(conn)?;
                 let locks = query_all_locks(conn)?;
                 let waiters = query_all_lock_waiters(conn)?;
-                let global_ks: bool = conn
+                let (global_ks, ks_revision): (bool, u64) = conn
                     .query_row(
-                        "SELECT global_kill_switch FROM hub_state WHERE id = 1",
+                        "SELECT global_kill_switch, kill_switch_revision FROM hub_state WHERE id = 1",
                         [],
-                        |row| row.get::<_, i64>(0).map(|v| v != 0),
+                        |row| {
+                            let g: i64 = row.get(0)?;
+                            let rev: i64 = row.get(1)?;
+                            Ok((g != 0, u64::try_from(rev).unwrap_or(0)))
+                        },
                     )
                     .optional()
                     .map_err(map_sqlite_err)?
-                    .unwrap_or(false);
+                    .unwrap_or((false, 0));
                 let killed_rooms: Vec<String> = rooms
                     .iter()
                     .filter(|r| r.kill_switch)
@@ -2062,6 +2066,7 @@ impl RoomService {
                     kill_switch: KillSwitchStateDto {
                         global: global_ks,
                         rooms: killed_rooms,
+                        revision: ks_revision,
                     },
                 })
             })

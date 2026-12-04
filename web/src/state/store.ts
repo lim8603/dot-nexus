@@ -3,6 +3,7 @@ import {
   ApiClientError,
   adminForceReleaseLock,
   adminKickWorker,
+  adminListHumans,
   adminRemoveLockWaiter,
   adminResumeKillSwitch,
   adminSetRoomBudget,
@@ -27,6 +28,7 @@ import type {
   AttachmentDto,
   AuthModeResponse,
   CreateRoomRequest,
+  HumanAccountDto,
   HumanIdentity,
   HumanPresenceDto,
   KillSwitchRequest,
@@ -360,7 +362,7 @@ export const humansOnline = signal<HumanPresenceDto[]>([]);
 export const workers = signal<WorkerSummary[]>([]);
 export const locks = signal<ResourceLockDto[]>([]);
 export const waiters = signal<LockWaiterDto[]>([]);
-export const killSwitch = signal<KillSwitchStateDto>({ global: false, rooms: [] });
+export const killSwitch = signal<KillSwitchStateDto>({ global: false, rooms: [], revision: 0 });
 
 export const adminUsersModalOpen = signal<boolean>(false);
 export const globalError = signal<string | null>(null);
@@ -424,9 +426,19 @@ export async function probeSessionStatus(): Promise<SessionProbeResult> {
 let authGeneration = 0;
 /** Monotonic WS connection generation incremented on every disconnect so in-flight room loads know they crossed a gap (`REQ-031 R1`). */
 let wsConnectionGeneration = 0;
-/** Monotonic WS state versions preventing slower REST responses from clobbering fresher WS frames (`TASK-008`). */
-let lockSyncVersion = 0;
-let killSwitchSyncVersion = 0;
+/**
+ * Monotonic lock fetch epoch incremented on every new `GET /locks` request, lock mutation start,
+ * WS `lock.updated`/`snapshot.init`, and session reset so out-of-order REST or WS snapshots can
+ * never restore an older lock owner or queue (`REQ-044 R1`).
+ */
+let lockFetchEpoch = 0;
+/**
+ * Highest server-authoritative `hub_state.kill_switch_revision` applied in the current session,
+ * rejecting older REST responses or delayed WS `kill_switch.updated` frames in BOTH directions
+ * (`REQ-044 R2`).
+ */
+let appliedKillSwitchRevision = 0;
+let hasAuthoritativeKillSwitch = false;
 const roomSyncVersion = new Map<string, number>();
 const workerSyncVersion = new Map<string, number>();
 /** Batch-level AbortControllers for every active multi-file upload loop (`REQ-031 R2`). */
@@ -464,8 +476,9 @@ const wsClient = new UiWsClient({
 function invalidateAuthSessionState(): void {
   authGeneration += 1;
   wsConnectionGeneration += 1;
-  lockSyncVersion += 1;
-  killSwitchSyncVersion += 1;
+  lockFetchEpoch += 1;
+  appliedKillSwitchRevision = 0;
+  hasAuthoritativeKillSwitch = false;
   roomSyncVersion.clear();
   workerSyncVersion.clear();
   inFlightRoomLoads.clear();
@@ -489,7 +502,7 @@ function clearSessionSignals(notice: string | null): void {
   workers.value = [];
   locks.value = [];
   waiters.value = [];
-  killSwitch.value = { global: false, rooms: [] };
+  killSwitch.value = { global: false, rooms: [], revision: 0 };
   globalError.value = null;
   actionNotice.value = null;
   pendingControlAction.value = null;
@@ -528,19 +541,33 @@ function updateComposer(
 }
 
 function upsertRoom(updated: RoomSummary): void {
+  const normalized: RoomSummary = hasAuthoritativeKillSwitch
+    ? { ...updated, kill_switch: killSwitch.value.rooms.includes(updated.room_id) }
+    : updated;
   const current = rooms.value;
-  const idx = current.findIndex((r) => r.room_id === updated.room_id);
+  const idx = current.findIndex((r) => r.room_id === normalized.room_id);
   if (idx === -1) {
-    rooms.value = [...current, updated];
+    rooms.value = [...current, normalized];
   } else {
     const copy = current.slice();
-    copy[idx] = updated;
+    copy[idx] = normalized;
     rooms.value = copy;
   }
 }
 
 function applyKillSwitchState(state: KillSwitchStateDto): void {
-  killSwitch.value = state;
+  const rev = state.revision ?? 0;
+  if (hasAuthoritativeKillSwitch && rev < appliedKillSwitchRevision) {
+    // Discard stale REST response or delayed WS frame from an earlier server commit (`REQ-044 R2`).
+    return;
+  }
+  hasAuthoritativeKillSwitch = true;
+  appliedKillSwitchRevision = rev;
+  killSwitch.value = {
+    global: state.global,
+    rooms: state.rooms.slice(),
+    revision: rev,
+  };
   const killedSet = new Set(state.rooms);
   rooms.value = rooms.value.map((r) => {
     const nextKilled = killedSet.has(r.room_id);
@@ -566,9 +593,8 @@ export function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void 
       workers.value = snap.workers;
       locks.value = snap.locks;
       waiters.value = snap.waiters;
+      lockFetchEpoch += 1;
       applyKillSwitchState(snap.kill_switch);
-      lockSyncVersion += 1;
-      killSwitchSyncVersion += 1;
       for (const r of snap.rooms) {
         roomSyncVersion.set(r.room_id, (roomSyncVersion.get(r.room_id) ?? 0) + 1);
       }
@@ -639,13 +665,12 @@ export function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void 
         locks: ResourceLockDto[];
         waiters: LockWaiterDto[];
       };
-      lockSyncVersion += 1;
+      lockFetchEpoch += 1;
       locks.value = p.locks;
       waiters.value = p.waiters;
       break;
     }
     case "kill_switch.updated": {
-      killSwitchSyncVersion += 1;
       applyKillSwitchState(frame.payload as KillSwitchStateDto);
       break;
     }
@@ -1100,22 +1125,33 @@ export function insertWorkerMention(roomId: string, workerId: string): void {
   }));
 }
 
+async function refreshLocksInternal(
+  fetchLocksFn: typeof listLocks,
+  startAuthGen: number,
+  swallowNonAuthErrors: boolean,
+): Promise<void> {
+  const reqEpoch = ++lockFetchEpoch;
+  try {
+    const snap = await fetchLocksFn();
+    if (authGeneration !== startAuthGen || me.value === null) return;
+    if (lockFetchEpoch === reqEpoch) {
+      locks.value = snap.locks;
+      waiters.value = snap.waiters;
+    }
+  } catch (err) {
+    if (swallowNonAuthErrors) {
+      handleSecondaryAuthFailure(err, startAuthGen);
+    } else {
+      handleApiFailure(err, startAuthGen);
+    }
+  }
+}
+
 export async function refreshLocks(
   fetchLocksFn: typeof listLocks = listLocks,
 ): Promise<void> {
   if (me.value === null) return;
-  const startAuthGen = authGeneration;
-  const startLockVer = lockSyncVersion;
-  try {
-    const res = await fetchLocksFn();
-    if (authGeneration !== startAuthGen || me.value === null) return;
-    if (lockSyncVersion === startLockVer) {
-      locks.value = res.locks;
-      waiters.value = res.waiters;
-    }
-  } catch (err) {
-    handleApiFailure(err, startAuthGen);
-  }
+  await refreshLocksInternal(fetchLocksFn, authGeneration, false);
 }
 
 export async function forceReleaseLockAction(
@@ -1128,6 +1164,8 @@ export async function forceReleaseLockAction(
   if (pendingControlAction.value !== null) return null;
 
   const startAuthGen = authGeneration;
+  // Supersede any earlier manual `GET /locks` already in flight before mutating (`REQ-044 R1`).
+  lockFetchEpoch += 1;
   pendingControlAction.value = actionKey;
   globalError.value = null;
   actionNotice.value = null;
@@ -1137,22 +1175,9 @@ export async function forceReleaseLockAction(
     actionNotice.value = res.promoted_worker_id
       ? `Lock '${resourceName}' force-released — promoted @${res.promoted_worker_id} (lease #${res.promoted_lease_id ?? "?"}).`
       : `Lock '${resourceName}' force-released (queue empty).`;
-    // Refresh authoritatively in case a WS `lock.updated` frame has not arrived yet, without
-    // overwriting any fresher WS `lock.updated` frame that arrives while GET is in flight.
-    const startLockVer = lockSyncVersion;
-    try {
-      const snap = await fetchLocksFn();
-      if (
-        authGeneration === startAuthGen &&
-        me.value !== null &&
-        lockSyncVersion === startLockVer
-      ) {
-        locks.value = snap.locks;
-        waiters.value = snap.waiters;
-      }
-    } catch {
-      // Ignore secondary refresh errors; WS `lock.updated` will converge.
-    }
+    // Unify post-mutation lock refresh with manual refresh via `lockFetchEpoch`, propagating `401`
+    // to forced sign-out while letting non-401 auxiliary errors converge via WS (`REQ-044 R1/R3`).
+    await refreshLocksInternal(fetchLocksFn, startAuthGen, true);
     return res;
   } catch (err) {
     handleApiFailure(err, startAuthGen);
@@ -1175,6 +1200,7 @@ export async function removeLockWaiterAction(
   if (pendingControlAction.value !== null) return false;
 
   const startAuthGen = authGeneration;
+  lockFetchEpoch += 1;
   pendingControlAction.value = actionKey;
   globalError.value = null;
   actionNotice.value = null;
@@ -1184,20 +1210,7 @@ export async function removeLockWaiterAction(
     actionNotice.value = res.cancelled
       ? `Removed @${workerId} from '${resourceName}' lock queue.`
       : `@${workerId} was no longer queued on '${resourceName}'.`;
-    const startLockVer = lockSyncVersion;
-    try {
-      const snap = await fetchLocksFn();
-      if (
-        authGeneration === startAuthGen &&
-        me.value !== null &&
-        lockSyncVersion === startLockVer
-      ) {
-        locks.value = snap.locks;
-        waiters.value = snap.waiters;
-      }
-    } catch {
-      // Ignore secondary refresh errors; WS `lock.updated` will converge.
-    }
+    await refreshLocksInternal(fetchLocksFn, startAuthGen, true);
     return res.cancelled;
   } catch (err) {
     handleApiFailure(err, startAuthGen);
@@ -1206,6 +1219,28 @@ export async function removeLockWaiterAction(
     if (authGeneration === startAuthGen && pendingControlAction.value === actionKey) {
       pendingControlAction.value = null;
     }
+  }
+}
+
+/**
+ * Loads active Human accounts for the Admin leader selector, routing `401` session expiration to
+ * forced sign-out (guarded by `authGeneration`) while falling back gracefully on transient errors
+ * (`REQ-044 R3`).
+ */
+export async function loadActiveAdminHumans(
+  listFn: typeof adminListHumans = adminListHumans,
+): Promise<HumanAccountDto[] | null> {
+  if (me.value?.role !== "admin") return null;
+  const startAuthGen = authGeneration;
+  try {
+    const res = await listFn();
+    if (authGeneration !== startAuthGen || me.value === null) {
+      return null;
+    }
+    return res.humans.filter((h) => h.is_active);
+  } catch (err) {
+    handleSecondaryAuthFailure(err, startAuthGen);
+    return null;
   }
 }
 
@@ -1324,16 +1359,13 @@ export async function triggerKillSwitchAction(
   if (pendingControlAction.value !== null) return null;
 
   const startAuthGen = authGeneration;
-  const startKsVer = killSwitchSyncVersion;
   pendingControlAction.value = actionKey;
   globalError.value = null;
   actionNotice.value = null;
   try {
     const res = await triggerFn(req);
     if (authGeneration !== startAuthGen || me.value === null) return null;
-    if (killSwitchSyncVersion === startKsVer) {
-      applyKillSwitchState(res.state);
-    }
+    applyKillSwitchState(res.state);
     const scopeLabel = req.scope === "global" ? "Global" : `#${req.room_id ?? ""}`;
     actionNotice.value = `${scopeLabel} Kill Switch activated: cancelled ${res.cancelled_runs} run(s) and ${res.cancelled_threads} thread(s).`;
     return res;
@@ -1356,16 +1388,13 @@ export async function resumeKillSwitchAction(
   if (pendingControlAction.value !== null) return null;
 
   const startAuthGen = authGeneration;
-  const startKsVer = killSwitchSyncVersion;
   pendingControlAction.value = actionKey;
   globalError.value = null;
   actionNotice.value = null;
   try {
     const stateDto = await resumeFn(req);
     if (authGeneration !== startAuthGen || me.value === null) return null;
-    if (killSwitchSyncVersion === startKsVer) {
-      applyKillSwitchState(stateDto);
-    }
+    applyKillSwitchState(stateDto);
     const scopeLabel = req.scope === "global" ? "Global" : `#${req.room_id ?? ""}`;
     actionNotice.value = `${scopeLabel} Kill Switch resumed.`;
     return stateDto;
@@ -1409,6 +1438,15 @@ export async function kickWorkerAction(
     if (authGeneration === startAuthGen && pendingControlAction.value === actionKey) {
       pendingControlAction.value = null;
     }
+  }
+}
+
+function handleSecondaryAuthFailure(err: unknown, expectedAuthGen: number): void {
+  if (authGeneration !== expectedAuthGen || me.value === null) {
+    return;
+  }
+  if (err instanceof ApiClientError && err.status === 401) {
+    handleForcedSignOut("Session expired or revoked. Please sign in again.");
   }
 }
 
