@@ -24,7 +24,7 @@
 | Milestone ID | 제목 | 관련 Intent | 주 Phase | 상태 | 관련 Task | 문서 경로 | 비고 |
 |---|---|---|---|---|---|---|---|
 | `MS-1` | `v0.1` 기반: Rust 워크스페이스(실용적 헥사고날) · SQLite WAL(20테이블) · 다중 Human RBAC & TLS · 방/메시지/미디어 · 내장 Web UI 뼈대 | `INT-001` | Build | Done | `TASK-001`~`TASK-005` | 없음 | `US-001`, `US-002`, `US-011`, `ADR-001`, `ADR-002` |
-| `MS-2` | `v0.1` 조율: 공유 자원 락(FIFO 원자 승격) · 동적 지휘자 · 방 턴 예산 & Human Kill Switch | `INT-001` | Build | In Progress | `TASK-006`~`TASK-008` | 없음 | `US-003`, `US-004`, `ADR-004`, `ADR-006` |
+| `MS-2` | `v0.1` 조율: 공유 자원 락(FIFO 원자 승격) · 동적 지휘자 · 방 턴 예산 & Human Kill Switch | `INT-001` | Build | Done | `TASK-006`~`TASK-008` | 없음 | `US-003`, `US-004`, `ADR-004`, `ADR-006` (`REQ-046` 사인오프 완료, 2026-12-04) |
 | `MS-3` | `v0.1` 에이전트: `dot-nexus agent`(5종 어댑터) · `dot-nexus mcp`(Bounded Wait) · 2단계 원자 핸드오프 | `INT-001` | Build | Planned | `TASK-009`~`TASK-012` | 없음 | `US-005`, `US-006`, `ADR-003`, `ADR-005` |
 | `MS-4` | `v0.1` 완성: 스레드 기반 `개별 응답(Parallel Ask)` · 워커 업무 이력 · PWA/반응형 · 폐쇄망/크로스 OS 검증 | `INT-001` | Build / Verify | Planned | `TASK-013`~`TASK-015` | 없음 | `US-007`, `NFR-001`~`NFR-006` 1차 실사용 릴리즈 |
 | `MS-5` | `v0.2` 오케스트레이션: 라운드테이블 토론(`Debate`) · 자율 미션(`Autonomous Mission`) · 방별 상시 청취(`Ambient Listener`) | `INT-001` | Build / Verify | Planned | `TASK-016`~`TASK-018`, `TASK-022` | 없음 | `US-008`, `US-012`, `FR-015`, `FR-020`, `BR-008`, `ADR-006` |

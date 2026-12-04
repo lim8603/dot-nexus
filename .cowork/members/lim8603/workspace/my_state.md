@@ -10,7 +10,7 @@
 |---|---|
 | 이름 | lim8603 |
 | 역할 (Role ID) | 프로젝트 오너 (Master) |
-| 활성 Milestone | `MS-2` (`project_state.md` 기준) |
+| 활성 Milestone | `MS-3` (`project_state.md` 기준; `MS-1`·`MS-2` 완료) |
 | 마지막 갱신일 | 2026-12-04 |
 | 참조 세션 로그 | `session_2026-12-03_001.md` |
 
@@ -24,7 +24,7 @@
 | `TASK-005` | 내장 Web UI(Preact + Signals + Vite → `rust-embed`, `T2` `embedded-ui` feature) | `MS-1` | Done | 100% | 없음 (`REQ-033` 0/0/0 사인오프) |
 | `TASK-006` | 공유 자원 락 · Fencing Token(`lease_id`) · FIFO 대기 큐 원자 승격 · 복구 엔진 | `MS-2` | Done | 100% | 없음 (`REQ-037` 0/0/2 사인오프 + R1·R2 보완 및 테스트 도메인 리네임 `199d15c`, Rust 98/98 통과) |
 | `TASK-007` | 동적 지휘자 · 멘션 파서 · 방 턴 예산 · Kill Switch/Resume · `DispatchFence`/`WorkerOutboundGate` · `admin` CLI | `MS-2` | Done | 100% | 없음 (`REQ-043` 통과 권고 0/0/1 · 기준점 `1a6cd8c` 전진 · Minor 1 보완 `41ee246`, Rust 120/120 통과) |
-| `TASK-008` | Web UI 좌측 락/FIFO 패널 · 상단 지휘자/턴예산/Kill Switch 바 · 우측 워커 기본 패널 연동 | `MS-2` | Review | 100% | 없음 (`1fe2191` `REQ-045` R1~R2 해소, Web 27/27 · 52.4 KB gzip · Rust 121/121, `REQ-046` 최종 재검증 대기) |
+| `TASK-008` | Web UI 좌측 락/FIFO 패널 · 상단 지휘자/턴예산/Kill Switch 바 · 우측 워커 기본 패널 연동 | `MS-2` | Done | 100% | 없음 (`REQ-046` 통과 권고 0/0/1 · 기준점 `d458d51` 전진 · Minor 1 `interface_contract.md` 즉시 반영, Web 27/27 · 52.40 kB gzip · Rust 121/121 통과) |
 
 ---
 
@@ -48,11 +48,13 @@
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: **`REQ-046` 최종 재검증 결과 수신 및 사인오프** → `TASK-008` `Done` · `MS-2` 완료 후 `MS-3` (`TASK-009`) 착수.
+- 다음 순서: **`MS-2` 완료** → `MS-3` `TASK-009` (`dot-nexus agent` 상시 대기 데몬) 착수.
 
 ---
 
 ## 최근 결정/작업 메모
+
+- 2026-12-04: `REQ-046` (`review_2026-12-04_005.md`, 통과 권고 · Critical 0 · Major 0 · Minor 1 · 기준점 `d458d51` 전진) 반입 및 사인오프 수락 → **`TASK-008` `Done` 및 `MS-2` (`v0.1` 조율) 완료 확정**. Minor 1(`interface_contract.md` §2.4·§2.6·§3.1·§4에 `hub_state.lock_revision`/`kill_switch_revision` 필드명 및 클라이언트 낮은 리비전 폐기·방 플래그 권위 정규화 규칙 보강) 즉시 반영 완료(Web **27/27** · `web/dist/` **52.40 kB gzip** · 양 feature **Rust 121/121 통과**). 다음은 `MS-3` `TASK-009`(`dot-nexus agent` 데몬).
 
 - 2026-12-04: `REQ-045` (`review_2026-12-04_004.md`, Critical 0 · Major 2 · Minor 0) 반입 및 R1~R2 전수 해소(`1fe2191`: `HubStore::read`에 `ReadTxGuard`(`BEGIN DEFERRED` + `ROLLBACK`) 도입으로 파일 DB 다중 `SELECT` 스냅샷 일관성 보장 + `snapshot.init` 권위 Kill Switch 기준 방 플래그 정규화, SQLite additive `v7` `0007_lock_revision`(`hub_state.lock_revision`) 및 `LockListResponse`/`LockUpdated`/`UiSnapshotInit` 리비전 전파 + `applyLockSnapshot` 양방향 순서 가드; **Vitest 27/27** · `web/dist/` **52.40 kB gzip** · 외부 URL 0건 · `fmt`/`clippy --locked`/`--offline check` 양 feature 경고 0건 · 양 feature **Rust 121/121 통과**) → `REQ-046` 최종 재검증 발행 및 Orca 리뷰어(`6773c870-b64d-40cb-951c-23e2ebf21637`) 직접 요청.
 

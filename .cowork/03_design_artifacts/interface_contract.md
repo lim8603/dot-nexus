@@ -141,7 +141,7 @@
 
 | 경로 | 메서드 | 요청 / 응답 핵심 |
 |---|---|---|
-| `/api/v1/locks` | `GET` | 전체 활성 락(`lease_id` 포함) 및 자원별 FIFO `waiters` 배열 반환 |
+| `/api/v1/locks` | `GET` | 전체 활성 락(`lease_id` 포함), 자원별 FIFO `waiters` 배열, 및 서버 락 커밋 단조 리비전 `revision` (`hub_state.lock_revision`, `REQ-045 R2`) 반환 |
 | `/api/v1/locks/:resource/acquire` | `POST` | `{ "reason": "...", "ttl_sec": 300, "wait_timeout_sec": 30, "queue_timeout_sec": 600 }` → `200 { "status": "acquired", "lock": { ..., "lease_id": 42 } }` 또는 `{ "status": "queued", "position": 2, "owner": {...}, "expires_at": "..." }` (`Planning`/`AwaitingApproval` 미션 실행 중에는 락 획득 차단, `R5`) |
 | `/api/v1/locks/:resource/renew` | `POST` | `{ "lease_id": 42, "ttl_sec": 300 }` → `200 Lock` (비소유자 `403`, 구 점유 `409 ERR_STALE_LEASE`, `R3`) |
 | `/api/v1/locks/:resource/release` | `POST` | `{ "lease_id": 42 }` → `200 { "released": true, "promoted_worker_id": "...", "promoted_lease_id": 43 }` (비소유자 `403`, 구 점유 `409 ERR_STALE_LEASE`, `R3`) |
@@ -174,8 +174,8 @@
 | `/api/v1/admin/rooms/:room_id/ambient-workers` | `GET` / `PUT` / `DELETE` | 방별 상시 청취 워커(`room_ambient_workers`, 활성 방당 최대 `3`명, `listen_worker_messages`, `debounce_ms`, `cooldown_sec`, `interjection_policy_md`) 조회·배치/수정·해제 (`FR-020`, `MS-5`) |
 | `/api/v1/admin/locks/:resource/force-release` | `POST` | 점유 중 락 강제 해제 + FIFO 선두 활성 대기자 원자 승격(새 `lease_id` 발급) |
 | `/api/v1/admin/locks/:resource/waiters/:worker_id` | `DELETE` | 특정 대기자 강제 취소 |
-| `/api/v1/admin/kill-switch` | `POST` | `{ "scope": "room"\|"global", "room_id": "...", "reason": "..." }` — 실행 중 일반·상시 청취 호출 취소·디바운스/대기 큐 비움·`Summarizing` 포함 전 활성 스레드 취소 (`R7`) |
-| `/api/v1/admin/resume` | `POST` | `{ "scope": "room"\|"global", "room_id": "..." }` — Kill Switch 명시적 해제 (`BR-006`) |
+| `/api/v1/admin/kill-switch` | `POST` | `{ "scope": "room"\|"global", "room_id": "...", "reason": "..." }` → `200 { "state": { "global", "rooms", "revision" }, "cancelled_runs", "cancelled_threads" }` (`revision`은 `hub_state.kill_switch_revision` 단조 증가값, `REQ-044 R2`) — 실행 중 일반·상시 청취 호출 취소·디바운스/대기 큐 비움·`Summarizing` 포함 전 활성 스레드 취소 (`R7`) |
+| `/api/v1/admin/resume` | `POST` | `{ "scope": "room"\|"global", "room_id": "..." }` → `200 { "global", "rooms", "revision" }` — Kill Switch 명시적 해제 및 `hub_state.kill_switch_revision` 증가 (`BR-006`, `REQ-044 R2`) |
 | `/api/v1/admin/workers/:worker_id/token` | `POST` | 특정 워커 전용 토큰(`dnx_w_<id>_...`) 발급·회전 (`R2`) |
 | `/api/v1/admin/workers/:worker_id/kick` | `POST` | 활성 워커 연결 강제 종료(`conn_epoch += 1`) (`R2`) |
 | `/api/v1/admin/workers/:worker_id/takeover-ticket` | `POST` | 1회성 인수 티켓(`dnx_t_...`, 유효 60초) 발급 (`R2`) |
@@ -194,13 +194,14 @@
 
 - **인증:** `dnx_session` 쿠키 또는 `Sec-WebSocket-Protocol` / 쿼리 미사용 헤더(`Authorization: Bearer dnx_h_<id>_...`, 브라우저에서는 쿠키 자동 전송). `dnx_w_`·`dnx_c_` 거부(`403`). 사용자 `revoke`/`rotate-token` 시 서버가 즉시 소켓 종료.
 - **Server → Client 이벤트:**
-  - `snapshot.init`: 현재 사용자(`me`), 접속 중 Human 목록(`humans_online`), 초기 방 목록, 워커 목록, 락/FIFO 큐, 전역/방 Kill Switch 상태
+  - `snapshot.init`: 현재 사용자(`me`), 접속 중 Human 목록(`humans_online`), 초기 방 목록(`rooms`), 워커 목록(`workers`), 락/FIFO 큐(`locks`, `waiters`) + `lock_revision` (`hub_state.lock_revision`), 전역/방 Kill Switch 상태(`kill_switch: { global, rooms, revision }`, `hub_state.kill_switch_revision`) — 서버는 단일 SQLite `BEGIN DEFERRED` 읽기 트랜잭션으로 전체 필드를 일관된 WAL 스냅샷에서 조회한다 (`REQ-045 R1/R2`)
   - `human.presence_updated` (다중 Human 접속·이탈·방 이동 실시간 브로드캐스트, `FR-019`)
   - `room.updated` / `ambient.updated` / `message.created` / `message.stream_delta` (실시간 진행 표시용 임시 스트림 — **`trigger_kind == 'ambient'` 실행은 최종 `[[NO_REPLY]]` 판정 전까지 `message.stream_delta`를 발행하지 않는다**, `REQ-006 R8`)
   - `thread.created` / `thread.updated` (`approved_plan_version`, `approved_by_human_id`, `approved_by_display_name`, `approved_at` 포함 `REQ-006 R2`) / `mission_tasks.updated`
   - `worker.updated` / `worker_run.updated`
-  - `lock.updated` (락 소유자 + FIFO 대기 목록 스냅샷)
-  - `kill_switch.updated` / `skills.updated` / `handoff.updated`
+  - `lock.updated` (`{ "locks": [...], "waiters": [...], "revision": number }` — 락 소유자 + FIFO 대기 목록 전체 스냅샷과 `hub_state.lock_revision`, `REQ-045 R2`)
+  - `kill_switch.updated` (`{ "global": bool, "rooms": [...], "revision": number }` — `hub_state.kill_switch_revision`, `REQ-044 R2`) / `skills.updated` / `handoff.updated`
+  - **REST·WS 리비전 순서 보장 규칙 (`REQ-044 R2`, `REQ-045 R1/R2`, `REQ-046 R1`):** 락 리비전(`hub_state.lock_revision`: `GET /api/v1/locks`의 `revision`, `lock.updated`의 `revision`, `snapshot.init`의 `lock_revision`)과 Kill Switch 리비전(`hub_state.kill_switch_revision`: `POST /api/v1/admin/kill-switch`·`resume` 응답, `kill_switch.updated`, `snapshot.init.kill_switch`의 `revision`)은 **서로 독립된 단조 증가 카운터**이며 허브 재기동 이후에도 SQLite에 영속 유지된다. 클라이언트는 각 도메인별로 현재 세션에서 적용한 최고 리비전을 유지하고, REST 응답·WS 이벤트·재접속 `snapshot.init` 중 어느 경로로든 **더 낮은 리비전의 상태가 도착하면 폐기하고 기존 상태를 유지**한다. 또한 `snapshot.init`과 `room.updated`로 방 목록을 반영할 때는 `rooms[].kill_switch` 플래그를 채택된 권위 `kill_switch.rooms`에 맞춰 정규화해 지연 프레임이 Stop/Resume 표시를 되돌리지 않도록 한다.
   - `resync.required` (`{ "skipped_events": number, "reason": "event_buffer_lagged" | "slow_consumer_backpressure" }` — 느린 수신자가 이벤트 버스 버퍼 또는 소켓 송신 큐를 초과해 유실이 발생하면 즉시 발행 후 WS Close `4002`로 연결을 종료한다(소켓 송신 자체가 유한 타임아웃 내에 진행되지 않거나 세션이 취소되면 Close 전달 완료를 무기한 대기하지 않고 소켓을 즉시 폐기해 Presence를 정리한다, `REQ-027 R3`). 클라이언트는 재접속해 `snapshot.init`으로 방/워커/락/Presence 상태를 복원하고, 방 단위 통합 커서 `GET /api/v1/rooms/:room_id/messages?after_seq=<last_room_seq>&include_threads=true&limit=200` 또는 열람 중인 각 타임라인별 독립 커서(`thread_id` 생략 메인 타임라인 + `thread_id=<tid>`)를 `has_more=false`까지 반복 조회해 메인·스레드 누락 메시지를 `seq_id` 중복 제거와 함께 완전 복구한다, `REQ-026 R4`, `REQ-027 R2`)
 - **Client → Server 이벤트:**
   - `room.subscribe` (`{ "room_id": "..." }`)
@@ -247,7 +248,7 @@
 | `v0.1` · `MS-3` (`TASK-011`) | `cancel_lock_wait` | `resource` | `{ cancelled: bool }` | FIFO 대기 자진 취소 |
 | `v0.1` · `MS-3` (`TASK-011`) | `renew_lock` | `resource`, `lease_id`, `ttl_sec?(300)` | `{ lock }` | 소유자 + `lease_id` 검증 (`403`/`409`, `R3`) |
 | `v0.1` · `MS-3` (`TASK-011`) | `release_lock` | `resource`, `lease_id` | `{ released: bool, promoted_worker_id? }` | 소유자 + `lease_id` 검증 (`403`/`409`, `R3`) |
-| `v0.1` · `MS-3` (`TASK-011`) | `list_locks` | *(없음)* | `{ locks: [...], waiters: [...] }` | 전체 락·FIFO 큐 상태 |
+| `v0.1` · `MS-3` (`TASK-011`) | `list_locks` | *(없음)* | `{ locks: [...], waiters: [...], revision }` | 전체 락·FIFO 큐 상태 및 `hub_state.lock_revision` |
 | `v0.1` · `MS-3` (`TASK-011`) | `transfer_leader` | `room_id`, `target_type`, `target_id`, `reason?` | `{ room }` | 현재 지휘자만 허용 (`403`) |
 | `v0.1` · `MS-3` (`TASK-011`) | `list_workers` | *(없음)* | `{ workers: [...] }` | 워커 상태·컨텍스트 % 조회 |
 | `v0.1` · `MS-4` (`TASK-013`) | `list_threads` | `room_id`, `status?` | `{ threads: [...] }` | 스레드 목록 조회 |

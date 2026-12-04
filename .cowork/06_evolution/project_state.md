@@ -18,8 +18,8 @@
 | 협업 실행 모드 | solo |
 | 현재 Phase | Build |
 | 활성 Intent | `INT-001` |
-| 활성 Milestone | `MS-2` (`v0.1` 조율 — `TASK-006` `Done`, `TASK-007` `Done`, `TASK-008` `Review`) |
-| 활성 Task | `TASK-008` (`Review` — `REQ-045` R1~R2 해소 `1fe2191`, `REQ-046` 최종 재검증 대기, Web **27/27** · `web/dist/` **52.4 KB gzip** · Rust **121/121 통과**) |
+| 활성 Milestone | `MS-3` (`v0.1` 에이전트 착수 대기 — `MS-1`·`MS-2` 완료) |
+| 활성 Task | `TASK-009` (`Planned` — `dot-nexus agent` 상시 대기 데몬 착수 대기; `TASK-008` `Done`, `REQ-046` 통과 권고 0/0/1 · 기준점 `d458d51` 전진) |
 | 상태 | Green |
 | 대화 언어 | 한국어 |
 | 작업 문서 언어 | 한국어 |
@@ -29,10 +29,10 @@
 | 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-12-03_001.md` |
 
 ### 한 줄 상태
-- **`MS-2` 진행 중 · `TASK-008` `REQ-045` R1~R2 전수 해소(`1fe2191`, `web/dist/` 52.4 KB gzip · 외부 URL 0건 · Vitest 27/27 · 양 feature `fmt`/`clippy --locked` 경고 0건 · Rust 121/121 통과) → `REQ-046` 최종 재검증 대기** (`TASK-006`·`TASK-007` `Done`, `MS-1` 완료).
+- **`MS-2` (`v0.1` 조율) 완료 (`TASK-006`~`TASK-008` 전부 `Done`, `REQ-046` 통과 권고 0/0/1 · 기준점 `d458d51` 전진 · Minor 1 `interface_contract.md` 즉시 반영, Web Vitest 27/27 · `web/dist/` 52.40 kB gzip · 양 feature Rust 121/121 통과) → 다음 마일스톤 `MS-3` (`TASK-009`: `dot-nexus agent` 데몬) 착수 대기.**
 
 ### 현재 작업 스트림
-- **`MS-2` (`v0.1` 조율):** `TASK-006`(공유 자원 락 · Fencing Token · FIFO 원자 승격 · 복구 엔진) `Done` → `TASK-007`(동적 지휘자 · 마크다운 멘션 파서 · 방 턴 예산 · Kill Switch/Resume · `DispatchFence`/`WorkerOutboundGate` · `dot-nexus admin` CLI) `Done` → **`TASK-008`(Web UI 좌측 락/FIFO 패널 · 상단 지휘자/턴예산/Kill Switch 바 · 우측 워커 기본 패널 연동) `Review` (`REQ-046` 대기)**.
+- **`MS-2` (`v0.1` 조율) 완료:** `TASK-006`(공유 자원 락 · Fencing Token · FIFO 원자 승격 · 복구 엔진) `Done` → `TASK-007`(동적 지휘자 · 마크다운 멘션 파서 · 방 턴 예산 · Kill Switch/Resume · `DispatchFence`/`WorkerOutboundGate` · `dot-nexus admin` CLI) `Done` → `TASK-008`(Web UI 좌측 락/FIFO 패널 · 상단 지휘자/턴예산/Kill Switch 바 · 우측 워커 기본 패널 연동 · WAL 단일 스냅샷 · `v6`/`v7` 리비전 순서 보장) `Done` (`REQ-046`). 다음 스트림: **`MS-3` (`v0.1` 에이전트 — `TASK-009`~`TASK-012`)**.
 - **운영 방식:** 1인(`lim8603`, `solo`) + `dot-probe`(`PROP-006`) 준용 메인 작업 AI 세션 및 독립 리뷰 AI 세션(`../dot-nexus-review`, `review.py`). **Task 단위 완료 시마다 분리 커밋·푸시 → `REQ-NNN` 발행 → Orca(`orca.exe orchestration send`)로 같은 프로젝트 리뷰어(`dot-nexus-review` / `Sage`)에게 직접 리뷰 요청·응답 수신 → `review.py pull` 반입 → 반영/재검증 사이클 적용.**
 
 ---
@@ -41,13 +41,13 @@
 
 | Task ID | 제목 | 담당 | 상태 | 마지막 갱신일 | 다음 액션 |
 |---|---|---|---|---|---|
-| `TASK-008` | Web UI 좌측 락/FIFO 패널 · 상단 지휘자/턴예산/Kill Switch 바 · 우측 워커 기본 패널 연동 | AI | Review | 2026-12-04 | `REQ-046` 최종 재검증 결과 수신(`review.py pull`) → 사인오프 시 `TASK-008` `Done` 및 `MS-2` 완료 후 `MS-3` (`TASK-009`) 착수 |
+| `TASK-009` | `dot-nexus agent` 상시 대기 데몬 (`WS /ws/worker`, `conn_epoch`/`dnx_c_`, 재연결 `rebound_runs` 조정, 단절 `30s` 데드맨 취소, `cancelled_run_ids` 툼스톤) | AI | Planned | 2026-12-04 | `MS-3` 착수: `WS /ws/worker` 허브 종단점 + `nexus-agent` 데몬 루프 · `rebound_runs`/`cancelled_run_ids` 툼스톤 · `30s` 데드맨 취소 구현 및 독립 리뷰(`REQ-047`) |
 
 ---
 
 ## 다음 시작점
 
-1. **`REQ-046` 최종 재검증 결과 수신 및 사인오프:** `TASK-008` `REQ-045` R1~R2 전수 해소(`1fe2191`, Web **27/27** · `web/dist/` **52.4 KB gzip** · 양 feature Rust **121/121 통과**) → 리뷰어(`6773c870-b64d-40cb-951c-23e2ebf21637`) 회신 확인 후 `uv run --no-project python .cowork/tools/review.py pull` 반입 및 사인오프 시 `TASK-008` `Done` + **`MS-2` 완료** → `MS-3` `TASK-009`(`dot-nexus agent` 데몬) 착수.
+1. **`MS-3` `TASK-009` (`dot-nexus agent` 상시 대기 데몬) 착수:** `MS-2` 완료(`TASK-006`~`008` `Done`, `REQ-046` 기준점 `d458d51`, Web **27/27** · `web/dist/` **52.40 kB gzip** · 양 feature Rust **121/121 통과**) → `WS /ws/worker` 허브 연결 및 `nexus-agent` 데몬(`conn_epoch`/`dnx_c_`, 재연결 `rebound_runs` 조정, 단절 `30s` 데드맨 취소, `cancelled_run_ids` 툼스톤) 구현 시작.
 2. **리뷰 왕복 자동화(Orca):** `REQ-NNN` 커밋·푸시 후 `orca.exe agent list --json`으로 `dot-nexus-review`(`sage/reviews`) 세션을 찾아 `orca.exe orchestration send --to "orca_session_id:<id>" --type question --body-file <파일>`로 직접 리뷰를 요청하고 응답 수신 후 `review.py pull`로 반입한다. (현재 활성 리뷰어 세션: `6773c870-b64d-40cb-951c-23e2ebf21637`)
 
 ### 이번 작업에서 다음에 읽을 문서
@@ -136,7 +136,7 @@
 
 | 파일 | 변경 요약 | 관련 작업 |
 |---|---|---|
-| `crates/nexus-protocol/src/{types.rs,ws.rs}`, `crates/nexus-core/src/{domain/model.rs,infra/store.rs,service/{auth.rs,dispatch.rs,lock.rs,room.rs},transport/ws.rs}`, `crates/nexus-core/tests/{leader_budget_killswitch.rs,locks_and_fifo.rs}`, `web/src/{types.ts,lib/{api.ts,guardrails.ts,__tests__/coordination_panels.test.ts},state/store.ts,components/{GuardrailBar.tsx,LocksPanel.tsx,WorkersPanel.tsx,Workspace.tsx},styles/app.css}`, `web/dist/*`, `data_model.md` | `TASK-008` **`Review`** (`237499e` 구현 + `5a3c629` `REQ-044` R1~R3 + `1fe2191` `REQ-045` R1~R2 해소, `REQ-046` 대기): 좌측 공유 자원 락/FIFO 패널(`LocksPanel`, 1초 TTL 카운트다운 · `lockFetchEpoch` + SQLite `v7` `hub_state.lock_revision` 및 `applyLockSnapshot` 양방향 REST/WS/`snapshot.init` 순서 보장 · Admin `[Force Release]` 및 대기자 `[×]` 제거), 상단 지휘자/턴예산/Kill Switch 바(`GuardrailBar` + `GuardrailBanners`, `HubStore::read` `BEGIN DEFERRED` 단일 WAL 스냅샷 읽기 트랜잭션 · SQLite `v6` `hub_state.kill_switch_revision` · `snapshot.init`/`room.updated` 권위 리비전 기준 방 플래그 정규화), 우측 워커 패널(`WorkersPanel`, 정렬 · 컨텍스트 % 임계 색상 · 지휘자 배지 · `@Mention` · `Set Leader`/`Transfer`/`Kick`), 보조 API `401` 세션 종료 및 `authGeneration` 세대 격리, **`web/dist/` 52.4 KB gzip** · 외부 URL 0건 · **Vitest 27/27** · 양 feature **Rust 121/121 통과** | `MS-2` · `TASK-008` (`Review`) |
+| `crates/nexus-protocol/src/{types.rs,ws.rs}`, `crates/nexus-core/src/{domain/model.rs,infra/store.rs,service/{auth.rs,dispatch.rs,lock.rs,room.rs},transport/ws.rs}`, `crates/nexus-core/tests/{leader_budget_killswitch.rs,locks_and_fifo.rs}`, `web/src/{types.ts,lib/{api.ts,guardrails.ts,__tests__/coordination_panels.test.ts},state/store.ts,components/{GuardrailBar.tsx,LocksPanel.tsx,WorkersPanel.tsx,Workspace.tsx},styles/app.css}`, `web/dist/*`, `data_model.md`, `interface_contract.md` | `TASK-008` **`Done`** (`REQ-046` 통과 권고 0/0/1 · 기준점 `d458d51` 전진 · Minor 1 `interface_contract.md` 즉시 반영): 좌측 공유 자원 락/FIFO 패널(`LocksPanel`, 1초 TTL 카운트다운 · `lockFetchEpoch` + SQLite `v7` `hub_state.lock_revision` 및 `applyLockSnapshot` 양방향 REST/WS/`snapshot.init` 순서 보장 · Admin `[Force Release]` 및 대기자 `[×]` 제거), 상단 지휘자/턴예산/Kill Switch 바(`GuardrailBar` + `GuardrailBanners`, `HubStore::read` `BEGIN DEFERRED` 단일 WAL 스냅샷 읽기 트랜잭션 · SQLite `v6` `hub_state.kill_switch_revision` · `snapshot.init`/`room.updated` 권위 리비전 기준 방 플래그 정규화), 우측 워커 패널(`WorkersPanel`, 정렬 · 컨텍스트 % 임계 색상 · 지휘자 배지 · `@Mention` · `Set Leader`/`Transfer`/`Kick`), 보조 API `401` 세션 종료 및 `authGeneration` 세대 격리, **`web/dist/` 52.40 kB gzip** · 외부 URL 0건 · **Vitest 27/27** · 양 feature **Rust 121/121 통과** (`MS-2` 완료) | `MS-2` · `TASK-008` (`Done`) |
 | `Cargo.lock`, `crates/nexus-protocol/src/types.rs`, `crates/nexus-core/src/{domain/mention.rs,service/{dispatch.rs,mod.rs,room.rs},state.rs,transport/http.rs}`, `crates/nexus-core/tests/leader_budget_killswitch.rs`, `crates/nexus-cli/{Cargo.toml,src/main.rs}` | `TASK-007` **`Done`** (`REQ-043` 통과 권고 0/0/1 · 기준점 `1a6cd8c` 전진 · Minor 1 보완 `41ee246`): 동적 지휘자(`set`/`transfer`, `403 ERR_NOT_LEADER`, `409 ERR_STALE_CONNECTION`), CommonMark 컨테이너 스택 마크다운 멘션 파서(LF/CRLF/단독 CR · lazy 인용문 · 들여쓰기/펜스드 코드 · 리스트 중첩 · 인라인 코드 · 이메일/경로 · 자기 멘션 차단), 방 턴 예산(Per-Dispatch 1:1 차감 · Fan-out `4` · 정확 도달 시 기존 대기 자율 실행 차단 및 소진 알림 · Human 리셋 비자동재개), 방/전역 Kill Switch(`Summarizing` 포함 취소 · 커밋 후 관여 게이트별 격리 정리) 및 명시적 Admin Resume, 취소 안전 소유 태스크 + 게이트 소유 `WorkerOutboundReceiver`(허브 Tokio `Handle` 캡처로 비-Tokio 스레드 `Drop` 자동 정리)·필수 `CancellationToken`·`PendingSendFailSet`(SQLite `COMMIT` 전 보존 · 전 경로 `Result` 전파 · 단일 플라이트 재조정 · `reconcile_pending_send_failures`) 기반 `DispatchService`(`DispatchFence` → `WorkerOutboundGate` → `HubStore` 경계 A/B), `dot-nexus admin` CLI(`validate_slug` + `path_segments_mut` 안전 URL 조립), **Rust 120/120 통과**(`leader_budget_killswitch` 15/15, CLI 7/7, 양 feature) | `MS-2` · `TASK-007` (`Done`) |
 | `crates/nexus-protocol/src/types.rs`, `crates/nexus-core/src/{domain/model.rs,infra/{fs.rs,store.rs},service/{auth.rs,lock.rs},state.rs,transport/{http.rs,ws.rs}}`, `crates/nexus-core/tests/{http_ws_streaming.rs,locks_and_fifo.rs}`, `crates/nexus-cli/src/main.rs`, `data_model.md`, `coding_convention.md` | `TASK-006` **`Done`** (`REQ-037` 0/0/2 사인오프 + Minor 2건 보완 및 통합 테스트 도메인 리네임 `199d15c`): `LockService`(트랜잭션 내부 `clock.now_utc()` · `v5` 영속 `lock_leases` Fencing Token · FIFO 원자 승격/기승격 소유권-응답 일치화 · RAII `LockNotifierGuard` 회수 · `BusinessCheck<T>` SQL 오류 전체 롤백 및 커밋 후 이벤트 억제 · 1초 만료 스윕 · `#general` 시스템 이벤트), `AuthService` 단절/강퇴 시 `lock_waiters` 원자 정리, REST 7종 + `WS /ws/ui` `lock.updated`, `recover_on_boot`, Windows Elevated `fs.rs` 소유자 정규화, 테스트 파일 도메인 명명 규칙 추가 및 **Rust 98/98 통과**(`locks_and_fifo` 14/14, 양 feature) | `MS-2` · `TASK-006` (`Done`) |
 | `.gitignore`, `crates/nexus-core/{Cargo.toml,build.rs,src/transport/ui.rs}`, `crates/nexus-cli/Cargo.toml`, `web/*`, `web/dist/*` | `TASK-005` + `T2`: Preact 10 + `@preact/signals` + TypeScript + Vite 내장 Web UI(`47.3 KB gzip`, 외부 URL 0건, Vitest **15/15**) · `rust-embed` + `default = ["embedded-ui"]` · `web/dist/` Git 추적 + `build.rs` · `REQ-030`~`033` 전수 해소 · **Rust 83/83 통과** (`Done`) | `MS-1` · `TASK-005` (`T2`) |
@@ -165,7 +165,7 @@
 | User Story | `US-001`~`US-012` | 1차 제품 범위 사용자 스토리 12종 (`user_story_registry.md` 참조) | Approved | `MS-1`~`MS-6` 매핑 (`v0.1`~`v0.3`) |
 | ADR | `ADR-001`~`ADR-006` | 핵심 아키텍처 결정 6종 (`adr_registry.md` 참조) | Accepted | 2026-11-26 Human 확정 (`D1`~`D7`, `F1`~`F6`, `FR-019`~`020`, Hexagonal + `HubStore`) |
 | Design Docs | `tech_stack`, `domain_model`, `data_model`, `interface_contract`, `ui_spec` | Design 5대 기준 본문(`v1.9 Approved`) + `coding_convention.md` + `MS-1`~`6` / `TASK-001`~`22` | Approved | 2026-11-27 Human Design Gate 3 최종 승인 (`DEC-019`) |
-| Workspace | `Cargo.toml`, `crates/nexus-*`, `web/` | 5개 크레이트 워크스페이스 · 실용적 헥사고날 · SQLite WAL `HubStore`(20테이블) · 다중 Human RBAC/`dnx_c_`/자동 TLS · HTTP/WS 방·메시지·스트리밍 파일·Presence·mDNS · 내장 Preact Web UI(`embedded-ui` + `web/dist/`) | Done (`MS-1`) | `TASK-001`~`005` Done (`REQ-033` 0/0/0 사인오프, Rust 83/83 + Web 15/15 pass) |
+| Workspace | `Cargo.toml`, `crates/nexus-*`, `web/` | 5개 크레이트 워크스페이스 · 실용적 헥사고날 · SQLite WAL `HubStore`(20테이블+`v7` 마이그레이션+단일 WAL 스냅샷 읽기) · 다중 Human RBAC/`dnx_c_`/자동 TLS · 방·메시지·스트리밍 파일·Presence·mDNS · 공유 자원 락/FIFO 원자 승격 · 동적 지휘자·멘션 파서·턴 예산·Kill Switch/`DispatchFence`/`WorkerOutboundGate` · `admin` CLI · 내장 Preact Web UI(3패널 조율 포함) | Done (`MS-1`·`MS-2`) | `TASK-001`~`008` Done (`REQ-046` 사인오프, Rust 121/121 + Web 27/27 pass) |
 
 ---
 
