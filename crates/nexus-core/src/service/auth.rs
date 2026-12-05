@@ -2159,6 +2159,7 @@ impl AuthService {
             assigned_skills: Vec<SyncedSkillPayload>,
             pending_handoff: Option<PendingHandoffInfo>,
             rebound_runs: Vec<ReboundRun>,
+            acknowledged_run_ids: Vec<String>,
             cancelled_run_ids: Vec<String>,
             unknown_run_ids: Vec<String>,
             kill_switch: KillSwitchStateDto,
@@ -2271,9 +2272,10 @@ impl AuthService {
                     let killed_room_set: HashSet<&str> =
                         kill_switch.rooms.iter().map(String::as_str).collect();
 
-                    // Reconcile locally-active run IDs atomically (`REQ-003 R6`).
+                    // Reconcile locally-active run IDs atomically (`REQ-003 R6`, `REQ-047 R2`).
                     let mut rebound_runs = Vec::new();
                     let mut rebound_id_set = HashSet::new();
+                    let mut acknowledged_run_ids = Vec::new();
                     let mut cancelled_run_ids = Vec::new();
                     let mut unknown_run_ids = Vec::new();
                     let mut updated_runs = Vec::new();
@@ -2337,6 +2339,9 @@ impl AuthService {
                                 } else {
                                     unknown_run_ids.push(rid.clone());
                                 }
+                            }
+                            "succeeded" | "failed" if is_same_instance => {
+                                acknowledged_run_ids.push(rid.clone());
                             }
                             _ => {
                                 unknown_run_ids.push(rid.clone());
@@ -2513,6 +2518,7 @@ impl AuthService {
                         assigned_skills,
                         pending_handoff,
                         rebound_runs,
+                        acknowledged_run_ids,
                         cancelled_run_ids,
                         unknown_run_ids,
                         kill_switch,
@@ -2621,6 +2627,7 @@ impl AuthService {
                 assigned_skills: established.assigned_skills,
                 pending_handoff: established.pending_handoff,
                 rebound_runs: established.rebound_runs,
+                acknowledged_run_ids: established.acknowledged_run_ids,
                 cancelled_run_ids: established.cancelled_run_ids,
                 unknown_run_ids: established.unknown_run_ids,
                 kill_switch: established.kill_switch,

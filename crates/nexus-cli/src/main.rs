@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use nexus_agent::{AgentDaemon, AgentDaemonConfig};
+use nexus_agent::{
+    AgentDaemon, AgentDaemonConfig, MAX_DISCONNECT_GRACE_SEC, MIN_DISCONNECT_GRACE_SEC,
+};
 use nexus_core::domain::auth::{DEFAULT_ADMIN_HUMAN_ID, is_loopback_host};
 use nexus_core::domain::media::DEFAULT_MAX_UPLOAD_BYTES;
 use nexus_core::domain::model::{DEFAULT_DISCONNECT_GRACE_SEC, HubConfig};
@@ -137,8 +139,12 @@ enum Command {
         /// Optional one-time Admin takeover ticket (`dnx_t_...`), redacted in `Debug`.
         #[arg(long)]
         takeover_ticket: Option<SecretToken>,
-        /// Local deadman cancellation grace period on WS disconnect (seconds).
-        #[arg(long, default_value_t = DEFAULT_DISCONNECT_GRACE_SEC)]
+        /// Local deadman cancellation grace period on WS disconnect (`5..=120` seconds, `ADR-006`).
+        #[arg(
+            long,
+            default_value_t = DEFAULT_DISCONNECT_GRACE_SEC,
+            value_parser = clap::value_parser!(u64).range(MIN_DISCONNECT_GRACE_SEC..=MAX_DISCONNECT_GRACE_SEC)
+        )]
         disconnect_grace_sec: u64,
         /// Model identifier override.
         #[arg(long)]
@@ -2067,6 +2073,55 @@ mod tests {
                     ErrorCode::ErrValidation | ErrorCode::ErrPathTraversal
                 ),
                 "unexpected error for room_id '{bad_room}': {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_cli_enforces_disconnect_grace_sec_5_to_120_bounds() {
+        for valid in ["5", "30", "120"] {
+            let parsed = Cli::try_parse_from([
+                "dot-nexus",
+                "agent",
+                "--hub",
+                "http://127.0.0.1:7700",
+                "--worker-id",
+                "grace-cli",
+                "--adapter",
+                "claude-code",
+                "--worktree",
+                ".",
+                "--disconnect-grace-sec",
+                valid,
+            ])
+            .expect("valid disconnect-grace-sec must parse");
+            match parsed.command {
+                Command::Agent {
+                    disconnect_grace_sec,
+                    ..
+                } => assert_eq!(disconnect_grace_sec, valid.parse::<u64>().unwrap()),
+                other => panic!("expected Agent command, got {other:?}"),
+            }
+        }
+
+        for invalid in ["0", "4", "121", "999"] {
+            assert!(
+                Cli::try_parse_from([
+                    "dot-nexus",
+                    "agent",
+                    "--hub",
+                    "http://127.0.0.1:7700",
+                    "--worker-id",
+                    "grace-cli",
+                    "--adapter",
+                    "claude-code",
+                    "--worktree",
+                    ".",
+                    "--disconnect-grace-sec",
+                    invalid,
+                ])
+                .is_err(),
+                "--disconnect-grace-sec {invalid} must be rejected by CLI parser"
             );
         }
     }

@@ -12,7 +12,7 @@
 //!   (`REQ-009 R2`).
 //! - Isolates adapter failures so the daemon stays alive and reports `run.failed` (`US-005 AC-3`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,6 +44,18 @@ use crate::adapter::{
 };
 use crate::tls::{build_worker_ws_url, build_ws_tls_connector};
 use crate::tombstone::{CancelledRunTombstones, DEFAULT_TOMBSTONE_CAPACITY, DEFAULT_TOMBSTONE_TTL};
+
+/// Minimum allowed worker disconnect deadman grace period (`5s`, `ADR-006`, `REQ-047 R4`).
+pub const MIN_DISCONNECT_GRACE_SEC: u64 = 5;
+
+/// Maximum allowed worker disconnect deadman grace period (`120s`, `ADR-006`, `REQ-047 R4`).
+pub const MAX_DISCONNECT_GRACE_SEC: u64 = 120;
+
+/// Minimum allowed worker disconnect deadman grace duration (`5s`).
+pub const MIN_DISCONNECT_GRACE: Duration = Duration::from_secs(MIN_DISCONNECT_GRACE_SEC);
+
+/// Maximum allowed worker disconnect deadman grace duration (`120s`).
+pub const MAX_DISCONNECT_GRACE: Duration = Duration::from_secs(MAX_DISCONNECT_GRACE_SEC);
 
 /// Default worker disconnect deadman grace period (`30s`, `REQ-002 R7`).
 pub const DEFAULT_DISCONNECT_GRACE: Duration = Duration::from_secs(30);
@@ -293,6 +305,7 @@ impl AgentDaemon {
     pub async fn run_until(&self, shutdown: CancellationToken) -> Result<(), DomainError> {
         validate_worker_id(&self.config.worker_id)?;
         validate_worktree_path(&self.config.worktree_path)?;
+        validate_disconnect_grace(self.config.disconnect_grace)?;
 
         let (ws_url, is_tls) =
             build_worker_ws_url(&self.config.hub_url, self.config.allow_insecure_http)?;
@@ -343,6 +356,7 @@ impl AgentDaemon {
                 self.config.tombstone_ttl,
             ),
             active_runs: HashMap::new(),
+            pending_dispatches: VecDeque::new(),
             active_generation: 1,
             active_session_handle: None,
             assigned_skills: Vec::new(),
@@ -543,6 +557,9 @@ struct LocalActiveRun {
     cancel: CancellationToken,
     cancelled_by_control: Arc<AtomicBool>,
     pending_outcome: Option<LocalRunOutcome>,
+    /// Connection epoch on which `pending_outcome` was last written to the socket; cleared across
+    /// reconnects so unacknowledged runs are re-submitted when rebound (`REQ-047 R2`).
+    outcome_sent_epoch: Option<u64>,
 }
 
 struct DaemonRuntime {
@@ -558,6 +575,9 @@ struct DaemonRuntime {
     pending_takeover_ticket: Option<SecretToken>,
     tombstones: CancelledRunTombstones,
     active_runs: HashMap<String, LocalActiveRun>,
+    /// Defensive per-daemon FIFO queue preventing concurrent adapter invocations if multiple
+    /// `dispatch.request` frames arrive back-to-back (`REQ-047 R1`).
+    pending_dispatches: VecDeque<DispatchRequestPayload>,
     active_generation: u64,
     active_session_handle: Option<String>,
     assigned_skills: Vec<SyncedSkillPayload>,
@@ -589,7 +609,14 @@ impl DaemonRuntime {
         }
     }
 
+    fn has_in_flight_adapter(&self) -> bool {
+        self.active_runs
+            .values()
+            .any(|entry| entry.pending_outcome.is_none())
+    }
+
     fn cancel_all_active_runs(&mut self, reason: &str) {
+        self.pending_dispatches.clear();
         if self.active_runs.is_empty() {
             return;
         }
@@ -846,8 +873,13 @@ async fn run_connected_session(
         runtime.active_session_handle = registered.active_session_handle.clone();
     }
     runtime.assigned_skills = registered.assigned_skills.clone();
+    runtime.pending_dispatches.clear();
 
-    // Reconcile `cancelled_run_ids`, `unknown_run_ids`, and `rebound_runs` (`REQ-003 R6`, `REQ-009 R2`).
+    // Reconcile `acknowledged_run_ids`, `cancelled_run_ids`, `unknown_run_ids`, and `rebound_runs`
+    // (`REQ-003 R6`, `REQ-009 R2`, `REQ-047 R2`).
+    for ack_id in &registered.acknowledged_run_ids {
+        apply_acknowledged_run(runtime, ack_id);
+    }
     let now = Instant::now();
     for cancelled_id in &registered.cancelled_run_ids {
         runtime.tombstones.insert(cancelled_id.clone(), now);
@@ -881,9 +913,9 @@ async fn run_connected_session(
         }
     }
 
-    // Flush any rebound runs that finished while disconnected using the NEW `conn_epoch` (`REQ-003 R6`).
-    // Keep each entry in `runtime.active_runs` until the WS write succeeds so a mid-flush socket
-    // drop preserves `pending_outcome` for the subsequent reconnect within `disconnect_grace`.
+    // Re-submit any rebound runs whose outcome finished locally (either while disconnected or
+    // before the hub committed / sent `run.acked`) using the NEW `conn_epoch` (`REQ-003 R6`,
+    // `REQ-047 R2`). Entries stay in `runtime.active_runs` until `run.acked` arrives!
     let ready_ids: Vec<String> = {
         let mut ids: Vec<String> = runtime
             .active_runs
@@ -977,6 +1009,19 @@ async fn run_connected_session(
                         };
                         if entry.cancelled_by_control.load(Ordering::SeqCst) {
                             runtime.active_runs.remove(&run_id);
+                            if !start_next_pending_dispatch(
+                                ws_stream,
+                                conn_epoch,
+                                config.run_timeout,
+                                adapter,
+                                runtime,
+                            )
+                            .await
+                            {
+                                return SessionOutcome::Disconnected(
+                                    "run.started send failed".to_owned(),
+                                );
+                            }
                             publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
                             continue;
                         }
@@ -985,6 +1030,19 @@ async fn run_connected_session(
                             // Entry stays in `runtime.active_runs` with `pending_outcome` preserved
                             // for rebind upon reconnect within `disconnect_grace`.
                             return SessionOutcome::Disconnected("run completion/failure send failed".to_owned());
+                        }
+                        if !start_next_pending_dispatch(
+                            ws_stream,
+                            conn_epoch,
+                            config.run_timeout,
+                            adapter,
+                            runtime,
+                        )
+                        .await
+                        {
+                            return SessionOutcome::Disconnected(
+                                "run.started send failed".to_owned(),
+                            );
                         }
                         publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
                     }
@@ -1015,6 +1073,23 @@ async fn run_connected_session(
                             }
                             Ok(WorkerServerFrame::DispatchCancel(cancel_payload)) => {
                                 handle_dispatch_cancel(cancel_payload, runtime);
+                                if !start_next_pending_dispatch(
+                                    ws_stream,
+                                    conn_epoch,
+                                    config.run_timeout,
+                                    adapter,
+                                    runtime,
+                                )
+                                .await
+                                {
+                                    return SessionOutcome::Disconnected(
+                                        "run.started send failed".to_owned(),
+                                    );
+                                }
+                                publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
+                            }
+                            Ok(WorkerServerFrame::RunAcked(ack)) => {
+                                apply_acknowledged_run(runtime, &ack.run_id);
                                 publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
                             }
                             Ok(WorkerServerFrame::SkillsSynced { skills }) => {
@@ -1130,15 +1205,79 @@ async fn handle_dispatch_request(
         );
         return true;
     }
-    if runtime.active_runs.contains_key(&req.run_id) {
+    if runtime.active_runs.contains_key(&req.run_id)
+        || runtime
+            .pending_dispatches
+            .iter()
+            .any(|queued| queued.run_id == req.run_id)
+    {
         tracing::debug!(
             worker_id = %runtime.worker_id,
             run_id = %req.run_id,
-            "ignoring duplicate dispatch.request for already active run"
+            "ignoring duplicate dispatch.request for already active or queued run"
         );
         return true;
     }
 
+    // Defensive single-slot serialization (`REQ-047 R1`): never invoke two adapters concurrently
+    // on the same daemon even if multiple `dispatch.request` frames arrive back-to-back.
+    if runtime.has_in_flight_adapter() {
+        tracing::debug!(
+            worker_id = %runtime.worker_id,
+            run_id = %req.run_id,
+            "adapter busy; buffering dispatch.request until current execution finishes"
+        );
+        runtime.pending_dispatches.push_back(req);
+        return true;
+    }
+
+    start_dispatch_request(ws_stream, req, conn_epoch, run_timeout, adapter, runtime).await
+}
+
+async fn start_next_pending_dispatch(
+    ws_stream: &mut WsStream,
+    conn_epoch: u64,
+    run_timeout: Duration,
+    adapter: &Arc<dyn AgentAdapter>,
+    runtime: &mut DaemonRuntime,
+) -> bool {
+    let now = Instant::now();
+    while !runtime.has_in_flight_adapter() {
+        let Some(next_req) = runtime.pending_dispatches.pop_front() else {
+            return true;
+        };
+        if runtime.tombstones.contains(&next_req.run_id, now) {
+            tracing::info!(
+                worker_id = %runtime.worker_id,
+                run_id = %next_req.run_id,
+                "discarding tombstoned buffered dispatch.request without invoking adapter"
+            );
+            continue;
+        }
+        if runtime.active_runs.contains_key(&next_req.run_id) {
+            continue;
+        }
+        return start_dispatch_request(
+            ws_stream,
+            next_req,
+            conn_epoch,
+            run_timeout,
+            adapter,
+            runtime,
+        )
+        .await;
+    }
+    true
+}
+
+async fn start_dispatch_request(
+    ws_stream: &mut WsStream,
+    req: DispatchRequestPayload,
+    conn_epoch: u64,
+    run_timeout: Duration,
+    adapter: &Arc<dyn AgentAdapter>,
+    runtime: &mut DaemonRuntime,
+) -> bool {
     let run_id = req.run_id.clone();
     let generation = req.generation.max(1);
     let run_cancel = CancellationToken::new();
@@ -1151,6 +1290,7 @@ async fn handle_dispatch_request(
             cancel: run_cancel.clone(),
             cancelled_by_control: Arc::clone(&cancelled_by_control),
             pending_outcome: None,
+            outcome_sent_epoch: None,
         },
     );
 
@@ -1241,6 +1381,9 @@ fn handle_dispatch_cancel(cancel: DispatchCancelPayload, runtime: &mut DaemonRun
     let now = Instant::now();
     // Always record tombstone even if `run_id` has not started yet (`REQ-009 R2`).
     runtime.tombstones.insert(cancel.run_id.clone(), now);
+    runtime
+        .pending_dispatches
+        .retain(|queued| queued.run_id != cancel.run_id);
     if let Some(entry) = runtime.active_runs.remove(&cancel.run_id) {
         tracing::info!(
             worker_id = %runtime.worker_id,
@@ -1253,8 +1396,29 @@ fn handle_dispatch_cancel(cancel: DispatchCancelPayload, runtime: &mut DaemonRun
     }
 }
 
-/// Sends `pending_outcome` for `run_id` over `ws_stream`, removing the entry from
-/// `runtime.active_runs` and advancing active-generation metrics ONLY AFTER the WS write succeeds.
+/// Drops a locally buffered run ONLY AFTER the hub durably acknowledges commit via `run.acked`
+/// or `worker.registered.acknowledged_run_ids` (`REQ-047 R2`), applying active-generation metrics.
+fn apply_acknowledged_run(runtime: &mut DaemonRuntime, run_id: &str) {
+    if let Some(mut completed_entry) = runtime.active_runs.remove(run_id) {
+        completed_entry
+            .cancelled_by_control
+            .store(true, Ordering::SeqCst);
+        completed_entry.cancel.cancel();
+        if let Some(LocalRunOutcome::Completed(res)) = completed_entry.pending_outcome.take() {
+            if completed_entry.generation == runtime.active_generation {
+                if res.session_handle.is_some() {
+                    runtime.active_session_handle = res.session_handle;
+                }
+                runtime.turn_count_in_gen = runtime.turn_count_in_gen.saturating_add(1);
+                runtime.apply_context_metric(res.context_metric);
+            }
+        }
+    }
+}
+
+/// Sends `pending_outcome` for `run_id` over `ws_stream` while RETAINING the entry and outcome in
+/// `runtime.active_runs` until the hub confirms durable SQLite commit via `run.acked` or
+/// `worker.registered.acknowledged_run_ids` (`REQ-047 R2`).
 async fn flush_active_run_outcome(
     ws_stream: &mut WsStream,
     runtime: &mut DaemonRuntime,
@@ -1264,6 +1428,9 @@ async fn flush_active_run_outcome(
     let Some(entry) = runtime.active_runs.get(run_id) else {
         return true;
     };
+    if entry.outcome_sent_epoch == Some(conn_epoch) {
+        return true;
+    }
     let generation = entry.generation;
     let Some(outcome) = entry.pending_outcome.as_ref() else {
         return true;
@@ -1304,16 +1471,8 @@ async fn flush_active_run_outcome(
         return false;
     }
 
-    if let Some(mut completed_entry) = runtime.active_runs.remove(run_id) {
-        if let Some(LocalRunOutcome::Completed(res)) = completed_entry.pending_outcome.take() {
-            if generation == runtime.active_generation {
-                if res.session_handle.is_some() {
-                    runtime.active_session_handle = res.session_handle;
-                }
-                runtime.turn_count_in_gen = runtime.turn_count_in_gen.saturating_add(1);
-                runtime.apply_context_metric(res.context_metric);
-            }
-        }
+    if let Some(entry) = runtime.active_runs.get_mut(run_id) {
+        entry.outcome_sent_epoch = Some(conn_epoch);
     }
     true
 }
@@ -1427,6 +1586,17 @@ fn publish_disconnected_state(
         assigned_skill_slugs: skill_slugs,
         last_promoted_lock: runtime.last_promoted_lock.clone(),
     });
+}
+
+/// Validates `disconnect_grace` against the ADR-006 contract bounds (`5..=120s`, `REQ-047 R4`).
+pub fn validate_disconnect_grace(grace: Duration) -> Result<(), DomainError> {
+    if grace < MIN_DISCONNECT_GRACE || grace > MAX_DISCONNECT_GRACE {
+        return Err(DomainError::validation(format!(
+            "--disconnect-grace-sec must be between {MIN_DISCONNECT_GRACE_SEC} and {MAX_DISCONNECT_GRACE_SEC} seconds (got {:.3}s).",
+            grace.as_secs_f64()
+        )));
+    }
+    Ok(())
 }
 
 /// Validates `worker_id` against `^[a-z0-9][a-z0-9_-]{0,63}$`.
@@ -1628,5 +1798,53 @@ mod tests {
         let compiled = compile_verified_skills(&[tampered, good]).expect("compiled");
         assert!(compiled.contains("Good (good-skill)"));
         assert!(!compiled.contains("bad-skill"));
+    }
+
+    #[tokio::test]
+    async fn disconnect_grace_enforces_adr006_5_to_120_second_bounds() {
+        use std::time::Duration;
+
+        use nexus_protocol::{AdapterKind, ErrorCode};
+
+        use super::{AgentDaemon, AgentDaemonConfig, validate_disconnect_grace};
+
+        assert!(validate_disconnect_grace(Duration::from_secs(5)).is_ok());
+        assert!(validate_disconnect_grace(Duration::from_secs(30)).is_ok());
+        assert!(validate_disconnect_grace(Duration::from_secs(120)).is_ok());
+
+        for bad in [
+            Duration::from_secs(0),
+            Duration::from_secs(4),
+            Duration::from_millis(4_999),
+            Duration::from_millis(120_001),
+            Duration::from_secs(121),
+        ] {
+            let err = validate_disconnect_grace(bad)
+                .expect_err("out-of-range disconnect_grace must be rejected");
+            assert_eq!(err.code, ErrorCode::ErrValidation);
+        }
+
+        // Direct `AgentDaemon::run_until` start path must also enforce bounds.
+        let tmp = std::env::temp_dir().join(format!(
+            "dot-nexus-grace-test-{}",
+            nexus_protocol::new_uuid_v7()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        for bad_sec in [4u64, 121u64] {
+            let mut cfg = AgentDaemonConfig::with_defaults(
+                "http://127.0.0.1:7700",
+                "grace-worker",
+                AdapterKind::ClaudeCode,
+                &tmp,
+            );
+            cfg.disconnect_grace = Duration::from_secs(bad_sec);
+            let daemon = AgentDaemon::new(cfg);
+            let err = daemon
+                .run_until(tokio_util::sync::CancellationToken::new())
+                .await
+                .expect_err("daemon startup must reject out-of-range disconnect_grace");
+            assert_eq!(err.code, ErrorCode::ErrValidation);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

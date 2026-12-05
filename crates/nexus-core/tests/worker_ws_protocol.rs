@@ -728,3 +728,131 @@ async fn ws_worker_reconciles_unknown_runs_and_cleans_orphaned_running_rows_on_r
     let _ = server_handle.await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn ws_worker_emits_run_acked_and_idempotently_acknowledges_committed_runs_on_reconnect() {
+    let dir = make_temp_nexus_dir("dot-nexus-worker-run-ack");
+    let (state, _http_base, ws_url, _admin_tok, worker_tok, shutdown, server_handle) =
+        start_test_hub(dir.clone(), true).await;
+    let cluster_tok = worker_tok.expect("cluster token");
+
+    let connect_ws = || {
+        let mut req = ws_url.as_str().into_client_request().expect("req");
+        req.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {}", cluster_tok.expose()).parse().unwrap(),
+        );
+        req
+    };
+
+    let (mut ws1, _) = tokio_tungstenite::connect_async(connect_ws())
+        .await
+        .expect("ws1");
+    send_worker_frame(
+        &mut ws1,
+        &WorkerClientFrame::Register(sample_register("ack-worker", "inst-ack-1")),
+    )
+    .await;
+    let reg1 = match next_worker_frame(&mut ws1).await {
+        WorkerServerFrame::Registered(p) => p,
+        other => panic!("expected Registered, got {other:?}"),
+    };
+
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@ack-worker finish once".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post mention");
+
+    let dispatched = match next_worker_frame(&mut ws1).await {
+        WorkerServerFrame::DispatchRequest(req) => req,
+        other => panic!("expected DispatchRequest, got {other:?}"),
+    };
+
+    let completed_payload = RunCompletedPayload {
+        run_id: dispatched.run_id.clone(),
+        conn_epoch: reg1.conn_epoch,
+        generation: dispatched.generation,
+        final_text: "single-committed-reply".to_owned(),
+        reasoning_text: None,
+        session_handle: Some("sess-ack".to_owned()),
+        usage: None,
+        context_pct: Some(15.0),
+        context_metric_kind: Some(ContextMetricKind::Exact),
+    };
+
+    // 1. First `run.completed` commits and emits `run.acked(succeeded)`.
+    send_worker_frame(
+        &mut ws1,
+        &WorkerClientFrame::RunCompleted(completed_payload.clone()),
+    )
+    .await;
+    match next_worker_frame(&mut ws1).await {
+        WorkerServerFrame::RunAcked(ack) => {
+            assert_eq!(ack.run_id, dispatched.run_id);
+            assert_eq!(ack.status, nexus_protocol::WorkerRunStatus::Succeeded);
+        }
+        other => panic!("expected RunAcked, got {other:?}"),
+    }
+
+    // 2. Duplicate `run.completed` on the same connection idempotently returns `run.acked` with
+    //    ZERO duplicate room messages.
+    send_worker_frame(
+        &mut ws1,
+        &WorkerClientFrame::RunCompleted(completed_payload),
+    )
+    .await;
+    match next_worker_frame(&mut ws1).await {
+        WorkerServerFrame::RunAcked(ack) => {
+            assert_eq!(ack.run_id, dispatched.run_id);
+            assert_eq!(ack.status, nexus_protocol::WorkerRunStatus::Succeeded);
+        }
+        other => panic!("expected idempotent RunAcked, got {other:?}"),
+    }
+
+    let msgs = state
+        .room
+        .list_messages(&admin_actor(), "general", Default::default())
+        .await
+        .expect("list messages");
+    assert_eq!(
+        msgs.messages
+            .iter()
+            .filter(|m| m.body_md == "single-committed-reply")
+            .count(),
+        1
+    );
+
+    // 3. Reconnecting with the same `instance_id` reporting the already-committed `run_id`
+    //    classifies it in `acknowledged_run_ids` (NOT `unknown_run_ids` or `rebound_runs`).
+    ws1.close(None).await.expect("close ws1");
+    drop(ws1);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let (mut ws2, _) = tokio_tungstenite::connect_async(connect_ws())
+        .await
+        .expect("ws2");
+    let mut reg = sample_register("ack-worker", "inst-ack-1");
+    reg.active_run_ids = vec![dispatched.run_id.clone()];
+    send_worker_frame(&mut ws2, &WorkerClientFrame::Register(reg)).await;
+    let reg2 = match next_worker_frame(&mut ws2).await {
+        WorkerServerFrame::Registered(p) => p,
+        other => panic!("expected Registered, got {other:?}"),
+    };
+    assert_eq!(reg2.acknowledged_run_ids, vec![dispatched.run_id]);
+    assert!(reg2.rebound_runs.is_empty());
+    assert!(reg2.unknown_run_ids.is_empty());
+    assert!(reg2.cancelled_run_ids.is_empty());
+
+    shutdown.cancel();
+    let _ = server_handle.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

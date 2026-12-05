@@ -8,8 +8,8 @@ use crate::secret::SecretToken;
 use crate::types::{
     AdapterKind, ContextMetricKind, ExecutionMode, HumanIdentity, HumanPresenceDto,
     KillSwitchStateDto, LockWaiterDto, MessageDto, MissionPhase, ResourceLockDto, RoomSummary,
-    RunTriggerKind, ThreadSummary, TokenUsage, WorkerMode, WorkerRunDto, WorkerStatus,
-    WorkerSummary,
+    RunTriggerKind, ThreadSummary, TokenUsage, WorkerMode, WorkerRunDto, WorkerRunStatus,
+    WorkerStatus, WorkerSummary,
 };
 
 /// Server -> Client frames on `WS /ws/ui` (Human-only channel).
@@ -303,6 +303,9 @@ pub enum WorkerServerFrame {
     /// Cancellation command for a queued or running execution.
     #[serde(rename = "dispatch.cancel")]
     DispatchCancel(DispatchCancelPayload),
+    /// Durable commit acknowledgement for `run.completed` or `run.failed` (`REQ-047 R2`).
+    #[serde(rename = "run.acked")]
+    RunAcked(RunAckedPayload),
     /// Trigger two-phase context handoff.
     #[serde(rename = "handoff.trigger")]
     HandoffTrigger {
@@ -394,12 +397,25 @@ pub struct WorkerRegisteredPayload {
     pub pending_handoff: Option<PendingHandoffInfo>,
     /// Runs atomically rebound to the new connection.
     pub rebound_runs: Vec<ReboundRun>,
+    /// Runs already committed as terminal (`succeeded` or `failed`) prior to reconnect so the
+    /// daemon can drop its buffered outcome idempotently without re-submitting (`REQ-047 R2`).
+    #[serde(default)]
+    pub acknowledged_run_ids: Vec<String>,
     /// Runs cancelled while disconnected (must be killed and tombstoned locally).
     pub cancelled_run_ids: Vec<String>,
     /// Runs unknown to the hub (must be killed locally).
     pub unknown_run_ids: Vec<String>,
     /// Current Kill Switch state.
     pub kill_switch: KillSwitchStateDto,
+}
+
+/// Hub commit acknowledgement payload for `run.completed` / `run.failed` (`REQ-047 R2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunAckedPayload {
+    /// Run identifier whose terminal outcome has been committed in SQLite.
+    pub run_id: String,
+    /// Committed terminal status (`succeeded`, `failed`, or `cancelled`).
+    pub status: WorkerRunStatus,
 }
 
 /// Hub -> Worker dispatch payload.

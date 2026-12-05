@@ -16,8 +16,8 @@ use nexus_protocol::ws::{
 };
 use nexus_protocol::{
     ContextMetricKind, DomainError, ErrorCode, ExecutionMode, MessageDto, MissionPhase,
-    RoomSummary, RunTriggerKind, SecretToken, SenderType, WorkerMode, WorkerRunDto, WorkerStatus,
-    WorkerSummary, new_uuid_v7,
+    RoomSummary, RunTriggerKind, SecretToken, SenderType, WorkerMode, WorkerRunDto,
+    WorkerRunStatus, WorkerStatus, WorkerSummary, new_uuid_v7,
 };
 use rusqlite::{OptionalExtension, params};
 use tokio_util::sync::CancellationToken;
@@ -32,7 +32,8 @@ use crate::infra::store::{HubStore, format_utc_ts};
 use crate::ports::{Clock, EventPublisher};
 use crate::service::auth::{AuthService, load_verified_worker_skills_in_tx};
 use crate::service::dispatch::{
-    DispatchService, DispatchStartOutcome, WorkerOutboundReceiver, query_worker_run_dto_in_tx,
+    DispatchNextOutcome, DispatchService, DispatchStartOutcome, WorkerOutboundReceiver,
+    query_worker_run_dto_in_tx,
 };
 use crate::service::room::{
     block_queued_autonomous_runs_in_room_tx, insert_room_system_event_in_tx, query_all_workers,
@@ -66,9 +67,12 @@ pub struct AttachedWorkerSession {
     /// Authoritative `worker.registered` response payload to transmit first on the socket.
     pub registered: WorkerRegisteredPayload,
     /// Gate-owned single-FIFO outbound receiver for `dispatch.request` / `dispatch.cancel`.
+    /// Its `disconnect_token()` is a child of `revoke_token` so queue saturation only tears down
+    /// the socket (`Close 4002`) without marking credentials revoked (`REQ-047 R3`).
     pub outbound_rx: WorkerOutboundReceiver,
-    /// Cancellation token fired on Admin `kick`, approved takeover, or worker token rotation.
-    pub cancel_token: CancellationToken,
+    /// Credential/session revocation token fired ONLY on Admin `kick`, approved takeover, or
+    /// worker token rotation (`Close 4001`, `REQ-047 R3`).
+    pub revoke_token: CancellationToken,
 }
 
 /// Service orchestrating `WS /ws/worker` registration, heartbeat, run lifecycle, and dispatch
@@ -148,7 +152,7 @@ impl WorkerService {
             )
             .await?;
 
-        let (registered, cancel_token) = registered;
+        let (registered, revoke_token) = registered;
         let session = WorkerSessionIdentity {
             worker_id,
             connection_id: registered.connection_id.clone(),
@@ -160,7 +164,7 @@ impl WorkerService {
             session,
             registered,
             outbound_rx,
-            cancel_token,
+            revoke_token,
         })
     }
 
@@ -583,7 +587,7 @@ impl WorkerService {
         &self,
         session: &WorkerSessionIdentity,
         payload: RunCompletedPayload,
-    ) -> Result<(), DomainError> {
+    ) -> Result<WorkerRunStatus, DomainError> {
         if payload.conn_epoch != session.conn_epoch {
             return Err(DomainError::new(
                 ErrorCode::ErrStaleConnection,
@@ -706,6 +710,20 @@ impl WorkerService {
                                 "Worker run '{run_id}' was cancelled; late completion discarded."
                             ),
                         ));
+                    }
+                    // Idempotent re-acknowledgement if this exact connection/generation already
+                    // committed `succeeded` (e.g., duplicate frame before ack arrived, `REQ-047 R2`).
+                    if run.status == "succeeded"
+                        && run.connection_id.as_deref() == Some(connection_id.as_str())
+                        && run.generation == generation
+                    {
+                        return Ok(CompletedCommit {
+                            reply_message: None,
+                            system_message: None,
+                            updated_room: None,
+                            run_updates: Vec::new(),
+                            worker_summary: None,
+                        });
                     }
                     if run.status != "running" {
                         return Err(DomainError::validation(format!(
@@ -1155,7 +1173,7 @@ impl WorkerService {
             )
             .await?;
 
-        Ok(())
+        Ok(WorkerRunStatus::Succeeded)
     }
 
     /// Processes a `run.failed` report (`interface_contract.md` §3.2, `US-005 AC-3`):
@@ -1169,7 +1187,7 @@ impl WorkerService {
         conn_epoch: u64,
         generation: u64,
         error_message: String,
-    ) -> Result<(), DomainError> {
+    ) -> Result<WorkerRunStatus, DomainError> {
         if conn_epoch != session.conn_epoch {
             return Err(DomainError::new(
                 ErrorCode::ErrStaleConnection,
@@ -1264,6 +1282,18 @@ impl WorkerService {
                                 "Worker run '{run_id_owned}' was already cancelled."
                             ),
                         ));
+                    }
+                    // Idempotent re-acknowledgement if this exact connection/generation already
+                    // committed `failed` (`REQ-047 R2`).
+                    if db_status == "failed"
+                        && db_cid.as_deref() == Some(connection_id.as_str())
+                        && u64::try_from(db_gen_i).unwrap_or(1) == generation
+                    {
+                        return Ok(FailedCommit {
+                            run_dto: None,
+                            system_message: None,
+                            worker_summary: None,
+                        });
                     }
                     if db_status != "running" {
                         return Err(DomainError::validation(format!(
@@ -1366,7 +1396,27 @@ impl WorkerService {
             )
             .await?;
 
-        Ok(())
+        Ok(WorkerRunStatus::Failed)
+    }
+
+    /// Atomically checks Busy state (`running == 0`) and dispatches the oldest eligible `queued`
+    /// run for `worker_id` inside `DispatchFence.read() -> WorkerOutboundGate(worker_id) ->
+    /// HubStore` (`REQ-047 R1`).
+    pub async fn drain_next_queued_run(
+        &self,
+        worker_id: &str,
+    ) -> Result<DispatchNextOutcome, DomainError> {
+        let wid = worker_id.to_owned();
+        let data_dir = self.data_dir.clone();
+        self.dispatch
+            .dispatch_next_queued_for_worker(worker_id, move |tx, run_id| {
+                build_dispatch_payload_in_conn(tx, &data_dir, &wid, run_id)?.ok_or_else(|| {
+                    DomainError::not_found(format!(
+                        "Queued worker run '{run_id}' for '@{wid}' disappeared before dispatch."
+                    ))
+                })
+            })
+            .await
     }
 
     /// Assembles a `BlindGuard`-filtered `DispatchRequestPayload` for a queued `worker_runs` entry
@@ -1383,156 +1433,7 @@ impl WorkerService {
         let payload_opt: Option<DispatchRequestPayload> = self
             .store
             .read(move |conn| {
-                struct QueuedRunMeta {
-                    worker_id: String,
-                    generation: u64,
-                    room_id: String,
-                    thread_id: Option<String>,
-                    trigger_message_id: Option<String>,
-                    trigger_kind: RunTriggerKind,
-                    mission_phase: Option<MissionPhase>,
-                    mission_task_id: Option<String>,
-                    mission_task_revision: Option<u32>,
-                    status: String,
-                    prompt_preview: String,
-                }
-                let row: Option<QueuedRunMeta> = conn
-                    .query_row(
-                        "SELECT worker_id, generation, room_id, thread_id, trigger_message_id,
-                                trigger_kind, mission_phase, mission_task_id, mission_task_revision,
-                                status, prompt_preview
-                         FROM worker_runs
-                         WHERE run_id = ?1",
-                        params![run_id_owned],
-                        |r| {
-                            let gen_i: i64 = r.get(1)?;
-                            let tk_s: String = r.get(5)?;
-                            let mp_s: Option<String> = r.get(6)?;
-                            let rev_i: Option<i64> = r.get(8)?;
-                            Ok(QueuedRunMeta {
-                                worker_id: r.get(0)?,
-                                generation: u64::try_from(gen_i).unwrap_or(1).max(1),
-                                room_id: r.get(2)?,
-                                thread_id: r.get(3)?,
-                                trigger_message_id: r.get(4)?,
-                                trigger_kind: parse_trigger_kind(&tk_s),
-                                mission_phase: mp_s.as_deref().and_then(parse_mission_phase),
-                                mission_task_id: r.get(7)?,
-                                mission_task_revision: rev_i.and_then(|v| u32::try_from(v).ok()),
-                                status: r.get(9)?,
-                                prompt_preview: r.get(10)?,
-                            })
-                        },
-                    )
-                    .optional()
-                    .map_err(map_sqlite_err)?;
-
-                let Some(meta) = row else {
-                    return Ok(None);
-                };
-                if meta.worker_id != worker_id_owned || meta.status != "queued" {
-                    return Ok(None);
-                }
-
-                let prompt_md: String = if let Some(msg_id) = meta.trigger_message_id.as_deref() {
-                    conn.query_row(
-                        "SELECT body_md FROM messages WHERE message_id = ?1",
-                        params![msg_id],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(map_sqlite_err)?
-                    .unwrap_or(meta.prompt_preview)
-                } else {
-                    meta.prompt_preview
-                };
-
-                let session_handle: Option<String> = conn
-                    .query_row(
-                        "SELECT active_session_handle FROM workers WHERE worker_id = ?1",
-                        params![worker_id_owned],
-                        |r| r.get::<_, Option<String>>(0),
-                    )
-                    .optional()
-                    .map_err(map_sqlite_err)?
-                    .flatten();
-
-                let blind_mode: bool = if let Some(tid) = meta.thread_id.as_deref() {
-                    conn.query_row(
-                        "SELECT kind = 'parallel_ask' AND status = 'open' AND blind_mode = 1
-                         FROM threads
-                         WHERE thread_id = ?1",
-                        params![tid],
-                        |r| r.get::<_, i64>(0).map(|v| v != 0),
-                    )
-                    .optional()
-                    .map_err(map_sqlite_err)?
-                    .unwrap_or(false)
-                } else {
-                    false
-                };
-
-                let ambient_policy_md: Option<String> =
-                    if meta.trigger_kind == RunTriggerKind::Ambient {
-                        conn.query_row(
-                            "SELECT interjection_policy_md
-                             FROM room_ambient_workers
-                             WHERE room_id = ?1 AND worker_id = ?2",
-                            params![meta.room_id, worker_id_owned],
-                            |r| r.get::<_, String>(0),
-                        )
-                        .optional()
-                        .map_err(map_sqlite_err)?
-                        .filter(|s| !s.trim().is_empty())
-                    } else {
-                        None
-                    };
-
-                // Build `BlindGuard`-filtered recent context for this worker (`R8`).
-                let (recent_msgs, _) = query_messages_page(
-                    conn,
-                    &meta.room_id,
-                    meta.thread_id.as_deref(),
-                    false,
-                    None,
-                    None,
-                    DISPATCH_RECENT_CONTEXT_LIMIT,
-                    blind_mode,
-                    Some(&worker_id_owned),
-                )?;
-                let recent_context: Vec<serde_json::Value> = recent_msgs
-                    .into_iter()
-                    .filter_map(|m| serde_json::to_value(m).ok())
-                    .collect();
-
-                let assigned_skills =
-                    load_verified_worker_skills_in_tx(conn, &data_dir, &worker_id_owned)?;
-
-                let execution_mode = if meta.trigger_kind == RunTriggerKind::Mission
-                    && meta.mission_phase == Some(MissionPhase::Planning)
-                {
-                    ExecutionMode::ReadOnlyPlan
-                } else {
-                    ExecutionMode::Normal
-                };
-
-                Ok(Some(DispatchRequestPayload {
-                    run_id: run_id_owned,
-                    generation: meta.generation,
-                    execution_mode,
-                    room_id: meta.room_id,
-                    thread_id: meta.thread_id,
-                    trigger_kind: meta.trigger_kind,
-                    mission_phase: meta.mission_phase,
-                    mission_task_id: meta.mission_task_id,
-                    mission_task_revision: meta.mission_task_revision,
-                    prompt_md,
-                    ambient_policy_md,
-                    recent_context,
-                    assigned_skills,
-                    session_handle,
-                    blind_mode,
-                }))
+                build_dispatch_payload_in_conn(conn, &data_dir, &worker_id_owned, &run_id_owned)
             })
             .await?;
 
@@ -1571,6 +1472,162 @@ impl WorkerService {
             })
             .await
     }
+}
+
+fn build_dispatch_payload_in_conn(
+    conn: &rusqlite::Connection,
+    data_dir: &NexusDataDir,
+    worker_id: &str,
+    run_id: &str,
+) -> Result<Option<DispatchRequestPayload>, DomainError> {
+    struct QueuedRunMeta {
+        worker_id: String,
+        generation: u64,
+        room_id: String,
+        thread_id: Option<String>,
+        trigger_message_id: Option<String>,
+        trigger_kind: RunTriggerKind,
+        mission_phase: Option<MissionPhase>,
+        mission_task_id: Option<String>,
+        mission_task_revision: Option<u32>,
+        status: String,
+        prompt_preview: String,
+    }
+    let row: Option<QueuedRunMeta> = conn
+        .query_row(
+            "SELECT worker_id, generation, room_id, thread_id, trigger_message_id,
+                    trigger_kind, mission_phase, mission_task_id, mission_task_revision,
+                    status, prompt_preview
+             FROM worker_runs
+             WHERE run_id = ?1",
+            params![run_id],
+            |r| {
+                let gen_i: i64 = r.get(1)?;
+                let tk_s: String = r.get(5)?;
+                let mp_s: Option<String> = r.get(6)?;
+                let rev_i: Option<i64> = r.get(8)?;
+                Ok(QueuedRunMeta {
+                    worker_id: r.get(0)?,
+                    generation: u64::try_from(gen_i).unwrap_or(1).max(1),
+                    room_id: r.get(2)?,
+                    thread_id: r.get(3)?,
+                    trigger_message_id: r.get(4)?,
+                    trigger_kind: parse_trigger_kind(&tk_s),
+                    mission_phase: mp_s.as_deref().and_then(parse_mission_phase),
+                    mission_task_id: r.get(7)?,
+                    mission_task_revision: rev_i.and_then(|v| u32::try_from(v).ok()),
+                    status: r.get(9)?,
+                    prompt_preview: r.get(10)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(map_sqlite_err)?;
+
+    let Some(meta) = row else {
+        return Ok(None);
+    };
+    if meta.worker_id != worker_id || meta.status != "queued" {
+        return Ok(None);
+    }
+
+    let prompt_md: String = if let Some(msg_id) = meta.trigger_message_id.as_deref() {
+        conn.query_row(
+            "SELECT body_md FROM messages WHERE message_id = ?1",
+            params![msg_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_sqlite_err)?
+        .unwrap_or(meta.prompt_preview)
+    } else {
+        meta.prompt_preview
+    };
+
+    let session_handle: Option<String> = conn
+        .query_row(
+            "SELECT active_session_handle FROM workers WHERE worker_id = ?1",
+            params![worker_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(map_sqlite_err)?
+        .flatten();
+
+    let blind_mode: bool = if let Some(tid) = meta.thread_id.as_deref() {
+        conn.query_row(
+            "SELECT kind = 'parallel_ask' AND status = 'open' AND blind_mode = 1
+             FROM threads
+             WHERE thread_id = ?1",
+            params![tid],
+            |r| r.get::<_, i64>(0).map(|v| v != 0),
+        )
+        .optional()
+        .map_err(map_sqlite_err)?
+        .unwrap_or(false)
+    } else {
+        false
+    };
+
+    let ambient_policy_md: Option<String> = if meta.trigger_kind == RunTriggerKind::Ambient {
+        conn.query_row(
+            "SELECT interjection_policy_md
+             FROM room_ambient_workers
+             WHERE room_id = ?1 AND worker_id = ?2",
+            params![meta.room_id, worker_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(map_sqlite_err)?
+        .filter(|s| !s.trim().is_empty())
+    } else {
+        None
+    };
+
+    // Build `BlindGuard`-filtered recent context for this worker (`R8`).
+    let (recent_msgs, _) = query_messages_page(
+        conn,
+        &meta.room_id,
+        meta.thread_id.as_deref(),
+        false,
+        None,
+        None,
+        DISPATCH_RECENT_CONTEXT_LIMIT,
+        blind_mode,
+        Some(worker_id),
+    )?;
+    let recent_context: Vec<serde_json::Value> = recent_msgs
+        .into_iter()
+        .filter_map(|m| serde_json::to_value(m).ok())
+        .collect();
+
+    let assigned_skills = load_verified_worker_skills_in_tx(conn, data_dir, worker_id)?;
+
+    let execution_mode = if meta.trigger_kind == RunTriggerKind::Mission
+        && meta.mission_phase == Some(MissionPhase::Planning)
+    {
+        ExecutionMode::ReadOnlyPlan
+    } else {
+        ExecutionMode::Normal
+    };
+
+    Ok(Some(DispatchRequestPayload {
+        run_id: run_id.to_owned(),
+        generation: meta.generation,
+        execution_mode,
+        room_id: meta.room_id,
+        thread_id: meta.thread_id,
+        trigger_kind: meta.trigger_kind,
+        mission_phase: meta.mission_phase,
+        mission_task_id: meta.mission_task_id,
+        mission_task_revision: meta.mission_task_revision,
+        prompt_md,
+        ambient_policy_md,
+        recent_context,
+        assigned_skills,
+        session_handle,
+        blind_mode,
+    }))
 }
 
 const fn context_metric_kind_to_sql(kind: ContextMetricKind) -> &'static str {

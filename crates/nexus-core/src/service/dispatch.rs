@@ -11,7 +11,7 @@
 //! draining the worker's single FIFO `mpsc::Receiver<WorkerServerFrame>`.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use chrono::{DateTime, Utc};
@@ -22,7 +22,7 @@ use nexus_protocol::{
     AdapterKind, DomainError, ErrorCode, InternalReasonCode, KillSwitchRequest, KillSwitchResponse,
     KillSwitchScope, KillSwitchStateDto, LeaderType, MessageDto, MissionPhase, MissionTaskOutcome,
     ResumeKillSwitchRequest, RoomSummary, RunTriggerKind, SenderType, ThreadKind, ThreadStatus,
-    ThreadSummary, WorkerRunDto, WorkerRunStatus, new_uuid_v7,
+    ThreadSummary, WorkerRunDto, WorkerRunStatus, WorkerSummary, new_uuid_v7,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock as AsyncRwLock};
@@ -32,6 +32,7 @@ use crate::domain::model::{ActorContext, DEFAULT_ROOM_ID, DomainEvent};
 use crate::infra::fs::NexusDataDir;
 use crate::infra::store::{HubStore, format_utc_ts};
 use crate::ports::{Clock, EventPublisher};
+use crate::service::room::query_worker_by_id;
 
 /// Bounded single-FIFO outbound queue capacity per connected worker WebSocket (`REQ-009 R2`).
 pub const WORKER_OUTBOUND_QUEUE_CAPACITY: usize = 256;
@@ -58,6 +59,22 @@ pub enum DispatchStartOutcome {
     SkippedNotQueued,
     /// Worker outbound channel was detached, closed, or saturated; run was persisted as
     /// `failed (ERR_DISPATCH_SEND_FAILED)` with zero automatic retries (`ADR-006` §4).
+    SendFailed,
+}
+
+/// Outcome of draining the next eligible queued run for a single worker (`REQ-047 R1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchNextOutcome {
+    /// Atomically promoted the oldest eligible `queued` run to `running` and enqueued
+    /// `dispatch.request` onto the worker's single FIFO outbound channel.
+    Dispatched,
+    /// Worker already has an active `running` execution; queued runs remain ordered in SQLite.
+    Busy,
+    /// No eligible `queued` runs exist for this worker.
+    Empty,
+    /// Worker currently has no live attached WS connection; queued runs remain `queued`.
+    NotConnected,
+    /// Post-CAS outbound FIFO push failed (closed/full); run was marked `failed (ERR_DISPATCH_SEND_FAILED)`.
     SendFailed,
 }
 
@@ -533,10 +550,21 @@ impl WorkerGateState {
 }
 
 /// Registry mapping `worker_id` -> `Arc<AsyncMutex<WorkerGateState>>`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct WorkerGateRegistry {
     gates: Arc<StdMutex<HashMap<String, Arc<AsyncMutex<WorkerGateState>>>>>,
     retry_running: Arc<AtomicBool>,
+    default_outbound_capacity: Arc<AtomicUsize>,
+}
+
+impl Default for WorkerGateRegistry {
+    fn default() -> Self {
+        Self {
+            gates: Arc::new(StdMutex::new(HashMap::new())),
+            retry_running: Arc::new(AtomicBool::new(false)),
+            default_outbound_capacity: Arc::new(AtomicUsize::new(WORKER_OUTBOUND_QUEUE_CAPACITY)),
+        }
+    }
 }
 
 impl WorkerGateRegistry {
@@ -599,6 +627,23 @@ impl DispatchService {
     #[must_use]
     pub fn store(&self) -> &Arc<HubStore> {
         &self.store
+    }
+
+    /// Configures the per-worker single-FIFO outbound queue capacity used by subsequent
+    /// `register_and_attach_worker` attachments (clamped to `>= 1`).
+    pub fn set_worker_outbound_queue_capacity(&self, capacity: usize) {
+        self.gates
+            .default_outbound_capacity
+            .store(capacity.max(1), Ordering::SeqCst);
+    }
+
+    /// Returns the configured per-worker single-FIFO outbound queue capacity.
+    #[must_use]
+    pub fn worker_outbound_queue_capacity(&self) -> usize {
+        self.gates
+            .default_outbound_capacity
+            .load(Ordering::SeqCst)
+            .max(1)
     }
 
     /// Attaches a worker's live single-FIFO outbound channel (with default capacity
@@ -714,7 +759,7 @@ impl DispatchService {
                 flush_gate_pending_send_failures(&mut gate, &svc.store, &svc.clock, &svc.events)
                     .await?;
 
-                let (outcome, connection_id, disconnect_token) = register_fn().await?;
+                let (outcome, connection_id, auth_revoke_token) = register_fn().await?;
 
                 // Registration has committed; replace any superseded outbound channel and flush
                 // its unsent requests (if a transient SQLite failure happens post-commit, retain
@@ -733,8 +778,15 @@ impl DispatchService {
                     svc.spawn_pending_send_failure_retry_on(&tokio::runtime::Handle::current());
                 }
 
-                let shared =
-                    OutboundQueueShared::new(WORKER_OUTBOUND_QUEUE_CAPACITY, disconnect_token);
+                // Derive a child token for outbound saturation/close so queue backpressure resets
+                // ONLY disconnect this socket (`Close 4002`) without cancelling `auth_revoke_token`
+                // (reserved for Admin kick, takeover, or credential rotation -> `Close 4001`,
+                // `REQ-047 R3`).
+                let outbound_disconnect_token = auth_revoke_token.child_token();
+                let shared = OutboundQueueShared::new(
+                    svc.worker_outbound_queue_capacity(),
+                    outbound_disconnect_token,
+                );
                 gate.connection_id = Some(connection_id.clone());
                 gate.outbound = Some(shared.clone());
 
@@ -1211,6 +1263,297 @@ impl DispatchService {
         })?
     }
 
+    /// Atomically inspects a single worker's live connection, Busy state (`running` count == 0),
+    /// and oldest eligible `queued` run inside `DispatchFence.read()` ->
+    /// `WorkerOutboundGate(worker_id)` -> `HubStore` (`REQ-047 R1`, `functional_spec.md` §FUNC-005).
+    ///
+    /// - If the worker is disconnected, returns [`DispatchNextOutcome::NotConnected`] WITHOUT
+    ///   failing `queued` rows so they are collected upon reconnect.
+    /// - If the worker already has any `running` execution, returns [`DispatchNextOutcome::Busy`]
+    ///   so additional mentions stay queued in FIFO order (`created_at ASC, run_id ASC`).
+    /// - Otherwise promotes at most ONE eligible `queued` run to `running`, transitions
+    ///   `workers.status = 'busy'`, and pushes `dispatch.request` onto the single FIFO channel
+    ///   while still holding `DispatchFence.read()` + `WorkerOutboundGate(worker_id)`.
+    pub async fn dispatch_next_queued_for_worker<F>(
+        &self,
+        worker_id: &str,
+        build_payload: F,
+    ) -> Result<DispatchNextOutcome, DomainError>
+    where
+        F: FnOnce(&Transaction<'_>, &str) -> Result<DispatchRequestPayload, DomainError>
+            + Send
+            + 'static,
+    {
+        let svc = self.clone();
+        let worker_id = worker_id.to_owned();
+        let handle = tokio::spawn(async move {
+            // Unidirectional lock order: DispatchFence.read() -> WorkerOutboundGate -> HubStore.
+            let _fence_read = svc.dispatch_fence.read().await;
+            let gate_arc = svc.gates.gate_for(&worker_id);
+            let mut gate = gate_arc.lock().await;
+
+            gate.harvest_dead_outbound();
+            flush_gate_pending_send_failures(&mut gate, &svc.store, &svc.clock, &svc.events)
+                .await?;
+
+            let Some(attached_conn_id) = gate.active_connection_id().map(str::to_owned) else {
+                return Ok(DispatchNextOutcome::NotConnected);
+            };
+            let gate_cancelled_snapshot = gate.cancelled_run_ids.set.clone();
+
+            let worker_id_owned = worker_id.clone();
+            let clock_tx = Arc::clone(&svc.clock);
+            let events_post = Arc::clone(&svc.events);
+
+            struct NextTxResult {
+                outcome: NextStep,
+                cancelled_ids: Vec<String>,
+                run_updates: Vec<WorkerRunDto>,
+                worker_summary: Option<WorkerSummary>,
+            }
+            enum NextStep {
+                NotConnected,
+                Busy,
+                Empty,
+                Promoted {
+                    run_id: String,
+                    payload: Box<DispatchRequestPayload>,
+                },
+            }
+
+            let tx_res = svc
+                .store
+                .write_with_post_commit(
+                    move |tx| -> Result<NextTxResult, DomainError> {
+                        let now_str = format_utc_ts(clock_tx.now_utc());
+
+                        // 1. Confirm worker is online on the exact attached `connection_id`.
+                        let worker_db_conn: Option<(String, Option<String>)> = tx
+                            .query_row(
+                                "SELECT status, connection_id FROM workers WHERE worker_id = ?1",
+                                params![worker_id_owned],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )
+                            .optional()
+                            .map_err(map_sqlite_err)?;
+
+                        let is_live = matches!(
+                            worker_db_conn,
+                            Some((ref w_status, Some(ref db_cid)))
+                                if w_status != "offline" && db_cid == &attached_conn_id
+                        );
+                        if !is_live {
+                            return Ok(NextTxResult {
+                                outcome: NextStep::NotConnected,
+                                cancelled_ids: Vec::new(),
+                                run_updates: Vec::new(),
+                                worker_summary: None,
+                            });
+                        }
+
+                        // 2. Busy guard: never start a second run concurrently for the same worker.
+                        let has_running: bool = tx
+                            .query_row(
+                                "SELECT EXISTS(
+                                     SELECT 1 FROM worker_runs
+                                     WHERE worker_id = ?1 AND status = 'running'
+                                 )",
+                                params![worker_id_owned],
+                                |r| r.get::<_, i64>(0).map(|v| v != 0),
+                            )
+                            .map_err(map_sqlite_err)?;
+                        if has_running {
+                            return Ok(NextTxResult {
+                                outcome: NextStep::Busy,
+                                cancelled_ids: Vec::new(),
+                                run_updates: Vec::new(),
+                                worker_summary: None,
+                            });
+                        }
+
+                        let global_ks: bool = tx
+                            .query_row(
+                                "SELECT global_kill_switch FROM hub_state WHERE id = 1",
+                                [],
+                                |r| r.get::<_, i64>(0).map(|v| v != 0),
+                            )
+                            .optional()
+                            .map_err(map_sqlite_err)?
+                            .unwrap_or(false);
+
+                        let queued_rows: Vec<(String, String)> = {
+                            let mut stmt = tx
+                                .prepare(
+                                    "SELECT run_id, room_id
+                                     FROM worker_runs
+                                     WHERE worker_id = ?1 AND status = 'queued'
+                                     ORDER BY created_at ASC, run_id ASC",
+                                )
+                                .map_err(map_sqlite_err)?;
+                            let rows = stmt
+                                .query_map(params![worker_id_owned], |r| {
+                                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                                })
+                                .map_err(map_sqlite_err)?;
+                            let mut out = Vec::new();
+                            for row in rows {
+                                out.push(row.map_err(map_sqlite_err)?);
+                            }
+                            out
+                        };
+
+                        let mut cancelled_ids = Vec::new();
+                        let mut run_updates = Vec::new();
+                        let mut build_opt = Some(build_payload);
+
+                        for (cand_run_id, cand_room_id) in queued_rows {
+                            if gate_cancelled_snapshot.contains(&cand_run_id) {
+                                tx.execute(
+                                    "UPDATE worker_runs
+                                     SET status = 'cancelled',
+                                         finished_at = ?1,
+                                         error_message = COALESCE(error_message, 'cancelled')
+                                     WHERE run_id = ?2 AND status = 'queued'",
+                                    params![now_str, cand_run_id],
+                                )
+                                .map_err(map_sqlite_err)?;
+                                if let Some(dto) = query_worker_run_dto_in_tx(tx, &cand_run_id)? {
+                                    run_updates.push(dto);
+                                }
+                                cancelled_ids.push(cand_run_id);
+                                continue;
+                            }
+
+                            let room_ks: bool = tx
+                                .query_row(
+                                    "SELECT kill_switch FROM rooms WHERE room_id = ?1",
+                                    params![cand_room_id],
+                                    |r| r.get::<_, i64>(0).map(|v| v != 0),
+                                )
+                                .optional()
+                                .map_err(map_sqlite_err)?
+                                .unwrap_or(false);
+
+                            if global_ks || room_ks {
+                                tx.execute(
+                                    "UPDATE worker_runs
+                                     SET status = 'cancelled',
+                                         finished_at = ?1,
+                                         error_message = 'kill_switch'
+                                     WHERE run_id = ?2 AND status = 'queued'",
+                                    params![now_str, cand_run_id],
+                                )
+                                .map_err(map_sqlite_err)?;
+                                if let Some(dto) = query_worker_run_dto_in_tx(tx, &cand_run_id)? {
+                                    run_updates.push(dto);
+                                }
+                                cancelled_ids.push(cand_run_id);
+                                continue;
+                            }
+
+                            let payload = if let Some(builder) = build_opt.take() {
+                                builder(tx, &cand_run_id)?
+                            } else {
+                                unreachable!("builder consumed once upon first eligible run")
+                            };
+
+                            let updated = tx
+                                .execute(
+                                    "UPDATE worker_runs
+                                     SET status = 'running',
+                                         connection_id = ?1,
+                                         started_at = ?2
+                                     WHERE run_id = ?3 AND status = 'queued'",
+                                    params![attached_conn_id, now_str, cand_run_id],
+                                )
+                                .map_err(map_sqlite_err)?;
+                            if updated != 1 {
+                                continue;
+                            }
+
+                            tx.execute(
+                                "UPDATE workers
+                                 SET status = 'busy',
+                                     updated_at = ?1
+                                 WHERE worker_id = ?2 AND status != 'offline'",
+                                params![now_str, worker_id_owned],
+                            )
+                            .map_err(map_sqlite_err)?;
+
+                            if let Some(dto) = query_worker_run_dto_in_tx(tx, &cand_run_id)? {
+                                run_updates.push(dto);
+                            }
+                            let worker_summary = query_worker_by_id(tx, &worker_id_owned)?;
+
+                            return Ok(NextTxResult {
+                                outcome: NextStep::Promoted {
+                                    run_id: cand_run_id,
+                                    payload: Box::new(payload),
+                                },
+                                cancelled_ids,
+                                run_updates,
+                                worker_summary,
+                            });
+                        }
+
+                        Ok(NextTxResult {
+                            outcome: NextStep::Empty,
+                            cancelled_ids,
+                            run_updates,
+                            worker_summary: None,
+                        })
+                    },
+                    move |res| {
+                        for dto in &res.run_updates {
+                            events_post.publish(DomainEvent::WorkerRunUpdated(dto.clone()));
+                        }
+                        if let Some(worker) = &res.worker_summary {
+                            events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
+                        }
+                    },
+                )
+                .await?;
+
+            for cid in &tx_res.cancelled_ids {
+                gate.mark_cancelled(cid);
+            }
+
+            match tx_res.outcome {
+                NextStep::NotConnected => Ok(DispatchNextOutcome::NotConnected),
+                NextStep::Busy => Ok(DispatchNextOutcome::Busy),
+                NextStep::Empty => Ok(DispatchNextOutcome::Empty),
+                NextStep::Promoted { run_id, payload } => {
+                    if gate.is_cancelled(&run_id) {
+                        return Ok(DispatchNextOutcome::Empty);
+                    }
+                    match gate.try_send_request(WorkerServerFrame::DispatchRequest(*payload)) {
+                        GateSendOutcome::Sent => Ok(DispatchNextOutcome::Dispatched),
+                        GateSendOutcome::Full | GateSendOutcome::Closed => {
+                            gate.record_pending_send_failures(std::iter::once(run_id));
+                            flush_gate_pending_send_failures(
+                                &mut gate,
+                                &svc.store,
+                                &svc.clock,
+                                &svc.events,
+                            )
+                            .await?;
+                            Ok(DispatchNextOutcome::SendFailed)
+                        }
+                    }
+                }
+            }
+        });
+
+        handle.await.map_err(|err| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                format!(
+                    "dispatch_next_queued_for_worker critical task terminated unexpectedly: {err}"
+                ),
+            )
+        })?
+    }
+
     /// Cancels a single queued or running worker execution (`timeout` or `thread_cancelled`)
     /// under `DispatchFence.read()` -> `WorkerOutboundGate(worker_id)` -> `HubStore`
     /// (`ADR-006` §4, `interface_contract.md` §3.2).
@@ -1234,7 +1577,7 @@ impl DispatchService {
             let clock_tx = Arc::clone(&svc.clock);
             let events_post = Arc::clone(&svc.events);
 
-            let (cancelled, already_cancelled, was_running, _dto) = svc
+            let (cancelled, already_cancelled, was_running, _dto, _worker) = svc
                 .store
                 .write_with_post_commit(
                     move |tx| {
@@ -1249,13 +1592,13 @@ impl DispatchService {
                             .map_err(map_sqlite_err)?;
 
                         let Some(status) = current_status else {
-                            return Ok((false, false, false, None));
+                            return Ok((false, false, false, None, None));
                         };
                         if status == "cancelled" {
-                            return Ok((false, true, false, None));
+                            return Ok((false, true, false, None, None));
                         }
                         if status != "queued" && status != "running" {
-                            return Ok((false, false, false, None));
+                            return Ok((false, false, false, None, None));
                         }
 
                         let was_running = status == "running";
@@ -1268,12 +1611,44 @@ impl DispatchService {
                             params![now_str, reason_str, run_id_owned],
                         )
                         .map_err(map_sqlite_err)?;
+                        let worker_summary = if was_running {
+                            let remaining_running: i64 = tx
+                                .query_row(
+                                    "SELECT COUNT(*) FROM worker_runs
+                                     WHERE worker_id = ?1 AND status = 'running'",
+                                    params![worker_id_owned],
+                                    |r| r.get(0),
+                                )
+                                .map_err(map_sqlite_err)?;
+                            if remaining_running == 0 {
+                                let changed = tx
+                                    .execute(
+                                        "UPDATE workers
+                                         SET status = 'idle', updated_at = ?1
+                                         WHERE worker_id = ?2 AND status = 'busy'",
+                                        params![now_str, worker_id_owned],
+                                    )
+                                    .map_err(map_sqlite_err)?;
+                                if changed > 0 {
+                                    query_worker_by_id(tx, &worker_id_owned)?
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
                         let dto = query_worker_run_dto_in_tx(tx, &run_id_owned)?;
-                        Ok((true, false, was_running, dto))
+                        Ok((true, false, was_running, dto, worker_summary))
                     },
-                    move |(_, _, _, maybe_dto)| {
+                    move |(_, _, _, maybe_dto, maybe_worker)| {
                         if let Some(dto) = maybe_dto {
                             events_post.publish(DomainEvent::WorkerRunUpdated(dto.clone()));
+                        }
+                        if let Some(worker) = maybe_worker {
+                            events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
                         }
                     },
                 )
@@ -1357,6 +1732,7 @@ impl DispatchService {
                 updated_room: Option<RoomSummary>,
                 cancelled_runs: Vec<(String, String, bool)>,
                 updated_run_dtos: Vec<WorkerRunDto>,
+                updated_workers: Vec<WorkerSummary>,
                 updated_thread_dtos: Vec<ThreadSummary>,
                 system_message: Option<MessageDto>,
             }
@@ -1410,7 +1786,8 @@ impl DispatchService {
                         // 1. Collect and cancel all `queued` and `running` worker_runs in scope.
                         let cancelled_runs = collect_active_runs_in_tx(tx, target_room.as_deref())?;
                         let mut updated_run_dtos = Vec::with_capacity(cancelled_runs.len());
-                        for (_, run_id, _) in &cancelled_runs {
+                        let mut affected_running_workers = BTreeSet::new();
+                        for (wid, run_id, was_running) in &cancelled_runs {
                             tx.execute(
                                 "UPDATE worker_runs
                                  SET status = 'cancelled',
@@ -1420,8 +1797,37 @@ impl DispatchService {
                                 params![now_str, run_id],
                             )
                             .map_err(map_sqlite_err)?;
+                            if *was_running {
+                                affected_running_workers.insert(wid.clone());
+                            }
                             if let Some(dto) = query_worker_run_dto_in_tx(tx, run_id)? {
                                 updated_run_dtos.push(dto);
+                            }
+                        }
+                        let mut updated_workers = Vec::new();
+                        for wid in affected_running_workers {
+                            let remaining_running: i64 = tx
+                                .query_row(
+                                    "SELECT COUNT(*) FROM worker_runs
+                                     WHERE worker_id = ?1 AND status = 'running'",
+                                    params![wid],
+                                    |r| r.get(0),
+                                )
+                                .map_err(map_sqlite_err)?;
+                            if remaining_running == 0 {
+                                let changed = tx
+                                    .execute(
+                                        "UPDATE workers
+                                         SET status = 'idle', updated_at = ?1
+                                         WHERE worker_id = ?2 AND status = 'busy'",
+                                        params![now_str, wid],
+                                    )
+                                    .map_err(map_sqlite_err)?;
+                                if changed > 0 {
+                                    if let Some(summary) = query_worker_by_id(tx, &wid)? {
+                                        updated_workers.push(summary);
+                                    }
+                                }
                             }
                         }
 
@@ -1482,6 +1888,7 @@ impl DispatchService {
                             updated_room,
                             cancelled_runs,
                             updated_run_dtos,
+                            updated_workers,
                             updated_thread_dtos,
                             system_message,
                         })
@@ -1499,6 +1906,9 @@ impl DispatchService {
                         }
                         for run in &env.updated_run_dtos {
                             events_post.publish(DomainEvent::WorkerRunUpdated(run.clone()));
+                        }
+                        for worker in &env.updated_workers {
+                            events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
                         }
                         if let Some(msg) = &env.system_message {
                             events_post.publish(DomainEvent::MessagePosted(msg.clone()));
@@ -1729,6 +2139,7 @@ async fn mark_purged_runs_send_failed(
             move |tx| {
                 let now_str = format_utc_ts(clock_tx.now_utc());
                 let mut updated_dtos = Vec::with_capacity(purged_run_ids.len());
+                let mut touched_workers = BTreeSet::new();
                 for rid in purged_run_ids {
                     let updated = tx
                         .execute(
@@ -1746,15 +2157,45 @@ async fn mark_purged_runs_send_failed(
                         .map_err(map_sqlite_err)?;
                     if updated == 1 {
                         if let Some(dto) = query_worker_run_dto_in_tx(tx, &rid)? {
+                            touched_workers.insert(dto.worker_id.clone());
                             updated_dtos.push(dto);
                         }
                     }
                 }
-                Ok(updated_dtos)
+                let mut updated_workers = Vec::new();
+                for wid in touched_workers {
+                    let remaining_running: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM worker_runs
+                             WHERE worker_id = ?1 AND status = 'running'",
+                            params![wid],
+                            |r| r.get(0),
+                        )
+                        .map_err(map_sqlite_err)?;
+                    if remaining_running == 0 {
+                        let changed = tx
+                            .execute(
+                                "UPDATE workers
+                                 SET status = 'idle', updated_at = ?1
+                                 WHERE worker_id = ?2 AND status = 'busy'",
+                                params![now_str, wid],
+                            )
+                            .map_err(map_sqlite_err)?;
+                        if changed > 0 {
+                            if let Some(summary) = query_worker_by_id(tx, &wid)? {
+                                updated_workers.push(summary);
+                            }
+                        }
+                    }
+                }
+                Ok((updated_dtos, updated_workers))
             },
-            move |dtos| {
+            move |(dtos, workers)| {
                 for dto in dtos {
                     events_post.publish(DomainEvent::WorkerRunUpdated(dto.clone()));
+                }
+                for worker in workers {
+                    events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
                 }
             },
         )

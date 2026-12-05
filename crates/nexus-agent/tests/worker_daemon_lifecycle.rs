@@ -24,13 +24,13 @@ use nexus_core::infra::store::HubStore;
 use nexus_core::infra::tls::{TlsConfig, prepare_tls_runtime};
 use nexus_core::{AppState, BoundHubServer, build_router};
 use nexus_protocol::ws::{
-    CancelReason, DispatchCancelPayload, DispatchRequestPayload, WorkerClientFrame,
-    WorkerRegisteredPayload, WorkerServerFrame,
+    CancelReason, DispatchCancelPayload, DispatchRequestPayload, RunAckedPayload,
+    WorkerClientFrame, WorkerRegisteredPayload, WorkerServerFrame,
 };
 use nexus_protocol::{
     AdapterKind, ContextMetric, ExecutionMode, HumanRole, KillSwitchRequest, KillSwitchScope,
-    KillSwitchStateDto, PostMessageRequest, RunTriggerKind, SecretToken, TokenUsage, WorkerStatus,
-    new_uuid_v7,
+    KillSwitchStateDto, PostMessageRequest, RunTriggerKind, SecretToken, TokenUsage,
+    WorkerRunStatus, WorkerStatus, new_uuid_v7,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -659,7 +659,7 @@ async fn daemon_disconnect_deadman_timer_cancels_active_adapter_after_grace() {
         cancelled_tx: Some(cancelled_tx),
     }]));
 
-    let grace = Duration::from_millis(350);
+    let grace = Duration::from_secs(5);
     let mut cfg = AgentDaemonConfig::with_defaults(
         format!("http://{}", proxy.local_addr),
         "deadman-worker",
@@ -700,17 +700,17 @@ async fn daemon_disconnect_deadman_timer_cancels_active_adapter_after_grace() {
         .expect("started")
         .expect("recv started");
 
-    // Sever network permanently without restoring -> deadman timer MUST cancel adapter after ~350ms!
+    // Sever network permanently without restoring -> deadman timer MUST cancel adapter after ~5s!
     let severed_at = Instant::now();
     proxy.sever_and_pause();
 
-    tokio::time::timeout(Duration::from_secs(3), cancelled_rx)
+    tokio::time::timeout(Duration::from_secs(9), cancelled_rx)
         .await
         .expect("deadman timer must cancel active run locally")
         .expect("cancelled recv");
     let elapsed = severed_at.elapsed();
     assert!(
-        elapsed >= Duration::from_millis(250),
+        elapsed >= Duration::from_secs(4),
         "deadman must wait for disconnect_grace ({grace:?}), cancelled too early at {elapsed:?}"
     );
 
@@ -771,6 +771,7 @@ async fn daemon_tombstone_discards_late_dispatch_request_without_spawning_adapte
                 assigned_skills: Vec::new(),
                 pending_handoff: None,
                 rebound_runs: Vec::new(),
+                acknowledged_run_ids: Vec::new(),
                 cancelled_run_ids: vec!["run-cancel-reg".to_owned()],
                 unknown_run_ids: Vec::new(),
                 kill_switch: KillSwitchStateDto::default(),
@@ -827,6 +828,12 @@ async fn daemon_tombstone_discards_late_dispatch_request_without_spawning_adapte
                         started_ids.push(run_id);
                     }
                     WorkerClientFrame::RunCompleted(p) if p.run_id == "run-valid" => {
+                        let _ = ws
+                            .send(send_srv(WorkerServerFrame::RunAcked(RunAckedPayload {
+                                run_id: p.run_id,
+                                status: WorkerRunStatus::Succeeded,
+                            })))
+                            .await;
                         break;
                     }
                     _ => {}
@@ -1065,6 +1072,762 @@ async fn daemon_exits_fatally_on_worker_id_conflict_and_admin_kick() {
         .expect_err("must return ErrStaleConnection on 4001 kick");
     assert_eq!(kick_err.code, nexus_protocol::ErrorCode::ErrStaleConnection);
 
+    hub_shutdown.cancel();
+    let _ = hub_handle.await;
+    let _ = std::fs::remove_dir_all(&worktree);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn daemon_serializes_busy_mentions_and_drains_offline_queued_runs_on_reconnect() {
+    let (state, hub_addr, worker_token, hub_shutdown, hub_handle, data_dir) =
+        start_hub_for_daemon().await;
+    let worktree = make_temp_dir("dot-nexus-wt-busy-queue");
+
+    let (started1_tx, started1_rx) = oneshot::channel();
+    let (release1_tx, release1_rx) = oneshot::channel();
+    let (started2_tx, started2_rx) = oneshot::channel();
+    let (_release2_tx, release2_rx) = oneshot::channel();
+    let (cancelled2_tx, cancelled2_rx) = oneshot::channel();
+
+    let adapter = Arc::new(ScriptedAdapter::new(vec![
+        ScriptedBehavior::Gated {
+            started_tx: started1_tx,
+            release_rx: release1_rx,
+            cancelled_tx: None,
+        },
+        ScriptedBehavior::Gated {
+            started_tx: started2_tx,
+            release_rx: release2_rx,
+            cancelled_tx: Some(cancelled2_tx),
+        },
+        ScriptedBehavior::ImmediateSuccess {
+            deltas: Vec::new(),
+            final_text: "busy-seq-job-3-done".to_owned(),
+        },
+    ]));
+
+    let mut cfg = AgentDaemonConfig::with_defaults(
+        format!("http://{hub_addr}"),
+        "busy-worker",
+        AdapterKind::ClaudeCode,
+        &worktree,
+    );
+    cfg.worker_token = Some(worker_token.clone());
+    cfg.instance_id = Some("inst-busy-1".to_owned());
+    cfg.heartbeat_interval = Duration::from_secs(30);
+
+    let daemon = AgentDaemon::with_adapter(cfg.clone(), adapter.clone());
+    let mut state_rx = daemon.subscribe_state();
+    let daemon_shutdown = CancellationToken::new();
+    let daemon_handle = {
+        let d = daemon.clone();
+        let s = daemon_shutdown.clone();
+        tokio::spawn(async move { d.run_until(s).await })
+    };
+    let _ = wait_for_daemon_connected(&mut state_rx, 1).await;
+
+    // 1. Send mention #1 and hold it in-flight so `busy-worker` is Busy.
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@busy-worker job-1".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post job-1");
+    let _run1_id = tokio::time::timeout(Duration::from_secs(5), started1_rx)
+        .await
+        .expect("job-1 started")
+        .expect("recv job-1");
+
+    // 2. While Busy, send mentions #2 and #3 -> BOTH must stay `queued` (no parallel spawn!).
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@busy-worker job-2".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post job-2");
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@busy-worker job-3".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post job-3");
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        adapter.invocations.load(Ordering::SeqCst),
+        1,
+        "Busy worker must NOT start additional mentions in parallel"
+    );
+    let queued_ids = state
+        .worker
+        .list_queued_run_ids_for_worker("busy-worker")
+        .await
+        .expect("list queued");
+    assert_eq!(
+        queued_ids.len(),
+        2,
+        "both follow-up mentions must remain queued while job-1 is running"
+    );
+
+    // 3. Complete job-1 -> job-2 starts automatically while job-3 remains queued.
+    release1_tx
+        .send(Ok("busy-seq-job-1-done".to_owned()))
+        .expect("release job-1");
+    let _ = wait_for_room_message_containing(&state, "general", "busy-seq-job-1-done").await;
+    let run2_id = tokio::time::timeout(Duration::from_secs(5), started2_rx)
+        .await
+        .expect("job-2 must start automatically after job-1 finishes")
+        .expect("recv job-2");
+    assert_eq!(adapter.invocations.load(Ordering::SeqCst), 2);
+    let remaining_queued = state
+        .worker
+        .list_queued_run_ids_for_worker("busy-worker")
+        .await
+        .expect("list queued after job-2 start");
+    assert_eq!(remaining_queued.len(), 1);
+
+    // 4. Cancel job-2 -> job-3 must be drained automatically after cancellation!
+    state
+        .dispatch
+        .cancel_single_run("busy-worker", &run2_id, CancelReason::Timeout)
+        .await
+        .expect("cancel job-2");
+    tokio::time::timeout(Duration::from_secs(3), cancelled2_rx)
+        .await
+        .expect("job-2 cancelled locally")
+        .expect("recv cancel2");
+
+    let msg3 = wait_for_room_message_containing(&state, "general", "busy-seq-job-3-done").await;
+    assert_eq!(msg3.sender_id, "busy-worker");
+    assert_eq!(adapter.invocations.load(Ordering::SeqCst), 3);
+
+    // 5. Disconnect daemon cleanly -> reserve 2 mentions while offline -> normal reconnect drains
+    //    both in FIFO order without needing any lag-recovery event!
+    daemon_shutdown.cancel();
+    daemon_handle
+        .await
+        .expect("join daemon1")
+        .expect("clean shutdown");
+
+    // Wait until hub reflects offline status.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let workers = state
+                .worker
+                .list_workers(&admin_actor())
+                .await
+                .expect("list workers");
+            if workers
+                .iter()
+                .any(|w| w.worker_id == "busy-worker" && w.status == WorkerStatus::Offline)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("busy-worker marked offline");
+
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@busy-worker offline-job-1".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post offline-1");
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@busy-worker offline-job-2".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post offline-2");
+
+    let offline_queued = state
+        .worker
+        .list_queued_run_ids_for_worker("busy-worker")
+        .await
+        .expect("offline queued");
+    assert_eq!(offline_queued.len(), 2);
+
+    let adapter2 = Arc::new(ScriptedAdapter::new(vec![
+        ScriptedBehavior::ImmediateSuccess {
+            deltas: Vec::new(),
+            final_text: "offline-reconnected-1".to_owned(),
+        },
+        ScriptedBehavior::ImmediateSuccess {
+            deltas: Vec::new(),
+            final_text: "offline-reconnected-2".to_owned(),
+        },
+    ]));
+    let daemon2 = AgentDaemon::with_adapter(cfg, adapter2.clone());
+    let mut state_rx2 = daemon2.subscribe_state();
+    let shutdown2 = CancellationToken::new();
+    let handle2 = {
+        let d = daemon2.clone();
+        let s = shutdown2.clone();
+        tokio::spawn(async move { d.run_until(s).await })
+    };
+    let _ = wait_for_daemon_connected(&mut state_rx2, 2).await;
+
+    let off1 = wait_for_room_message_containing(&state, "general", "offline-reconnected-1").await;
+    let off2 = wait_for_room_message_containing(&state, "general", "offline-reconnected-2").await;
+    assert!(
+        off1.seq_id < off2.seq_id,
+        "offline queued runs must execute sequentially in FIFO order"
+    );
+    assert_eq!(adapter2.invocations.load(Ordering::SeqCst), 2);
+    assert!(
+        state
+            .worker
+            .list_queued_run_ids_for_worker("busy-worker")
+            .await
+            .expect("list queued")
+            .is_empty()
+    );
+
+    shutdown2.cancel();
+    handle2
+        .await
+        .expect("join daemon2")
+        .expect("clean shutdown2");
+    hub_shutdown.cancel();
+    let _ = hub_handle.await;
+    let _ = std::fs::remove_dir_all(&worktree);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WsFaultMode {
+    PassThrough,
+    /// Accept `run.completed` from daemon (so daemon's local WS write succeeds!), then drop both
+    /// sockets BEFORE forwarding it to the hub (`REQ-047 R2` boundary A).
+    DropBeforeHubCommit,
+    /// Forward `run.completed` to hub, wait for hub's `run.acked`, then drop both sockets BEFORE
+    /// delivering `run.acked` to daemon (`REQ-047 R2` boundary B).
+    DropBeforeDaemonAck,
+    /// When hub sends `dispatch.cancel`, replace it with WS `Close 4002` (simulating outbound
+    /// queue saturation reset, `REQ-047 R3`).
+    ReplaceCancelWithClose4002,
+}
+
+/// WebSocket-level intercepting proxy between `AgentDaemon` and real `BoundHubServer` allowing
+/// deterministic fault injection on exact frame boundaries.
+struct WsInterceptProxy {
+    local_addr: SocketAddr,
+    mode: Arc<Mutex<WsFaultMode>>,
+    triggered: Arc<Notify>,
+    shutdown: CancellationToken,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl WsInterceptProxy {
+    async fn start(upstream_addr: SocketAddr, worker_token: SecretToken) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ws proxy");
+        let local_addr = listener.local_addr().expect("proxy addr");
+        let mode = Arc::new(Mutex::new(WsFaultMode::PassThrough));
+        let triggered = Arc::new(Notify::new());
+        let shutdown = CancellationToken::new();
+
+        let mode_clone = Arc::clone(&mode);
+        let triggered_clone = Arc::clone(&triggered);
+        let shutdown_clone = shutdown.clone();
+
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = shutdown_clone.cancelled() => break,
+                    res = listener.accept() => {
+                        let Ok((inbound, _)) = res else { break };
+                        let mode_conn = Arc::clone(&mode_clone);
+                        let trig_conn = Arc::clone(&triggered_clone);
+                        let stop_conn = shutdown_clone.clone();
+                        let token_conn = worker_token.clone();
+                        tokio::spawn(async move {
+                            let Ok(mut client_ws) = tokio_tungstenite::accept_async(inbound).await else {
+                                return;
+                            };
+                            let ws_url = format!("ws://{upstream_addr}/ws/worker");
+                            use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+                            let Ok(mut req) = ws_url.into_client_request() else {
+                                return;
+                            };
+                            req.headers_mut().insert(
+                                "Authorization",
+                                format!("Bearer {}", token_conn.expose()).parse().unwrap(),
+                            );
+                            let Ok((mut hub_ws, _)) = tokio_tungstenite::connect_async(req).await else {
+                                return;
+                            };
+
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    () = stop_conn.cancelled() => break,
+                                    c_msg = client_ws.next() => {
+                                        let Some(Ok(msg)) = c_msg else { break };
+                                        if let WsMessage::Text(ref txt) = msg {
+                                            if let Ok(WorkerClientFrame::RunCompleted(_)) =
+                                                serde_json::from_str::<WorkerClientFrame>(txt)
+                                            {
+                                                let should_drop = {
+                                                    let mut guard = mode_conn.lock().expect("lock");
+                                                    if *guard == WsFaultMode::DropBeforeHubCommit {
+                                                        *guard = WsFaultMode::PassThrough;
+                                                        true
+                                                    } else {
+                                                        false
+                                                    }
+                                                };
+                                                if should_drop {
+                                                    trig_conn.notify_waiters();
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if hub_ws.send(msg).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    h_msg = hub_ws.next() => {
+                                        let Some(Ok(msg)) = h_msg else { break };
+                                        if let WsMessage::Text(ref txt) = msg {
+                                            if let Ok(frame) = serde_json::from_str::<WorkerServerFrame>(txt) {
+                                                match frame {
+                                                    WorkerServerFrame::RunAcked(_) => {
+                                                        let should_drop = {
+                                                            let mut guard = mode_conn.lock().expect("lock");
+                                                            if *guard == WsFaultMode::DropBeforeDaemonAck {
+                                                                *guard = WsFaultMode::PassThrough;
+                                                                true
+                                                            } else {
+                                                                false
+                                                            }
+                                                        };
+                                                        if should_drop {
+                                                            trig_conn.notify_waiters();
+                                                            break;
+                                                        }
+                                                    }
+                                                    WorkerServerFrame::DispatchCancel(_) => {
+                                                        let should_4002 = {
+                                                            let mut guard = mode_conn.lock().expect("lock");
+                                                            if *guard == WsFaultMode::ReplaceCancelWithClose4002 {
+                                                                *guard = WsFaultMode::PassThrough;
+                                                                true
+                                                            } else {
+                                                                false
+                                                            }
+                                                        };
+                                                        if should_4002 {
+                                                            use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+                                                            use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+                                                            let _ = client_ws
+                                                                .send(WsMessage::Close(Some(CloseFrame {
+                                                                    code: CloseCode::Library(4002),
+                                                                    reason: "outbound queue saturated; reconnect to reconcile".into(),
+                                                                })))
+                                                                .await;
+                                                            trig_conn.notify_waiters();
+                                                            break;
+                                                        }
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
+                                        if client_ws.send(msg).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        Self {
+            local_addr,
+            mode,
+            triggered,
+            shutdown,
+            handle,
+        }
+    }
+
+    fn arm(&self, fault: WsFaultMode) {
+        *self.mode.lock().expect("lock") = fault;
+    }
+
+    async fn stop(self) {
+        self.shutdown.cancel();
+        let _ = self.handle.await;
+    }
+}
+
+#[tokio::test]
+async fn daemon_retains_outcome_until_run_acked_and_recovers_both_commit_boundaries() {
+    let (state, hub_addr, worker_token, hub_shutdown, hub_handle, data_dir) =
+        start_hub_for_daemon().await;
+    let proxy = WsInterceptProxy::start(hub_addr, worker_token.clone()).await;
+    let worktree = make_temp_dir("dot-nexus-wt-r2-ack");
+
+    // Seed a registered offline peer `@r2-peer` so we can verify follow-up mentions are never
+    // duplicated when `run.acked` is lost after hub commit!
+    let now_str = nexus_core::infra::store::format_utc_ts(state.clock.now_utc());
+    state
+        .store
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO workers (
+                    worker_id, display_name, mode, adapter_kind, model_id,
+                    supports_readonly_plan, host_name, os_arch, status,
+                    instance_id, connection_id, conn_epoch, active_generation,
+                    context_pct, context_metric_kind, turn_count_in_gen,
+                    handoff_requested, last_heartbeat_at, updated_at
+                 ) VALUES (
+                    'r2-peer', 'Peer', 'daemon', 'claude_code', 'm',
+                    1, 'h', 'os', 'offline',
+                    'inst-peer', NULL, 1, 1,
+                    0, 'estimated', 0, 0, ?1, ?1
+                 )",
+                [&now_str],
+            )
+            .expect("seed peer");
+            Ok(())
+        })
+        .await
+        .expect("seed peer");
+
+    let adapter = Arc::new(ScriptedAdapter::new(vec![
+        ScriptedBehavior::ImmediateSuccess {
+            deltas: Vec::new(),
+            final_text: "r2-boundary-a-recovered-result".to_owned(),
+        },
+        ScriptedBehavior::ImmediateSuccess {
+            deltas: Vec::new(),
+            final_text: "r2-boundary-b-idempotent-result @r2-peer".to_owned(),
+        },
+    ]));
+
+    let mut cfg = AgentDaemonConfig::with_defaults(
+        format!("http://{}", proxy.local_addr),
+        "r2-worker",
+        AdapterKind::ClaudeCode,
+        &worktree,
+    );
+    cfg.worker_token = Some(worker_token);
+    cfg.disconnect_grace = Duration::from_secs(10);
+    cfg.reconnect_initial_backoff = Duration::from_millis(50);
+    cfg.reconnect_max_backoff = Duration::from_millis(100);
+
+    let daemon = AgentDaemon::with_adapter(cfg, adapter.clone());
+    let mut state_rx = daemon.subscribe_state();
+    let daemon_shutdown = CancellationToken::new();
+    let daemon_handle = {
+        let d = daemon.clone();
+        let s = daemon_shutdown.clone();
+        tokio::spawn(async move { d.run_until(s).await })
+    };
+    let _ = wait_for_daemon_connected(&mut state_rx, 1).await;
+
+    // --- Boundary A: local WS write succeeds, socket drops BEFORE hub commits `run.completed` ---
+    let fault_a_notified = proxy.triggered.notified();
+    proxy.arm(WsFaultMode::DropBeforeHubCommit);
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@r2-worker boundary-a".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post boundary-a");
+
+    tokio::time::timeout(Duration::from_secs(5), fault_a_notified)
+        .await
+        .expect("proxy intercepted run.completed before hub commit");
+
+    // Daemon MUST reconnect (epoch >= 2), rebind `run_id`, re-submit the buffered outcome,
+    // persist the actual result (NOT `worker_disconnected_lost_run`), and clear `active_run_ids`
+    // only after `run.acked`.
+    let _ = wait_for_daemon_connected(&mut state_rx, 2).await;
+    let msg_a =
+        wait_for_room_message_containing(&state, "general", "r2-boundary-a-recovered-result").await;
+    assert_eq!(msg_a.sender_id, "r2-worker");
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if state_rx.borrow().active_run_ids.is_empty() {
+                return;
+            }
+            state_rx.changed().await.expect("watch alive");
+        }
+    })
+    .await
+    .expect("daemon must clear active_run_ids after run.acked");
+
+    let lost_count: i64 = state
+        .store
+        .read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM worker_runs WHERE error_message = 'worker_disconnected_lost_run'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| nexus_protocol::DomainError::validation(e.to_string()))
+        })
+        .await
+        .expect("count lost runs");
+    assert_eq!(
+        lost_count, 0,
+        "buffered outcome must be recovered on reconnect, never marked lost"
+    );
+
+    // --- Boundary B: hub commits `run.completed`, socket drops BEFORE `run.acked` reaches daemon ---
+    let fault_b_notified = proxy.triggered.notified();
+    proxy.arm(WsFaultMode::DropBeforeDaemonAck);
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@r2-worker boundary-b".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post boundary-b");
+
+    tokio::time::timeout(Duration::from_secs(5), fault_b_notified)
+        .await
+        .expect("proxy intercepted run.acked after hub commit");
+
+    // Daemon reconnects (epoch >= 3) reporting the unacked `run_id`; hub replies with
+    // `acknowledged_run_ids` so daemon clears it idempotently WITHOUT duplicating room messages
+    // or follow-up `@r2-peer` mentions!
+    let _ = wait_for_daemon_connected(&mut state_rx, 3).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if state_rx.borrow().active_run_ids.is_empty() {
+                return;
+            }
+            state_rx.changed().await.expect("watch alive");
+        }
+    })
+    .await
+    .expect("daemon must clear acknowledged run after reconnect");
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let msgs = state
+        .room
+        .list_messages(&admin_actor(), "general", Default::default())
+        .await
+        .expect("list messages");
+    let b_msg_count = msgs
+        .messages
+        .iter()
+        .filter(|m| m.body_md.contains("r2-boundary-b-idempotent-result"))
+        .count();
+    assert_eq!(
+        b_msg_count, 1,
+        "lost run.acked followed by reconnect must NEVER duplicate the room reply message"
+    );
+
+    let peer_run_count: i64 = state
+        .store
+        .read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM worker_runs WHERE worker_id = 'r2-peer'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| nexus_protocol::DomainError::validation(e.to_string()))
+        })
+        .await
+        .expect("count peer runs");
+    assert_eq!(
+        peer_run_count, 1,
+        "lost run.acked followed by reconnect must NEVER duplicate follow-up mention runs"
+    );
+    assert_eq!(adapter.invocations.load(Ordering::SeqCst), 2);
+
+    daemon_shutdown.cancel();
+    daemon_handle
+        .await
+        .expect("join daemon")
+        .expect("clean exit");
+    proxy.stop().await;
+    hub_shutdown.cancel();
+    let _ = hub_handle.await;
+    let _ = std::fs::remove_dir_all(&worktree);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn daemon_reconnects_on_4002_saturation_and_cancels_run_while_4001_kick_exits_fatally() {
+    let (state, hub_addr, worker_token, hub_shutdown, hub_handle, data_dir) =
+        start_hub_for_daemon().await;
+    let proxy = WsInterceptProxy::start(hub_addr, worker_token.clone()).await;
+    let worktree = make_temp_dir("dot-nexus-wt-r3-4002");
+
+    let (started1_tx, started1_rx) = oneshot::channel();
+    let (_release1_tx, release1_rx) = oneshot::channel();
+    let (cancelled1_tx, cancelled1_rx) = oneshot::channel();
+
+    let adapter = Arc::new(ScriptedAdapter::new(vec![
+        ScriptedBehavior::Gated {
+            started_tx: started1_tx,
+            release_rx: release1_rx,
+            cancelled_tx: Some(cancelled1_tx),
+        },
+        ScriptedBehavior::ImmediateSuccess {
+            deltas: Vec::new(),
+            final_text: "alive-after-4002-saturation-reset".to_owned(),
+        },
+    ]));
+
+    let mut cfg = AgentDaemonConfig::with_defaults(
+        format!("http://{}", proxy.local_addr),
+        "r3-worker",
+        AdapterKind::ClaudeCode,
+        &worktree,
+    );
+    cfg.worker_token = Some(worker_token);
+    cfg.disconnect_grace = Duration::from_secs(10);
+    cfg.reconnect_initial_backoff = Duration::from_millis(50);
+    cfg.reconnect_max_backoff = Duration::from_millis(100);
+
+    let daemon = AgentDaemon::with_adapter(cfg, adapter.clone());
+    let mut state_rx = daemon.subscribe_state();
+    let daemon_shutdown = CancellationToken::new();
+    let daemon_handle = {
+        let d = daemon.clone();
+        let s = daemon_shutdown.clone();
+        tokio::spawn(async move { d.run_until(s).await })
+    };
+    let _ = wait_for_daemon_connected(&mut state_rx, 1).await;
+
+    // 1. Start a long-running execution.
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@r3-worker slow-task".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post slow-task");
+    let run1_id = tokio::time::timeout(Duration::from_secs(5), started1_rx)
+        .await
+        .expect("run1 started")
+        .expect("recv run1");
+
+    // 2. Simulate outbound queue saturation teardown during cancel: hub cancels `run1_id` in DB
+    //    and daemon receives Close `4002` instead of `dispatch.cancel`.
+    let reset_notified = proxy.triggered.notified();
+    proxy.arm(WsFaultMode::ReplaceCancelWithClose4002);
+    state
+        .dispatch
+        .cancel_single_run("r3-worker", &run1_id, CancelReason::Timeout)
+        .await
+        .expect("cancel run1");
+    tokio::time::timeout(Duration::from_secs(5), reset_notified)
+        .await
+        .expect("Close 4002 sent to daemon");
+
+    // 3. Daemon MUST NOT exit fatally on Close 4002; it must auto-reconnect (epoch >= 2), receive
+    //    `cancelled_run_ids: [run1_id]` in `worker.registered`, kill local adapter, and remain live!
+    let snap2 = wait_for_daemon_connected(&mut state_rx, 2).await;
+    assert!(snap2.connected);
+    tokio::time::timeout(Duration::from_secs(3), cancelled1_rx)
+        .await
+        .expect("cancelled_run_ids on reconnect must cancel local adapter")
+        .expect("recv cancel1");
+
+    // 4. Prove daemon is still operational by dispatching a follow-up mention.
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@r3-worker verify-alive".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post verify-alive");
+    let reply =
+        wait_for_room_message_containing(&state, "general", "alive-after-4002-saturation-reset")
+            .await;
+    assert_eq!(reply.sender_id, "r3-worker");
+
+    // 5. Contrast: real Admin Kick MUST still send Close 4001 and terminate daemon fatally!
+    state
+        .auth
+        .kick_worker(&admin_actor(), "r3-worker")
+        .await
+        .expect("kick r3-worker");
+    let kick_err = tokio::time::timeout(Duration::from_secs(5), daemon_handle)
+        .await
+        .expect("kicked daemon exits promptly")
+        .expect("join daemon")
+        .expect_err("Admin kick (Close 4001) must exit fatally");
+    assert_eq!(kick_err.code, nexus_protocol::ErrorCode::ErrStaleConnection);
+
+    proxy.stop().await;
     hub_shutdown.cancel();
     let _ = hub_handle.await;
     let _ = std::fs::remove_dir_all(&worktree);
