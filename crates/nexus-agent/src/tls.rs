@@ -105,6 +105,64 @@ pub fn build_worker_ws_url(
     Ok((format!("{ws_scheme}://{authority}{final_path}"), is_tls))
 }
 
+/// Normalizes a hub base URL (`http://`, `https://`, `ws://`, `wss://`) into its HTTP(S) base URL
+/// (stripping any trailing `/ws/worker` suffix and trailing slashes) and enforces the non-loopback
+/// TLS policy (`ADR-002` §3, `R11`).
+///
+/// Returns `(http_base_url, is_tls)`.
+pub fn build_hub_http_url(
+    hub_url: &str,
+    allow_insecure_http: bool,
+) -> Result<(String, bool), DomainError> {
+    let trimmed = hub_url.trim();
+    if trimmed.is_empty() {
+        return Err(DomainError::validation("--hub URL must not be empty."));
+    }
+    if trimmed.contains('?') || trimmed.contains('#') {
+        return Err(DomainError::validation(
+            "--hub URL must not contain query parameters or fragments.",
+        ));
+    }
+
+    let (http_scheme, is_tls, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", true, r)
+    } else if let Some(r) = trimmed.strip_prefix("wss://") {
+        ("https", true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http", false, r)
+    } else if let Some(r) = trimmed.strip_prefix("ws://") {
+        ("http", false, r)
+    } else {
+        return Err(DomainError::validation(
+            "--hub URL must start with http://, https://, ws://, or wss://.",
+        ));
+    };
+
+    let (authority, raw_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err(DomainError::validation(
+            "--hub URL must specify a valid host[:port] without userinfo.",
+        ));
+    }
+
+    let host = extract_host_from_authority(authority)?;
+    if !is_tls && !is_loopback_host(host) && !allow_insecure_http {
+        return Err(DomainError::validation(format!(
+            "Refusing plaintext HTTP to non-loopback host '{host}'; use https:// with --tls-ca or --tls-pin, or pass --allow-insecure-http explicitly."
+        )));
+    }
+
+    let clean_path = raw_path.trim_end_matches('/');
+    let base_path = clean_path
+        .strip_suffix(WS_WORKER_PATH)
+        .unwrap_or(clean_path);
+
+    Ok((format!("{http_scheme}://{authority}{base_path}"), is_tls))
+}
+
 fn extract_host_from_authority(authority: &str) -> Result<&str, DomainError> {
     if authority.starts_with('[') {
         let Some(end) = authority.find(']') else {
@@ -176,12 +234,13 @@ fn hex_nibble(b: u8) -> Result<u8, DomainError> {
     }
 }
 
-/// Builds an optional `tokio-tungstenite` TLS connector honoring `--tls-ca` and/or `--tls-pin`
-/// (`interface_contract.md` §3.2 & §6).
-pub fn build_ws_tls_connector(
+/// Builds an optional `rustls::ClientConfig` honoring `--tls-ca` and/or `--tls-pin`
+/// (`interface_contract.md` §3.2 & §6). Shared by both WS (`tokio-tungstenite`) and HTTP
+/// (`reqwest`) worker/MCP clients so CA trust and certificate pinning behave identically.
+pub fn build_rustls_client_config(
     tls_ca: Option<&Path>,
     tls_pin: Option<&str>,
-) -> Result<Option<Connector>, DomainError> {
+) -> Result<Option<Arc<ClientConfig>>, DomainError> {
     ensure_ring_crypto_provider();
 
     let ca_certs: Option<Vec<CertificateDer<'static>>> = match tls_ca {
@@ -237,7 +296,7 @@ pub fn build_ws_tls_connector(
                 })?
                 .with_root_certificates(roots)
                 .with_no_client_auth();
-            Ok(Some(Connector::Rustls(Arc::new(cfg))))
+            Ok(Some(Arc::new(cfg)))
         }
         (maybe_ca_certs, Some(pin)) => {
             let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -287,9 +346,18 @@ pub fn build_ws_tls_connector(
                 .with_custom_certificate_verifier(verifier)
                 .with_no_client_auth();
 
-            Ok(Some(Connector::Rustls(Arc::new(cfg))))
+            Ok(Some(Arc::new(cfg)))
         }
     }
+}
+
+/// Builds an optional `tokio-tungstenite` TLS connector honoring `--tls-ca` and/or `--tls-pin`
+/// (`interface_contract.md` §3.2 & §6).
+pub fn build_ws_tls_connector(
+    tls_ca: Option<&Path>,
+    tls_pin: Option<&str>,
+) -> Result<Option<Connector>, DomainError> {
+    Ok(build_rustls_client_config(tls_ca, tls_pin)?.map(Connector::Rustls))
 }
 
 #[derive(Debug)]

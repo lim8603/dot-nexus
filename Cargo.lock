@@ -1367,8 +1367,18 @@ dependencies = [
 name = "nexus-mcp"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
+ "nexus-agent",
+ "nexus-core",
  "nexus-protocol",
+ "reqwest",
+ "rustls",
+ "serde",
  "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

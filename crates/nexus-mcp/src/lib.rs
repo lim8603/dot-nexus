@@ -1,24 +1,24 @@
-//! `nexus-mcp`: JSON-RPC 2.0 over stdio MCP server scaffold (`ADR-004`, `TASK-011`).
+//! `nexus-mcp`: JSON-RPC 2.0 over stdio MCP server, background `WS /ws/worker` heartbeat
+//! manager, and staged `v0.1` 10-tool registry (`ADR-004`, `BR-007`, `TASK-011`).
+
+mod client;
+pub mod server;
+pub mod session;
+pub mod tools;
 
 use nexus_protocol::mcp::{
     APPROVED_MCP_TOOL_CATALOG, JSONRPC_ERR_METHOD_NOT_FOUND, JsonRpcRequest, JsonRpcResponse,
     McpMilestoneGate, McpToolDefinition, lookup_approved_mcp_tool,
 };
-use nexus_protocol::{DomainError, ErrorCode, MCP_PROTOCOL_VERSION, SecretToken};
+use nexus_protocol::{DomainError, ErrorCode, MCP_PROTOCOL_VERSION};
 use serde_json::json;
 
-/// Configuration for `dot-nexus mcp`.
-#[derive(Debug, Clone)]
-pub struct McpServerConfig {
-    /// Target hub base URL.
-    pub hub_url: String,
-    /// Worker identifier (`@worker-id` without leading `@`).
-    pub worker_id: String,
-    /// Worker authentication token (`dnx_w_...`), redacted in logs.
-    pub worker_token: Option<SecretToken>,
-    /// Active milestone feature gate (`REQ-002 R10`).
-    pub active_gate: McpMilestoneGate,
-}
+pub use server::{McpServer, McpServerConfig, parse_jsonrpc_line};
+pub use session::{
+    ActiveMcpSession, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_SESSION_READY_TIMEOUT,
+    DEFAULT_WS_PING_INTERVAL, DEFAULT_WS_PONG_TIMEOUT, McpSessionHandle, McpSessionState,
+};
+pub use tools::{build_v0_1_base_registry, v0_1_base_tool_definitions};
 
 /// Staged MCP tool registry enforcing the authoritative server-owned allowlist
 /// (`interface_contract.md` §4), `R10` milestone gating, and `BR-007` prohibition of
@@ -107,7 +107,9 @@ impl McpToolRegistry {
         catalog_ok && self.tools.iter().any(|tool| tool.name == tool_name)
     }
 
-    /// Dispatches a JSON-RPC 2.0 request against the scaffolded MCP server.
+    /// Dispatches synchronous protocol-level JSON-RPC 2.0 requests (`initialize`, `ping`,
+    /// `tools/list`, notifications) without hub I/O. Full `tools/call` dispatch against a live
+    /// hub is performed by [`McpServer`].
     ///
     /// Returns `None` for JSON-RPC 2.0 notifications (`id: None`, e.g., `notifications/initialized`).
     #[must_use]
@@ -130,6 +132,7 @@ impl McpToolRegistry {
                     }
                 }),
             ),
+            "ping" => JsonRpcResponse::ok(req.id.clone(), json!({})),
             "tools/list" => JsonRpcResponse::ok(
                 req.id.clone(),
                 json!({
@@ -170,12 +173,13 @@ impl McpToolRegistry {
 mod tests {
     use nexus_protocol::ErrorCode;
     use nexus_protocol::mcp::{
-        APPROVED_MCP_TOOL_CATALOG, JSONRPC_ERR_METHOD_NOT_FOUND, JSONRPC_VERSION, JsonRpcId,
-        JsonRpcRequest, McpMilestoneGate, McpToolDefinition,
+        APPROVED_MCP_TOOL_CATALOG, JSONRPC_ERR_INVALID_REQUEST, JSONRPC_ERR_METHOD_NOT_FOUND,
+        JSONRPC_ERR_PARSE, JSONRPC_VERSION, JsonRpcId, JsonRpcRequest, McpMilestoneGate,
+        McpToolDefinition,
     };
     use serde_json::json;
 
-    use super::McpToolRegistry;
+    use super::{McpToolRegistry, build_v0_1_base_registry, parse_jsonrpc_line};
 
     fn make_tool(name: &str) -> McpToolDefinition {
         McpToolDefinition {
@@ -282,5 +286,58 @@ mod tests {
         };
         assert!(notification.is_notification());
         assert!(registry.handle_request(&notification).is_none());
+    }
+
+    #[test]
+    fn v0_1_base_registry_registers_exact_10_contract_tools() {
+        let reg = build_v0_1_base_registry().expect("v0.1 base registry");
+        let names: Vec<&str> = reg.list().iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "post",
+                "read_inbox",
+                "list_rooms",
+                "acquire_lock",
+                "cancel_lock_wait",
+                "renew_lock",
+                "release_lock",
+                "list_locks",
+                "transfer_leader",
+                "list_workers",
+            ]
+        );
+        assert!(!reg.is_tool_enabled("list_threads"));
+        assert!(!reg.is_tool_enabled("list_skills"));
+        assert!(!reg.is_tool_enabled("kill_switch"));
+    }
+
+    #[test]
+    fn parse_jsonrpc_line_rejects_null_id_and_preserves_valid_request_ids() {
+        let parse_err = parse_jsonrpc_line("{not-json").expect_err("malformed json");
+        assert_eq!(parse_err.id, None);
+        assert_eq!(parse_err.error().expect("err").code, JSONRPC_ERR_PARSE);
+
+        let null_id_err =
+            parse_jsonrpc_line(r#"{"jsonrpc":"2.0","id":null,"method":"initialize"}"#)
+                .expect_err("explicit null id must be rejected");
+        assert_eq!(null_id_err.id, None);
+        assert_eq!(
+            null_id_err.error().expect("err").code,
+            JSONRPC_ERR_INVALID_REQUEST
+        );
+
+        let bad_ver_err =
+            parse_jsonrpc_line(r#"{"jsonrpc":"1.0","id":"req-9","method":"initialize"}"#)
+                .expect_err("wrong version must fail while preserving id");
+        assert_eq!(bad_ver_err.id, Some(JsonRpcId::String("req-9".to_owned())));
+        assert_eq!(
+            bad_ver_err.error().expect("err").code,
+            JSONRPC_ERR_INVALID_REQUEST
+        );
+
+        let notif = parse_jsonrpc_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .expect("omitted id notification");
+        assert!(notif.is_notification());
     }
 }

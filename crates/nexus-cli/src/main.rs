@@ -23,8 +23,7 @@ use nexus_core::infra::tls::{
 use nexus_core::ports::{Clock, SystemClock};
 use nexus_core::service::auth::{AuthService, BootstrapOutcome};
 use nexus_core::{AppState, BoundHubServer, build_router};
-use nexus_mcp::{McpServerConfig, McpToolRegistry};
-use nexus_protocol::mcp::McpMilestoneGate;
+use nexus_mcp::{McpServer, McpServerConfig};
 use nexus_protocol::{
     AdapterKind, AuthModeResponse, DomainError, ErrorCode, ErrorEnvelope, HealthResponse,
     HumanWithTokenResponse, KillSwitchRequest, KillSwitchResponse, KillSwitchScope,
@@ -470,13 +469,19 @@ enum AdminTlsCommand {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
     let cli = Cli::parse();
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    if matches!(cli.command, Command::Mcp { .. }) {
+        // MCP JSON-RPC 2.0 over stdio reserves stdout exclusively for protocol frames.
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(env_filter).init();
+    }
+
     match execute(cli.command).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -607,21 +612,19 @@ async fn execute(command: Command) -> Result<(), DomainError> {
         Command::Mcp {
             hub,
             token,
+            tls_ca,
+            tls_pin,
+            allow_insecure_http,
             worker_id,
-            ..
         } => {
-            let cfg = McpServerConfig {
-                hub_url: hub,
-                worker_id,
-                worker_token: token,
-                active_gate: McpMilestoneGate::V0_1Base,
-            };
-            let registry = McpToolRegistry::new(cfg.active_gate);
-            Err(DomainError::feature_not_enabled(format!(
-                "dot-nexus mcp (@{}, {} active tools) stdio loop will be implemented in TASK-011.",
-                cfg.worker_id,
-                registry.list().len()
-            )))
+            let mut cfg = McpServerConfig::with_defaults(hub, worker_id);
+            cfg.worker_token = token;
+            cfg.tls_ca = tls_ca;
+            cfg.tls_pin = tls_pin;
+            cfg.allow_insecure_http = allow_insecure_http;
+            let server = McpServer::try_new(cfg)?;
+            let shutdown = spawn_ctrl_c_shutdown();
+            server.run_stdio(shutdown).await
         }
         Command::Admin { action } => execute_admin(action).await,
         Command::Status {
@@ -2222,6 +2225,53 @@ mod tests {
                 assert!(args.generic_json_stdin);
             }
             other => panic!("expected Agent command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mcp_cli_parses_options_and_redacts_worker_token() {
+        let parsed = Cli::try_parse_from([
+            "dot-nexus",
+            "mcp",
+            "--hub",
+            "https://192.168.1.50:7700",
+            "--token",
+            "dnx_w_mcp_secret_token_999",
+            "--tls-ca",
+            "ca.pem",
+            "--tls-pin",
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--worker-id",
+            "ide-bridge",
+        ])
+        .expect("mcp CLI options must parse");
+
+        let debug_repr = format!("{parsed:?}");
+        assert!(
+            !debug_repr.contains("dnx_w_mcp_secret_token_999"),
+            "CLI Debug output must redact worker --token"
+        );
+
+        match parsed.command {
+            Command::Mcp {
+                hub,
+                token,
+                tls_ca,
+                tls_pin,
+                allow_insecure_http,
+                worker_id,
+            } => {
+                assert_eq!(hub, "https://192.168.1.50:7700");
+                assert_eq!(
+                    token.as_ref().map(|t| t.expose()),
+                    Some("dnx_w_mcp_secret_token_999")
+                );
+                assert_eq!(tls_ca, Some(std::path::PathBuf::from("ca.pem")));
+                assert!(tls_pin.is_some());
+                assert!(!allow_insecure_http);
+                assert_eq!(worker_id, "ide-bridge");
+            }
+            other => panic!("expected Mcp command, got {other:?}"),
         }
     }
 }
