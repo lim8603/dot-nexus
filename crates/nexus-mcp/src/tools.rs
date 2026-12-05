@@ -110,6 +110,32 @@ impl LockDeliveryLedger {
         inner.delivered.remove(&(resource.to_owned(), lease_id));
     }
 
+    /// Returns `true` when `(resource, lease_id)` is neither already delivered to the host nor
+    /// still referenced by another active overlapping call, and decrements the pending count.
+    pub(crate) fn should_release_confirmed_invisible(
+        &self,
+        pending: &PendingLockAcquisition,
+    ) -> bool {
+        let Some(lease_id) = pending.acquired_lease_id else {
+            return false;
+        };
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = (pending.resource.clone(), lease_id);
+        if let Some(group) = inner.pending.get_mut(&key) {
+            group.active_count = group.active_count.saturating_sub(1);
+        }
+        let already_delivered = inner.delivered.contains(&key);
+        let remaining_active = inner.pending.get(&key).map_or(0, |g| g.active_count);
+        if already_delivered || remaining_active > 0 {
+            return false;
+        }
+        inner.pending.remove(&key);
+        true
+    }
+
     fn resolve_rollback_plan(&self, pending: &PendingLockAcquisition) -> LockRollbackPlan {
         let mut inner = self
             .inner
@@ -293,14 +319,36 @@ async fn delete_lock_wait_with_retries(
     false
 }
 
-/// Confirms on the hub that a lease response has been flushed to stdout (`POST /api/v1/locks/{resource}/confirm`,
-/// `REQ-058 R1/R3`).
+/// Authoritative outcome of pre-publish hub delivery confirmation (`REQ-059 R3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfirmOutcome {
+    /// Hub returned HTTP 200 with `confirmed: true` (or no lease needed confirmation).
+    Confirmed,
+    /// Hub returned HTTP 200 with `confirmed: false` (lease no longer active/owned).
+    Rejected,
+    /// Confirm REST failed after retries (transport/5xx error; `delivery_confirmed` remains 0).
+    TransportError,
+}
+
+/// Aggregated outcome of confirming all acquired leases in a single or batch frame (`REQ-059 R3`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BatchConfirmOutcome {
+    /// Every acquired lease in the frame was confirmed (`confirmed: true`) on the hub.
+    AllConfirmed,
+    /// One or more leases returned `confirmed: false` (identified by `request_id`).
+    Rejected(HashSet<String>),
+    /// At least one confirm call failed with a transport/5xx error after retries.
+    TransportError,
+}
+
+/// Confirms on the hub BEFORE publishing to stdout (`POST /api/v1/locks/{resource}/confirm`,
+/// `REQ-058 R1/R3`, `REQ-059 R3`), verifying `resp.confirmed == true`.
 pub(crate) async fn confirm_delivered_lock_acquisition(
     rest: &HubRestClient,
     pending: &PendingLockAcquisition,
-) -> bool {
+) -> ConfirmOutcome {
     let Some(lease_id) = pending.acquired_lease_id else {
-        return true;
+        return ConfirmOutcome::Confirmed;
     };
     let no_cancel = CancellationToken::new();
     let req = ConfirmLockDeliveryRequest { lease_id };
@@ -315,7 +363,16 @@ pub(crate) async fn confirm_delivered_lock_acquisition(
             )
             .await;
         match res {
-            Ok(_) => return true,
+            Ok(resp) if resp.confirmed => return ConfirmOutcome::Confirmed,
+            Ok(_) => {
+                tracing::warn!(
+                    resource = %pending.resource,
+                    lease_id,
+                    request_id = %pending.request_id,
+                    "hub rejected lock delivery confirmation (confirmed=false)"
+                );
+                return ConfirmOutcome::Rejected;
+            }
             Err(err) => {
                 tracing::warn!(
                     resource = %pending.resource,
@@ -325,28 +382,131 @@ pub(crate) async fn confirm_delivered_lock_acquisition(
                     error = %err.message,
                     "hub lock delivery confirmation attempt failed"
                 );
+                if matches!(
+                    err.code,
+                    ErrorCode::ErrValidation
+                        | ErrorCode::ErrUnauthorized
+                        | ErrorCode::ErrHumanPrivilegeRequired
+                ) {
+                    return ConfirmOutcome::TransportError;
+                }
                 if attempt < CONFIRM_MAX_ATTEMPTS {
                     tokio::time::sleep(ROLLBACK_RETRY_BASE_BACKOFF * attempt as u32).await;
                 }
             }
         }
     }
-    false
+    ConfirmOutcome::TransportError
 }
 
-/// Confirms multiple stdout-delivered leases concurrently (`REQ-058 R1/R3`).
-pub(crate) async fn confirm_many_delivered_locks(
+/// Confirms all acquired leases in a frame concurrently before writing stdout (`REQ-059 R3`).
+pub(crate) async fn confirm_many_locks_strict(
     rest: &HubRestClient,
+    pendings: &[PendingLockAcquisition],
+) -> BatchConfirmOutcome {
+    let mut set: JoinSet<(String, ConfirmOutcome)> = JoinSet::new();
+    for pending in pendings {
+        if pending.acquired_lease_id.is_some() {
+            let rest_i = rest.clone();
+            let pending_i = pending.clone();
+            set.spawn(async move {
+                let rid = pending_i.request_id.clone();
+                let outcome = confirm_delivered_lock_acquisition(&rest_i, &pending_i).await;
+                (rid, outcome)
+            });
+        }
+    }
+
+    let mut rejected = HashSet::new();
+    let mut had_transport_error = false;
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok((_, ConfirmOutcome::Confirmed)) => {}
+            Ok((rid, ConfirmOutcome::Rejected)) => {
+                rejected.insert(rid);
+            }
+            Ok((_, ConfirmOutcome::TransportError)) | Err(_) => {
+                had_transport_error = true;
+            }
+        }
+    }
+
+    if had_transport_error {
+        BatchConfirmOutcome::TransportError
+    } else if !rejected.is_empty() {
+        BatchConfirmOutcome::Rejected(rejected)
+    } else {
+        BatchConfirmOutcome::AllConfirmed
+    }
+}
+
+/// Releases confirmed (`delivery_confirmed = 1`) leases whose NDJSON line NEVER became visible
+/// to the host (failed before `\n` was written, `REQ-059 R2`), skipping any lease already
+/// delivered or still held by an overlapping call.
+pub(crate) async fn release_many_confirmed_invisible_locks(
+    rest: &HubRestClient,
+    ledger: &LockDeliveryLedger,
     pendings: Vec<PendingLockAcquisition>,
 ) {
     let mut set: JoinSet<()> = JoinSet::new();
     for pending in pendings {
-        if pending.acquired_lease_id.is_some() {
+        let Some(lease_id) = pending.acquired_lease_id else {
+            // `Queued` wait entries still have `origin_request_id` on `lock_waiters`.
             let rest_i = rest.clone();
             set.spawn(async move {
-                let _ = confirm_delivered_lock_acquisition(&rest_i, &pending).await;
+                let _ = delete_lock_wait_with_retries(
+                    &rest_i,
+                    &pending.resource,
+                    &pending.request_id,
+                    false,
+                    &pending.conn_token,
+                )
+                .await;
             });
+            continue;
+        };
+        if !ledger.should_release_confirmed_invisible(&pending) {
+            continue;
         }
+        let rest_i = rest.clone();
+        set.spawn(async move {
+            let no_cancel = CancellationToken::new();
+            let req = ReleaseLockRequest { lease_id };
+            for attempt in 1..=ROLLBACK_MAX_ATTEMPTS {
+                let res = rest_i
+                    .post_json::<ReleaseLockRequest, ReleaseLockResponse>(
+                        &["api", "v1", "locks", &pending.resource, "release"],
+                        &req,
+                        &pending.conn_token,
+                        ROLLBACK_ATTEMPT_TIMEOUT,
+                        &no_cancel,
+                    )
+                    .await;
+                match res {
+                    Ok(_) => return,
+                    Err(err)
+                        if matches!(
+                            err.code,
+                            ErrorCode::ErrNotFound | ErrorCode::ErrStaleLease
+                        ) =>
+                    {
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            resource = %pending.resource,
+                            lease_id,
+                            attempt,
+                            error = %err.message,
+                            "release of confirmed-but-invisible lock failed"
+                        );
+                        if attempt < ROLLBACK_MAX_ATTEMPTS {
+                            tokio::time::sleep(ROLLBACK_RETRY_BASE_BACKOFF * attempt as u32).await;
+                        }
+                    }
+                }
+            }
+        });
     }
     while set.join_next().await.is_some() {}
 }

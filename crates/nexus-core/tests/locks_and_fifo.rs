@@ -3543,3 +3543,206 @@ async fn unconfirmed_lock_purged_on_disconnect_and_confirmed_lock_protected_from
         "confirmed lock must survive late origin cancel and WS disconnect: {snap_after_c:?}"
     );
 }
+
+#[tokio::test]
+async fn boot_recovery_purging_only_unconfirmed_lock_increments_lock_revision_and_multi_ref_protects_lost_origin()
+ {
+    let tmp_dir = make_temp_nexus_dir("dot-nexus-r1-r4-boot");
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+    let data_dir = NexusDataDir::new(&tmp_dir);
+    let db_path = data_dir.db_path();
+    let start = Utc.with_ymd_and_hms(2026, 12, 5, 15, 0, 0).unwrap();
+
+    // Part 1 (REQ-059 R1): Multiple overlapping unconfirmed acquisitions (`req-a-lost` then
+    // `req-b-reacq`) share one `(resource, lease_id)` ref-set in `lock_request_refs`.
+    let before_reboot_rev;
+    {
+        let clock = Arc::new(FixedClock::new(start));
+        let recorder = Arc::new(RecordingEventPublisher::new());
+        let store = Arc::new(HubStore::open_file(&db_path).expect("open file store"));
+        let state = Arc::new(AppState::new(
+            HubConfig {
+                data_dir: tmp_dir.clone(),
+                ..HubConfig::default()
+            },
+            Arc::clone(&store),
+            clock,
+            recorder,
+        ));
+        let boot = state.auth.bootstrap().await.expect("bootstrap");
+        let worker_tok = boot.initial_worker_token.expect("worker token");
+        seed_workers(&store, &format_utc_ts(start), &["w-a", "w-b"]).await;
+        let (actor_a, _grant_a) = connect_worker(&state, "w-a", "inst-a", &worker_tok).await;
+        let (actor_b, _grant_b) = connect_worker(&state, "w-b", "inst-b", &worker_tok).await;
+
+        let lease_1 = match state
+            .lock
+            .acquire_lock(
+                &actor_a,
+                "res-overlap-ref",
+                AcquireLockRequest {
+                    ttl_sec: Some(300),
+                    wait_timeout_sec: Some(0),
+                    request_id: Some("req-a-lost".to_owned()),
+                    require_delivery_ack: true,
+                    ..AcquireLockRequest::default()
+                },
+            )
+            .await
+            .expect("req-a-lost acquires")
+        {
+            AcquireLockResponse::Acquired { lock } => lock.lease_id,
+            AcquireLockResponse::Queued { .. } => panic!("expected acquire"),
+        };
+
+        let lease_2 = match state
+            .lock
+            .acquire_lock(
+                &actor_a,
+                "res-overlap-ref",
+                AcquireLockRequest {
+                    ttl_sec: Some(300),
+                    wait_timeout_sec: Some(0),
+                    request_id: Some("req-b-reacq".to_owned()),
+                    require_delivery_ack: true,
+                    ..AcquireLockRequest::default()
+                },
+            )
+            .await
+            .expect("req-b-reacq reacquires")
+        {
+            AcquireLockResponse::Acquired { lock } => lock.lease_id,
+            AcquireLockResponse::Queued { .. } => panic!("expected reacquire"),
+        };
+        assert_eq!(lease_1, lease_2);
+
+        let q_b = state
+            .lock
+            .acquire_lock(
+                &actor_b,
+                "res-overlap-ref",
+                AcquireLockRequest {
+                    ttl_sec: Some(300),
+                    wait_timeout_sec: Some(0),
+                    request_id: Some("req-waiter-b".to_owned()),
+                    require_delivery_ack: false,
+                    ..AcquireLockRequest::default()
+                },
+            )
+            .await
+            .expect("b queues");
+        assert!(matches!(
+            q_b,
+            AcquireLockResponse::Queued { position: 1, .. }
+        ));
+
+        // Origin `req-a-lost` rolls back while `req-b-reacq` still holds an unconfirmed ref ->
+        // lock MUST NOT be released yet!
+        let cancel_a = state
+            .lock
+            .cancel_lock_wait_for_request(&actor_a, "res-overlap-ref", "req-a-lost", true)
+            .await
+            .expect("cancel req-a-lost");
+        assert!(
+            !cancel_a.cancelled,
+            "origin rollback must preserve unconfirmed lease while req-b-reacq ref remains"
+        );
+        let snap_mid = state.lock.list_locks(&admin_actor()).await.expect("list");
+        assert!(
+            snap_mid.locks.iter().any(|l| {
+                l.resource_name == "res-overlap-ref"
+                    && l.owner_worker_id == "w-a"
+                    && l.lease_id == lease_1
+            }),
+            "w-a lease must remain active until req-b-reacq also cancels or confirms"
+        );
+
+        // Now `req-b-reacq` also rolls back -> last ref drops to 0 -> lock releases and w-b promotes!
+        let cancel_b = state
+            .lock
+            .cancel_lock_wait_for_request(&actor_a, "res-overlap-ref", "req-b-reacq", true)
+            .await
+            .expect("cancel req-b-reacq");
+        assert!(cancel_b.cancelled);
+        let snap_promoted = state.lock.list_locks(&admin_actor()).await.expect("list");
+        assert!(
+            snap_promoted
+                .locks
+                .iter()
+                .any(|l| l.resource_name == "res-overlap-ref" && l.owner_worker_id == "w-b"),
+            "dropping last ref must release lock and promote w-b"
+        );
+
+        // Part 2 (REQ-059 R4): Leave ONLY an unexpired unconfirmed (`delivery_confirmed = 0`) lock
+        // with ZERO waiters and ZERO expired locks, then reboot!
+        state
+            .lock
+            .release_lock(
+                &actor_b,
+                "res-overlap-ref",
+                ReleaseLockRequest {
+                    lease_id: snap_promoted
+                        .locks
+                        .iter()
+                        .find(|l| l.resource_name == "res-overlap-ref")
+                        .expect("w-b lock")
+                        .lease_id,
+                },
+            )
+            .await
+            .expect("b releases");
+
+        let unconf_boot = state
+            .lock
+            .acquire_lock(
+                &actor_a,
+                "res-boot-unconfirmed",
+                AcquireLockRequest {
+                    ttl_sec: Some(600),
+                    wait_timeout_sec: Some(0),
+                    request_id: Some("req-boot-unconf".to_owned()),
+                    require_delivery_ack: true,
+                    ..AcquireLockRequest::default()
+                },
+            )
+            .await
+            .expect("acquire unconfirmed boot lock");
+        assert!(matches!(unconf_boot, AcquireLockResponse::Acquired { .. }));
+
+        let snap_before_reboot = state.lock.list_locks(&admin_actor()).await.expect("list");
+        assert_eq!(snap_before_reboot.locks.len(), 1);
+        assert!(snap_before_reboot.waiters.is_empty());
+        before_reboot_rev = snap_before_reboot.revision;
+    }
+
+    // Reopen + boot_recovery 5 seconds later (well before 600s TTL expiry!):
+    // Only the unexpired unconfirmed lock is purged -> `lock_revision` MUST increment (`REQ-059 R4`).
+    {
+        let after = start + Duration::seconds(5);
+        let clock = Arc::new(FixedClock::new(after));
+        let recorder = Arc::new(RecordingEventPublisher::new());
+        let store = Arc::new(HubStore::open_file(&db_path).expect("reopen file store"));
+        let _report = store.recover_on_boot(after).await.expect("recover_on_boot");
+        let state = Arc::new(AppState::new(
+            HubConfig {
+                data_dir: tmp_dir.clone(),
+                ..HubConfig::default()
+            },
+            Arc::clone(&store),
+            clock,
+            recorder,
+        ));
+        let snap_after = state.lock.list_locks(&admin_actor()).await.expect("list");
+        assert!(
+            snap_after.locks.is_empty(),
+            "unconfirmed lock must be purged during boot recovery"
+        );
+        assert!(
+            snap_after.revision > before_reboot_rev,
+            "boot recovery purging only unconfirmed lock MUST increment lock_revision (before={before_reboot_rev}, after={})",
+            snap_after.revision
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

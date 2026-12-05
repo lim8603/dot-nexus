@@ -2812,3 +2812,574 @@ async fn mcp_r3_lost_acquire_response_and_rollback_faults_recover_on_hub() {
     proxy_task.abort();
     hub.shutdown().await;
 }
+
+/// Async writer that immediately accepts `poll_write` (exposing full NDJSON lines including `\n`
+/// to the host) while faulting or stalling `poll_flush` (`REQ-059 R2`).
+struct FlushFaultWriter {
+    buf: Arc<std::sync::Mutex<Vec<u8>>>,
+    stall_flush: bool,
+}
+
+impl tokio::io::AsyncWrite for FlushFaultWriter {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.buf.lock().expect("lock").extend_from_slice(buf);
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.stall_flush {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "injected flush failure after newline became visible",
+            )))
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn mcp_r2_flush_failure_or_timeout_after_newline_preserves_visible_lease() {
+    let hub = TestHub::start(false).await;
+
+    let mut cfg_obs = McpServerConfig::with_defaults(hub.base_url(), "mcp-r2f-observer");
+    cfg_obs.worker_token = Some(hub.worker_token.clone());
+    let mut observer = McpClientHarness::spawn(cfg_obs).await;
+    observer.wait_connected().await;
+
+    for (idx, (worker_id, resource, stall_flush)) in [
+        ("mcp-r2f-err", "r2f-flush-error", false),
+        ("mcp-r2f-stall", "r2f-flush-stall", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut cfg = McpServerConfig::with_defaults(hub.base_url(), worker_id);
+        cfg.worker_token = Some(hub.worker_token.clone());
+        let server = McpServer::try_new(cfg).expect("cfg");
+        let (mut stdin_w, stdin_r) = tokio::io::duplex(16 * 1024);
+        let written_buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = FlushFaultWriter {
+            buf: Arc::clone(&written_buf),
+            stall_flush,
+        };
+        let (obs_tx, obs_rx) = oneshot::channel();
+        let shutdown = CancellationToken::new();
+        let s_shutdown = shutdown.clone();
+        let server_task = tokio::spawn(async move {
+            server
+                .serve_io(stdin_r, writer, s_shutdown, Some(obs_tx))
+                .await
+        });
+        let mut session_rx = obs_rx.await.expect("obs");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if session_rx.borrow().is_connected() {
+                    break;
+                }
+                session_rx.changed().await.expect("watch");
+            }
+        })
+        .await
+        .expect("connected");
+
+        let req = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": "fl-1",
+            "method": "tools/call",
+            "params": {
+                "name": "acquire_lock",
+                "arguments": { "resource": resource, "ttl_sec": 120, "wait_timeout_sec": 0 }
+            }
+        }))
+        .expect("json");
+        stdin_w.write_all(req.as_bytes()).await.expect("w");
+        stdin_w.write_all(b"\n").await.expect("nl");
+        stdin_w.flush().await.expect("fl");
+
+        // Server terminates on flush error/timeout while WS closes cleanly.
+        let res = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server exits after flush fault")
+            .expect("join");
+        assert!(res.is_ok());
+        drop(stdin_w);
+
+        // Complete NDJSON line (including `\n`) WAS exposed to host!
+        let emitted = String::from_utf8(written_buf.lock().expect("lock").clone()).expect("utf8");
+        assert!(
+            emitted.ends_with('\n'),
+            "complete NDJSON line with newline must be visible: {emitted}"
+        );
+        let parsed: Value = serde_json::from_str(emitted.trim()).expect("valid json line");
+        assert_eq!(parsed["result"]["structuredContent"]["status"], "acquired");
+        let visible_lease_id = parsed["result"]["structuredContent"]["lock"]["lease_id"]
+            .as_u64()
+            .expect("visible lease_id");
+
+        // Because the success line became visible AND hub pre-publish confirm already committed
+        // `delivery_confirmed = 1`, neither MCP rollback NOR WS disconnect may release it (`REQ-059 R2`)!
+        let locks = observer
+            .call_tool(json!(10 + idx), "list_locks", json!({}))
+            .await;
+        assert!(
+            locks["result"]["structuredContent"]["locks"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|l| {
+                    l["resource_name"] == resource
+                        && l["owner_worker_id"] == worker_id
+                        && l["lease_id"].as_u64() == Some(visible_lease_id)
+                })),
+            "visible lease #{visible_lease_id} on '{resource}' MUST be preserved after flush fault and WS close: {locks}"
+        );
+    }
+
+    observer.close_stdin_and_join().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_r1_and_r3_lost_origin_with_overlapping_reacquire_and_confirm_faults_behave_safely() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hub = TestHub::start(false).await;
+    let hub_addr = hub.addr;
+
+    let origin_hits = Arc::new(AtomicUsize::new(0));
+    let confirm_503_hits = Arc::new(AtomicUsize::new(0));
+    let confirm_false_hits = Arc::new(AtomicUsize::new(0));
+    let release_origin_notify = Arc::new(tokio::sync::Notify::new());
+    let origin_committed_notify = Arc::new(tokio::sync::Notify::new());
+
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind proxy");
+    let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+
+    let origin_hits_c = Arc::clone(&origin_hits);
+    let confirm_503_c = Arc::clone(&confirm_503_hits);
+    let confirm_false_c = Arc::clone(&confirm_false_hits);
+    let release_origin_c = Arc::clone(&release_origin_notify);
+    let origin_committed_c = Arc::clone(&origin_committed_notify);
+
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut client_stream, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            let origin_hits_i = Arc::clone(&origin_hits_c);
+            let confirm_503_i = Arc::clone(&confirm_503_c);
+            let confirm_false_i = Arc::clone(&confirm_false_c);
+            let release_origin_i = Arc::clone(&release_origin_c);
+            let origin_committed_i = Arc::clone(&origin_committed_c);
+            tokio::spawn(async move {
+                let mut head = Vec::with_capacity(2048);
+                let mut byte = [0u8; 1];
+                while head.len() < 16 * 1024 {
+                    match client_stream.read(&mut byte).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {
+                            head.push(byte[0]);
+                            if head.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let head_str = String::from_utf8_lossy(&head);
+                let first_line = head_str.lines().next().unwrap_or("");
+
+                let content_len: usize = head_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.eq_ignore_ascii_case("content-length") {
+                            v.trim().parse().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+
+                // R3 Case A: Permanent HTTP 503 on `POST /confirm` for `r3-confirm-503`.
+                if first_line.starts_with("POST /api/v1/locks/r3-confirm-503/confirm") {
+                    if content_len > 0 {
+                        let mut drain = vec![0u8; content_len];
+                        let _ = client_stream.read_exact(&mut drain).await;
+                    }
+                    confirm_503_i.fetch_add(1, Ordering::SeqCst);
+                    let _ = client_stream
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = client_stream.shutdown().await;
+                    return;
+                }
+
+                // R3 Case B: HTTP 200 `{ "confirmed": false }` on `POST /confirm` for `r3-confirm-false`.
+                if first_line.starts_with("POST /api/v1/locks/r3-confirm-false/confirm") {
+                    if content_len > 0 {
+                        let mut drain = vec![0u8; content_len];
+                        let _ = client_stream.read_exact(&mut drain).await;
+                    }
+                    confirm_false_i.fetch_add(1, Ordering::SeqCst);
+                    let body = br#"{"confirmed":false}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = client_stream.write_all(resp.as_bytes()).await;
+                    let _ = client_stream.write_all(body).await;
+                    let _ = client_stream.shutdown().await;
+                    return;
+                }
+
+                let Ok(mut upstream) = tokio::net::TcpStream::connect(hub_addr).await else {
+                    return;
+                };
+                let is_ws = head_str
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("upgrade: websocket"));
+                let forwarded_head: Vec<u8> = if is_ws {
+                    head.clone()
+                } else {
+                    let mut out = String::new();
+                    for line in head_str.split("\r\n") {
+                        if line.is_empty() || line.to_ascii_lowercase().starts_with("connection:") {
+                            continue;
+                        }
+                        out.push_str(line);
+                        out.push_str("\r\n");
+                    }
+                    out.push_str("Connection: close\r\n\r\n");
+                    out.into_bytes()
+                };
+                if upstream.write_all(&forwarded_head).await.is_err() {
+                    return;
+                }
+
+                // R1: First `POST /acquire` on `r1-lost-overlap` commits on hub, signals test,
+                // waits until overlapping Call B has re-acquired into a pending batch, then drops
+                // the HTTP response socket (lost origin response!).
+                if first_line.starts_with("POST /api/v1/locks/r1-lost-overlap/acquire")
+                    && origin_hits_i.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    let content_len: usize = head_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.eq_ignore_ascii_case("content-length") {
+                                v.trim().parse().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    if content_len > 0 {
+                        let mut body = vec![0u8; content_len];
+                        if client_stream.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        if upstream.write_all(&body).await.is_err() {
+                            return;
+                        }
+                    }
+                    let mut resp_sink = [0u8; 2048];
+                    let _ = upstream.read(&mut resp_sink).await;
+                    origin_committed_i.notify_waiters();
+                    release_origin_i.notified().await;
+                    // Drop client_stream -> origin HTTP response lost while Call B holds ref!
+                    return;
+                }
+
+                let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream).await;
+            });
+        }
+    });
+
+    let proxy_url = format!("http://{proxy_addr}");
+
+    let mut cfg_h = McpServerConfig::with_defaults(hub.base_url(), "mcp-r13-holder");
+    cfg_h.worker_token = Some(hub.worker_token.clone());
+    let mut holder = McpClientHarness::spawn(cfg_h).await;
+    holder.wait_connected().await;
+
+    let mut cfg_w = McpServerConfig::with_defaults(hub.base_url(), "mcp-r13-waiter");
+    cfg_w.worker_token = Some(hub.worker_token.clone());
+    let mut waiter = McpClientHarness::spawn(cfg_w).await;
+    waiter.wait_connected().await;
+
+    let gate_acq = holder
+        .call_tool(
+            json!(1),
+            "acquire_lock",
+            json!({ "resource": "r13-gate", "ttl_sec": 120 }),
+        )
+        .await;
+    assert_eq!(
+        gate_acq["result"]["structuredContent"]["status"],
+        "acquired"
+    );
+
+    // --- 1. REQ-059 R1: Origin Call A loses HTTP response WHILE Call B is holding the re-acquired
+    //     unconfirmed lease inside a pending batch -> Call A's rollback MUST NOT release Call B's lock!
+    {
+        let mut cfg_a = McpServerConfig::with_defaults(proxy_url.clone(), "mcp-r13-overlap");
+        cfg_a.worker_token = Some(hub.worker_token.clone());
+        let mut worker = McpClientHarness::spawn(cfg_a).await;
+        worker.wait_connected().await;
+
+        let committed_wait = origin_committed_notify.notified();
+        tokio::pin!(committed_wait);
+        committed_wait.as_mut().enable();
+
+        // Launch Call A (response will be held by proxy after hub commit).
+        worker
+            .send_json(&json!({
+                "jsonrpc": "2.0",
+                "id": "call-a",
+                "method": "tools/call",
+                "params": {
+                    "name": "acquire_lock",
+                    "arguments": { "resource": "r1-lost-overlap", "ttl_sec": 120, "wait_timeout_sec": 0 }
+                }
+            }))
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), committed_wait)
+            .await
+            .expect("Call A committed on hub");
+
+        // Launch Batch B: re-acquires `r1-lost-overlap` (unconfirmed, held back by `b-gate`!).
+        worker
+            .send_json(&json!([
+                {
+                    "jsonrpc": "2.0",
+                    "id": "call-b",
+                    "method": "tools/call",
+                    "params": {
+                        "name": "acquire_lock",
+                        "arguments": { "resource": "r1-lost-overlap", "ttl_sec": 180, "wait_timeout_sec": 0 }
+                    }
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": "b-gate",
+                    "method": "tools/call",
+                    "params": {
+                        "name": "acquire_lock",
+                        "arguments": { "resource": "r13-gate", "wait_timeout_sec": 30 }
+                    }
+                }
+            ]))
+            .await;
+
+        // Wait until `b-gate` is queued on hub (proving Batch B reached hub and re-acquired `r1-lost-overlap`).
+        let d_b = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < d_b {
+            let locks = holder.call_tool(json!(2), "list_locks", json!({})).await;
+            if locks["result"]["structuredContent"]["waiters"]
+                .as_array()
+                .is_some_and(|ws| ws.iter().any(|w| w["worker_id"] == "mcp-r13-overlap"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Now drop Call A's HTTP response! Call A receives transport error and runs `request_id` rollback.
+        release_origin_notify.notify_waiters();
+        let a_reply = worker.recv_json().await;
+        assert_eq!(a_reply["id"], "call-a");
+        assert_eq!(a_reply["result"]["isError"], true);
+
+        // Cancel `b-gate` so Batch B proceeds to pre-publish confirm + stdout emit of `call-b`:
+        // `call-b` MUST receive a VALID lease that is still active on the hub (`REQ-059 R1`)!
+        worker
+            .send_json(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": "b-gate" }
+            }))
+            .await;
+        let b_reply = worker.recv_json().await;
+        let b_arr = b_reply.as_array().expect("batch B reply array");
+        assert_eq!(b_arr.len(), 1);
+        assert_eq!(b_arr[0]["id"], "call-b");
+        assert_eq!(
+            b_arr[0]["result"]["structuredContent"]["status"],
+            "acquired"
+        );
+        let b_lease_id = b_arr[0]["result"]["structuredContent"]["lock"]["lease_id"]
+            .as_u64()
+            .expect("b lease_id");
+
+        // Prove the lease is genuinely valid on the hub by renewing it!
+        let renew_ok = worker
+            .call_tool(
+                json!("b-renew"),
+                "renew_lock",
+                json!({ "resource": "r1-lost-overlap", "lease_id": b_lease_id, "ttl_sec": 240 }),
+            )
+            .await;
+        assert_eq!(renew_ok["result"]["isError"], false);
+
+        worker.close_stdin_and_join().await;
+    }
+
+    // --- 2. REQ-059 R3 Case A: Permanent HTTP 503 on `POST /confirm` -> ZERO bytes of success
+    //     emitted on stdout, session terminates, and WS disconnect purges unconfirmed lock + promotes waiter!
+    {
+        let mut cfg_c = McpServerConfig::with_defaults(proxy_url.clone(), "mcp-r13-c503");
+        cfg_c.worker_token = Some(hub.worker_token.clone());
+        let server_c = McpServer::try_new(cfg_c).expect("cfg");
+        let (mut stdin_w, stdin_r) = tokio::io::duplex(16 * 1024);
+        let (stdout_w, mut stdout_r) = tokio::io::duplex(16 * 1024);
+        let (obs_tx, obs_rx) = oneshot::channel();
+        let shutdown = CancellationToken::new();
+        let s_shutdown = shutdown.clone();
+        let server_task = tokio::spawn(async move {
+            server_c
+                .serve_io(stdin_r, stdout_w, s_shutdown, Some(obs_tx))
+                .await
+        });
+        let collected_stdout = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = stdout_r.read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        let mut session_rx = obs_rx.await.expect("obs");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if session_rx.borrow().is_connected() {
+                    break;
+                }
+                session_rx.changed().await.expect("watch");
+            }
+        })
+        .await
+        .expect("c503 connected");
+
+        let req = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": "c503-1",
+            "method": "tools/call",
+            "params": {
+                "name": "acquire_lock",
+                "arguments": { "resource": "r3-confirm-503", "wait_timeout_sec": 0 }
+            }
+        }))
+        .expect("json");
+        stdin_w.write_all(req.as_bytes()).await.expect("w");
+        stdin_w.write_all(b"\n").await.expect("nl");
+        stdin_w.flush().await.expect("fl");
+
+        let exit_res = tokio::time::timeout(Duration::from_secs(8), server_task)
+            .await
+            .expect("server must terminate when pre-publish confirm fails permanently")
+            .expect("join");
+        assert!(exit_res.is_ok());
+        drop(stdin_w);
+
+        let emitted = collected_stdout.await.expect("stdout join");
+        assert!(
+            !emitted.contains("r3-confirm-503") && !emitted.contains("acquired"),
+            "stdout MUST NOT publish an unconfirmed lease when confirm returns 503: {emitted}"
+        );
+        assert!(
+            confirm_503_hits.load(Ordering::SeqCst) >= 3,
+            "confirm must retry transient 503s before aborting"
+        );
+        let locks_c503 = holder.call_tool(json!(30), "list_locks", json!({})).await;
+        assert!(
+            locks_c503["result"]["structuredContent"]["locks"]
+                .as_array()
+                .is_some_and(|arr| !arr.iter().any(|l| l["resource_name"] == "r3-confirm-503")),
+            "unconfirmed lock must be cleaned up on hub when confirm fails: {locks_c503}"
+        );
+    }
+
+    // --- 3. REQ-059 R3 Case B: HTTP 200 `{ "confirmed": false }` on `POST /confirm` -> NEVER
+    //     treated as confirmed! Single & batch return `ERR_STALE_LEASE` (`isError: true`) instead of
+    //     publishing a fake success, and hub lock is rolled back.
+    {
+        let mut cfg_f = McpServerConfig::with_defaults(proxy_url, "mcp-r13-cfalse");
+        cfg_f.worker_token = Some(hub.worker_token.clone());
+        let mut worker_f = McpClientHarness::spawn(cfg_f).await;
+        worker_f.wait_connected().await;
+
+        let single_resp = worker_f
+            .call_tool(
+                json!("cf-single"),
+                "acquire_lock",
+                json!({ "resource": "r3-confirm-false", "wait_timeout_sec": 0 }),
+            )
+            .await;
+        assert_eq!(single_resp["result"]["isError"], true);
+        assert_eq!(
+            single_resp["result"]["structuredContent"]["error"]["code"],
+            "ERR_STALE_LEASE"
+        );
+
+        worker_f
+            .send_json(&json!([
+                {
+                    "jsonrpc": "2.0",
+                    "id": "cf-batch",
+                    "method": "tools/call",
+                    "params": {
+                        "name": "acquire_lock",
+                        "arguments": { "resource": "r3-confirm-false", "wait_timeout_sec": 0 }
+                    }
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": "cf-ping",
+                    "method": "ping"
+                }
+            ]))
+            .await;
+        let batch_resp = worker_f.recv_json().await;
+        let arr = batch_resp.as_array().expect("batch array");
+        assert_eq!(arr.len(), 2);
+        let cf_item = arr
+            .iter()
+            .find(|v| v["id"] == "cf-batch")
+            .expect("cf-batch");
+        assert_eq!(cf_item["result"]["isError"], true);
+        assert_eq!(
+            cf_item["result"]["structuredContent"]["error"]["code"],
+            "ERR_STALE_LEASE"
+        );
+        assert!(confirm_false_hits.load(Ordering::SeqCst) >= 2);
+
+        let locks_cf = holder.call_tool(json!(31), "list_locks", json!({})).await;
+        assert!(
+            locks_cf["result"]["structuredContent"]["locks"]
+                .as_array()
+                .is_some_and(|arr| !arr.iter().any(|l| l["resource_name"] == "r3-confirm-false")),
+            "unconfirmed lock rejected by confirm=false must be rolled back on hub: {locks_cf}"
+        );
+
+        worker_f.close_stdin_and_join().await;
+    }
+
+    waiter.close_stdin_and_join().await;
+    holder.close_stdin_and_join().await;
+    proxy_task.abort();
+    hub.shutdown().await;
+}

@@ -1683,7 +1683,10 @@ impl HubStore {
                 params![now_str],
             )
             .map_err(map_sqlite_error)?;
-            tx.execute("DELETE FROM locks WHERE delivery_confirmed = 0", [])
+            let released_unconfirmed_locks = tx
+                .execute("DELETE FROM locks WHERE delivery_confirmed = 0", [])
+                .map_err(map_sqlite_error)?;
+            tx.execute("DELETE FROM lock_request_refs", [])
                 .map_err(map_sqlite_error)?;
 
             // Surviving unexpired locks keep ownership until TTL expiry or explicit release,
@@ -1697,7 +1700,7 @@ impl HubStore {
             )
             .map_err(map_sqlite_error)?;
 
-            if cleared_waiters > 0 || expired_locks > 0 {
+            if cleared_waiters > 0 || expired_locks > 0 || released_unconfirmed_locks > 0 {
                 tx.execute(
                     "UPDATE hub_state
                      SET lock_revision = lock_revision + 1,
@@ -3098,6 +3101,33 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), DomainError> {
             .map_err(map_sqlite_error)?;
         }
 
+        // v10: multi-request attribution reference table (`lock_request_refs`) so concurrent
+        // same-worker re-acquisitions register their own `request_id` on an unconfirmed lease and
+        // rollback of a response-lost origin request cannot release a lease still held by another
+        // overlapping request (`REQ-059 R1`).
+        if !applied.contains(&10) {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS lock_request_refs (
+                     resource_name TEXT NOT NULL,
+                     lease_id INTEGER NOT NULL,
+                     request_id TEXT NOT NULL,
+                     PRIMARY KEY (resource_name, lease_id, request_id)
+                 );
+                 INSERT OR IGNORE INTO lock_request_refs (resource_name, lease_id, request_id)
+                 SELECT resource_name, lease_id, acquired_request_id
+                 FROM locks
+                 WHERE delivery_confirmed = 0
+                   AND acquired_request_id IS NOT NULL;",
+            )
+            .map_err(map_sqlite_error)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at)
+                 VALUES (10, '0010_lock_request_refs', ?1)",
+                params![now_str],
+            )
+            .map_err(map_sqlite_error)?;
+        }
+
         let fk_violations: usize = tx
             .prepare("PRAGMA foreign_key_check")
             .map_err(map_sqlite_error)?
@@ -3614,6 +3644,7 @@ mod tests {
             "humans",
             "lock_cancelled_requests",
             "lock_leases",
+            "lock_request_refs",
             "lock_waiters",
             "locks",
             "messages",
@@ -3630,7 +3661,7 @@ mod tests {
             "worker_skills",
             "workers",
         ];
-        assert_eq!(tables.len(), 22);
+        assert_eq!(tables.len(), 23);
         assert_eq!(tables, expected_tables);
 
         let (has_general, next_lease_id, human_count): (bool, i64, i64) = store
@@ -3688,7 +3719,7 @@ mod tests {
 
             assert!(journal_mode.eq_ignore_ascii_case("wal"));
             assert_eq!(foreign_keys, 1);
-            assert_eq!(mig_count, 9);
+            assert_eq!(mig_count, 10);
 
             let writer_sync: i64 = store
                 .write(|tx| {
@@ -3709,7 +3740,7 @@ mod tests {
                 })
                 .await
                 .expect("read migration count after reopen");
-            assert_eq!(mig_count, 9);
+            assert_eq!(mig_count, 10);
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -3978,7 +4009,7 @@ mod tests {
                 })
                 .await
                 .expect("migration count");
-            assert_eq!(mig_count, 9);
+            assert_eq!(mig_count, 10);
 
             // Existing quarantined row metadata (attempts=3, last_error) must be preserved.
             let (q_attempts, q_err): (i64, String) = store
@@ -4040,7 +4071,7 @@ mod tests {
                 })
                 .await
                 .expect("verify idempotent reopen");
-            assert_eq!(mig_count, 9);
+            assert_eq!(mig_count, 10);
             assert_eq!(row_count, 1, "only preserved quarantined row remains");
         }
 
@@ -5545,7 +5576,7 @@ mod tests {
             })
             .await
             .expect("read migration count");
-        assert_eq!(mig_count, 9);
+        assert_eq!(mig_count, 10);
 
         seed_base_fixtures(&store).await;
         let t0 = Utc.with_ymd_and_hms(2026, 11, 27, 14, 30, 0).unwrap();

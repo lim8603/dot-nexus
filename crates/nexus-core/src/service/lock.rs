@@ -598,6 +598,40 @@ impl LockService {
                                         ],
                                     )
                                     .map_err(map_sqlite_err)?;
+                                    if !require_delivery_ack {
+                                        tx.execute(
+                                            "DELETE FROM lock_request_refs WHERE resource_name = ?1",
+                                            params![resource_owned],
+                                        )
+                                        .map_err(map_sqlite_err)?;
+                                    } else if let Some(rid) = request_id_owned.as_deref() {
+                                        // Register this overlapping re-acquisition's `request_id`
+                                        // when the lease is still unconfirmed so a lost-response
+                                        // rollback of the origin request cannot release a lease
+                                        // still held by this call (`REQ-059 R1`).
+                                        let still_unconfirmed: bool = tx
+                                            .query_row(
+                                                "SELECT delivery_confirmed = 0
+                                                 FROM locks
+                                                 WHERE resource_name = ?1",
+                                                params![resource_owned],
+                                                |r| r.get::<_, i64>(0).map(|v| v != 0),
+                                            )
+                                            .optional()
+                                            .map_err(map_sqlite_err)?
+                                            .unwrap_or(false);
+                                        if still_unconfirmed {
+                                            let lease_i64 =
+                                                i64::try_from(existing.lease_id).unwrap_or(i64::MAX);
+                                            tx.execute(
+                                                "INSERT OR IGNORE INTO lock_request_refs (
+                                                     resource_name, lease_id, request_id
+                                                 ) VALUES (?1, ?2, ?3)",
+                                                params![resource_owned, lease_i64, rid],
+                                            )
+                                            .map_err(map_sqlite_err)?;
+                                        }
+                                    }
                                     changed = true;
                                     return Ok(BusinessCheck::Allowed(
                                         AcquireLockResponse::Acquired {
@@ -991,6 +1025,11 @@ impl LockService {
                                 ],
                             )
                             .map_err(map_sqlite_err)?;
+                            tx.execute(
+                                "DELETE FROM lock_request_refs WHERE resource_name = ?1",
+                                params![resource_owned],
+                            )
+                            .map_err(map_sqlite_err)?;
                             changed = true;
 
                             Ok(BusinessCheck::Allowed(ResourceLockDto {
@@ -1100,6 +1139,11 @@ impl LockService {
                                    AND owner_worker_id = ?2
                                    AND lease_id = ?3",
                                 params![resource_owned, worker_id_owned, lease_i64],
+                            )
+                            .map_err(map_sqlite_err)?;
+                            tx.execute(
+                                "DELETE FROM lock_request_refs WHERE resource_name = ?1",
+                                params![resource_owned],
                             )
                             .map_err(map_sqlite_err)?;
 
@@ -1334,37 +1378,74 @@ impl LockService {
 
                             let mut released_lock = false;
                             if release_if_acquired {
-                                let matching_lease: Option<i64> = tx
+                                let unconfirmed_owner: Option<(i64, Option<String>)> = tx
                                     .query_row(
-                                        "SELECT lease_id
+                                        "SELECT lease_id, acquired_request_id
                                          FROM locks
                                          WHERE resource_name = ?1
                                            AND owner_worker_id = ?2
-                                           AND acquired_request_id = ?3
                                            AND delivery_confirmed = 0",
-                                        params![resource_owned, worker_id_owned, validated_rid],
-                                        |row| row.get(0),
+                                        params![resource_owned, worker_id_owned],
+                                        |row| Ok((row.get(0)?, row.get(1)?)),
                                     )
                                     .optional()
                                     .map_err(map_sqlite_err)?;
 
-                                if let Some(lease_i64) = matching_lease {
-                                    let lease_id = u64::try_from(lease_i64).unwrap_or(1);
-                                    tx.execute(
-                                        "DELETE FROM locks WHERE resource_name = ?1",
-                                        params![resource_owned],
-                                    )
-                                    .map_err(map_sqlite_err)?;
-                                    mark_lease_ended_in_tx(tx, lease_id, "released", &now_str)?;
-                                    let _promo = promote_head_waiter_counting_in_tx(
-                                        tx,
-                                        &resource_owned,
-                                        now,
-                                        &now_str,
-                                        &mut side_effects,
-                                    )?;
-                                    released_lock = true;
-                                    changed = true;
+                                if let Some((lease_i64, acquired_rid)) = unconfirmed_owner {
+                                    let removed_ref = tx
+                                        .execute(
+                                            "DELETE FROM lock_request_refs
+                                             WHERE resource_name = ?1
+                                               AND lease_id = ?2
+                                               AND request_id = ?3",
+                                            params![resource_owned, lease_i64, validated_rid],
+                                        )
+                                        .map_err(map_sqlite_err)?;
+                                    let matches_origin =
+                                        acquired_rid.as_deref() == Some(validated_rid.as_str());
+                                    if removed_ref > 0 || matches_origin {
+                                        // Only release when NO other overlapping unconfirmed request
+                                        // still holds a reference to this `(resource, lease_id)`
+                                        // (`REQ-059 R1`).
+                                        let remaining_refs: i64 = tx
+                                            .query_row(
+                                                "SELECT COUNT(*)
+                                                 FROM lock_request_refs
+                                                 WHERE resource_name = ?1
+                                                   AND lease_id = ?2",
+                                                params![resource_owned, lease_i64],
+                                                |r| r.get(0),
+                                            )
+                                            .map_err(map_sqlite_err)?;
+                                        if remaining_refs == 0 {
+                                            let lease_id = u64::try_from(lease_i64).unwrap_or(1);
+                                            tx.execute(
+                                                "DELETE FROM locks WHERE resource_name = ?1",
+                                                params![resource_owned],
+                                            )
+                                            .map_err(map_sqlite_err)?;
+                                            tx.execute(
+                                                "DELETE FROM lock_request_refs WHERE resource_name = ?1",
+                                                params![resource_owned],
+                                            )
+                                            .map_err(map_sqlite_err)?;
+                                            mark_lease_ended_in_tx(
+                                                tx,
+                                                lease_id,
+                                                "released",
+                                                &now_str,
+                                            )?;
+                                            let _promo = promote_head_waiter_counting_in_tx(
+                                                tx,
+                                                &resource_owned,
+                                                now,
+                                                &now_str,
+                                                &mut side_effects,
+                                            )?;
+                                            released_lock = true;
+                                            changed = true;
+                                        }
+                                    }
                                 }
                             }
 
@@ -1466,6 +1547,14 @@ impl LockService {
                                     params![now_str, resource_owned, worker_id_owned, lease_i64],
                                 )
                                 .map_err(map_sqlite_err)?;
+                            if updated > 0 {
+                                tx.execute(
+                                    "DELETE FROM lock_request_refs
+                                     WHERE resource_name = ?1 AND lease_id = ?2",
+                                    params![resource_owned, lease_i64],
+                                )
+                                .map_err(map_sqlite_err)?;
+                            }
 
                             Ok(BusinessCheck::Allowed(ConfirmLockDeliveryResponse {
                                 confirmed: updated > 0,
@@ -1545,6 +1634,11 @@ impl LockService {
 
                             tx.execute(
                                 "DELETE FROM locks WHERE resource_name = ?1",
+                                params![resource_owned],
+                            )
+                            .map_err(map_sqlite_err)?;
+                            tx.execute(
+                                "DELETE FROM lock_request_refs WHERE resource_name = ?1",
                                 params![resource_owned],
                             )
                             .map_err(map_sqlite_err)?;
@@ -2034,6 +2128,22 @@ fn insert_active_lock_and_lease_in_tx(
         ],
     )
     .map_err(map_sqlite_err)?;
+    tx.execute(
+        "DELETE FROM lock_request_refs WHERE resource_name = ?1",
+        params![resource_name],
+    )
+    .map_err(map_sqlite_err)?;
+    if !delivery_confirmed {
+        if let Some(rid) = acquired_request_id {
+            tx.execute(
+                "INSERT OR IGNORE INTO lock_request_refs (
+                     resource_name, lease_id, request_id
+                 ) VALUES (?1, ?2, ?3)",
+                params![resource_name, lease_i64, rid],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+    }
 
     tx.execute(
         "INSERT INTO lock_leases (
@@ -2211,6 +2321,11 @@ fn sweep_expired_in_tx(
     for (res_name, lease_id, prev_owner) in expired_locks {
         tx.execute(
             "DELETE FROM locks WHERE resource_name = ?1",
+            params![res_name],
+        )
+        .map_err(map_sqlite_err)?;
+        tx.execute(
+            "DELETE FROM lock_request_refs WHERE resource_name = ?1",
             params![res_name],
         )
         .map_err(map_sqlite_err)?;
@@ -2852,6 +2967,11 @@ pub(crate) fn release_unconfirmed_locks_in_tx(
     for (resource_name, lease_id) in targets {
         tx.execute(
             "DELETE FROM locks WHERE resource_name = ?1",
+            params![resource_name],
+        )
+        .map_err(map_sqlite_err)?;
+        tx.execute(
+            "DELETE FROM lock_request_refs WHERE resource_name = ?1",
             params![resource_name],
         )
         .map_err(map_sqlite_err)?;
