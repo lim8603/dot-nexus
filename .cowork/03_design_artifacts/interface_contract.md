@@ -309,12 +309,12 @@ pub struct AdapterInvokeResult {
 }
 ```
 
-**어댑터 공통 강제 규칙 (`B1` 실측 · `R1` · `R5` 반영, `ADR-003`):**
-1. **stdin EOF 즉시 닫기:** 자식 CLI 프로세스에 프롬프트를 파이프 기록한 직후 stdin 핸들을 `drop`해 EOF를 닫는다(Claude `2.1.330` 3초 지연 함정 방지).
-2. **최소 환경변수(Clean Env) & 작업 디렉터리 분리 (`R1`):** 자식 프로세스에 `human_token`이나 허브 내부 비밀 환경변수를 절대 상속하지 않으며, 지정 `--worktree`(허브 `.nexus/` 디렉터리 외부)를 `current_dir`로 실행한다.
-3. **강제 읽기 전용 계획 모드 (`R5`, `REQ-003 R1`):** `supports_enforced_readonly_plan()`은 `ClaudeCode`(`--permission-mode plan`), `Codex`(`--sandbox read-only`), `Gemini`(read-only 정책), `OpenAiCompatible`(도구·셸 미실행)만 기본 `true`를 반환한다. `GenericCommandAdapter`는 기본 `false`이며, OS 강제 읽기 전용 샌드박스 래퍼(`readonly_sandbox_cmd`, 예: `bwrap --ro-bind` 등)가 설정·검증된 경우에만 `true`를 반환한다. `supports_readonly_plan == false` 워커는 게이트 미션 `Planning` 디스패치 전에 `400 ERR_READONLY_PLAN_UNSUPPORTED`로 거부한다.
-4. **프로세스 그룹 취소 (`R7`):** `cancel` 발동, 타임아웃, 또는 WS 단절 `disconnect_grace_sec` 초과 시 자식 프로세스 트리 전체를 종료한다(Windows Job Object / Unix `killpg`).
-5. **컨텍스트 % 계산:** Claude Code는 누적 `modelUsage`가 아닌 마지막 호출(`usage.iterations[-1]`)의 `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`를 `contextWindow`로 나눈 값을 사용한다.
+**어댑터 공통 강제 규칙 (`B1` 실측 · `R1` · `R5` · `REQ-052 R1~R8` 반영, `ADR-003`):**
+1. **stdin EOF 즉시 닫기:** 자식 CLI 프로세스에 프롬프트를 파이프 기록한 직후 stdin 핸들을 `shutdown` + `drop`해 EOF를 닫는다(Claude `2.1.330` 3초 지연 함정 방지).
+2. **최소 환경변수(Clean Env) & 정규화 작업 디렉터리 분리 (`R1`, `REQ-052 R3`):** 자식 프로세스에 `human_token`이나 허브 내부 비밀 환경변수(`NEXUS_*`, `DOT_NEXUS_*`, `DNX_*`, 토큰 값 접두사)를 절대 상속하지 않으며, 지정 `--worktree`의 입력 경로와 **OS 정규화 물리 경로(`std::fs::canonicalize`, 심볼릭 링크·Windows 정션 해석)** 및 모든 상위 조상 디렉터리에서 `.nexus`와 `nexus.db`를 거부하고 검증된 정규화 물리 경로를 `current_dir`로 실행한다. (동일 OS 사용자 환경 Tier 1에서의 실행 시점 이후 TOCTOU 경로 교체 방어는 OS 권한 격리 경계인 Tier 2 별도 OS 계정에 의존한다.)
+3. **강제 읽기 전용 계획 모드 (`R5`, `REQ-003 R1`, `REQ-052 R2`):** `supports_enforced_readonly_plan()`은 `ClaudeCode`(`--permission-mode plan`), `Codex`(`--sandbox read-only`), `Gemini`(`--approval-mode plan`), `OpenAiCompatible`(도구·셸 미실행)만 기본 `true`를 반환하며, 벤더 CLI 3종은 계획·출력·재개 정책과 충돌하는 `--adapter-arg`를 생성 단계에서 거부한다. `GenericCommandAdapter`는 기본 `false`이며, OS 강제 읽기 전용 샌드박스 래퍼(`--readonly-sandbox-cmd`, 예: `bwrap --ro-bind / / --`)가 설정된 경우 **프로젝트 외부 임시 디렉터리에서 읽기 성공 + 쓰기 거부(non-zero 종료 및 파일 미생성) 실증 프로브를 통과한 경우에만** `true`를 반환하고 미검증 래퍼는 등록 단계에서 `ERR_VALIDATION`으로 거부한다. `supports_readonly_plan == false` 워커는 게이트 미션 `Planning` 디스패치 전에 `400 ERR_READONLY_PLAN_UNSUPPORTED`로 거부한다.
+4. **프로세스 그룹 취소·타임아웃·스트림 상한 (`R7`, `REQ-052 R1/R4/R6/R8`):** `cancel` 발동, 타임아웃, 또는 WS 단절 `disconnect_grace_sec` 초과 시 데몬은 `invoke`를 강제 드롭하지 않고 `CancellationToken`을 먼저 발동해 어댑터의 자식 프로세스 트리 정리(Windows `JobObject` + `KillOnDrop` / Unix `ProcessGroup` `SIGTERM`→`SIGKILL` 및 리더 종료 후 잔여 그룹 `killpg(SIGKILL)` + stdin/stderr 기한 감시)가 끝난 뒤에야 실행 슬롯을 해제한다. CLI stdout(줄당 2 MiB · 실행당 8 MiB)·SSE 스트림(개행 기준 줄당 2 MiB · 실행당 4 MiB, 청크 경계 독립 및 헤더 누락 SSE 폴백 동일 적용)·어댑터 누적 본문/추론(각 256 KiB)은 추가 전 상한 검사로 초과 시 즉시 중단·정리한다. `OpenAiCompatibleAdapter` SSE는 명시적 `data: [DONE]` 수신 전 EOF를 실패로 마감하며, 새 세션 턴 이력은 `run_id`별 대기(staged) 상태로 보관하다가 허브 `run.acked(Succeeded)`(또는 재연결 `acknowledged_runs(Succeeded)`) 확정 시에만 디스크 선저장→메모리 후반영으로 커밋한다(`REQ-052 R5`).
+5. **컨텍스트 % 계산 (`REQ-052 R7`):** Claude Code는 마지막 LLM 호출 근거(`usage.iterations[-1]` 또는 마지막 `assistant.message.usage`)와 해당 호출 모델의 `contextWindow`(`last_assistant_model` / 명시 `--model` / 단일·균일 `modelUsage` 창 / `context_window_override`)가 모두 확정될 때만 `Exact`를 반환한다(누적 `modelUsage` 및 `iterations` 없는 최상위 `result.usage`는 `Exact` 분자로 사용하지 않으며, 다중 모델 창이 불확정이면 `Estimated`로 폴백한다).
 
 ---
 
