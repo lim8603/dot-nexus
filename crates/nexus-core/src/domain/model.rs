@@ -264,6 +264,19 @@ pub enum DomainEvent {
     RoomUpdated(RoomSummary),
     /// New message persisted to SQLite.
     MessagePosted(MessageDto),
+    /// Ephemeral streaming delta from an active non-ambient worker run (`interface_contract.md` §3.1).
+    MessageStreamDelta {
+        /// Run identifier producing the delta.
+        run_id: String,
+        /// Owning room identifier.
+        room_id: String,
+        /// Optional thread identifier.
+        thread_id: Option<String>,
+        /// Worker identifier.
+        worker_id: String,
+        /// Incremental text chunk.
+        delta: String,
+    },
     /// Thread created or transitioned.
     ThreadStateChanged(ThreadSummary),
     /// Worker connectivity or metrics updated.

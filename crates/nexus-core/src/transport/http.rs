@@ -28,7 +28,7 @@ use nexus_protocol::{
     RenewLockRequest, ResourceLockDto, ResumeKillSwitchRequest, RevokeHumanResponse,
     RoomListResponse, RoomSummary, SecretToken, SetRoomBudgetRequest, SetRoomLeaderRequest,
     TakeoverTicketResponse, TransferLeaderRequest, UpdateHumanRequest, WorkerKickResponse,
-    WorkerTokenResponse, new_uuid_v7,
+    WorkerListResponse, WorkerTokenResponse, new_uuid_v7,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -51,7 +51,7 @@ use crate::service::room::{
 };
 use crate::state::AppState;
 use crate::transport::ui::serve_embedded_ui;
-use crate::transport::ws::{WS_UI_PATH, ws_ui_handler};
+use crate::transport::ws::{WS_UI_PATH, WS_WORKER_PATH, ws_ui_handler, ws_worker_handler};
 
 /// HTTP transport adapter mapping `DomainError` 1:1 to HTTP status code and `ErrorEnvelope`.
 #[derive(Debug)]
@@ -177,7 +177,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/humans/presence", get(humans_presence_handler))
         // Human-only WebSocket (`WS /ws/ui`, `interface_contract.md` §3.1)
         .route(WS_UI_PATH, get(ws_ui_handler))
-        // Shared Worker (`dnx_c_`) + Human routes (`interface_contract.md` §2.2)
+        // Worker daemon & MCP WebSocket (`WS /ws/worker`, `interface_contract.md` §3.2, `TASK-009`)
+        .route(WS_WORKER_PATH, get(ws_worker_handler))
+        // Shared Worker (`dnx_c_`) + Human routes (`interface_contract.md` §2.2, §2.5)
+        .route("/api/v1/workers", get(list_workers_handler))
         .route(
             "/api/v1/rooms",
             get(list_rooms_handler).post(create_room_handler),
@@ -484,6 +487,14 @@ async fn post_message_handler(
 ) -> Result<(StatusCode, Json<MessageDto>), ApiError> {
     let message = state.room.post_message(&auth.actor, &room_id, req).await?;
     Ok((StatusCode::CREATED, Json(message)))
+}
+
+async fn list_workers_handler(
+    State(state): State<Arc<AppState>>,
+    SharedActor(auth): SharedActor,
+) -> Result<Json<WorkerListResponse>, ApiError> {
+    let workers = state.worker.list_workers(&auth.actor).await?;
+    Ok(Json(WorkerListResponse { workers }))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

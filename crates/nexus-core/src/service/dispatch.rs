@@ -672,6 +672,104 @@ impl DispatchService {
         })?
     }
 
+    /// Executes `register_fn` and attaches the worker's live single-FIFO outbound channel inside a
+    /// single `DispatchFence.read()` -> `WorkerOutboundGate(worker_id)` -> `HubStore` critical
+    /// section (`REQ-009 R2`, `REQ-010 R1`, `TASK-009`).
+    ///
+    /// Holding `DispatchFence.read()` + `WorkerOutboundGate(worker_id)` across registration commit
+    /// and outbound attachment guarantees that no concurrent `trigger_kill_switch`
+    /// (`DispatchFence.write()`) or `cancel_single_run` can interleave between `rebound_runs` /
+    /// `kill_switch` snapshot commit and installing the worker's single-FIFO outbound channel.
+    ///
+    /// If the caller drops this future after registration commits but before receiving the result,
+    /// `on_undelivered` is invoked immediately with the committed `connection_id` so the gate is
+    /// detached and SQLite / in-memory session state converges cleanly to `offline`.
+    pub async fn register_and_attach_worker<T, F, Fut, C, CFut>(
+        &self,
+        worker_id: &str,
+        register_fn: F,
+        on_undelivered: C,
+    ) -> Result<(T, WorkerOutboundReceiver), DomainError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<(T, String, CancellationToken), DomainError>>
+            + Send
+            + 'static,
+        C: FnOnce(String) -> CFut + Send + 'static,
+        CFut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let svc = self.clone();
+        let worker_id = worker_id.to_owned();
+        let (deliver_tx, deliver_rx) =
+            tokio::sync::oneshot::channel::<Result<(T, WorkerOutboundReceiver), DomainError>>();
+
+        tokio::spawn(async move {
+            let result: Result<(T, WorkerOutboundReceiver, String), DomainError> = async {
+                // Unidirectional lock order: DispatchFence.read() -> WorkerOutboundGate -> HubStore.
+                let _fence_read = svc.dispatch_fence.read().await;
+                let gate_arc = svc.gates.gate_for(&worker_id);
+                let mut gate = gate_arc.lock().await;
+                gate.harvest_dead_outbound();
+                flush_gate_pending_send_failures(&mut gate, &svc.store, &svc.clock, &svc.events)
+                    .await?;
+
+                let (outcome, connection_id, disconnect_token) = register_fn().await?;
+
+                // Registration has committed; replace any superseded outbound channel and flush
+                // its unsent requests (if a transient SQLite failure happens post-commit, retain
+                // in the gate and schedule background reconciliation rather than failing a
+                // committed registration).
+                gate.take_previous_outbound_for_replace();
+                if let Err(err) =
+                    flush_gate_pending_send_failures(&mut gate, &svc.store, &svc.clock, &svc.events)
+                        .await
+                {
+                    tracing::warn!(
+                        worker_id = %worker_id,
+                        error = %err,
+                        "post-registration flush of superseded unsent dispatches failed; scheduled reconciliation"
+                    );
+                    svc.spawn_pending_send_failure_retry_on(&tokio::runtime::Handle::current());
+                }
+
+                let shared =
+                    OutboundQueueShared::new(WORKER_OUTBOUND_QUEUE_CAPACITY, disconnect_token);
+                gate.connection_id = Some(connection_id.clone());
+                gate.outbound = Some(shared.clone());
+
+                let receiver = WorkerOutboundReceiver {
+                    worker_id: worker_id.clone(),
+                    shared,
+                    service: svc.clone(),
+                    runtime_handle: tokio::runtime::Handle::current(),
+                };
+                Ok((outcome, receiver, connection_id))
+            }
+            .await;
+
+            match result {
+                Ok((outcome, receiver, connection_id)) => {
+                    if deliver_tx.send(Ok((outcome, receiver))).is_err() {
+                        // Caller dropped before taking ownership: detach gate and revert session.
+                        let _ = svc.detach_worker_channel(&worker_id, &connection_id).await;
+                        on_undelivered(connection_id).await;
+                    }
+                }
+                Err(err) => {
+                    let _ = deliver_tx.send(Err(err));
+                }
+            }
+        });
+
+        deliver_rx.await.map_err(|_| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                "register_and_attach_worker critical task terminated unexpectedly.",
+            )
+        })?
+    }
+
     /// Detaches a worker's outbound channel only if `connection_id` matches the currently attached
     /// connection, preventing a stale disconnect from clearing a newer session. Any unsent
     /// `DispatchRequest` runs still buffered in the detached FIFO (or retained from a prior failed
@@ -1697,7 +1795,9 @@ const fn cancel_reason_str(reason: CancelReason) -> &'static str {
     }
 }
 
-fn query_kill_switch_state(conn: &rusqlite::Connection) -> Result<KillSwitchStateDto, DomainError> {
+pub(crate) fn query_kill_switch_state(
+    conn: &rusqlite::Connection,
+) -> Result<KillSwitchStateDto, DomainError> {
     let (global, revision): (bool, u64) = conn
         .query_row(
             "SELECT global_kill_switch, kill_switch_revision FROM hub_state WHERE id = 1",

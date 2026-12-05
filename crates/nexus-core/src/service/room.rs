@@ -2159,7 +2159,7 @@ fn query_all_rooms(conn: &rusqlite::Connection) -> Result<Vec<RoomSummary>, Doma
     Ok(rooms)
 }
 
-fn query_room_by_id(
+pub(crate) fn query_room_by_id(
     conn: &rusqlite::Connection,
     room_id: &str,
 ) -> Result<Option<RoomSummary>, DomainError> {
@@ -2209,7 +2209,7 @@ fn map_room_row(row: &rusqlite::Row<'_>) -> Result<RoomSummary, rusqlite::Error>
 }
 
 #[allow(clippy::too_many_arguments)]
-fn query_messages_page(
+pub(crate) fn query_messages_page(
     conn: &rusqlite::Connection,
     room_id: &str,
     thread_id: Option<&str>,
@@ -2408,7 +2408,9 @@ fn map_message_row(row: &rusqlite::Row<'_>) -> Result<MessageDto, rusqlite::Erro
     })
 }
 
-fn query_all_workers(conn: &rusqlite::Connection) -> Result<Vec<WorkerSummary>, DomainError> {
+pub(crate) fn query_all_workers(
+    conn: &rusqlite::Connection,
+) -> Result<Vec<WorkerSummary>, DomainError> {
     let mut skills_map: HashMap<String, Vec<String>> = HashMap::new();
     let mut sk_stmt = conn
         .prepare(
@@ -2486,6 +2488,84 @@ fn query_all_workers(conn: &rusqlite::Connection) -> Result<Vec<WorkerSummary>, 
         out.push(w);
     }
     Ok(out)
+}
+
+pub(crate) fn query_worker_by_id(
+    conn: &rusqlite::Connection,
+    worker_id: &str,
+) -> Result<Option<WorkerSummary>, DomainError> {
+    let mut skills = Vec::new();
+    {
+        let mut sk_stmt = conn
+            .prepare(
+                "SELECT skill_slug FROM worker_skills WHERE worker_id = ?1 ORDER BY priority ASC, skill_slug ASC",
+            )
+            .map_err(map_sqlite_err)?;
+        let sk_rows = sk_stmt
+            .query_map(params![worker_id], |r| r.get::<_, String>(0))
+            .map_err(map_sqlite_err)?;
+        for row in sk_rows {
+            skills.push(row.map_err(map_sqlite_err)?);
+        }
+    }
+
+    let worker = conn
+        .query_row(
+            "SELECT worker_id, display_name, mode, adapter_kind, model_id,
+                    supports_readonly_plan, status, active_generation,
+                    context_pct, context_metric_kind, host_name
+             FROM workers
+             WHERE worker_id = ?1",
+            params![worker_id],
+            |r| {
+                let mode = match r.get::<_, String>(2)?.as_str() {
+                    "daemon" => WorkerMode::Daemon,
+                    "mcp_only" => WorkerMode::McpOnly,
+                    _ => WorkerMode::Daemon,
+                };
+                let adapter_kind = match r.get::<_, String>(3)?.as_str() {
+                    "claude_code" => AdapterKind::ClaudeCode,
+                    "codex" => AdapterKind::Codex,
+                    "gemini" => AdapterKind::Gemini,
+                    "openai_compatible" => AdapterKind::OpenAiCompatible,
+                    _ => AdapterKind::GenericCommand,
+                };
+                let status = match r.get::<_, String>(6)?.as_str() {
+                    "idle" => WorkerStatus::Idle,
+                    "busy" => WorkerStatus::Busy,
+                    _ => WorkerStatus::Offline,
+                };
+                let ctx_pct: Option<f64> = r.get(8)?;
+                let ctx_kind = r
+                    .get::<_, Option<String>>(9)?
+                    .and_then(|s| match s.as_str() {
+                        "exact" => Some(ContextMetricKind::Exact),
+                        "estimated" => Some(ContextMetricKind::Estimated),
+                        _ => None,
+                    });
+                Ok(WorkerSummary {
+                    worker_id: r.get(0)?,
+                    display_name: r.get(1)?,
+                    mode,
+                    adapter_kind,
+                    model_id: r.get(4)?,
+                    supports_readonly_plan: r.get::<_, i64>(5)? != 0,
+                    status,
+                    active_generation: u64::try_from(r.get::<_, i64>(7)?).unwrap_or(1),
+                    context_pct: ctx_pct.map(|v| v as f32),
+                    context_metric_kind: ctx_kind,
+                    host_name: r.get(10)?,
+                    skills: Vec::new(),
+                })
+            },
+        )
+        .optional()
+        .map_err(map_sqlite_err)?;
+
+    Ok(worker.map(|mut w| {
+        w.skills = skills;
+        w
+    }))
 }
 
 fn query_all_locks(conn: &rusqlite::Connection) -> Result<Vec<ResourceLockDto>, DomainError> {
@@ -2638,7 +2718,7 @@ fn verify_leader_target_in_tx(
     }
 }
 
-fn verify_active_worker_connection_in_tx(
+pub(crate) fn verify_active_worker_connection_in_tx(
     tx: &rusqlite::Transaction<'_>,
     worker_id: &str,
     connection_id: &str,
@@ -2669,7 +2749,7 @@ fn verify_active_worker_connection_in_tx(
     Ok(())
 }
 
-fn insert_room_system_event_in_tx(
+pub(crate) fn insert_room_system_event_in_tx(
     tx: &rusqlite::Transaction<'_>,
     room_id: &str,
     body_md: &str,
@@ -2704,7 +2784,7 @@ fn insert_room_system_event_in_tx(
 /// Transitions any remaining queued worker-originated autonomous runs in `room_id` (excluding
 /// `exclude_run_ids`) to `blocked_budget`, leaving `running` runs and other rooms untouched
 /// (`US-004 AC-2`, `BR-006`).
-fn block_queued_autonomous_runs_in_room_tx(
+pub(crate) fn block_queued_autonomous_runs_in_room_tx(
     tx: &rusqlite::Transaction<'_>,
     room_id: &str,
     exclude_run_ids: &[String],

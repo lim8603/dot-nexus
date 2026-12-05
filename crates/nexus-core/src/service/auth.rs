@@ -8,11 +8,16 @@ use std::sync::{Arc, RwLock};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
+use nexus_protocol::ws::{
+    PendingHandoffInfo, ReboundRun, SyncedSkillPayload, WorkerRegisterPayload,
+    WorkerRegisteredPayload,
+};
 use nexus_protocol::{
-    AuthModeResponse, CreateHumanRequest, DomainError, ErrorCode, HealthResponse, HumanAccountDto,
-    HumanIdentity, HumanPresenceDto, HumanRole, HumanWithTokenResponse, NoAuthSessionRequest,
-    PROTOCOL_VERSION, SecretToken, TakeoverTicketResponse, UpdateHumanRequest, WorkerKickResponse,
-    WorkerTokenResponse, new_uuid_v7,
+    AdapterKind, AuthModeResponse, CreateHumanRequest, DomainError, ErrorCode, HealthResponse,
+    HumanAccountDto, HumanIdentity, HumanPresenceDto, HumanRole, HumanWithTokenResponse,
+    KillSwitchStateDto, NoAuthSessionRequest, PROTOCOL_VERSION, SecretToken,
+    TakeoverTicketResponse, UpdateHumanRequest, WorkerKickResponse, WorkerMode, WorkerRunDto,
+    WorkerSummary, WorkerTokenResponse, new_uuid_v7,
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -33,10 +38,12 @@ use crate::infra::fs::{AuthJsonFile, NexusDataDir};
 use crate::infra::store::{HubStore, StoreBackend, format_utc_ts};
 use crate::infra::tls::{ExportedCaInfo, export_ca_pem};
 use crate::ports::{Clock, EventPublisher};
+use crate::service::dispatch::{query_kill_switch_state, query_worker_run_dto_in_tx};
 use crate::service::lock::{
     LockNotifierRegistry, bump_and_query_lock_snapshot_in_tx,
     collect_waiter_resources_by_conn_in_tx, collect_waiter_resources_by_worker_in_tx,
 };
+use crate::service::room::query_worker_by_id;
 
 /// Maximum number of revoked/superseded `dnx_c_` hashes retained for deterministic `409 ERR_STALE_CONNECTION`.
 const MAX_STALE_CONN_TOKEN_TOMBSTONES: usize = 4096;
@@ -118,6 +125,15 @@ pub struct WorkerSessionGrant {
     pub conn_epoch: u64,
     /// Ephemeral memory-only connection-bound REST token (`dnx_c_...`).
     pub conn_token: SecretToken,
+    /// Cancellation token fired immediately upon `kick`, approved takeover, or worker token rotation.
+    pub cancel_token: CancellationToken,
+}
+
+/// Complete hub registration & reconnect reconciliation result for `WS /ws/worker` (`TASK-009`).
+#[derive(Debug, Clone)]
+pub struct WorkerRegistrationOutcome {
+    /// Canonical `worker.registered` payload to transmit to the connecting worker.
+    pub registered: WorkerRegisteredPayload,
     /// Cancellation token fired immediately upon `kick`, approved takeover, or worker token rotation.
     pub cancel_token: CancellationToken,
 }
@@ -1779,7 +1795,7 @@ impl AuthService {
         let events_post = Arc::clone(&self.events);
         let lock_notifiers_post = self.lock_notifiers.clone();
 
-        let (new_epoch, _, _) = self
+        let (new_epoch, _, _, _) = self
             .store
             .write_with_post_commit(
                 move |tx| {
@@ -1824,18 +1840,23 @@ impl AuthService {
                             |row| row.get(0),
                         )
                         .map_err(map_sqlite_err)?;
+                    let worker_summary = query_worker_by_id(tx, &target_id)?;
                     Ok((
                         u64::try_from(epoch).unwrap_or(0),
                         lock_snapshot,
                         affected_resources,
+                        worker_summary,
                     ))
                 },
-                move |(_, lock_snapshot, affected_resources)| {
+                move |(_, lock_snapshot, affected_resources, worker_summary)| {
                     {
                         let mut rt = runtime_post
                             .write()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         rt.revoke_worker_connections(&target_post);
+                    }
+                    if let Some(worker) = worker_summary {
+                        events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
                     }
                     if let Some(snap) = lock_snapshot {
                         events_post.publish(DomainEvent::LockStateChanged {
@@ -1876,7 +1897,7 @@ impl AuthService {
         let events_post = Arc::clone(&self.events);
         let lock_notifiers_post = self.lock_notifiers.clone();
 
-        let (new_epoch, _, _) = self
+        let (new_epoch, _, _, _) = self
             .store
             .write_with_post_commit(
                 move |tx| {
@@ -1920,18 +1941,23 @@ impl AuthService {
                             |row| row.get(0),
                         )
                         .map_err(map_sqlite_err)?;
+                    let worker_summary = query_worker_by_id(tx, &target_id)?;
                     Ok((
                         u64::try_from(epoch).unwrap_or(0),
                         lock_snapshot,
                         affected_resources,
+                        worker_summary,
                     ))
                 },
-                move |(_, lock_snapshot, affected_resources)| {
+                move |(_, lock_snapshot, affected_resources, worker_summary)| {
                     {
                         let mut rt = runtime_post
                             .write()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         rt.revoke_worker_connections(&target_post);
+                    }
+                    if let Some(worker) = worker_summary {
+                        events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
                     }
                     if let Some(snap) = lock_snapshot {
                         events_post.publish(DomainEvent::LockStateChanged {
@@ -2009,6 +2035,597 @@ impl AuthService {
             worker_id: worker_id.to_owned(),
             ticket: raw_ticket,
             expires_at,
+        })
+    }
+
+    /// Verifies HTTP upgrade credentials on `GET /ws/worker` (`interface_contract.md` §3.2):
+    /// accepts a valid cluster `dnx_w_` token or any active worker-specific `dnx_w_<id>_` token,
+    /// rejecting missing, Human (`dnx_h_`), connection (`dnx_c_`), or invalid tokens with `401`.
+    /// Under `--no-auth`, upgrade authentication is bypassed while `dnx_c_` enforcement stays active.
+    pub async fn verify_worker_upgrade_token(
+        &self,
+        headers: &AuthHeaders,
+    ) -> Result<Option<SecretToken>, DomainError> {
+        if !self.config.auth_enabled {
+            return Ok(None);
+        }
+
+        let Some(token) = headers.bearer_token.as_ref() else {
+            return Err(DomainError::unauthorized(
+                "WS /ws/worker requires Authorization: Bearer dnx_w_... token.",
+            ));
+        };
+        let raw = token.expose();
+        if classify_token(raw) != TokenKind::Worker {
+            return Err(DomainError::unauthorized(
+                "WS /ws/worker handshake requires a long-lived dnx_w_ token.",
+            ));
+        }
+        if !self.is_valid_any_worker_registration_token(raw).await? {
+            return Err(DomainError::unauthorized(
+                "Invalid worker registration token.",
+            ));
+        }
+        Ok(Some(token.clone()))
+    }
+
+    /// Atomically registers or reconnects a worker from `WS /ws/worker` (`worker.register`),
+    /// upserting metadata, enforcing duplicate `@worker-id` conflict & single-use `dnx_t_`
+    /// takeover tickets, reconciling `active_run_ids` into `rebound_runs` / `cancelled_run_ids` /
+    /// `unknown_run_ids` (`REQ-003 R6`), cleaning orphaned running runs and lock waiters, minting
+    /// `dnx_c_`, and returning the authoritative `WorkerRegisteredPayload` in one `BEGIN IMMEDIATE`
+    /// transaction (`REQ-022 R1`, `REQ-024 R1`, `TASK-009`).
+    pub async fn register_worker_session(
+        &self,
+        payload: WorkerRegisterPayload,
+        handshake_token: Option<&SecretToken>,
+    ) -> Result<WorkerRegistrationOutcome, DomainError> {
+        validate_worker_id(&payload.worker_id)?;
+        let display_name = validate_display_name(&payload.display_name)?;
+        let model_id = validate_worker_field(&payload.model_id, "model_id", 128)?;
+        let host_name = validate_worker_field(&payload.host_name, "host_name", 255)?;
+        let os_arch = validate_worker_field(&payload.os_arch, "os_arch", 64)?;
+        let instance_id = validate_worker_field(&payload.instance_id, "instance_id", 128)?;
+        let worktree_path = payload.worktree_path.unwrap_or_default();
+        if worktree_path.len() > 1024 || worktree_path.chars().any(char::is_control) {
+            return Err(DomainError::validation(
+                "worktree_path exceeds maximum length (1024) or contains control characters.",
+            ));
+        }
+        if payload.active_run_ids.len() > 256 {
+            return Err(DomainError::validation(
+                "active_run_ids may contain at most 256 entries.",
+            ));
+        }
+        let mut seen_runs = HashSet::with_capacity(payload.active_run_ids.len());
+        let mut active_run_ids = Vec::with_capacity(payload.active_run_ids.len());
+        for rid in payload.active_run_ids {
+            let trimmed = rid.trim();
+            if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
+                return Err(DomainError::validation(
+                    "active_run_ids contains an invalid run_id.",
+                ));
+            }
+            if seen_runs.insert(trimmed.to_owned()) {
+                active_run_ids.push(trimmed.to_owned());
+            }
+        }
+
+        let target_id = payload.worker_id.clone();
+        let target_post = target_id.clone();
+        let target_cleanup = target_id.clone();
+        let mode_sql = match payload.mode {
+            WorkerMode::Daemon => "daemon",
+            WorkerMode::McpOnly => "mcp_only",
+        };
+        let adapter_sql = match payload.adapter_kind {
+            AdapterKind::ClaudeCode => "claude_code",
+            AdapterKind::Codex => "codex",
+            AdapterKind::Gemini => "gemini",
+            AdapterKind::OpenAiCompatible => "openai_compatible",
+            AdapterKind::GenericCommand => "generic_command",
+        };
+        let supports_readonly_i: i64 = i64::from(payload.supports_readonly_plan);
+
+        let connection_id = new_uuid_v7();
+        let conn_id_tx = connection_id.clone();
+        let conn_id_post = connection_id.clone();
+        let conn_id_cleanup = connection_id.clone();
+        let now = self.clock.now_utc();
+        let now_str = format_utc_ts(now);
+        let now_str_cleanup = now_str.clone();
+        let auth_enabled = self.config.auth_enabled;
+        let data_dir = NexusDataDir::new(&self.config.data_dir);
+        let handshake_owned = handshake_token.cloned();
+        let ticket_owned = payload.takeover_ticket;
+
+        let raw_conn_token = generate_connection_token();
+        let conn_token_hash = sha256_bytes(raw_conn_token.expose().as_bytes());
+        let cancel_token = CancellationToken::new();
+        let cancel_post = cancel_token.clone();
+
+        let runtime_tx = Arc::clone(&self.runtime);
+        let runtime_post = Arc::clone(&self.runtime);
+        let runtime_cleanup = Arc::clone(&self.runtime);
+        let events_post = Arc::clone(&self.events);
+        let lock_notifiers_post = self.lock_notifiers.clone();
+        let store_cleanup = Arc::clone(&self.store);
+        let tokio_handle_cleanup = tokio::runtime::Handle::try_current().ok();
+
+        struct RegisteredTx {
+            conn_epoch: u64,
+            active_generation: u64,
+            active_session_handle: Option<String>,
+            assigned_skills: Vec<SyncedSkillPayload>,
+            pending_handoff: Option<PendingHandoffInfo>,
+            rebound_runs: Vec<ReboundRun>,
+            cancelled_run_ids: Vec<String>,
+            unknown_run_ids: Vec<String>,
+            kill_switch: KillSwitchStateDto,
+            consumed_ticket_key: Option<[u8; 32]>,
+            reconciled_cleanup_ids: Vec<String>,
+            lock_snapshot: Option<nexus_protocol::LockListResponse>,
+            affected_lock_resources: Vec<String>,
+            worker_summary: Option<WorkerSummary>,
+            updated_runs: Vec<WorkerRunDto>,
+        }
+
+        let established = self
+            .store
+            .write_cancellable_delivery(
+                move |tx| -> Result<RegisteredTx, DomainError> {
+                    // Drain any pending undelivered cleanup for this worker BEFORE conflict checks (`REQ-024 R1`).
+                    let pending_for_worker: Vec<(String, String)> = {
+                        let rt = runtime_tx
+                            .read()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        rt.pending_worker_cleanups
+                            .iter()
+                            .filter(|(_, (wid, _))| wid == &target_id)
+                            .map(|(cid, (_, ts))| (cid.clone(), ts.clone()))
+                            .collect()
+                    };
+                    let mut reconciled_cleanup_ids = Vec::with_capacity(pending_for_worker.len());
+                    for (stale_conn_id, stale_ts) in pending_for_worker {
+                        tx.execute(
+                            "UPDATE workers
+                             SET status = 'offline',
+                                 connection_id = NULL,
+                                 updated_at = ?1
+                             WHERE worker_id = ?2 AND connection_id = ?3",
+                            params![stale_ts, target_id, stale_conn_id],
+                        )
+                        .map_err(map_sqlite_err)?;
+                        reconciled_cleanup_ids.push(stale_conn_id);
+                    }
+
+                    struct ExistingWorkerRow {
+                        status: String,
+                        instance_id: Option<String>,
+                        dedicated_token_hash: Option<String>,
+                        active_generation: u64,
+                        active_session_handle: Option<String>,
+                    }
+                    let existing: Option<ExistingWorkerRow> = tx
+                        .query_row(
+                            "SELECT status, instance_id, worker_token_hash, active_generation, active_session_handle
+                             FROM workers
+                             WHERE worker_id = ?1",
+                            params![target_id],
+                            |row| {
+                                let gen_i: i64 = row.get(3)?;
+                                Ok(ExistingWorkerRow {
+                                    status: row.get(0)?,
+                                    instance_id: row.get(1)?,
+                                    dedicated_token_hash: row.get(2)?,
+                                    active_generation: u64::try_from(gen_i).unwrap_or(1).max(1),
+                                    active_session_handle: row.get(4)?,
+                                })
+                            },
+                        )
+                        .optional()
+                        .map_err(map_sqlite_err)?;
+
+                    // Verify latest committed worker registration token inside `BEGIN IMMEDIATE` (`REQ-022 R1`).
+                    if auth_enabled {
+                        let dedicated_hash = existing
+                            .as_ref()
+                            .and_then(|e| e.dedicated_token_hash.as_deref());
+                        verify_worker_token_against_hash(
+                            &runtime_tx,
+                            dedicated_hash,
+                            handshake_owned.as_ref(),
+                        )?;
+                    }
+
+                    let is_conflict = existing.as_ref().is_some_and(|e| {
+                        e.status != "offline"
+                            && e.instance_id.as_deref() != Some(instance_id.as_str())
+                    });
+
+                    let consumed_ticket_key = if is_conflict {
+                        let Some(ticket) = ticket_owned.as_ref() else {
+                            return Err(DomainError::new(
+                                ErrorCode::ErrWorkerIdConflict,
+                                format!(
+                                    "Worker '@{target_id}' is already active under another instance; \
+                                     use Admin `worker kick` or a one-time takeover ticket."
+                                ),
+                            ));
+                        };
+                        Some(validate_takeover_ticket_in_runtime(
+                            &runtime_tx,
+                            &target_id,
+                            ticket,
+                            now,
+                        )?)
+                    } else {
+                        None
+                    };
+
+                    let is_same_instance = existing
+                        .as_ref()
+                        .is_some_and(|e| e.instance_id.as_deref() == Some(instance_id.as_str()));
+
+                    let kill_switch = query_kill_switch_state(tx)?;
+                    let killed_room_set: HashSet<&str> =
+                        kill_switch.rooms.iter().map(String::as_str).collect();
+
+                    // Reconcile locally-active run IDs atomically (`REQ-003 R6`).
+                    let mut rebound_runs = Vec::new();
+                    let mut rebound_id_set = HashSet::new();
+                    let mut cancelled_run_ids = Vec::new();
+                    let mut unknown_run_ids = Vec::new();
+                    let mut updated_runs = Vec::new();
+
+                    for rid in &active_run_ids {
+                        let run_row: Option<(String, i64, String, String)> = tx
+                            .query_row(
+                                "SELECT worker_id, generation, status, room_id
+                                 FROM worker_runs
+                                 WHERE run_id = ?1",
+                                params![rid],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                            )
+                            .optional()
+                            .map_err(map_sqlite_err)?;
+
+                        let Some((run_worker_id, run_gen_i, run_status, run_room_id)) = run_row
+                        else {
+                            unknown_run_ids.push(rid.clone());
+                            continue;
+                        };
+                        if run_worker_id != target_id {
+                            unknown_run_ids.push(rid.clone());
+                            continue;
+                        }
+
+                        match run_status.as_str() {
+                            "cancelled" => {
+                                cancelled_run_ids.push(rid.clone());
+                            }
+                            "running" => {
+                                if kill_switch.global
+                                    || killed_room_set.contains(run_room_id.as_str())
+                                {
+                                    tx.execute(
+                                        "UPDATE worker_runs
+                                         SET status = 'cancelled',
+                                             finished_at = ?1,
+                                             error_message = 'kill_switch'
+                                         WHERE run_id = ?2 AND status = 'running'",
+                                        params![now_str, rid],
+                                    )
+                                    .map_err(map_sqlite_err)?;
+                                    if let Some(dto) = query_worker_run_dto_in_tx(tx, rid)? {
+                                        updated_runs.push(dto);
+                                    }
+                                    cancelled_run_ids.push(rid.clone());
+                                } else if is_same_instance {
+                                    tx.execute(
+                                        "UPDATE worker_runs
+                                         SET connection_id = ?1
+                                         WHERE run_id = ?2 AND status = 'running'",
+                                        params![conn_id_tx, rid],
+                                    )
+                                    .map_err(map_sqlite_err)?;
+                                    rebound_id_set.insert(rid.clone());
+                                    rebound_runs.push(ReboundRun {
+                                        run_id: rid.clone(),
+                                        generation: u64::try_from(run_gen_i).unwrap_or(1).max(1),
+                                    });
+                                } else {
+                                    unknown_run_ids.push(rid.clone());
+                                }
+                            }
+                            _ => {
+                                unknown_run_ids.push(rid.clone());
+                            }
+                        }
+                    }
+
+                    // Clean up any orphaned DB `running` runs for this worker not reported/rebound
+                    // (e.g., daemon crashed and restarted, or another instance took over).
+                    let orphaned_running_ids: Vec<String> = {
+                        let mut stmt = tx
+                            .prepare(
+                                "SELECT run_id FROM worker_runs
+                                 WHERE worker_id = ?1 AND status = 'running'",
+                            )
+                            .map_err(map_sqlite_err)?;
+                        let rows = stmt
+                            .query_map(params![target_id], |r| r.get::<_, String>(0))
+                            .map_err(map_sqlite_err)?;
+                        let mut out = Vec::new();
+                        for row in rows {
+                            let rid = row.map_err(map_sqlite_err)?;
+                            if !rebound_id_set.contains(&rid) {
+                                out.push(rid);
+                            }
+                        }
+                        out
+                    };
+                    for orphan_rid in orphaned_running_ids {
+                        tx.execute(
+                            "UPDATE worker_runs
+                             SET status = 'failed',
+                                 finished_at = ?1,
+                                 error_message = 'worker_disconnected_lost_run'
+                             WHERE run_id = ?2 AND status = 'running'",
+                            params![now_str, orphan_rid],
+                        )
+                        .map_err(map_sqlite_err)?;
+                        if let Some(dto) = query_worker_run_dto_in_tx(tx, &orphan_rid)? {
+                            updated_runs.push(dto);
+                        }
+                    }
+
+                    let new_status = if rebound_runs.is_empty() {
+                        "idle"
+                    } else {
+                        "busy"
+                    };
+
+                    let (active_generation, active_session_handle) = if let Some(prev) = existing {
+                        tx.execute(
+                            "UPDATE workers
+                             SET display_name = ?1,
+                                 mode = ?2,
+                                 adapter_kind = ?3,
+                                 model_id = ?4,
+                                 supports_readonly_plan = ?5,
+                                 host_name = ?6,
+                                 os_arch = ?7,
+                                 worktree_path = ?8,
+                                 status = ?9,
+                                 instance_id = ?10,
+                                 connection_id = ?11,
+                                 conn_epoch = conn_epoch + 1,
+                                 last_heartbeat_at = ?12,
+                                 updated_at = ?12
+                             WHERE worker_id = ?13",
+                            params![
+                                display_name,
+                                mode_sql,
+                                adapter_sql,
+                                model_id,
+                                supports_readonly_i,
+                                host_name,
+                                os_arch,
+                                worktree_path,
+                                new_status,
+                                instance_id,
+                                conn_id_tx,
+                                now_str,
+                                target_id
+                            ],
+                        )
+                        .map_err(map_sqlite_err)?;
+                        (prev.active_generation, prev.active_session_handle)
+                    } else {
+                        tx.execute(
+                            "INSERT INTO workers (
+                                worker_id, display_name, mode, adapter_kind, model_id,
+                                supports_readonly_plan, host_name, os_arch, worktree_path,
+                                status, instance_id, connection_id, conn_epoch, worker_token_hash,
+                                active_generation, active_session_handle, context_pct,
+                                context_metric_kind, turn_count_in_gen, handoff_requested,
+                                last_heartbeat_at, updated_at
+                             ) VALUES (
+                                ?1, ?2, ?3, ?4, ?5,
+                                ?6, ?7, ?8, ?9,
+                                ?10, ?11, ?12, 1, NULL,
+                                1, NULL, 0,
+                                'estimated', 0, 0,
+                                ?13, ?13
+                             )",
+                            params![
+                                target_id,
+                                display_name,
+                                mode_sql,
+                                adapter_sql,
+                                model_id,
+                                supports_readonly_i,
+                                host_name,
+                                os_arch,
+                                worktree_path,
+                                new_status,
+                                instance_id,
+                                conn_id_tx,
+                                now_str
+                            ],
+                        )
+                        .map_err(map_sqlite_err)?;
+                        (1, None)
+                    };
+
+                    // Remove any orphaned FIFO lock wait entries from superseded connections (`US-003 AC-2`).
+                    let affected_lock_resources =
+                        collect_waiter_resources_by_worker_in_tx(tx, &target_id)?;
+                    let removed_waiters = tx
+                        .execute(
+                            "DELETE FROM lock_waiters
+                             WHERE worker_id = ?1 AND connection_id != ?2",
+                            params![target_id, conn_id_tx],
+                        )
+                        .map_err(map_sqlite_err)?;
+                    let lock_snapshot = if removed_waiters > 0 {
+                        Some(bump_and_query_lock_snapshot_in_tx(tx, &now_str)?)
+                    } else {
+                        None
+                    };
+
+                    let epoch: i64 = tx
+                        .query_row(
+                            "SELECT conn_epoch FROM workers WHERE worker_id = ?1",
+                            params![target_id],
+                            |row| row.get(0),
+                        )
+                        .map_err(map_sqlite_err)?;
+
+                    let pending_handoff: Option<PendingHandoffInfo> = tx
+                        .query_row(
+                            "SELECT handoff_id, from_generation, summary_rel_path
+                             FROM handoffs
+                             WHERE worker_id = ?1 AND status = 'pending'
+                             LIMIT 1",
+                            params![target_id],
+                            |row| {
+                                let from_gen_i: i64 = row.get(1)?;
+                                Ok(PendingHandoffInfo {
+                                    handoff_id: row.get(0)?,
+                                    from_generation: u64::try_from(from_gen_i).unwrap_or(1).max(1),
+                                    summary_rel_path: row.get(2)?,
+                                })
+                            },
+                        )
+                        .optional()
+                        .map_err(map_sqlite_err)?;
+
+                    let assigned_skills =
+                        load_verified_worker_skills_in_tx(tx, &data_dir, &target_id)?;
+                    let worker_summary = query_worker_by_id(tx, &target_id)?;
+
+                    Ok(RegisteredTx {
+                        conn_epoch: u64::try_from(epoch).unwrap_or(1),
+                        active_generation,
+                        active_session_handle,
+                        assigned_skills,
+                        pending_handoff,
+                        rebound_runs,
+                        cancelled_run_ids,
+                        unknown_run_ids,
+                        kill_switch,
+                        consumed_ticket_key,
+                        reconciled_cleanup_ids,
+                        lock_snapshot,
+                        affected_lock_resources,
+                        worker_summary,
+                        updated_runs,
+                    })
+                },
+                move |res| {
+                    {
+                        let mut rt = runtime_post
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        for stale_cid in &res.reconciled_cleanup_ids {
+                            rt.pending_worker_cleanups.remove(stale_cid);
+                        }
+                        if let Some(ticket_key) = res.consumed_ticket_key {
+                            rt.takeover_tickets.remove(&ticket_key);
+                        }
+                        rt.revoke_worker_connections(&target_post);
+                        rt.worker_committed_sessions
+                            .insert(target_post.clone(), (conn_id_post.clone(), res.conn_epoch));
+                        rt.active_worker_conns.insert(
+                            conn_token_hash,
+                            ActiveWorkerConn {
+                                worker_id: target_post,
+                                connection_id: conn_id_post,
+                                conn_epoch: res.conn_epoch,
+                                cancel_token: cancel_post,
+                            },
+                        );
+                    }
+                    if let Some(worker) = &res.worker_summary {
+                        events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
+                    }
+                    for run in &res.updated_runs {
+                        events_post.publish(DomainEvent::WorkerRunUpdated(run.clone()));
+                    }
+                    if let Some(snap) = &res.lock_snapshot {
+                        events_post.publish(DomainEvent::LockStateChanged {
+                            locks: snap.locks.clone(),
+                            waiters: snap.waiters.clone(),
+                            revision: snap.revision,
+                        });
+                    }
+                    if !res.affected_lock_resources.is_empty() {
+                        lock_notifiers_post.notify_resources(
+                            res.affected_lock_resources.iter().map(String::as_str),
+                        );
+                    }
+                },
+                move |conn, _undelivered| {
+                    {
+                        let mut rt = runtime_cleanup
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        rt.disconnect_worker_connection(&conn_id_cleanup);
+                        rt.pending_worker_cleanups.insert(
+                            conn_id_cleanup.clone(),
+                            (target_cleanup.clone(), now_str_cleanup.clone()),
+                        );
+                    }
+                    match execute_worker_cleanup_tx(
+                        conn,
+                        &runtime_cleanup,
+                        &target_cleanup,
+                        &conn_id_cleanup,
+                        &now_str_cleanup,
+                    ) {
+                        Ok(()) => {
+                            let mut rt = runtime_cleanup
+                                .write()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            rt.pending_worker_cleanups.remove(&conn_id_cleanup);
+                        }
+                        Err(err) => {
+                            tracing::error!(
+                                worker_id = %target_cleanup,
+                                connection_id = %conn_id_cleanup,
+                                error = %err,
+                                "failed to revert undelivered worker registration in SQLite; queued for retry and reconciliation"
+                            );
+                            if let Some(handle) = tokio_handle_cleanup {
+                                spawn_pending_worker_cleanup_retry(
+                                    handle,
+                                    store_cleanup,
+                                    runtime_cleanup,
+                                );
+                            }
+                        }
+                    }
+                },
+            )
+            .await?;
+
+        Ok(WorkerRegistrationOutcome {
+            registered: WorkerRegisteredPayload {
+                connection_id,
+                conn_epoch: established.conn_epoch,
+                conn_token: raw_conn_token,
+                active_generation: established.active_generation,
+                active_session_handle: established.active_session_handle,
+                assigned_skills: established.assigned_skills,
+                pending_handoff: established.pending_handoff,
+                rebound_runs: established.rebound_runs,
+                cancelled_run_ids: established.cancelled_run_ids,
+                unknown_run_ids: established.unknown_run_ids,
+                kill_switch: established.kill_switch,
+            },
+            cancel_token,
         })
     }
 
@@ -2359,15 +2976,34 @@ impl AuthService {
         self.store
             .write_with_post_commit(
                 move |tx| {
-                    tx.execute(
-                        "UPDATE workers
-                         SET status = 'offline',
-                             connection_id = NULL,
-                             updated_at = ?1
-                         WHERE connection_id = ?2",
-                        params![now_str, conn_tx],
-                    )
-                    .map_err(map_sqlite_err)?;
+                    let affected_worker_id: Option<String> = tx
+                        .query_row(
+                            "SELECT worker_id FROM workers WHERE connection_id = ?1",
+                            params![conn_tx],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(map_sqlite_err)?;
+
+                    let updated = tx
+                        .execute(
+                            "UPDATE workers
+                             SET status = 'offline',
+                                 connection_id = NULL,
+                                 updated_at = ?1
+                             WHERE connection_id = ?2",
+                            params![now_str, conn_tx],
+                        )
+                        .map_err(map_sqlite_err)?;
+
+                    let worker_summary = if updated > 0 {
+                        match affected_worker_id.as_deref() {
+                            Some(wid) => query_worker_by_id(tx, wid)?,
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
 
                     let affected_resources = collect_waiter_resources_by_conn_in_tx(tx, &conn_tx)?;
                     let removed_waiters = tx
@@ -2381,14 +3017,17 @@ impl AuthService {
                     } else {
                         None
                     };
-                    Ok((lock_snapshot, affected_resources))
+                    Ok((lock_snapshot, affected_resources, worker_summary))
                 },
-                move |(lock_snapshot, affected_resources)| {
+                move |(lock_snapshot, affected_resources, worker_summary)| {
                     {
                         let mut rt = runtime_post
                             .write()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         rt.disconnect_worker_connection(&conn_post);
+                    }
+                    if let Some(worker) = worker_summary {
+                        events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
                     }
                     if let Some(snap) = lock_snapshot {
                         events_post.publish(DomainEvent::LockStateChanged {
@@ -3383,6 +4022,102 @@ fn hex_nibble(b: u8) -> Result<u8, DomainError> {
             "Invalid lowercase hex digit in SHA-256 digest.",
         )),
     }
+}
+
+fn validate_worker_field(
+    raw: &str,
+    field_name: &str,
+    max_len: usize,
+) -> Result<String, DomainError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > max_len {
+        return Err(DomainError::validation(format!(
+            "{field_name} must be 1..={max_len} bytes."
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(DomainError::validation(format!(
+            "{field_name} must not contain control characters."
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Loads assigned skills for `worker_id` in priority order, verifying each skill file's SHA-256
+/// against SQLite `skills.sha256` and enforcing `MAX_SKILL_BYTES` / `MAX_WORKER_SKILLS_BYTES` (`R1`).
+pub(crate) fn load_verified_worker_skills_in_tx(
+    conn: &rusqlite::Connection,
+    data_dir: &NexusDataDir,
+    worker_id: &str,
+) -> Result<Vec<SyncedSkillPayload>, DomainError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT s.slug, s.name, s.sha256
+             FROM worker_skills ws
+             JOIN skills s ON s.slug = ws.skill_slug
+             WHERE ws.worker_id = ?1
+             ORDER BY ws.priority ASC, ws.skill_slug ASC",
+        )
+        .map_err(map_sqlite_err)?;
+    let rows = stmt
+        .query_map(params![worker_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(map_sqlite_err)?;
+
+    let mut out = Vec::new();
+    let mut total_bytes = 0usize;
+    for row in rows {
+        let (slug, name, expected_sha) = row.map_err(map_sqlite_err)?;
+        if NexusDataDir::validate_single_segment(&slug, "skill_slug").is_err() {
+            tracing::warn!(worker_id = %worker_id, slug = %slug, "skipping skill with invalid slug");
+            continue;
+        }
+        let path = data_dir.skills_dir().join(&slug).join("SKILL.md");
+        let bytes = match crate::infra::fs::read_file_non_link_optional(&path) {
+            Ok(Some(b)) => b,
+            Ok(None) => {
+                tracing::warn!(worker_id = %worker_id, slug = %slug, "assigned skill file missing on disk; skipping");
+                continue;
+            }
+            Err(err) => {
+                tracing::warn!(worker_id = %worker_id, slug = %slug, error = %err, "failed to safely read assigned skill; skipping");
+                continue;
+            }
+        };
+        if bytes.len() > crate::domain::model::MAX_SKILL_BYTES
+            || total_bytes.saturating_add(bytes.len())
+                > crate::domain::model::MAX_WORKER_SKILLS_BYTES
+        {
+            tracing::warn!(worker_id = %worker_id, slug = %slug, "assigned skill exceeds size cap; skipping");
+            continue;
+        }
+        let actual_sha = sha256_hex(&bytes);
+        if !constant_time_eq_str(&actual_sha, &expected_sha) {
+            tracing::warn!(
+                worker_id = %worker_id,
+                slug = %slug,
+                "ERR_SKILL_INTEGRITY_MISMATCH: assigned skill SHA-256 differs from SQLite pin; refusing load"
+            );
+            continue;
+        }
+        let Ok(content_md) = String::from_utf8(bytes) else {
+            tracing::warn!(worker_id = %worker_id, slug = %slug, "assigned skill is not valid UTF-8; skipping");
+            continue;
+        };
+        total_bytes = total_bytes.saturating_add(content_md.len());
+        out.push(SyncedSkillPayload {
+            slug,
+            name,
+            content_md,
+            sha256: expected_sha,
+        });
+    }
+    Ok(out)
 }
 
 fn map_sqlite_err(err: rusqlite::Error) -> DomainError {

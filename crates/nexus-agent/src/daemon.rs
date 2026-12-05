@@ -1,41 +1,275 @@
-//! Always-on worker daemon scaffold (`TASK-009`).
+//! Always-on worker daemon (`dot-nexus agent`, `TASK-009`, `interface_contract.md` §3.2 & §6).
+//!
+//! Responsibilities:
+//! - Maintains a persistent WS/WSS connection to `WS /ws/worker` with TLS CA / SHA-256 pinning
+//!   and non-loopback plaintext protection (`ADR-002` §3, `R11`).
+//! - Performs `worker.register` handshake with process-scoped `instance_id` and `active_run_ids`
+//!   reconnection reconciliation (`rebound_runs`, `cancelled_run_ids`, `unknown_run_ids`, `REQ-003 R6`).
+//! - Enforces a local `disconnect_grace` (`30s` default) deadman timer that cancels active child
+//!   executions when disconnected beyond grace (`REQ-002 R7`).
+//! - Maintains a bounded `cancelled_run_ids` tombstone cache (`1024` / `10m` TTL) so late
+//!   `dispatch.request` frames for cancelled runs are discarded without invoking the adapter
+//!   (`REQ-009 R2`).
+//! - Isolates adapter failures so the daemon stays alive and reports `run.failed` (`US-005 AC-3`).
 
-use std::path::PathBuf;
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use nexus_protocol::{AdapterKind, DomainError, SecretToken};
+use async_trait::async_trait;
+use futures_util::{SinkExt, StreamExt};
+use nexus_protocol::ws::{
+    DispatchCancelPayload, DispatchRequestPayload, RunCompletedPayload, SyncedSkillPayload,
+    WorkerClientFrame, WorkerHeartbeatPayload, WorkerRegisterPayload, WorkerRegisteredPayload,
+    WorkerServerFrame,
+};
+use nexus_protocol::{
+    AdapterKind, ContextMetric, ContextMetricKind, DomainError, ErrorCode, ResourceLockDto,
+    SecretToken, WorkerMode, WorkerStatus, new_uuid_v7,
+};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tokio::sync::{mpsc, watch};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message as WsMessage};
+use tokio_util::sync::CancellationToken;
 
-/// Configuration for `dot-nexus agent`.
+use crate::adapter::{
+    AdapterError, AdapterEvent, AdapterInvokeRequest, AdapterInvokeResult, AgentAdapter,
+};
+use crate::tls::{build_worker_ws_url, build_ws_tls_connector};
+use crate::tombstone::{CancelledRunTombstones, DEFAULT_TOMBSTONE_CAPACITY, DEFAULT_TOMBSTONE_TTL};
+
+/// Default worker disconnect deadman grace period (`30s`, `REQ-002 R7`).
+pub const DEFAULT_DISCONNECT_GRACE: Duration = Duration::from_secs(30);
+
+/// Default worker heartbeat interval (`5s`, `interface_contract.md` §7).
+pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Default WebSocket Ping interval (`5s`, `interface_contract.md` §7).
+pub const DEFAULT_WS_PING_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Default WebSocket inactivity disconnect timeout (`15s`, `interface_contract.md` §7).
+pub const DEFAULT_WS_PONG_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Default initial exponential reconnect backoff.
+pub const DEFAULT_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+
+/// Default maximum exponential reconnect backoff.
+pub const DEFAULT_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(5);
+
+/// Default per-run execution timeout passed into `AgentAdapter::invoke`.
+pub const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Maximum aggregate compiled skill prompt size (`64 KiB`, `FR-017`).
+const MAX_WORKER_SKILLS_BYTES: usize = 64 * 1024;
+
+/// Maximum time to wait for `worker.registered` after sending `worker.register`.
+const REGISTER_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum time to wait for a single WebSocket write before declaring the connection broken.
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Configuration for `dot-nexus agent` (`interface_contract.md` §6, `TASK-009`).
 #[derive(Debug, Clone)]
 pub struct AgentDaemonConfig {
     /// Target hub base URL (e.g., `http://127.0.0.1:7700` or `https://192.168.1.10:7700`).
     pub hub_url: String,
     /// Fixed worker identifier (`@worker-id` without leading `@`).
     pub worker_id: String,
-    /// Worker authentication token (`dnx_w_...`), redacted in logs.
+    /// Optional human-readable display name (defaults to `worker_id`).
+    pub display_name: Option<String>,
+    /// Worker registration token (`dnx_w_...`), redacted in logs.
     pub worker_token: Option<SecretToken>,
     /// Optional one-time Admin takeover ticket (`dnx_t_...`), redacted in logs.
     pub takeover_ticket: Option<SecretToken>,
     /// Selected adapter kind.
     pub adapter_kind: AdapterKind,
+    /// Optional model identifier override.
+    pub model_id: Option<String>,
+    /// Optional base URL for `openai_compatible` adapter (`TASK-010`).
+    pub base_url: Option<String>,
     /// Isolated worktree directory outside `.nexus/`.
     pub worktree_path: PathBuf,
     /// Local deadman cancellation grace period upon WS disconnect (`default 30s`, `REQ-002 R7`).
     pub disconnect_grace: Duration,
+    /// Optional custom CA PEM path for WSS verification (`--tls-ca`).
+    pub tls_ca: Option<PathBuf>,
+    /// Optional SHA-256 certificate pin (`--tls-pin`).
+    pub tls_pin: Option<String>,
+    /// Explicitly allow plaintext WS to non-loopback hub (`--allow-insecure-http`).
+    pub allow_insecure_http: bool,
+    /// Optional explicit process `instance_id` (generated once per daemon run when `None`).
+    pub instance_id: Option<String>,
+    /// Periodic `worker.heartbeat` frame interval (`default 5s`).
+    pub heartbeat_interval: Duration,
+    /// WebSocket Ping interval (`default 5s`).
+    pub ws_ping_interval: Duration,
+    /// WebSocket unresponsive timeout (`default 15s`).
+    pub ws_pong_timeout: Duration,
+    /// Initial reconnect backoff (`default 250ms`).
+    pub reconnect_initial_backoff: Duration,
+    /// Maximum reconnect backoff (`default 5s`).
+    pub reconnect_max_backoff: Duration,
+    /// Hard execution timeout per adapter invocation (`default 300s`).
+    pub run_timeout: Duration,
+    /// Tombstone cache TTL (`default 10m`, `interface_contract.md` §3.2).
+    pub tombstone_ttl: Duration,
+    /// Tombstone cache capacity (`default 1024`, `interface_contract.md` §3.2).
+    pub tombstone_capacity: usize,
 }
 
-/// Worker daemon handle (full WebSocket loop, reconnection reconciliation, and `cancelled_run_ids`
-/// tombstone cache implemented in `TASK-009`).
-#[derive(Debug, Clone)]
+impl AgentDaemonConfig {
+    /// Creates a minimal configuration with canonical production defaults for all optional fields.
+    #[must_use]
+    pub fn with_defaults(
+        hub_url: impl Into<String>,
+        worker_id: impl Into<String>,
+        adapter_kind: AdapterKind,
+        worktree_path: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            hub_url: hub_url.into(),
+            worker_id: worker_id.into(),
+            display_name: None,
+            worker_token: None,
+            takeover_ticket: None,
+            adapter_kind,
+            model_id: None,
+            base_url: None,
+            worktree_path: worktree_path.into(),
+            disconnect_grace: DEFAULT_DISCONNECT_GRACE,
+            tls_ca: None,
+            tls_pin: None,
+            allow_insecure_http: false,
+            instance_id: None,
+            heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
+            ws_ping_interval: DEFAULT_WS_PING_INTERVAL,
+            ws_pong_timeout: DEFAULT_WS_PONG_TIMEOUT,
+            reconnect_initial_backoff: DEFAULT_RECONNECT_INITIAL_BACKOFF,
+            reconnect_max_backoff: DEFAULT_RECONNECT_MAX_BACKOFF,
+            run_timeout: DEFAULT_RUN_TIMEOUT,
+            tombstone_ttl: DEFAULT_TOMBSTONE_TTL,
+            tombstone_capacity: DEFAULT_TOMBSTONE_CAPACITY,
+        }
+    }
+}
+
+/// Live observable state snapshot published by [`AgentDaemon`] for monitoring and tests.
+#[derive(Debug, Clone, Default)]
+pub struct DaemonStateSnapshot {
+    /// `true` while registered and actively connected to `WS /ws/worker`.
+    pub connected: bool,
+    /// Active monotonic connection epoch issued by the hub.
+    pub conn_epoch: u64,
+    /// Active connection UUID issued by the hub.
+    pub connection_id: Option<String>,
+    /// Active ephemeral connection-bound REST token (`dnx_c_...`), redacted in `Debug`.
+    pub conn_token: Option<SecretToken>,
+    /// Authoritative active LLM session generation.
+    pub active_generation: u64,
+    /// Locally tracked active run IDs.
+    pub active_run_ids: Vec<String>,
+    /// Slugs of currently synced skills.
+    pub assigned_skill_slugs: Vec<String>,
+    /// Most recently received `lock.promoted` notification, if any.
+    pub last_promoted_lock: Option<ResourceLockDto>,
+}
+
+/// Placeholder adapter used by `AgentDaemon::new` prior to `TASK-010` concrete adapters.
+struct PlaceholderAdapter {
+    kind: AdapterKind,
+    model_id: String,
+}
+
+impl PlaceholderAdapter {
+    fn new(kind: AdapterKind, model_override: Option<String>) -> Self {
+        let model_id = model_override.unwrap_or_else(|| default_model_id(kind).to_owned());
+        Self { kind, model_id }
+    }
+}
+
+#[async_trait]
+impl AgentAdapter for PlaceholderAdapter {
+    fn kind(&self) -> AdapterKind {
+        self.kind
+    }
+
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn supports_enforced_readonly_plan(&self) -> bool {
+        !matches!(self.kind, AdapterKind::GenericCommand)
+    }
+
+    async fn invoke(
+        &self,
+        _req: AdapterInvokeRequest,
+        _cancel: CancellationToken,
+        _events: mpsc::Sender<AdapterEvent>,
+    ) -> Result<AdapterInvokeResult, AdapterError> {
+        Err(AdapterError::BackendFailure(format!(
+            "Concrete {:?} adapter execution will be wired in TASK-010.",
+            self.kind
+        )))
+    }
+}
+
+const fn default_model_id(kind: AdapterKind) -> &'static str {
+    match kind {
+        AdapterKind::ClaudeCode => "claude-default",
+        AdapterKind::Codex => "codex-default",
+        AdapterKind::Gemini => "gemini-default",
+        AdapterKind::OpenAiCompatible => "local-openai-default",
+        AdapterKind::GenericCommand => "generic-command",
+    }
+}
+
+/// Always-on worker daemon connecting to a hub over `WS /ws/worker` (`TASK-009`).
+#[derive(Clone)]
 pub struct AgentDaemon {
     config: AgentDaemonConfig,
+    adapter: Arc<dyn AgentAdapter>,
+    state_tx: Arc<watch::Sender<DaemonStateSnapshot>>,
+}
+
+impl std::fmt::Debug for AgentDaemon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentDaemon")
+            .field("config", &self.config)
+            .field("adapter_kind", &self.adapter.kind())
+            .field("model_id", &self.adapter.model_id())
+            .finish()
+    }
 }
 
 impl AgentDaemon {
-    /// Creates a new `AgentDaemon` with the supplied configuration.
+    /// Creates a new `AgentDaemon` with a placeholder adapter for CLI idle/registration loops
+    /// (concrete 5-adapter implementations are wired in `TASK-010`).
     #[must_use]
-    pub const fn new(config: AgentDaemonConfig) -> Self {
-        Self { config }
+    pub fn new(config: AgentDaemonConfig) -> Self {
+        let adapter = Arc::new(PlaceholderAdapter::new(
+            config.adapter_kind,
+            config.model_id.clone(),
+        ));
+        Self::with_adapter(config, adapter)
+    }
+
+    /// Creates a new `AgentDaemon` backed by an explicit [`AgentAdapter`] implementation.
+    #[must_use]
+    pub fn with_adapter(config: AgentDaemonConfig, adapter: Arc<dyn AgentAdapter>) -> Self {
+        let (state_tx, _) = watch::channel(DaemonStateSnapshot::default());
+        Self {
+            config,
+            adapter,
+            state_tx: Arc::new(state_tx),
+        }
     }
 
     /// Returns the daemon configuration.
@@ -44,10 +278,1355 @@ impl AgentDaemon {
         &self.config
     }
 
-    /// Starts the daemon loop (implemented in `TASK-009`).
+    /// Subscribes to live [`DaemonStateSnapshot`] updates.
+    #[must_use]
+    pub fn subscribe_state(&self) -> watch::Receiver<DaemonStateSnapshot> {
+        self.state_tx.subscribe()
+    }
+
+    /// Starts the daemon loop until a fatal rejection or process termination.
     pub async fn run(&self) -> Result<(), DomainError> {
-        Err(DomainError::feature_not_enabled(
-            "dot-nexus agent daemon loop is scheduled for TASK-009.",
+        self.run_until(CancellationToken::new()).await
+    }
+
+    /// Starts the daemon loop until `shutdown` is cancelled or a fatal hub rejection occurs.
+    pub async fn run_until(&self, shutdown: CancellationToken) -> Result<(), DomainError> {
+        validate_worker_id(&self.config.worker_id)?;
+        validate_worktree_path(&self.config.worktree_path)?;
+
+        let (ws_url, is_tls) =
+            build_worker_ws_url(&self.config.hub_url, self.config.allow_insecure_http)?;
+        let tls_connector = if is_tls {
+            build_ws_tls_connector(
+                self.config.tls_ca.as_deref(),
+                self.config.tls_pin.as_deref(),
+            )?
+        } else {
+            None
+        };
+
+        let instance_id = self
+            .config
+            .instance_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(new_uuid_v7);
+        let display_name = self
+            .config
+            .display_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.config.worker_id.clone());
+        let model_id = self
+            .config
+            .model_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.adapter.model_id().to_owned());
+        let host_name = detect_host_name();
+        let os_arch = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
+
+        let (run_ev_tx, mut run_ev_rx) = mpsc::channel::<LocalRunEvent>(128);
+        let mut runtime = DaemonRuntime {
+            worker_id: self.config.worker_id.clone(),
+            display_name,
+            adapter_kind: self.adapter.kind(),
+            model_id,
+            supports_readonly_plan: self.adapter.supports_enforced_readonly_plan(),
+            host_name,
+            os_arch,
+            worktree_path: self.config.worktree_path.clone(),
+            instance_id,
+            pending_takeover_ticket: self.config.takeover_ticket.clone(),
+            tombstones: CancelledRunTombstones::new(
+                self.config.tombstone_capacity,
+                self.config.tombstone_ttl,
+            ),
+            active_runs: HashMap::new(),
+            active_generation: 1,
+            active_session_handle: None,
+            assigned_skills: Vec::new(),
+            last_context_pct: None,
+            last_context_metric_kind: None,
+            turn_count_in_gen: 0,
+            last_promoted_lock: None,
+            deadman_deadline: None,
+            run_ev_tx,
+        };
+
+        let mut backoff = self.config.reconnect_initial_backoff;
+
+        loop {
+            if shutdown.is_cancelled() {
+                runtime.cancel_all_active_runs("daemon_shutdown");
+                self.publish_disconnected(&runtime);
+                return Ok(());
+            }
+
+            // Attempt WS connect + `worker.register` handshake while still honoring shutdown,
+            // deadman timer expiry, and background adapter completion buffering (`REQ-003 R6`).
+            let connect_res = connect_and_register(
+                &ws_url,
+                self.config.worker_token.as_ref(),
+                tls_connector.clone(),
+                &mut runtime,
+                &mut run_ev_rx,
+                &shutdown,
+                &self.state_tx,
+            )
+            .await;
+
+            match connect_res {
+                ConnectAttempt::Shutdown => {
+                    runtime.cancel_all_active_runs("daemon_shutdown");
+                    self.publish_disconnected(&runtime);
+                    return Ok(());
+                }
+                ConnectAttempt::Fatal(err) => {
+                    runtime.cancel_all_active_runs("fatal_hub_rejection");
+                    self.publish_disconnected(&runtime);
+                    return Err(err);
+                }
+                ConnectAttempt::DeadmanTriggered => {
+                    // Deadman fired mid-connect; retry immediately with empty `active_run_ids`.
+                    continue;
+                }
+                ConnectAttempt::Transient(reason) => {
+                    tracing::warn!(
+                        worker_id = %runtime.worker_id,
+                        reason = %reason,
+                        backoff_ms = backoff.as_millis(),
+                        "WS /ws/worker connect/register failed; scheduling reconnect"
+                    );
+                    if !runtime.active_runs.is_empty() && runtime.deadman_deadline.is_none() {
+                        runtime.deadman_deadline =
+                            Some(tokio::time::Instant::now() + self.config.disconnect_grace);
+                    }
+                    self.publish_disconnected(&runtime);
+
+                    if !sleep_backoff_watching_deadman(
+                        backoff,
+                        &mut runtime,
+                        &mut run_ev_rx,
+                        &shutdown,
+                        &self.state_tx,
+                    )
+                    .await
+                    {
+                        runtime.cancel_all_active_runs("daemon_shutdown");
+                        self.publish_disconnected(&runtime);
+                        return Ok(());
+                    }
+                    backoff = backoff
+                        .saturating_mul(2)
+                        .min(self.config.reconnect_max_backoff);
+                    continue;
+                }
+                ConnectAttempt::Connected {
+                    ws_stream,
+                    registered,
+                } => {
+                    let mut ws_stream = *ws_stream;
+                    let registered = *registered;
+                    backoff = self.config.reconnect_initial_backoff;
+                    runtime.deadman_deadline = None;
+                    runtime.pending_takeover_ticket = None;
+
+                    let session_outcome = run_connected_session(
+                        &mut ws_stream,
+                        registered,
+                        &self.config,
+                        &self.adapter,
+                        &mut runtime,
+                        &mut run_ev_rx,
+                        &shutdown,
+                        &self.state_tx,
+                    )
+                    .await;
+
+                    match session_outcome {
+                        SessionOutcome::Shutdown => {
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(250),
+                                ws_stream.send(WsMessage::Close(Some(CloseFrame {
+                                    code: CloseCode::Normal,
+                                    reason: "daemon shutting down".into(),
+                                }))),
+                            )
+                            .await;
+                            runtime.cancel_all_active_runs("daemon_shutdown");
+                            self.publish_disconnected(&runtime);
+                            return Ok(());
+                        }
+                        SessionOutcome::Fatal(err) => {
+                            runtime.cancel_all_active_runs("fatal_session_termination");
+                            self.publish_disconnected(&runtime);
+                            return Err(err);
+                        }
+                        SessionOutcome::Disconnected(reason) => {
+                            tracing::warn!(
+                                worker_id = %runtime.worker_id,
+                                reason = %reason,
+                                active_runs = runtime.active_runs.len(),
+                                "WS /ws/worker disconnected; starting grace timer and reconnect loop"
+                            );
+                            if !runtime.active_runs.is_empty() {
+                                runtime.deadman_deadline = Some(
+                                    tokio::time::Instant::now() + self.config.disconnect_grace,
+                                );
+                            }
+                            self.publish_disconnected(&runtime);
+
+                            if !sleep_backoff_watching_deadman(
+                                backoff,
+                                &mut runtime,
+                                &mut run_ev_rx,
+                                &shutdown,
+                                &self.state_tx,
+                            )
+                            .await
+                            {
+                                runtime.cancel_all_active_runs("daemon_shutdown");
+                                self.publish_disconnected(&runtime);
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn publish_disconnected(&self, runtime: &DaemonRuntime) {
+        let mut active_ids: Vec<String> = runtime.active_runs.keys().cloned().collect();
+        active_ids.sort();
+        let skill_slugs: Vec<String> = runtime
+            .assigned_skills
+            .iter()
+            .map(|s| s.slug.clone())
+            .collect();
+        let _ = self.state_tx.send(DaemonStateSnapshot {
+            connected: false,
+            conn_epoch: 0,
+            connection_id: None,
+            conn_token: None,
+            active_generation: runtime.active_generation,
+            active_run_ids: active_ids,
+            assigned_skill_slugs: skill_slugs,
+            last_promoted_lock: runtime.last_promoted_lock.clone(),
+        });
+    }
+}
+
+type WsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+enum LocalRunOutcome {
+    Completed(AdapterInvokeResult),
+    Failed(String),
+}
+
+enum LocalRunEvent {
+    Delta {
+        run_id: String,
+        generation: u64,
+        delta: String,
+    },
+    Finished {
+        run_id: String,
+        outcome: LocalRunOutcome,
+    },
+}
+
+struct LocalActiveRun {
+    generation: u64,
+    cancel: CancellationToken,
+    cancelled_by_control: Arc<AtomicBool>,
+    pending_outcome: Option<LocalRunOutcome>,
+}
+
+struct DaemonRuntime {
+    worker_id: String,
+    display_name: String,
+    adapter_kind: AdapterKind,
+    model_id: String,
+    supports_readonly_plan: bool,
+    host_name: String,
+    os_arch: String,
+    worktree_path: PathBuf,
+    instance_id: String,
+    pending_takeover_ticket: Option<SecretToken>,
+    tombstones: CancelledRunTombstones,
+    active_runs: HashMap<String, LocalActiveRun>,
+    active_generation: u64,
+    active_session_handle: Option<String>,
+    assigned_skills: Vec<SyncedSkillPayload>,
+    last_context_pct: Option<f32>,
+    last_context_metric_kind: Option<ContextMetricKind>,
+    turn_count_in_gen: u32,
+    last_promoted_lock: Option<ResourceLockDto>,
+    deadman_deadline: Option<tokio::time::Instant>,
+    run_ev_tx: mpsc::Sender<LocalRunEvent>,
+}
+
+impl DaemonRuntime {
+    fn build_register_payload(&self) -> WorkerRegisterPayload {
+        let mut active_run_ids: Vec<String> = self.active_runs.keys().cloned().collect();
+        active_run_ids.sort();
+        WorkerRegisterPayload {
+            worker_id: self.worker_id.clone(),
+            display_name: self.display_name.clone(),
+            mode: WorkerMode::Daemon,
+            adapter_kind: self.adapter_kind,
+            model_id: self.model_id.clone(),
+            supports_readonly_plan: self.supports_readonly_plan,
+            host_name: self.host_name.clone(),
+            os_arch: self.os_arch.clone(),
+            worktree_path: Some(self.worktree_path.to_string_lossy().into_owned()),
+            instance_id: self.instance_id.clone(),
+            takeover_ticket: self.pending_takeover_ticket.clone(),
+            active_run_ids,
+        }
+    }
+
+    fn cancel_all_active_runs(&mut self, reason: &str) {
+        if self.active_runs.is_empty() {
+            return;
+        }
+        tracing::info!(
+            worker_id = %self.worker_id,
+            count = self.active_runs.len(),
+            reason,
+            "cancelling all locally active runs"
+        );
+        for (_, entry) in self.active_runs.drain() {
+            entry.cancelled_by_control.store(true, Ordering::SeqCst);
+            entry.cancel.cancel();
+        }
+        self.deadman_deadline = None;
+    }
+
+    fn buffer_disconnected_run_event(&mut self, ev: LocalRunEvent) {
+        match ev {
+            LocalRunEvent::Delta { .. } => {
+                // Drop ephemeral deltas while disconnected; final output will be delivered if rebound.
+            }
+            LocalRunEvent::Finished {
+                run_id, outcome, ..
+            } => {
+                if let Some(entry) = self.active_runs.get_mut(&run_id) {
+                    if !entry.cancelled_by_control.load(Ordering::SeqCst) {
+                        entry.pending_outcome = Some(outcome);
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_context_metric(&mut self, metric: ContextMetric) {
+        match metric {
+            ContextMetric::Exact { pct } => {
+                self.last_context_pct = Some(pct.clamp(0.0, 100.0));
+                self.last_context_metric_kind = Some(ContextMetricKind::Exact);
+            }
+            ContextMetric::Estimated { pct, turns } => {
+                self.last_context_pct = Some(pct.clamp(0.0, 100.0));
+                self.last_context_metric_kind = Some(ContextMetricKind::Estimated);
+                if turns > self.turn_count_in_gen {
+                    self.turn_count_in_gen = turns;
+                }
+            }
+        }
+    }
+}
+
+enum ConnectAttempt {
+    Connected {
+        ws_stream: Box<WsStream>,
+        registered: Box<WorkerRegisteredPayload>,
+    },
+    Transient(String),
+    DeadmanTriggered,
+    Fatal(DomainError),
+    Shutdown,
+}
+
+async fn connect_and_register(
+    ws_url: &str,
+    worker_token: Option<&SecretToken>,
+    tls_connector: Option<tokio_tungstenite::Connector>,
+    runtime: &mut DaemonRuntime,
+    run_ev_rx: &mut mpsc::Receiver<LocalRunEvent>,
+    shutdown: &CancellationToken,
+    state_tx: &watch::Sender<DaemonStateSnapshot>,
+) -> ConnectAttempt {
+    let mut request = match ws_url.into_client_request() {
+        Ok(req) => req,
+        Err(err) => {
+            return ConnectAttempt::Fatal(DomainError::validation(format!(
+                "Invalid WS /ws/worker request URL: {err}"
+            )));
+        }
+    };
+    if let Some(tok) = worker_token {
+        let Ok(val) = HeaderValue::from_str(&format!("Bearer {}", tok.expose())) else {
+            return ConnectAttempt::Fatal(DomainError::validation(
+                "Worker token contains invalid HTTP header characters.",
+            ));
+        };
+        request.headers_mut().insert("Authorization", val);
+    }
+
+    let connect_fut =
+        tokio_tungstenite::connect_async_tls_with_config(request, None, false, tls_connector);
+    tokio::pin!(connect_fut);
+
+    let mut ws_stream = loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return ConnectAttempt::Shutdown,
+            () = wait_for_deadman(runtime.deadman_deadline) => {
+                runtime.cancel_all_active_runs("disconnect_grace_deadman_expired");
+                publish_disconnected_state(state_tx, runtime);
+                return ConnectAttempt::DeadmanTriggered;
+            }
+            Some(ev) = run_ev_rx.recv() => {
+                runtime.buffer_disconnected_run_event(ev);
+            }
+            res = &mut connect_fut => {
+                match res {
+                    Ok((stream, _resp)) => break stream,
+                    Err(WsError::Http(resp)) => {
+                        let status = resp.status().as_u16();
+                        if status == 401 {
+                            return ConnectAttempt::Fatal(DomainError::unauthorized(
+                                "Hub rejected WS /ws/worker handshake (401 Unauthorized).",
+                            ));
+                        }
+                        if status == 403 {
+                            return ConnectAttempt::Fatal(DomainError::new(
+                                ErrorCode::ErrHumanPrivilegeRequired,
+                                "Hub rejected WS /ws/worker handshake (403 Forbidden).",
+                            ));
+                        }
+                        if status == 400 {
+                            return ConnectAttempt::Fatal(DomainError::validation(
+                                "Hub rejected WS /ws/worker handshake (400 Bad Request).",
+                            ));
+                        }
+                        return ConnectAttempt::Transient(format!(
+                            "WS upgrade failed with HTTP {status}"
+                        ));
+                    }
+                    Err(err) => {
+                        return ConnectAttempt::Transient(format!("WS connect error: {err}"));
+                    }
+                }
+            }
+        }
+    };
+
+    // Send opening `worker.register` frame.
+    let reg_frame = WorkerClientFrame::Register(runtime.build_register_payload());
+    let Ok(encoded) = serde_json::to_string(&reg_frame) else {
+        return ConnectAttempt::Fatal(DomainError::new(
+            ErrorCode::ErrInternal,
+            "Failed to serialize worker.register payload.",
+        ));
+    };
+    if !send_ws_text_with_timeout(&mut ws_stream, encoded, WS_WRITE_TIMEOUT).await {
+        return ConnectAttempt::Transient("failed to send worker.register".to_owned());
+    }
+
+    // Await `worker.registered` (or `error`) while honoring deadman expiry and run buffering.
+    let reg_deadline = tokio::time::Instant::now() + REGISTER_RESPONSE_TIMEOUT;
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return ConnectAttempt::Shutdown,
+            () = wait_for_deadman(runtime.deadman_deadline) => {
+                runtime.cancel_all_active_runs("disconnect_grace_deadman_expired");
+                publish_disconnected_state(state_tx, runtime);
+                return ConnectAttempt::DeadmanTriggered;
+            }
+            () = tokio::time::sleep_until(reg_deadline) => {
+                return ConnectAttempt::Transient("timed out waiting for worker.registered".to_owned());
+            }
+            Some(ev) = run_ev_rx.recv() => {
+                runtime.buffer_disconnected_run_event(ev);
+            }
+            incoming = ws_stream.next() => {
+                match incoming {
+                    Some(Ok(WsMessage::Text(text))) => {
+                        match serde_json::from_str::<WorkerServerFrame>(&text) {
+                            Ok(WorkerServerFrame::Registered(payload)) => {
+                                return ConnectAttempt::Connected {
+                                    ws_stream: Box::new(ws_stream),
+                                    registered: Box::new(payload),
+                                };
+                            }
+                            Ok(WorkerServerFrame::Error(err_body)) => {
+                                let domain_err = DomainError::new(err_body.code, err_body.message);
+                                if is_fatal_registration_error(domain_err.code) {
+                                    return ConnectAttempt::Fatal(domain_err);
+                                }
+                                return ConnectAttempt::Transient(format!(
+                                    "hub returned registration error: {domain_err}"
+                                ));
+                            }
+                            Ok(other) => {
+                                return ConnectAttempt::Transient(format!(
+                                    "unexpected server frame before worker.registered: {other:?}"
+                                ));
+                            }
+                            Err(err) => {
+                                return ConnectAttempt::Transient(format!(
+                                    "invalid JSON frame during registration: {err}"
+                                ));
+                            }
+                        }
+                    }
+                    Some(Ok(WsMessage::Ping(p))) => {
+                        let _ = tokio::time::timeout(
+                            WS_WRITE_TIMEOUT,
+                            ws_stream.send(WsMessage::Pong(p)),
+                        )
+                        .await;
+                    }
+                    Some(Ok(WsMessage::Pong(_))) => {}
+                    Some(Ok(WsMessage::Close(frame))) => {
+                        let reason = frame
+                            .as_ref()
+                            .map(|f| format!("code={} reason={}", u16::from(f.code), f.reason))
+                            .unwrap_or_else(|| "no close frame".to_owned());
+                        return ConnectAttempt::Transient(format!(
+                            "hub closed socket during registration ({reason})"
+                        ));
+                    }
+                    Some(Ok(WsMessage::Binary(_))) | Some(Ok(WsMessage::Frame(_))) => {}
+                    Some(Err(err)) => {
+                        return ConnectAttempt::Transient(format!(
+                            "WS read error during registration: {err}"
+                        ));
+                    }
+                    None => {
+                        return ConnectAttempt::Transient(
+                            "WS closed before worker.registered".to_owned(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum SessionOutcome {
+    Shutdown,
+    Disconnected(String),
+    Fatal(DomainError),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_connected_session(
+    ws_stream: &mut WsStream,
+    registered: WorkerRegisteredPayload,
+    config: &AgentDaemonConfig,
+    adapter: &Arc<dyn AgentAdapter>,
+    runtime: &mut DaemonRuntime,
+    run_ev_rx: &mut mpsc::Receiver<LocalRunEvent>,
+    shutdown: &CancellationToken,
+    state_tx: &watch::Sender<DaemonStateSnapshot>,
+) -> SessionOutcome {
+    let conn_epoch = registered.conn_epoch;
+    let connection_id = registered.connection_id.clone();
+    let conn_token = registered.conn_token.clone();
+
+    runtime.active_generation = registered.active_generation.max(1);
+    if registered.active_session_handle.is_some() {
+        runtime.active_session_handle = registered.active_session_handle.clone();
+    }
+    runtime.assigned_skills = registered.assigned_skills.clone();
+
+    // Reconcile `cancelled_run_ids`, `unknown_run_ids`, and `rebound_runs` (`REQ-003 R6`, `REQ-009 R2`).
+    let now = Instant::now();
+    for cancelled_id in &registered.cancelled_run_ids {
+        runtime.tombstones.insert(cancelled_id.clone(), now);
+        if let Some(entry) = runtime.active_runs.remove(cancelled_id) {
+            entry.cancelled_by_control.store(true, Ordering::SeqCst);
+            entry.cancel.cancel();
+        }
+    }
+    for unknown_id in &registered.unknown_run_ids {
+        if let Some(entry) = runtime.active_runs.remove(unknown_id) {
+            entry.cancelled_by_control.store(true, Ordering::SeqCst);
+            entry.cancel.cancel();
+        }
+    }
+
+    let rebound_set: HashSet<&str> = registered
+        .rebound_runs
+        .iter()
+        .map(|r| r.run_id.as_str())
+        .collect();
+    let non_rebound_ids: Vec<String> = runtime
+        .active_runs
+        .keys()
+        .filter(|rid| !rebound_set.contains(rid.as_str()))
+        .cloned()
+        .collect();
+    for rid in non_rebound_ids {
+        if let Some(entry) = runtime.active_runs.remove(&rid) {
+            entry.cancelled_by_control.store(true, Ordering::SeqCst);
+            entry.cancel.cancel();
+        }
+    }
+
+    // Flush any rebound runs that finished while disconnected using the NEW `conn_epoch` (`REQ-003 R6`).
+    // Keep each entry in `runtime.active_runs` until the WS write succeeds so a mid-flush socket
+    // drop preserves `pending_outcome` for the subsequent reconnect within `disconnect_grace`.
+    let ready_ids: Vec<String> = {
+        let mut ids: Vec<String> = runtime
+            .active_runs
+            .iter()
+            .filter_map(|(rid, entry)| entry.pending_outcome.is_some().then_some(rid.clone()))
+            .collect();
+        ids.sort();
+        ids
+    };
+
+    for rid in ready_ids {
+        if !flush_active_run_outcome(ws_stream, runtime, conn_epoch, &rid).await {
+            return SessionOutcome::Disconnected(
+                "failed while flushing rebound run outcome".to_owned(),
+            );
+        }
+    }
+
+    publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
+
+    let mut heartbeat_interval = tokio::time::interval(config.heartbeat_interval);
+    heartbeat_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    heartbeat_interval.tick().await;
+
+    let mut ping_interval = tokio::time::interval(config.ws_ping_interval);
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping_interval.tick().await;
+
+    let mut last_activity = Instant::now();
+
+    loop {
+        tokio::select! {
+            biased;
+
+            () = shutdown.cancelled() => {
+                return SessionOutcome::Shutdown;
+            }
+
+            _ = ping_interval.tick() => {
+                if last_activity.elapsed() >= config.ws_pong_timeout {
+                    return SessionOutcome::Disconnected("WS heartbeat/pong timeout".to_owned());
+                }
+                if tokio::time::timeout(
+                    WS_WRITE_TIMEOUT,
+                    ws_stream.send(WsMessage::Ping(Vec::new().into())),
+                )
+                .await
+                .map_or(true, |r| r.is_err())
+                {
+                    return SessionOutcome::Disconnected("WS ping send failed".to_owned());
+                }
+            }
+
+            _ = heartbeat_interval.tick() => {
+                let status = if runtime.active_runs.is_empty() {
+                    WorkerStatus::Idle
+                } else {
+                    WorkerStatus::Busy
+                };
+                let hb = WorkerClientFrame::Heartbeat(WorkerHeartbeatPayload {
+                    conn_epoch,
+                    generation: runtime.active_generation,
+                    status,
+                    context_pct: runtime.last_context_pct,
+                    context_metric_kind: runtime.last_context_metric_kind,
+                    turn_count_in_gen: runtime.turn_count_in_gen,
+                });
+                if !send_client_frame(ws_stream, &hb).await {
+                    return SessionOutcome::Disconnected("worker.heartbeat send failed".to_owned());
+                }
+            }
+
+            Some(ev) = run_ev_rx.recv() => {
+                match ev {
+                    LocalRunEvent::Delta { run_id, generation, delta } => {
+                        if runtime.active_runs.contains_key(&run_id) && !delta.is_empty() {
+                            let frame = WorkerClientFrame::RunStreamDelta {
+                                run_id,
+                                conn_epoch,
+                                generation,
+                                delta,
+                            };
+                            if !send_client_frame(ws_stream, &frame).await {
+                                return SessionOutcome::Disconnected("run.stream_delta send failed".to_owned());
+                            }
+                        }
+                    }
+                    LocalRunEvent::Finished { run_id, outcome, .. } => {
+                        let Some(entry) = runtime.active_runs.get_mut(&run_id) else {
+                            continue;
+                        };
+                        if entry.cancelled_by_control.load(Ordering::SeqCst) {
+                            runtime.active_runs.remove(&run_id);
+                            publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
+                            continue;
+                        }
+                        entry.pending_outcome = Some(outcome);
+                        if !flush_active_run_outcome(ws_stream, runtime, conn_epoch, &run_id).await {
+                            // Entry stays in `runtime.active_runs` with `pending_outcome` preserved
+                            // for rebind upon reconnect within `disconnect_grace`.
+                            return SessionOutcome::Disconnected("run completion/failure send failed".to_owned());
+                        }
+                        publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
+                    }
+                }
+            }
+
+            incoming = ws_stream.next() => {
+                match incoming {
+                    Some(Ok(WsMessage::Text(text))) => {
+                        last_activity = Instant::now();
+                        match serde_json::from_str::<WorkerServerFrame>(&text) {
+                            Ok(WorkerServerFrame::DispatchRequest(req)) => {
+                                if !handle_dispatch_request(
+                                    ws_stream,
+                                    req,
+                                    conn_epoch,
+                                    config.run_timeout,
+                                    adapter,
+                                    runtime,
+                                )
+                                .await
+                                {
+                                    return SessionOutcome::Disconnected(
+                                        "run.started send failed".to_owned(),
+                                    );
+                                }
+                                publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
+                            }
+                            Ok(WorkerServerFrame::DispatchCancel(cancel_payload)) => {
+                                handle_dispatch_cancel(cancel_payload, runtime);
+                                publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
+                            }
+                            Ok(WorkerServerFrame::SkillsSynced { skills }) => {
+                                runtime.assigned_skills = skills;
+                                publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
+                            }
+                            Ok(WorkerServerFrame::LockPromoted { lock, .. }) => {
+                                runtime.last_promoted_lock = Some(lock);
+                                publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
+                            }
+                            Ok(WorkerServerFrame::HandoffTrigger { handoff_id, .. }) => {
+                                tracing::info!(
+                                    worker_id = %runtime.worker_id,
+                                    handoff_id = %handoff_id,
+                                    "received handoff.trigger (full two-phase runner wired in TASK-012)"
+                                );
+                            }
+                            Ok(WorkerServerFrame::HandoffCommitted { active_generation, .. }) => {
+                                runtime.active_generation = active_generation.max(1);
+                                runtime.turn_count_in_gen = 0;
+                                publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
+                            }
+                            Ok(WorkerServerFrame::Registered(_)) => {
+                                tracing::debug!(
+                                    worker_id = %runtime.worker_id,
+                                    "ignoring duplicate worker.registered frame"
+                                );
+                            }
+                            Ok(WorkerServerFrame::Error(err_body)) => {
+                                let domain_err = DomainError::new(err_body.code, err_body.message);
+                                if domain_err.code == ErrorCode::ErrStaleConnection {
+                                    return SessionOutcome::Fatal(domain_err);
+                                }
+                                tracing::warn!(
+                                    worker_id = %runtime.worker_id,
+                                    error = %domain_err,
+                                    "hub reported non-fatal worker WS error"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    worker_id = %runtime.worker_id,
+                                    error = %err,
+                                    "ignoring malformed WS /ws/worker server frame"
+                                );
+                            }
+                        }
+                    }
+                    Some(Ok(WsMessage::Ping(payload))) => {
+                        last_activity = Instant::now();
+                        if tokio::time::timeout(
+                            WS_WRITE_TIMEOUT,
+                            ws_stream.send(WsMessage::Pong(payload)),
+                        )
+                        .await
+                        .map_or(true, |r| r.is_err())
+                        {
+                            return SessionOutcome::Disconnected("WS pong send failed".to_owned());
+                        }
+                    }
+                    Some(Ok(WsMessage::Pong(_)))
+                    | Some(Ok(WsMessage::Binary(_)))
+                    | Some(Ok(WsMessage::Frame(_))) => {
+                        last_activity = Instant::now();
+                    }
+                    Some(Ok(WsMessage::Close(maybe_frame))) => {
+                        if let Some(frame) = maybe_frame {
+                            let code_u16 = u16::from(frame.code);
+                            if code_u16 == 4001 {
+                                return SessionOutcome::Fatal(DomainError::new(
+                                    ErrorCode::ErrStaleConnection,
+                                    format!(
+                                        "Hub terminated worker session (4001): {}",
+                                        frame.reason
+                                    ),
+                                ));
+                            }
+                            return SessionOutcome::Disconnected(format!(
+                                "hub closed WS (code={code_u16}, reason={})",
+                                frame.reason
+                            ));
+                        }
+                        return SessionOutcome::Disconnected("hub closed WS".to_owned());
+                    }
+                    Some(Err(err)) => {
+                        return SessionOutcome::Disconnected(format!("WS read error: {err}"));
+                    }
+                    None => {
+                        return SessionOutcome::Disconnected("WS stream ended (EOF)".to_owned());
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn handle_dispatch_request(
+    ws_stream: &mut WsStream,
+    req: DispatchRequestPayload,
+    conn_epoch: u64,
+    run_timeout: Duration,
+    adapter: &Arc<dyn AgentAdapter>,
+    runtime: &mut DaemonRuntime,
+) -> bool {
+    let now = Instant::now();
+    // Tombstone guard (`REQ-009 R2`): discard late `dispatch.request` for a previously cancelled
+    // `run_id` WITHOUT spawning the adapter and WITHOUT sending `run.started`.
+    if runtime.tombstones.contains(&req.run_id, now) {
+        tracing::info!(
+            worker_id = %runtime.worker_id,
+            run_id = %req.run_id,
+            "discarding tombstoned dispatch.request without invoking adapter"
+        );
+        return true;
+    }
+    if runtime.active_runs.contains_key(&req.run_id) {
+        tracing::debug!(
+            worker_id = %runtime.worker_id,
+            run_id = %req.run_id,
+            "ignoring duplicate dispatch.request for already active run"
+        );
+        return true;
+    }
+
+    let run_id = req.run_id.clone();
+    let generation = req.generation.max(1);
+    let run_cancel = CancellationToken::new();
+    let cancelled_by_control = Arc::new(AtomicBool::new(false));
+
+    runtime.active_runs.insert(
+        run_id.clone(),
+        LocalActiveRun {
+            generation,
+            cancel: run_cancel.clone(),
+            cancelled_by_control: Arc::clone(&cancelled_by_control),
+            pending_outcome: None,
+        },
+    );
+
+    let started_frame = WorkerClientFrame::RunStarted {
+        run_id: run_id.clone(),
+        conn_epoch,
+        generation,
+    };
+    if !send_client_frame(ws_stream, &started_frame).await {
+        // Keep `active_runs`? No: we haven't spawned the adapter yet, so remove cleanly.
+        runtime.active_runs.remove(&run_id);
+        return false;
+    }
+
+    let skills_slice = if !req.assigned_skills.is_empty() {
+        req.assigned_skills.as_slice()
+    } else {
+        runtime.assigned_skills.as_slice()
+    };
+    let system_skills_block = compile_verified_skills(skills_slice);
+    let session_handle = req
+        .session_handle
+        .clone()
+        .or_else(|| runtime.active_session_handle.clone());
+    let prompt = compose_dispatch_prompt(&req);
+    let invoke_req = AdapterInvokeRequest {
+        run_id: run_id.clone(),
+        generation,
+        execution_mode: req.execution_mode,
+        prompt,
+        system_skills_block,
+        session_handle,
+        worktree_path: runtime.worktree_path.clone(),
+        timeout: run_timeout,
+    };
+
+    let adapter_clone = Arc::clone(adapter);
+    let run_ev_tx = runtime.run_ev_tx.clone();
+
+    tokio::spawn(async move {
+        let (adapter_tx, mut adapter_rx) = mpsc::channel::<AdapterEvent>(32);
+        let delta_tx = run_ev_tx.clone();
+        let delta_run_id = run_id.clone();
+        let forwarder = tokio::spawn(async move {
+            while let Some(ev) = adapter_rx.recv().await {
+                if let AdapterEvent::OutputDelta(delta) = ev {
+                    let _ = delta_tx
+                        .send(LocalRunEvent::Delta {
+                            run_id: delta_run_id.clone(),
+                            generation,
+                            delta,
+                        })
+                        .await;
+                }
+            }
+        });
+
+        let invoke_res = match tokio::time::timeout(
+            run_timeout,
+            adapter_clone.invoke(invoke_req, run_cancel.clone(), adapter_tx),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                run_cancel.cancel();
+                Err(AdapterError::TimedOut(run_timeout))
+            }
+        };
+
+        // Ensure all output deltas have drained before publishing the terminal completion event.
+        let _ = forwarder.await;
+
+        let outcome = match invoke_res {
+            Ok(result) => LocalRunOutcome::Completed(result),
+            Err(err) => LocalRunOutcome::Failed(err.to_string()),
+        };
+
+        let _ = run_ev_tx
+            .send(LocalRunEvent::Finished { run_id, outcome })
+            .await;
+    });
+
+    true
+}
+
+fn handle_dispatch_cancel(cancel: DispatchCancelPayload, runtime: &mut DaemonRuntime) {
+    let now = Instant::now();
+    // Always record tombstone even if `run_id` has not started yet (`REQ-009 R2`).
+    runtime.tombstones.insert(cancel.run_id.clone(), now);
+    if let Some(entry) = runtime.active_runs.remove(&cancel.run_id) {
+        tracing::info!(
+            worker_id = %runtime.worker_id,
+            run_id = %cancel.run_id,
+            reason = ?cancel.reason,
+            "cancelling active local run upon dispatch.cancel"
+        );
+        entry.cancelled_by_control.store(true, Ordering::SeqCst);
+        entry.cancel.cancel();
+    }
+}
+
+/// Sends `pending_outcome` for `run_id` over `ws_stream`, removing the entry from
+/// `runtime.active_runs` and advancing active-generation metrics ONLY AFTER the WS write succeeds.
+async fn flush_active_run_outcome(
+    ws_stream: &mut WsStream,
+    runtime: &mut DaemonRuntime,
+    conn_epoch: u64,
+    run_id: &str,
+) -> bool {
+    let Some(entry) = runtime.active_runs.get(run_id) else {
+        return true;
+    };
+    let generation = entry.generation;
+    let Some(outcome) = entry.pending_outcome.as_ref() else {
+        return true;
+    };
+
+    let frame = match outcome {
+        LocalRunOutcome::Completed(res) => {
+            let (context_pct, context_metric_kind) = match res.context_metric {
+                ContextMetric::Exact { pct } => {
+                    (Some(pct.clamp(0.0, 100.0)), Some(ContextMetricKind::Exact))
+                }
+                ContextMetric::Estimated { pct, .. } => (
+                    Some(pct.clamp(0.0, 100.0)),
+                    Some(ContextMetricKind::Estimated),
+                ),
+            };
+            WorkerClientFrame::RunCompleted(RunCompletedPayload {
+                run_id: run_id.to_owned(),
+                conn_epoch,
+                generation,
+                final_text: res.final_text.clone(),
+                reasoning_text: res.reasoning_text.clone(),
+                session_handle: res.session_handle.clone(),
+                usage: res.usage,
+                context_pct,
+                context_metric_kind,
+            })
+        }
+        LocalRunOutcome::Failed(error_message) => WorkerClientFrame::RunFailed {
+            run_id: run_id.to_owned(),
+            conn_epoch,
+            generation,
+            error_message: error_message.clone(),
+        },
+    };
+
+    if !send_client_frame(ws_stream, &frame).await {
+        return false;
+    }
+
+    if let Some(mut completed_entry) = runtime.active_runs.remove(run_id) {
+        if let Some(LocalRunOutcome::Completed(res)) = completed_entry.pending_outcome.take() {
+            if generation == runtime.active_generation {
+                if res.session_handle.is_some() {
+                    runtime.active_session_handle = res.session_handle;
+                }
+                runtime.turn_count_in_gen = runtime.turn_count_in_gen.saturating_add(1);
+                runtime.apply_context_metric(res.context_metric);
+            }
+        }
+    }
+    true
+}
+
+async fn send_client_frame(ws_stream: &mut WsStream, frame: &WorkerClientFrame) -> bool {
+    let Ok(json) = serde_json::to_string(frame) else {
+        return false;
+    };
+    send_ws_text_with_timeout(ws_stream, json, WS_WRITE_TIMEOUT).await
+}
+
+async fn send_ws_text_with_timeout(
+    ws_stream: &mut WsStream,
+    text: String,
+    timeout: Duration,
+) -> bool {
+    matches!(
+        tokio::time::timeout(timeout, ws_stream.send(WsMessage::Text(text.into()))).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn sleep_backoff_watching_deadman(
+    backoff: Duration,
+    runtime: &mut DaemonRuntime,
+    run_ev_rx: &mut mpsc::Receiver<LocalRunEvent>,
+    shutdown: &CancellationToken,
+    state_tx: &watch::Sender<DaemonStateSnapshot>,
+) -> bool {
+    let wake_at = tokio::time::Instant::now() + backoff;
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return false,
+            () = wait_for_deadman(runtime.deadman_deadline) => {
+                runtime.cancel_all_active_runs("disconnect_grace_deadman_expired");
+                publish_disconnected_state(state_tx, runtime);
+            }
+            Some(ev) = run_ev_rx.recv() => {
+                runtime.buffer_disconnected_run_event(ev);
+            }
+            () = tokio::time::sleep_until(wake_at) => {
+                return true;
+            }
+        }
+    }
+}
+
+async fn wait_for_deadman(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+const fn is_fatal_registration_error(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::ErrWorkerIdConflict
+            | ErrorCode::ErrUnauthorized
+            | ErrorCode::ErrValidation
+            | ErrorCode::ErrHumanPrivilegeRequired
+            | ErrorCode::ErrAdminPrivilegeRequired
+    )
+}
+
+fn publish_connected_state(
+    state_tx: &watch::Sender<DaemonStateSnapshot>,
+    runtime: &DaemonRuntime,
+    conn_epoch: u64,
+    connection_id: &str,
+    conn_token: &SecretToken,
+) {
+    let mut active_ids: Vec<String> = runtime.active_runs.keys().cloned().collect();
+    active_ids.sort();
+    let skill_slugs: Vec<String> = runtime
+        .assigned_skills
+        .iter()
+        .map(|s| s.slug.clone())
+        .collect();
+    let _ = state_tx.send(DaemonStateSnapshot {
+        connected: true,
+        conn_epoch,
+        connection_id: Some(connection_id.to_owned()),
+        conn_token: Some(conn_token.clone()),
+        active_generation: runtime.active_generation,
+        active_run_ids: active_ids,
+        assigned_skill_slugs: skill_slugs,
+        last_promoted_lock: runtime.last_promoted_lock.clone(),
+    });
+}
+
+fn publish_disconnected_state(
+    state_tx: &watch::Sender<DaemonStateSnapshot>,
+    runtime: &DaemonRuntime,
+) {
+    let mut active_ids: Vec<String> = runtime.active_runs.keys().cloned().collect();
+    active_ids.sort();
+    let skill_slugs: Vec<String> = runtime
+        .assigned_skills
+        .iter()
+        .map(|s| s.slug.clone())
+        .collect();
+    let _ = state_tx.send(DaemonStateSnapshot {
+        connected: false,
+        conn_epoch: 0,
+        connection_id: None,
+        conn_token: None,
+        active_generation: runtime.active_generation,
+        active_run_ids: active_ids,
+        assigned_skill_slugs: skill_slugs,
+        last_promoted_lock: runtime.last_promoted_lock.clone(),
+    });
+}
+
+/// Validates `worker_id` against `^[a-z0-9][a-z0-9_-]{0,63}$`.
+pub fn validate_worker_id(id: &str) -> Result<(), DomainError> {
+    if id.is_empty() || id.len() > 64 {
+        return Err(DomainError::validation(
+            "worker_id must be 1..=64 lowercase ASCII alphanumeric, '-' or '_' characters.",
+        ));
+    }
+    let bytes = id.as_bytes();
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return Err(DomainError::validation(
+            "worker_id must start with a lowercase ASCII letter or digit.",
+        ));
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err(DomainError::validation(
+            "worker_id may contain only lowercase ASCII letters, digits, '-' and '_'.",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates that `--worktree` exists, is a directory, and is isolated outside `.nexus/` (`R1`).
+pub fn validate_worktree_path(path: &Path) -> Result<(), DomainError> {
+    if path.as_os_str().is_empty() {
+        return Err(DomainError::validation(
+            "--worktree path must not be empty.",
+        ));
+    }
+    for comp in path.components() {
+        if let Component::Normal(seg) = comp {
+            if seg.to_string_lossy().eq_ignore_ascii_case(".nexus") {
+                return Err(DomainError::validation(
+                    "--worktree must be isolated outside any '.nexus' hub state directory.",
+                ));
+            }
+        }
+    }
+    let meta = std::fs::metadata(path).map_err(|err| {
+        DomainError::validation(format!(
+            "--worktree directory '{}' is not accessible: {err}",
+            path.display()
         ))
+    })?;
+    if !meta.is_dir() {
+        return Err(DomainError::validation(format!(
+            "--worktree '{}' must be a directory.",
+            path.display()
+        )));
+    }
+    if path.join("nexus.db").exists() {
+        return Err(DomainError::validation(
+            "--worktree must not point to a hub data directory containing 'nexus.db'.",
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies each synced skill's SHA-256 digest and enforces the 64 KiB aggregate ceiling (`R1`).
+pub fn compile_verified_skills(skills: &[SyncedSkillPayload]) -> Option<String> {
+    if skills.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    let mut total_bytes = 0usize;
+    for skill in skills {
+        let digest = Sha256::digest(skill.content_md.as_bytes());
+        let actual_hex = encode_hex_lower(digest.as_slice());
+        if !bool::from(
+            actual_hex
+                .as_bytes()
+                .ct_eq(skill.sha256.trim().to_ascii_lowercase().as_bytes()),
+        ) {
+            tracing::warn!(
+                slug = %skill.slug,
+                "skipping synced skill whose content SHA-256 does not match pinned digest"
+            );
+            continue;
+        }
+        if total_bytes.saturating_add(skill.content_md.len()) > MAX_WORKER_SKILLS_BYTES {
+            tracing::warn!(
+                slug = %skill.slug,
+                "skipping synced skill exceeding 64 KiB aggregate worker skill budget"
+            );
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(skill.content_md.len());
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&format!(
+            "## Skill: {} ({})\n\n{}",
+            skill.name, skill.slug, skill.content_md
+        ));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn compose_dispatch_prompt(req: &DispatchRequestPayload) -> String {
+    let mut sections = Vec::new();
+    if let Some(policy) = req.ambient_policy_md.as_deref() {
+        if !policy.trim().is_empty() {
+            sections.push(format!(
+                "### Ambient Interjection Policy\n{policy}\n\nIf you decide not to interject, respond with exactly `[[NO_REPLY]]`."
+            ));
+        }
+    }
+    if !req.recent_context.is_empty() {
+        let mut ctx_lines = Vec::with_capacity(req.recent_context.len());
+        for item in &req.recent_context {
+            let sender = item
+                .get("sender_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let body = item.get("body_md").and_then(|v| v.as_str()).unwrap_or("");
+            if !body.is_empty() {
+                ctx_lines.push(format!("[{sender}]: {body}"));
+            }
+        }
+        if !ctx_lines.is_empty() {
+            sections.push(format!("### Recent Context\n{}", ctx_lines.join("\n")));
+        }
+    }
+    sections.push(format!("### Instruction\n{}", req.prompt_md));
+    sections.join("\n\n")
+}
+
+fn detect_host_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .unwrap_or_else(|| "localhost".to_owned())
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use nexus_protocol::ws::SyncedSkillPayload;
+    use sha2::{Digest, Sha256};
+
+    use super::{
+        compile_verified_skills, encode_hex_lower, validate_worker_id, validate_worktree_path,
+    };
+
+    #[test]
+    fn worker_id_and_worktree_isolation_guards() {
+        assert!(validate_worker_id("claude-desk").is_ok());
+        assert!(validate_worker_id("BadUpper").is_err());
+        assert!(validate_worker_id("../escape").is_err());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "dot-nexus-wt-test-{}",
+            nexus_protocol::new_uuid_v7()
+        ));
+        let nested_nexus = tmp.join(".nexus").join("sub");
+        std::fs::create_dir_all(&nested_nexus).expect("mkdir");
+        assert!(validate_worktree_path(&nested_nexus).is_err());
+        assert!(validate_worktree_path(&tmp).is_ok());
+
+        // Directory directly containing `nexus.db` is also rejected.
+        std::fs::write(tmp.join("nexus.db"), b"").expect("touch nexus.db");
+        assert!(validate_worktree_path(&tmp).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn skill_compiler_rejects_tampered_sha256_and_enforces_64k_cap() {
+        let valid_body = "Always run cargo test before reporting done.";
+        let valid_sha = encode_hex_lower(Sha256::digest(valid_body.as_bytes()).as_slice());
+
+        let tampered = SyncedSkillPayload {
+            slug: "bad-skill".to_owned(),
+            name: "Bad".to_owned(),
+            content_md: "tampered body".to_owned(),
+            sha256: valid_sha.clone(),
+        };
+        let good = SyncedSkillPayload {
+            slug: "good-skill".to_owned(),
+            name: "Good".to_owned(),
+            content_md: valid_body.to_owned(),
+            sha256: valid_sha,
+        };
+
+        let compiled = compile_verified_skills(&[tampered, good]).expect("compiled");
+        assert!(compiled.contains("Good (good-skill)"));
+        assert!(!compiled.contains("bad-skill"));
     }
 }

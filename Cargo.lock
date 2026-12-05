@@ -1222,10 +1222,22 @@ name = "nexus-agent"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures-util",
+ "nexus-core",
  "nexus-protocol",
+ "reqwest",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite 0.26.2",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]

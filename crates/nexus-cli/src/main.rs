@@ -495,7 +495,7 @@ async fn execute(command: Command) -> Result<(), DomainError> {
                 },
                 shutdown,
                 None,
-                &mut std::io::stdout().lock(),
+                &mut std::io::stdout(),
             )
             .await
         }
@@ -525,30 +525,38 @@ async fn execute(command: Command) -> Result<(), DomainError> {
                 },
                 shutdown,
                 None,
-                &mut std::io::stdout().lock(),
+                &mut std::io::stdout(),
             )
             .await
         }
         Command::Agent {
             hub,
             token,
+            tls_ca,
+            tls_pin,
+            allow_insecure_http,
             worker_id,
             adapter,
             worktree,
             takeover_ticket,
             disconnect_grace_sec,
-            ..
+            model,
+            base_url,
         } => {
-            let daemon = AgentDaemon::new(AgentDaemonConfig {
-                hub_url: hub,
-                worker_id,
-                worker_token: token,
-                takeover_ticket,
-                adapter_kind: adapter.into(),
-                worktree_path: worktree,
-                disconnect_grace: Duration::from_secs(disconnect_grace_sec),
-            });
-            daemon.run().await
+            let mut cfg =
+                AgentDaemonConfig::with_defaults(hub, worker_id, adapter.into(), worktree);
+            cfg.worker_token = token;
+            cfg.takeover_ticket = takeover_ticket;
+            cfg.disconnect_grace = Duration::from_secs(disconnect_grace_sec);
+            cfg.tls_ca = tls_ca;
+            cfg.tls_pin = tls_pin;
+            cfg.allow_insecure_http = allow_insecure_http;
+            cfg.model_id = model;
+            cfg.base_url = base_url;
+
+            let daemon = AgentDaemon::new(cfg);
+            let shutdown = spawn_ctrl_c_shutdown();
+            daemon.run_until(shutdown).await
         }
         Command::Mcp {
             hub,

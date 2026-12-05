@@ -13,6 +13,7 @@ use crate::service::handoff::HandoffService;
 use crate::service::lock::LockService;
 use crate::service::orchestrator::OrchestratorService;
 use crate::service::room::RoomService;
+use crate::service::worker::WorkerService;
 
 /// Top-level dependency injection container owned by the hub transport layer.
 #[derive(Clone)]
@@ -35,6 +36,8 @@ pub struct AppState {
     pub lock: LockService,
     /// Dispatch serialization (`DispatchFence` + `WorkerOutboundGate`) and Kill Switch service.
     pub dispatch: DispatchService,
+    /// Worker WebSocket lifecycle and dispatch payload assembly service (`TASK-009`).
+    pub worker: WorkerService,
     /// Ambient listener service.
     pub ambient: AmbientService,
     /// Two-phase context handoff service.
@@ -68,6 +71,14 @@ impl AppState {
             Arc::clone(&events),
             config.data_dir.clone(),
         );
+        let worker = WorkerService::new(
+            Arc::clone(&store),
+            Arc::clone(&clock),
+            Arc::clone(&events),
+            auth.clone(),
+            dispatch.clone(),
+            config.data_dir.clone(),
+        );
         let orchestrator =
             OrchestratorService::new(Arc::clone(&store), Arc::clone(&clock), Arc::clone(&events));
         let ambient =
@@ -86,6 +97,7 @@ impl AppState {
             orchestrator,
             lock,
             dispatch,
+            worker,
             ambient,
             handoff,
             eval,

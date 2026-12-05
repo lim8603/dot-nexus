@@ -11,3 +11,4 @@ pub mod handoff;
 pub mod lock;
 pub mod orchestrator;
 pub mod room;
+pub mod worker;

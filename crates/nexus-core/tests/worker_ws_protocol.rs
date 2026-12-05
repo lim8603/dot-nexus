@@ -1,0 +1,730 @@
+//! Hub-side `WS /ws/worker` protocol, authentication, conflict/takeover, generation guard,
+//! cancellation guard, and lock promotion integration tests (`TASK-009`).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use nexus_core::domain::model::{ActorContext, HubConfig};
+use nexus_core::infra::store::HubStore;
+use nexus_core::{AppState, BoundHubServer, build_router};
+use nexus_protocol::ws::{
+    RunCompletedPayload, WorkerClientFrame, WorkerHeartbeatPayload, WorkerRegisterPayload,
+    WorkerServerFrame,
+};
+use nexus_protocol::{
+    AcquireLockRequest, AdapterKind, ContextMetricKind, ErrorCode, HumanRole, KillSwitchRequest,
+    KillSwitchScope, PostMessageRequest, ReleaseLockRequest, SecretToken, WorkerListResponse,
+    WorkerMode, WorkerStatus, new_uuid_v7,
+};
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_util::sync::CancellationToken;
+
+fn make_temp_nexus_dir(prefix: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("{prefix}-{}", new_uuid_v7()))
+}
+
+fn admin_actor() -> ActorContext {
+    ActorContext::Human {
+        human_id: "admin".to_owned(),
+        display_name: "Admin".to_owned(),
+        role: HumanRole::Admin,
+    }
+}
+
+async fn start_test_hub(
+    data_dir: std::path::PathBuf,
+    auth_enabled: bool,
+) -> (
+    Arc<AppState>,
+    String,
+    String,
+    Option<SecretToken>,
+    Option<SecretToken>,
+    CancellationToken,
+    tokio::task::JoinHandle<()>,
+) {
+    let store = HubStore::in_memory().expect("open in-memory store");
+    let config = HubConfig {
+        data_dir,
+        bind_host: "127.0.0.1".to_owned(),
+        auth_enabled,
+        tls_enabled: false,
+        is_up_mode: true,
+        save_tokens: false,
+        allow_insecure_http: false,
+        ..HubConfig::default()
+    };
+    let (state, _publisher) = AppState::with_defaults(config, store);
+    let boot = state.auth.bootstrap().await.expect("bootstrap auth");
+    let state = Arc::new(state);
+    let router = build_router(Arc::clone(&state));
+    let server = BoundHubServer::bind("127.0.0.1", 0, router, None)
+        .await
+        .expect("bind hub");
+    let addr = server.local_addr();
+    let shutdown = CancellationToken::new();
+    let shutdown_task = shutdown.clone();
+    let handle = tokio::spawn(async move {
+        let _ = server.serve_until(shutdown_task).await;
+    });
+    let http_base = format!("http://{addr}");
+    let ws_url = format!("ws://{addr}/ws/worker");
+    (
+        state,
+        http_base,
+        ws_url,
+        boot.initial_admin_token,
+        boot.initial_worker_token,
+        shutdown,
+        handle,
+    )
+}
+
+async fn next_worker_frame<S>(ws: &mut S) -> WorkerServerFrame
+where
+    S: StreamExt<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(WsMessage::Text(txt))) => {
+                    return serde_json::from_str::<WorkerServerFrame>(&txt)
+                        .expect("decode WorkerServerFrame");
+                }
+                Some(Ok(WsMessage::Ping(_))) | Some(Ok(WsMessage::Pong(_))) => continue,
+                other => panic!("expected text WorkerServerFrame, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for WorkerServerFrame")
+}
+
+async fn send_worker_frame<S>(ws: &mut S, frame: &WorkerClientFrame)
+where
+    S: SinkExt<WsMessage> + Unpin,
+    S::Error: std::fmt::Debug,
+{
+    let json = serde_json::to_string(frame).expect("encode WorkerClientFrame");
+    ws.send(WsMessage::Text(json.into()))
+        .await
+        .expect("send worker frame");
+}
+
+fn sample_register(worker_id: &str, instance_id: &str) -> WorkerRegisterPayload {
+    WorkerRegisterPayload {
+        worker_id: worker_id.to_owned(),
+        display_name: format!("Worker {worker_id}"),
+        mode: WorkerMode::Daemon,
+        adapter_kind: AdapterKind::ClaudeCode,
+        model_id: "claude-sonnet-4-6".to_owned(),
+        supports_readonly_plan: true,
+        host_name: "test-host".to_owned(),
+        os_arch: "windows/x86_64".to_owned(),
+        worktree_path: Some("/tmp/wt".to_owned()),
+        instance_id: instance_id.to_owned(),
+        takeover_ticket: None,
+        active_run_ids: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn ws_worker_enforces_token_isolation_dedicated_tokens_and_dnx_c_scope() {
+    let dir = make_temp_nexus_dir("dot-nexus-worker-auth");
+    let (state, http_base, ws_url, admin_tok, worker_tok, shutdown, server_handle) =
+        start_test_hub(dir.clone(), true).await;
+    let admin_tok = admin_tok.expect("admin token");
+    let cluster_tok = worker_tok.expect("cluster worker token");
+
+    // 1. Query-string `?token=...` MUST be rejected.
+    let bad_query = format!("{ws_url}?token={}", cluster_tok.expose())
+        .into_client_request()
+        .expect("bad query req");
+    assert!(
+        tokio_tungstenite::connect_async(bad_query).await.is_err(),
+        "WS /ws/worker must reject ?token= query param"
+    );
+
+    // 2. Missing Authorization header MUST be rejected (401).
+    let no_auth_req = ws_url.as_str().into_client_request().expect("no auth req");
+    assert!(
+        tokio_tungstenite::connect_async(no_auth_req).await.is_err(),
+        "WS /ws/worker must reject missing Authorization header"
+    );
+
+    // 3. Human token (`dnx_h_`) MUST be rejected on WS /ws/worker (401).
+    let mut human_req = ws_url.as_str().into_client_request().expect("human req");
+    human_req.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {}", admin_tok.expose()).parse().unwrap(),
+    );
+    assert!(
+        tokio_tungstenite::connect_async(human_req).await.is_err(),
+        "WS /ws/worker must reject Human dnx_h_ token"
+    );
+
+    // 4. Valid cluster `dnx_w_` token succeeds and mints ephemeral `dnx_c_`.
+    let mut ok_req = ws_url.as_str().into_client_request().expect("ok req");
+    ok_req.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {}", cluster_tok.expose()).parse().unwrap(),
+    );
+    let (mut ws1, _) = tokio_tungstenite::connect_async(ok_req)
+        .await
+        .expect("connect ws1");
+    send_worker_frame(
+        &mut ws1,
+        &WorkerClientFrame::Register(sample_register("alpha", "inst-1")),
+    )
+    .await;
+    let reg1 = match next_worker_frame(&mut ws1).await {
+        WorkerServerFrame::Registered(p) => p,
+        other => panic!("expected Registered, got {other:?}"),
+    };
+    assert_eq!(reg1.conn_epoch, 1);
+    assert!(reg1.conn_token.expose().starts_with("dnx_c_"));
+
+    // 5. `dnx_c_` works on shared REST (`GET /api/v1/workers`) and is blocked on `/api/v1/admin/*` (403).
+    let client = reqwest::Client::new();
+    let workers_resp = client
+        .get(format!("{http_base}/api/v1/workers"))
+        .bearer_auth(reg1.conn_token.expose())
+        .send()
+        .await
+        .expect("GET /api/v1/workers");
+    assert_eq!(workers_resp.status(), reqwest::StatusCode::OK);
+    let list: WorkerListResponse = workers_resp.json().await.expect("parse workers");
+    assert_eq!(list.workers.len(), 1);
+    assert_eq!(list.workers[0].worker_id, "alpha");
+    assert_eq!(list.workers[0].status, WorkerStatus::Idle);
+
+    let admin_denied = client
+        .post(format!("{http_base}/api/v1/admin/kill-switch"))
+        .bearer_auth(reg1.conn_token.expose())
+        .json(&KillSwitchRequest {
+            scope: KillSwitchScope::Global,
+            room_id: None,
+            reason: None,
+        })
+        .send()
+        .await
+        .expect("admin kill-switch with dnx_c_");
+    assert_eq!(admin_denied.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 6. `dnx_c_` MUST be rejected on WS /ws/worker upgrade (401).
+    let mut conn_tok_req = ws_url.as_str().into_client_request().expect("conn tok req");
+    conn_tok_req.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {}", reg1.conn_token.expose())
+            .parse()
+            .unwrap(),
+    );
+    assert!(
+        tokio_tungstenite::connect_async(conn_tok_req)
+            .await
+            .is_err(),
+        "WS /ws/worker must reject ephemeral dnx_c_ token"
+    );
+
+    // 7. Issuing a worker-specific token revokes ws1 (Close 4001), invalidates old `dnx_c_` (409),
+    //    rejects cluster token for `alpha`, and accepts the new dedicated `dnx_w_alpha_...` token.
+    let dedicated = state
+        .auth
+        .issue_worker_token(&admin_actor(), "alpha")
+        .await
+        .expect("issue dedicated token");
+    assert_eq!(dedicated.conn_epoch, 2);
+
+    // Old socket receives Close 4001 promptly.
+    let closed_frame = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match ws1.next().await {
+                Some(Ok(WsMessage::Close(f))) => return f,
+                Some(Ok(_)) => continue,
+                _ => return None,
+            }
+        }
+    })
+    .await
+    .expect("ws1 closed on token rotation");
+    if let Some(cf) = closed_frame {
+        assert_eq!(u16::from(cf.code), 4001);
+    }
+
+    // Old `dnx_c_` now yields 409 ERR_STALE_CONNECTION.
+    let stale_resp = client
+        .get(format!("{http_base}/api/v1/workers"))
+        .bearer_auth(reg1.conn_token.expose())
+        .send()
+        .await
+        .expect("stale dnx_c_");
+    assert_eq!(stale_resp.status(), reqwest::StatusCode::CONFLICT);
+
+    // Cluster token now fails during `worker.register` for `alpha`.
+    let mut cluster_retry = ws_url
+        .as_str()
+        .into_client_request()
+        .expect("cluster retry");
+    cluster_retry.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {}", cluster_tok.expose()).parse().unwrap(),
+    );
+    let (mut ws_bad, _) = tokio_tungstenite::connect_async(cluster_retry)
+        .await
+        .expect("upgrade with cluster token");
+    send_worker_frame(
+        &mut ws_bad,
+        &WorkerClientFrame::Register(sample_register("alpha", "inst-2")),
+    )
+    .await;
+    match next_worker_frame(&mut ws_bad).await {
+        WorkerServerFrame::Error(e) => assert_eq!(e.code, ErrorCode::ErrUnauthorized),
+        other => {
+            panic!("expected ErrUnauthorized for cluster token on dedicated worker, got {other:?}")
+        }
+    }
+
+    // Dedicated token succeeds and increments epoch to 3.
+    let mut ded_req = ws_url.as_str().into_client_request().expect("ded req");
+    ded_req.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {}", dedicated.token.expose())
+            .parse()
+            .unwrap(),
+    );
+    let (mut ws2, _) = tokio_tungstenite::connect_async(ded_req)
+        .await
+        .expect("connect with dedicated token");
+    send_worker_frame(
+        &mut ws2,
+        &WorkerClientFrame::Register(sample_register("alpha", "inst-2")),
+    )
+    .await;
+    let reg2 = match next_worker_frame(&mut ws2).await {
+        WorkerServerFrame::Registered(p) => p,
+        other => panic!("expected Registered with dedicated token, got {other:?}"),
+    };
+    assert_eq!(reg2.conn_epoch, 3);
+
+    shutdown.cancel();
+    let _ = server_handle.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ws_worker_conflict_takeover_stale_generation_and_cancelled_completion_guards() {
+    let dir = make_temp_nexus_dir("dot-nexus-worker-guards");
+    let (state, _http_base, ws_url, _admin_tok, worker_tok, shutdown, server_handle) =
+        start_test_hub(dir.clone(), true).await;
+    let cluster_tok = worker_tok.expect("cluster token");
+
+    let connect_ws = || {
+        let mut req = ws_url.as_str().into_client_request().expect("req");
+        req.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {}", cluster_tok.expose()).parse().unwrap(),
+        );
+        req
+    };
+
+    // Connect instance 1 as `beta`.
+    let (mut ws1, _) = tokio_tungstenite::connect_async(connect_ws())
+        .await
+        .expect("ws1");
+    send_worker_frame(
+        &mut ws1,
+        &WorkerClientFrame::Register(sample_register("beta", "inst-1")),
+    )
+    .await;
+    let reg1 = match next_worker_frame(&mut ws1).await {
+        WorkerServerFrame::Registered(p) => p,
+        other => panic!("expected Registered, got {other:?}"),
+    };
+    assert_eq!(reg1.conn_epoch, 1);
+
+    // Instance 2 without takeover ticket gets ERR_WORKER_ID_CONFLICT.
+    let (mut ws_conflict, _) = tokio_tungstenite::connect_async(connect_ws())
+        .await
+        .expect("ws_conflict");
+    send_worker_frame(
+        &mut ws_conflict,
+        &WorkerClientFrame::Register(sample_register("beta", "inst-2")),
+    )
+    .await;
+    match next_worker_frame(&mut ws_conflict).await {
+        WorkerServerFrame::Error(e) => assert_eq!(e.code, ErrorCode::ErrWorkerIdConflict),
+        other => panic!("expected ErrWorkerIdConflict, got {other:?}"),
+    }
+
+    // Issue one-time takeover ticket -> instance 2 succeeds, ws1 is closed with 4001.
+    let ticket = state
+        .auth
+        .issue_takeover_ticket(&admin_actor(), "beta")
+        .await
+        .expect("issue ticket");
+    let (mut ws2, _) = tokio_tungstenite::connect_async(connect_ws())
+        .await
+        .expect("ws2");
+    let mut reg_takeover = sample_register("beta", "inst-2");
+    reg_takeover.takeover_ticket = Some(ticket.ticket);
+    send_worker_frame(&mut ws2, &WorkerClientFrame::Register(reg_takeover)).await;
+    let reg2 = match next_worker_frame(&mut ws2).await {
+        WorkerServerFrame::Registered(p) => p,
+        other => panic!("expected Registered after takeover, got {other:?}"),
+    };
+    assert_eq!(reg2.conn_epoch, 2);
+
+    // Advance worker active_generation to 2 with handle "gen2-handle" and context_pct=40 in SQLite,
+    // then send a stale generation=1 heartbeat (context_pct=99) -> must NOT overwrite gen 2 metrics (`R4`).
+    state
+        .store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE workers
+                 SET active_generation = 2, active_session_handle = 'gen2-handle', context_pct = 40
+                 WHERE worker_id = 'beta'",
+                [],
+            )
+            .expect("bump gen");
+            Ok(())
+        })
+        .await
+        .expect("write gen 2");
+
+    send_worker_frame(
+        &mut ws2,
+        &WorkerClientFrame::Heartbeat(WorkerHeartbeatPayload {
+            conn_epoch: reg2.conn_epoch,
+            generation: 1, // stale!
+            status: WorkerStatus::Busy,
+            context_pct: Some(99.0),
+            context_metric_kind: Some(ContextMetricKind::Exact),
+            turn_count_in_gen: 77,
+        }),
+    )
+    .await;
+
+    // Trigger a mention run for `beta`, receive `dispatch.request`, then Kill Switch cancels it.
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@beta run this task".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post mention");
+
+    let dispatched = match next_worker_frame(&mut ws2).await {
+        WorkerServerFrame::DispatchRequest(req) => req,
+        other => panic!("expected DispatchRequest, got {other:?}"),
+    };
+    assert_eq!(dispatched.generation, 2);
+
+    // Verify stale heartbeat did not clobber context_pct=40 or status.
+    let (ctx_pct, handle): (i64, Option<String>) = state
+        .store
+        .read(|conn| {
+            conn.query_row(
+                "SELECT context_pct, active_session_handle FROM workers WHERE worker_id = 'beta'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| nexus_protocol::DomainError::validation(e.to_string()))
+        })
+        .await
+        .expect("read worker");
+    assert_eq!(ctx_pct, 40);
+    assert_eq!(handle.as_deref(), Some("gen2-handle"));
+
+    // Activate Kill Switch -> ws2 receives `dispatch.cancel`.
+    state
+        .dispatch
+        .trigger_kill_switch(
+            &admin_actor(),
+            KillSwitchRequest {
+                scope: KillSwitchScope::Room,
+                room_id: Some("general".to_owned()),
+                reason: Some("abort test".to_owned()),
+            },
+        )
+        .await
+        .expect("kill switch");
+    match next_worker_frame(&mut ws2).await {
+        WorkerServerFrame::DispatchCancel(c) => assert_eq!(c.run_id, dispatched.run_id),
+        other => panic!("expected DispatchCancel, got {other:?}"),
+    }
+
+    // Late `run.completed` for the cancelled run MUST be rejected with ERR_RUN_CANCELLED and post NO message.
+    send_worker_frame(
+        &mut ws2,
+        &WorkerClientFrame::RunCompleted(RunCompletedPayload {
+            run_id: dispatched.run_id.clone(),
+            conn_epoch: reg2.conn_epoch,
+            generation: dispatched.generation,
+            final_text: "late zombie output that must never appear".to_owned(),
+            reasoning_text: None,
+            session_handle: Some("bad-handle".to_owned()),
+            usage: None,
+            context_pct: Some(50.0),
+            context_metric_kind: Some(ContextMetricKind::Exact),
+        }),
+    )
+    .await;
+    match next_worker_frame(&mut ws2).await {
+        WorkerServerFrame::Error(e) => assert_eq!(e.code, ErrorCode::ErrRunCancelled),
+        other => panic!("expected ErrRunCancelled, got {other:?}"),
+    }
+
+    let msgs = state
+        .room
+        .list_messages(&admin_actor(), "general", Default::default())
+        .await
+        .expect("list messages");
+    assert!(
+        !msgs
+            .messages
+            .iter()
+            .any(|m| m.body_md.contains("late zombie output")),
+        "cancelled run must never persist a reply message"
+    );
+
+    // Heartbeat with wrong `conn_epoch` returns ERR_STALE_CONNECTION and closes the socket.
+    send_worker_frame(
+        &mut ws2,
+        &WorkerClientFrame::Heartbeat(WorkerHeartbeatPayload {
+            conn_epoch: 1, // stale!
+            generation: 2,
+            status: WorkerStatus::Idle,
+            context_pct: None,
+            context_metric_kind: None,
+            turn_count_in_gen: 0,
+        }),
+    )
+    .await;
+    match next_worker_frame(&mut ws2).await {
+        WorkerServerFrame::Error(e) => assert_eq!(e.code, ErrorCode::ErrStaleConnection),
+        other => panic!("expected ErrStaleConnection, got {other:?}"),
+    }
+
+    shutdown.cancel();
+    let _ = server_handle.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ws_worker_receives_lock_promoted_and_cleans_waiters_on_disconnect() {
+    let dir = make_temp_nexus_dir("dot-nexus-worker-lock-promoted");
+    let (state, http_base, ws_url, _admin_tok, worker_tok, shutdown, server_handle) =
+        start_test_hub(dir.clone(), true).await;
+    let cluster_tok = worker_tok.expect("cluster token");
+
+    let connect_ws = || {
+        let mut req = ws_url.as_str().into_client_request().expect("req");
+        req.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {}", cluster_tok.expose()).parse().unwrap(),
+        );
+        req
+    };
+
+    let (mut ws_a, _) = tokio_tungstenite::connect_async(connect_ws())
+        .await
+        .expect("ws_a");
+    send_worker_frame(
+        &mut ws_a,
+        &WorkerClientFrame::Register(sample_register("worker-a", "inst-a")),
+    )
+    .await;
+    let reg_a = match next_worker_frame(&mut ws_a).await {
+        WorkerServerFrame::Registered(p) => p,
+        other => panic!("expected Registered A, got {other:?}"),
+    };
+
+    let (mut ws_b, _) = tokio_tungstenite::connect_async(connect_ws())
+        .await
+        .expect("ws_b");
+    send_worker_frame(
+        &mut ws_b,
+        &WorkerClientFrame::Register(sample_register("worker-b", "inst-b")),
+    )
+    .await;
+    let reg_b = match next_worker_frame(&mut ws_b).await {
+        WorkerServerFrame::Registered(p) => p,
+        other => panic!("expected Registered B, got {other:?}"),
+    };
+
+    // Worker A acquires `docker`, Worker B queues (wait_timeout_sec=0), Worker A releases -> Worker B gets `lock.promoted` over WS!
+    let client = reqwest::Client::new();
+    let acq_a = client
+        .post(format!("{http_base}/api/v1/locks/docker/acquire"))
+        .bearer_auth(reg_a.conn_token.expose())
+        .json(&AcquireLockRequest {
+            reason: Some("build".to_owned()),
+            ttl_sec: Some(60),
+            wait_timeout_sec: Some(0),
+            queue_timeout_sec: Some(60),
+        })
+        .send()
+        .await
+        .expect("acq A");
+    assert_eq!(acq_a.status(), reqwest::StatusCode::OK);
+    let acq_a_json: serde_json::Value = acq_a.json().await.expect("json A");
+    let lease_a = acq_a_json["lock"]["lease_id"].as_u64().expect("lease_a");
+
+    let acq_b = client
+        .post(format!("{http_base}/api/v1/locks/docker/acquire"))
+        .bearer_auth(reg_b.conn_token.expose())
+        .json(&AcquireLockRequest {
+            reason: Some("test".to_owned()),
+            ttl_sec: Some(60),
+            wait_timeout_sec: Some(0),
+            queue_timeout_sec: Some(60),
+        })
+        .send()
+        .await
+        .expect("acq B");
+    assert_eq!(acq_b.status(), reqwest::StatusCode::OK);
+
+    let rel_a = client
+        .post(format!("{http_base}/api/v1/locks/docker/release"))
+        .bearer_auth(reg_a.conn_token.expose())
+        .json(&ReleaseLockRequest { lease_id: lease_a })
+        .send()
+        .await
+        .expect("rel A");
+    assert_eq!(rel_a.status(), reqwest::StatusCode::OK);
+
+    match next_worker_frame(&mut ws_b).await {
+        WorkerServerFrame::LockPromoted {
+            resource_name,
+            lock,
+        } => {
+            assert_eq!(resource_name, "docker");
+            assert_eq!(lock.owner_worker_id, "worker-b");
+            assert!(lock.lease_id > lease_a);
+        }
+        other => panic!("expected LockPromoted on ws_b, got {other:?}"),
+    }
+
+    // Disconnect ws_a -> worker-a transitions to offline and its dnx_c_ is invalidated.
+    ws_a.close(None).await.expect("close ws_a");
+    drop(ws_a);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let workers = state
+        .worker
+        .list_workers(&admin_actor())
+        .await
+        .expect("list workers");
+    let wa = workers
+        .iter()
+        .find(|w| w.worker_id == "worker-a")
+        .expect("worker-a");
+    assert_eq!(wa.status, WorkerStatus::Offline);
+
+    let stale = client
+        .get(format!("{http_base}/api/v1/workers"))
+        .bearer_auth(reg_a.conn_token.expose())
+        .send()
+        .await
+        .expect("stale check");
+    assert_eq!(stale.status(), reqwest::StatusCode::CONFLICT);
+
+    shutdown.cancel();
+    let _ = server_handle.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ws_worker_reconciles_unknown_runs_and_cleans_orphaned_running_rows_on_reconnect() {
+    let dir = make_temp_nexus_dir("dot-nexus-worker-unknown-orphan");
+    let (state, _http_base, ws_url, _admin_tok, worker_tok, shutdown, server_handle) =
+        start_test_hub(dir.clone(), true).await;
+    let cluster_tok = worker_tok.expect("cluster token");
+
+    let connect_ws = || {
+        let mut req = ws_url.as_str().into_client_request().expect("req");
+        req.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {}", cluster_tok.expose()).parse().unwrap(),
+        );
+        req
+    };
+
+    // Initial connect + dispatch a run so SQLite has a `running` row for `gamma`.
+    let (mut ws1, _) = tokio_tungstenite::connect_async(connect_ws())
+        .await
+        .expect("ws1");
+    send_worker_frame(
+        &mut ws1,
+        &WorkerClientFrame::Register(sample_register("gamma", "inst-gamma-1")),
+    )
+    .await;
+    let _ = next_worker_frame(&mut ws1).await;
+
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@gamma orphan candidate".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post mention");
+
+    let dispatched = match next_worker_frame(&mut ws1).await {
+        WorkerServerFrame::DispatchRequest(req) => req,
+        other => panic!("expected DispatchRequest, got {other:?}"),
+    };
+
+    // Simulate daemon crash/restart (disconnect without completing `dispatched.run_id`).
+    ws1.close(None).await.expect("close ws1");
+    drop(ws1);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Reconnect reporting only a bogus unknown run ID (and NOT `dispatched.run_id`).
+    let (mut ws2, _) = tokio_tungstenite::connect_async(connect_ws())
+        .await
+        .expect("ws2");
+    let mut reg = sample_register("gamma", "inst-gamma-1");
+    reg.active_run_ids = vec!["nonexistent-run-id".to_owned()];
+    send_worker_frame(&mut ws2, &WorkerClientFrame::Register(reg)).await;
+
+    let reg2 = match next_worker_frame(&mut ws2).await {
+        WorkerServerFrame::Registered(p) => p,
+        other => panic!("expected Registered, got {other:?}"),
+    };
+    assert!(reg2.rebound_runs.is_empty());
+    assert!(reg2.cancelled_run_ids.is_empty());
+    assert_eq!(reg2.unknown_run_ids, vec!["nonexistent-run-id".to_owned()]);
+
+    // The unmentioned orphaned `running` run MUST have been cleaned up to `failed`.
+    let orphan_status: String = state
+        .store
+        .read(move |conn| {
+            conn.query_row(
+                "SELECT status FROM worker_runs WHERE run_id = ?1",
+                [&dispatched.run_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| nexus_protocol::DomainError::validation(e.to_string()))
+        })
+        .await
+        .expect("read orphan run status");
+    assert_eq!(orphan_status, "failed");
+
+    shutdown.cancel();
+    let _ = server_handle.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

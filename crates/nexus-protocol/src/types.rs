@@ -854,6 +854,13 @@ pub struct RoomListResponse {
     pub rooms: Vec<RoomSummary>,
 }
 
+/// Response body for `GET /api/v1/workers` (`interface_contract.md` §2.5).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkerListResponse {
+    /// Registered workers (idle, busy, and offline) ordered by `worker_id`.
+    pub workers: Vec<WorkerSummary>,
+}
+
 /// Request body for `POST /api/v1/rooms` (`interface_contract.md` §2.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateRoomRequest {
