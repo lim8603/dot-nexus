@@ -11,8 +11,8 @@
 | 이름 | lim8603 |
 | 역할 (Role ID) | 프로젝트 오너 (Master) |
 | 활성 Milestone | `MS-3` (`project_state.md` 기준; `MS-1`·`MS-2` 완료) |
-| 마지막 갱신일 | 2026-12-04 |
-| 참조 세션 로그 | `session_2026-12-04_001.md` |
+| 마지막 갱신일 | 2026-12-05 |
+| 참조 세션 로그 | `session_2026-12-05_001.md` |
 
 ---
 
@@ -25,6 +25,7 @@
 | `TASK-006` | 공유 자원 락 · Fencing Token(`lease_id`) · FIFO 대기 큐 원자 승격 · 복구 엔진 | `MS-2` | Done | 100% | 없음 (`REQ-037` 0/0/2 사인오프 + R1·R2 보완 및 테스트 도메인 리네임 `199d15c`, Rust 98/98 통과) |
 | `TASK-007` | 동적 지휘자 · 멘션 파서 · 방 턴 예산 · Kill Switch/Resume · `DispatchFence`/`WorkerOutboundGate` · `admin` CLI | `MS-2` | Done | 100% | 없음 (`REQ-043` 통과 권고 0/0/1 · 기준점 `1a6cd8c` 전진 · Minor 1 보완 `41ee246`, Rust 120/120 통과) |
 | `TASK-008` | Web UI 좌측 락/FIFO 패널 · 상단 지휘자/턴예산/Kill Switch 바 · 우측 워커 기본 패널 연동 | `MS-2` | Done | 100% | 없음 (`REQ-046` 통과 권고 0/0/1 · 기준점 `d458d51` 전진 · Minor 1 `interface_contract.md` 즉시 반영, Web 27/27 · 52.40 kB gzip · Rust 121/121 통과) |
+| `TASK-009` | `dot-nexus agent` 상시 대기 데몬 (`WS /ws/worker`, `conn_epoch`/`dnx_c_`, 재연결 `rebound_runs` 조정, 단절 `30s` 데드맨 취소, `cancelled_run_ids` 툼스톤) | `MS-3` | Review | 95% | `REQ-047` 독립 리뷰 대기 (`bcb2dcb`, 양 feature Rust 136/136 · 실측 유휴 RSS 10.27 MB) |
 
 ---
 
@@ -43,17 +44,20 @@
 | #009 | 2026-12-02 | `review_2026-11-30_001` 정리, `MS-2` `TASK-006` 구현 및 `REQ-034` R1~R3 전수 해소(Rust 95/95) → `REQ-035` 재검증 발행 | `MS-2` | `TASK-006` (`Review`) | 완료(마감) |
 | #010 | 2026-12-03 | `TASK-006` `REQ-035`~`037` 사인오프(`Done`) · 테스트 도메인 리네임(`199d15c`), `TASK-007` 구현(`55ed789`) 및 `REQ-038`~`040` 전수 해소(`880d74f`, Rust 117/117) → `REQ-041` 최종 재검증 발송 후 마감 | `MS-2` | `TASK-006` (`Done`), `TASK-007` (`Review`) | 완료(마감) |
 | #011 | 2026-12-04 | `TASK-007` `REQ-041`~`043` 사인오프(`Done`) · Minor 1 보완(`41ee246`), `TASK-008` 구현(`237499e`) 및 `REQ-044`~`046` 전수 해소(`5a3c629`·`1fe2191`, Web 27/27 · 52.40 kB gzip · Rust 121/121) · `interface_contract.md` 리비전 계약 보강 → **`TASK-008` `Done` · `MS-2` 완료** 후 `MS-3` 경계에서 인계 마감 | `MS-2` | `TASK-007` (`Done`), `TASK-008` (`Done`) | 완료(마감) |
+| #012 | 2026-12-05 | `MS-3` `TASK-009` (`WS /ws/worker` · `WorkerService` · `AgentDaemon` · `--tls-ca`/`--tls-pin` · `rebound_runs` 재귀속 · `30s` 데드맨 · `cancelled_run_ids` 툼스톤 · `up`/`hub` `StdoutLock` 데드락 수정, `bcb2dcb`, 양 feature Rust 136/136 · 실측 유휴 RSS 10.27 MB) 구현 및 `REQ-047` 발송 후 채팅 모드 세션 스위치 마감 | `MS-3` | `TASK-009` (`Review`) | 완료(마감) |
 
 ---
 
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: **`MS-2` 완료** → `MS-3` `TASK-009` (`dot-nexus agent` 상시 대기 데몬) 착수.
+- 다음 순서: **`MS-3` `TASK-009` `REQ-047` 리뷰 응답 확인** → `review.py pull` 반입·처리 → 사인오프 후 `TASK-010`(`AgentAdapter` 5종) 착수.
 
 ---
 
 ## 최근 결정/작업 메모
+
+- 2026-12-05: **`MS-3` `TASK-009` 구현·검증 완료(`bcb2dcb`) 및 `REQ-047` 발행·발송** — 허브 `WS /ws/worker` + `GET /api/v1/workers` + `WorkerService`(`DispatchFence.read() -> WorkerOutboundGate -> HubStore` 단일 직렬화 등록·게이트 연결, 워커 UPSERT·중복 충돌 `409`/인수 티켓·`dnx_c_`·`rebound_runs`/`cancelled_run_ids`/`unknown_run_ids`·고아 `running` 정리, `R4` 세대 보호, `R7` 취소 실행 거부, `MessageStreamDelta` 중계·`ambient` 억제, `LockPromoted` 전달, `ERR_STALE_CONNECTION` 오류 선전송 후 `Close 4001`) + `AgentDaemon`(WS/WSS `--tls-ca`/`--tls-pin` 서명·체인 검증, 비루프백 평문 차단, 무손실 재연결 결과 버퍼링·재귀속, `30s` 데드맨 취소, `1024/10m` `cancelled_run_ids` 툼스톤, `dot-nexus agent` 배선, `up`/`hub` `StdoutLock` 데드락 수정). 양 feature **Rust 136/136 통과** · `fmt`/`clippy --locked` 경고 0건 · 릴리즈 바이너리 실측 유휴 RSS **10.27 MB**(Private 2.05 MB `<= 20 MB`) → `REQ-047` 발행 및 Orca 리뷰어(`6773c870-b64d-40cb-951c-23e2ebf21637`) 발송 후 채팅 모드 세션 스위치 마감(`session_2026-12-05_001.md`).
 
 - 2026-12-04: `REQ-046` (`review_2026-12-04_005.md`, 통과 권고 · Critical 0 · Major 0 · Minor 1 · 기준점 `d458d51` 전진) 반입 및 사인오프 수락 → **`TASK-008` `Done` 및 `MS-2` (`v0.1` 조율) 완료 확정**. Minor 1(`interface_contract.md` §2.4·§2.6·§3.1·§4에 `hub_state.lock_revision`/`kill_switch_revision` 필드명 및 클라이언트 낮은 리비전 폐기·방 플래그 권위 정규화 규칙 보강) 즉시 반영 완료(Web **27/27** · `web/dist/` **52.40 kB gzip** · 양 feature **Rust 121/121 통과**). 다음은 `MS-3` `TASK-009`(`dot-nexus agent` 데몬).
 
@@ -152,3 +156,4 @@
 | #009 | 2026-12-02 | `review_2026-11-30_001` 정리, `MS-2` `TASK-006` 구현 및 `REQ-034` R1~R3 전수 해소(`v5` 영속 `lock_leases` · 트랜잭션 내부 시각 · 승격 계획 단계 검증, Rust 95/95) → `REQ-035` 발행 후 마감 (`session_2026-12-02_001.md`) |
 | #010 | 2026-12-03 | `TASK-006` `REQ-035`~`037` 사인오프(`Done`) · 테스트 도메인 리네임 규칙 도입, `TASK-007` 구현 및 `REQ-038`~`040` 전수 해소(Rust 117/117) → `REQ-041` 최종 재검증 발송 후 마감 (`session_2026-12-03_001.md`) |
 | #011 | 2026-12-04 | `TASK-007` `REQ-041`~`043` 사인오프(`Done`), `TASK-008` 구현 및 `REQ-044`~`046` 전수 해소(`BEGIN DEFERRED` 단일 WAL 스냅샷 · `v6`/`v7` 리비전 순서 보장, Web 27/27 · Rust 121/121) → **`MS-2` 완료** 및 `MS-3` 경계 세션 교체 인계 마감 (`session_2026-12-04_001.md`) |
+| #012 | 2026-12-05 | `MS-3` `TASK-009` 구현·검증 완료(`bcb2dcb`, 양 feature Rust 136/136 · 실측 유휴 RSS 10.27 MB `<= 20 MB`) 및 `REQ-047` 리뷰 요청 발송 후 채팅 모드 세션 스위치 마감 (`session_2026-12-05_001.md`) |
