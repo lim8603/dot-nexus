@@ -951,7 +951,13 @@ async fn run_connected_session(
     let connection_id = registered.connection_id.clone();
     let conn_token = registered.conn_token.clone();
 
-    runtime.active_generation = registered.active_generation.max(1);
+    let next_generation = registered.active_generation.max(1);
+    if next_generation != runtime.active_generation {
+        runtime.active_generation = next_generation;
+        runtime.turn_count_in_gen = 0;
+        runtime.last_context_pct = None;
+        runtime.last_context_metric_kind = None;
+    }
     // Hub is authoritative for the committed active session handle; replace unconditionally so a
     // failed run's local handle can never leak across reconnects (`REQ-050 R2`).
     runtime.active_session_handle = registered.active_session_handle.clone();
@@ -960,17 +966,32 @@ async fn run_connected_session(
 
     // Reconcile `acknowledged_runs` (with hub-committed status), `acknowledged_run_ids`,
     // `cancelled_run_ids`, `unknown_run_ids`, and `rebound_runs` (`REQ-003 R6`, `REQ-009 R2`,
-    // `REQ-047 R2`, `REQ-050 R2`).
+    // `REQ-047 R2`, `REQ-050 R2`, `REQ-051 R1`).
     let mut acked_with_status = HashSet::with_capacity(registered.acknowledged_runs.len());
     for ack in &registered.acknowledged_runs {
         acked_with_status.insert(ack.run_id.as_str());
         apply_acknowledged_run(runtime, &ack.run_id, ack.status);
     }
+    let mut cleared_legacy_statusless_completed = false;
     for ack_id in &registered.acknowledged_run_ids {
         if !acked_with_status.contains(ack_id.as_str()) {
-            // Without an explicit `Succeeded` status from hub, drop without mutating metrics.
+            if let Some(entry) = runtime.active_runs.get(ack_id) {
+                if entry.generation == runtime.active_generation
+                    && matches!(entry.pending_outcome, Some(LocalRunOutcome::Completed(_)))
+                {
+                    cleared_legacy_statusless_completed = true;
+                }
+            }
+            // Without an explicit `Succeeded` status from hub, drop without speculating success.
             apply_acknowledged_run(runtime, ack_id, WorkerRunStatus::Failed);
         }
+    }
+    if cleared_legacy_statusless_completed {
+        // Legacy ID-only hub ack could have committed new context metrics; clear our older
+        // cached context metric so the next heartbeat sends `None` and preserves the hub's
+        // committed `context_pct` via `COALESCE` (`REQ-051 R1`).
+        runtime.last_context_pct = None;
+        runtime.last_context_metric_kind = None;
     }
     let now = Instant::now();
     for cancelled_id in &registered.cancelled_run_ids {

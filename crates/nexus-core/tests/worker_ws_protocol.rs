@@ -944,6 +944,42 @@ async fn ws_worker_emits_run_acked_and_idempotently_acknowledges_committed_runs_
         "failed oversized completion must not overwrite committed active_session_handle"
     );
 
+    // Same-generation heartbeat carrying a stale lower `turn_count_in_gen` and `None` context
+    // metric MUST NOT regress committed turns or overwrite committed `context_pct` (`REQ-051 R1`).
+    send_worker_frame(
+        &mut ws3,
+        &WorkerClientFrame::Heartbeat(WorkerHeartbeatPayload {
+            conn_epoch: reg3.conn_epoch,
+            generation: reg3.active_generation,
+            status: nexus_protocol::WorkerStatus::Idle,
+            context_pct: None,
+            context_metric_kind: None,
+            turn_count_in_gen: 0,
+        }),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let (turns_after_stale_hb, ctx_after_stale_hb): (i64, Option<f64>) = state
+        .store
+        .read(|conn| {
+            conn.query_row(
+                "SELECT turn_count_in_gen, context_pct FROM workers WHERE worker_id = 'ack-worker'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| nexus_protocol::DomainError::validation(e.to_string()))
+        })
+        .await
+        .expect("query ack-worker metrics");
+    assert_eq!(
+        turns_after_stale_hb, 1,
+        "stale heartbeat must not regress committed turn_count_in_gen within the same generation"
+    );
+    assert!(
+        ctx_after_stale_hb.is_some_and(|v| (v - 15.0).abs() < 0.01),
+        "None context_pct heartbeat must preserve committed context_pct, got {ctx_after_stale_hb:?}"
+    );
+
     shutdown.cancel();
     let _ = server_handle.await;
     let _ = std::fs::remove_dir_all(&dir);

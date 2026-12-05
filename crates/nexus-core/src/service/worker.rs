@@ -250,12 +250,14 @@ impl WorkerService {
                     let active_gen = u64::try_from(active_gen_i).unwrap_or(1).max(1);
 
                     if generation == active_gen {
+                        // Never regress committed `turn_count_in_gen` within the same generation
+                        // on stale heartbeats (e.g. mixed-version reconnects, `REQ-051 R1`).
                         tx.execute(
                             "UPDATE workers
                              SET status = ?1,
                                  context_pct = COALESCE(?2, context_pct),
                                  context_metric_kind = COALESCE(?3, context_metric_kind),
-                                 turn_count_in_gen = ?4,
+                                 turn_count_in_gen = MAX(turn_count_in_gen, ?4),
                                  last_heartbeat_at = ?5,
                                  updated_at = ?5
                              WHERE worker_id = ?6",

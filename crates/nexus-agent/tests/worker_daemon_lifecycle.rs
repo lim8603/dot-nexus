@@ -28,9 +28,9 @@ use nexus_protocol::ws::{
     WorkerClientFrame, WorkerRegisteredPayload, WorkerServerFrame,
 };
 use nexus_protocol::{
-    AdapterKind, ContextMetric, ExecutionMode, HumanRole, KillSwitchRequest, KillSwitchScope,
-    KillSwitchStateDto, PostMessageRequest, RunTriggerKind, SecretToken, TokenUsage,
-    WorkerRunStatus, WorkerStatus, new_uuid_v7,
+    AdapterKind, ContextMetric, ContextMetricKind, ExecutionMode, HumanRole, KillSwitchRequest,
+    KillSwitchScope, KillSwitchStateDto, PostMessageRequest, RunTriggerKind, SecretToken,
+    TokenUsage, WorkerRunStatus, WorkerStatus, new_uuid_v7,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -2985,6 +2985,268 @@ async fn daemon_does_not_apply_session_or_metrics_when_hub_acks_failed_live_or_o
         .expect("lock")
         .clone();
     assert_eq!(handles, vec![None, None, None]);
+
+    shutdown.cancel();
+    let _ = daemon_handle.await;
+    let _ = server_task.await;
+    let _ = std::fs::remove_dir_all(&worktree);
+}
+
+#[tokio::test]
+async fn daemon_clears_stale_context_metrics_after_legacy_id_only_reconnect_ack() {
+    let worktree = make_temp_dir("dot-nexus-wt-r1-legacy-id-only-ack");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock ws");
+    let mock_addr = listener.local_addr().expect("mock addr");
+
+    let (hb_tx, hb_rx) = oneshot::channel::<Vec<(u32, Option<f32>, Option<ContextMetricKind>)>>();
+
+    let server_task = tokio::spawn(async move {
+        let send_srv = |frame: WorkerServerFrame| {
+            WsMessage::Text(serde_json::to_string(&frame).unwrap().into())
+        };
+        let make_dispatch = |rid: &str| {
+            WorkerServerFrame::DispatchRequest(DispatchRequestPayload {
+                run_id: rid.to_owned(),
+                generation: 1,
+                execution_mode: ExecutionMode::Normal,
+                room_id: "general".to_owned(),
+                thread_id: None,
+                trigger_kind: RunTriggerKind::Mention,
+                mission_phase: None,
+                mission_task_id: None,
+                mission_task_revision: None,
+                prompt_md: format!("prompt-{rid}"),
+                ambient_policy_md: None,
+                recent_context: Vec::new(),
+                assigned_skills: Vec::new(),
+                session_handle: None,
+                blind_mode: false,
+            })
+        };
+
+        let mut observed_heartbeats = Vec::new();
+
+        // Connection 1:
+        // - Run A completes (`pct = 25.0`, `handle = "sess-a"`) and receives live `run.acked(Succeeded)`.
+        // - Run B completes (`pct = 62.0`, `handle = "sess-b"`) and the legacy hub drops the socket
+        //   right before sending `run.acked`.
+        {
+            let (stream, _) = listener.accept().await.expect("accept 1");
+            let mut ws = tokio_tungstenite::accept_async(stream).await.expect("ws 1");
+            let _ = ws.next().await.expect("reg 1");
+            ws.send(send_srv(WorkerServerFrame::Registered(
+                WorkerRegisteredPayload {
+                    connection_id: "legacy-c1".to_owned(),
+                    conn_epoch: 1,
+                    conn_token: SecretToken::new("dnx_c_legacy_1"),
+                    active_generation: 1,
+                    active_session_handle: None,
+                    assigned_skills: Vec::new(),
+                    pending_handoff: None,
+                    rebound_runs: Vec::new(),
+                    acknowledged_run_ids: Vec::new(),
+                    acknowledged_runs: Vec::new(),
+                    cancelled_run_ids: Vec::new(),
+                    unknown_run_ids: Vec::new(),
+                    kill_switch: KillSwitchStateDto::default(),
+                },
+            )))
+            .await
+            .expect("send reg 1");
+
+            ws.send(send_srv(make_dispatch("legacy-run-a")))
+                .await
+                .expect("dispatch a");
+
+            let mut acked_a = false;
+            let mut dispatched_b = false;
+            while let Some(Ok(msg)) = ws.next().await {
+                if let WsMessage::Text(t) = msg {
+                    match serde_json::from_str::<WorkerClientFrame>(&t).expect("decode 1") {
+                        WorkerClientFrame::RunCompleted(p) if p.run_id == "legacy-run-a" => {
+                            ws.send(send_srv(WorkerServerFrame::RunAcked(RunAckedPayload {
+                                run_id: p.run_id,
+                                status: WorkerRunStatus::Succeeded,
+                            })))
+                            .await
+                            .expect("ack a");
+                            acked_a = true;
+                        }
+                        WorkerClientFrame::Heartbeat(hb) if acked_a && !dispatched_b => {
+                            observed_heartbeats.push((
+                                hb.turn_count_in_gen,
+                                hb.context_pct,
+                                hb.context_metric_kind,
+                            ));
+                            ws.send(send_srv(make_dispatch("legacy-run-b")))
+                                .await
+                                .expect("dispatch b");
+                            dispatched_b = true;
+                        }
+                        WorkerClientFrame::RunCompleted(p) if p.run_id == "legacy-run-b" => {
+                            // Drop socket BEFORE sending `run.acked` for B.
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Connection 2:
+        // - Simulate a legacy hub that sends ONLY `acknowledged_run_ids: ["legacy-run-b"]` with an
+        //   empty `acknowledged_runs: []` (and authoritative `active_session_handle: Some("sess-b")`).
+        // - Verify the daemon's next heartbeat sends `context_pct: None` / `context_metric_kind: None`
+        //   instead of overwriting hub's committed 62% with stale 25%, and then Run C updates
+        //   metrics cleanly on live `run.acked(Succeeded)`.
+        {
+            let (stream, _) = listener.accept().await.expect("accept 2");
+            let mut ws = tokio_tungstenite::accept_async(stream).await.expect("ws 2");
+            let first = ws.next().await.expect("reg 2").expect("ok");
+            if let WsMessage::Text(txt) = first {
+                match serde_json::from_str::<WorkerClientFrame>(&txt).expect("decode reg 2") {
+                    WorkerClientFrame::Register(reg) => {
+                        assert_eq!(reg.active_run_ids, vec!["legacy-run-b".to_owned()]);
+                    }
+                    other => panic!("expected Register on reconnect, got {other:?}"),
+                }
+            }
+            ws.send(send_srv(WorkerServerFrame::Registered(
+                WorkerRegisteredPayload {
+                    connection_id: "legacy-c2".to_owned(),
+                    conn_epoch: 2,
+                    conn_token: SecretToken::new("dnx_c_legacy_2"),
+                    active_generation: 1,
+                    active_session_handle: Some("sess-b".to_owned()),
+                    assigned_skills: Vec::new(),
+                    pending_handoff: None,
+                    rebound_runs: Vec::new(),
+                    acknowledged_run_ids: vec!["legacy-run-b".to_owned()],
+                    acknowledged_runs: Vec::new(),
+                    cancelled_run_ids: Vec::new(),
+                    unknown_run_ids: Vec::new(),
+                    kill_switch: KillSwitchStateDto::default(),
+                },
+            )))
+            .await
+            .expect("send reg 2");
+
+            let mut dispatched_c = false;
+            let mut acked_c = false;
+            while let Some(Ok(msg)) = ws.next().await {
+                if let WsMessage::Text(t) = msg {
+                    match serde_json::from_str::<WorkerClientFrame>(&t).expect("decode 2") {
+                        WorkerClientFrame::Heartbeat(hb) if !dispatched_c => {
+                            observed_heartbeats.push((
+                                hb.turn_count_in_gen,
+                                hb.context_pct,
+                                hb.context_metric_kind,
+                            ));
+                            ws.send(send_srv(make_dispatch("legacy-run-c")))
+                                .await
+                                .expect("dispatch c");
+                            dispatched_c = true;
+                        }
+                        WorkerClientFrame::RunCompleted(p) if p.run_id == "legacy-run-c" => {
+                            ws.send(send_srv(WorkerServerFrame::RunAcked(RunAckedPayload {
+                                run_id: p.run_id,
+                                status: WorkerRunStatus::Succeeded,
+                            })))
+                            .await
+                            .expect("ack c");
+                            acked_c = true;
+                        }
+                        WorkerClientFrame::Heartbeat(hb) if acked_c => {
+                            observed_heartbeats.push((
+                                hb.turn_count_in_gen,
+                                hb.context_pct,
+                                hb.context_metric_kind,
+                            ));
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let _ = hb_tx.send(observed_heartbeats);
+    });
+
+    let adapter = Arc::new(ScriptedAdapter::new(vec![
+        ScriptedBehavior::CustomResult(AdapterInvokeResult {
+            final_text: "reply-a".to_owned(),
+            reasoning_text: None,
+            session_handle: Some("sess-a".to_owned()),
+            usage: None,
+            context_metric: ContextMetric::Exact { pct: 25.0 },
+        }),
+        ScriptedBehavior::CustomResult(AdapterInvokeResult {
+            final_text: "reply-b".to_owned(),
+            reasoning_text: None,
+            session_handle: Some("sess-b".to_owned()),
+            usage: None,
+            context_metric: ContextMetric::Exact { pct: 62.0 },
+        }),
+        ScriptedBehavior::CustomResult(AdapterInvokeResult {
+            final_text: "reply-c".to_owned(),
+            reasoning_text: None,
+            session_handle: Some("sess-c".to_owned()),
+            usage: None,
+            context_metric: ContextMetric::Exact { pct: 74.0 },
+        }),
+    ]));
+
+    let mut cfg = AgentDaemonConfig::with_defaults(
+        format!("http://{mock_addr}"),
+        "legacy-id-ack-worker",
+        AdapterKind::ClaudeCode,
+        &worktree,
+    );
+    cfg.heartbeat_interval = Duration::from_millis(60);
+    cfg.reconnect_initial_backoff = Duration::from_millis(40);
+    cfg.reconnect_max_backoff = Duration::from_millis(80);
+
+    let daemon = AgentDaemon::with_adapter(cfg, adapter.clone());
+    let shutdown = CancellationToken::new();
+    let daemon_handle = {
+        let d = daemon.clone();
+        let s = shutdown.clone();
+        tokio::spawn(async move { d.run_until(s).await })
+    };
+
+    let heartbeats = tokio::time::timeout(Duration::from_secs(5), hb_rx)
+        .await
+        .expect("legacy id-only ack scenario completed")
+        .expect("recv heartbeats");
+
+    assert_eq!(heartbeats.len(), 3);
+    // After live Succeeded ack for A: 1 turn, 25%.
+    assert_eq!(
+        heartbeats[0],
+        (1, Some(25.0), Some(ContextMetricKind::Exact))
+    );
+    // After legacy ID-only ack for B: daemon does NOT speculate success (turns stays 1) AND clears
+    // stale cached context_pct to None so hub's committed 62% is NOT overwritten by stale 25%.
+    assert_eq!(heartbeats[1], (1, None, None));
+    // After live Succeeded ack for C: fresh metric 74% is reported cleanly.
+    assert_eq!(
+        heartbeats[2],
+        (2, Some(74.0), Some(ContextMetricKind::Exact))
+    );
+
+    // Run C must still receive the hub-authoritative `sess-b` synced from `worker.registered`.
+    let handles = adapter
+        .invoked_session_handles
+        .lock()
+        .expect("lock")
+        .clone();
+    assert_eq!(
+        handles,
+        vec![None, Some("sess-a".to_owned()), Some("sess-b".to_owned())]
+    );
 
     shutdown.cancel();
     let _ = daemon_handle.await;
