@@ -25,7 +25,7 @@
 | `TASK-006` | 공유 자원 락 · Fencing Token(`lease_id`) · FIFO 대기 큐 원자 승격 · 복구 엔진 | `MS-2` | Done | 100% | 없음 (`REQ-037` 0/0/2 사인오프 + R1·R2 보완 및 테스트 도메인 리네임 `199d15c`, Rust 98/98 통과) |
 | `TASK-007` | 동적 지휘자 · 멘션 파서 · 방 턴 예산 · Kill Switch/Resume · `DispatchFence`/`WorkerOutboundGate` · `admin` CLI | `MS-2` | Done | 100% | 없음 (`REQ-043` 통과 권고 0/0/1 · 기준점 `1a6cd8c` 전진 · Minor 1 보완 `41ee246`, Rust 120/120 통과) |
 | `TASK-008` | Web UI 좌측 락/FIFO 패널 · 상단 지휘자/턴예산/Kill Switch 바 · 우측 워커 기본 패널 연동 | `MS-2` | Done | 100% | 없음 (`REQ-046` 통과 권고 0/0/1 · 기준점 `d458d51` 전진 · Minor 1 `interface_contract.md` 즉시 반영, Web 27/27 · 52.40 kB gzip · Rust 121/121 통과) |
-| `TASK-009` | `dot-nexus agent` 상시 대기 데몬 (`WS /ws/worker`, `conn_epoch`/`dnx_c_`, 재연결 `rebound_runs` 조정, 단절 `30s` 데드맨 취소, `cancelled_run_ids` 툼스톤) | `MS-3` | Review | 99% | `REQ-049` 재검증 대기 (`c648c0d`, `REQ-048` R1~R2 전수 해소 · 양 feature Rust 145/145 · 실측 유휴 RSS 10.27 MB) |
+| `TASK-009` | `dot-nexus agent` 상시 대기 데몬 (`WS /ws/worker`, `conn_epoch`/`dnx_c_`, 재연결 `rebound_runs` 조정, 단절 `30s` 데드맨 취소, `cancelled_run_ids` 툼스톤) | `MS-3` | Review | 99% | `REQ-050` 최종 재검증 대기 (`46eac6f`, `REQ-049` R1~R2 전수 해소 · 양 feature Rust 147/147 · 실측 유휴 RSS 10.27 MB) |
 
 ---
 
@@ -51,11 +51,13 @@
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: **`MS-3` `TASK-009` `REQ-049` 재검증 응답 확인** → `review.py pull` 반입·처리 → 사인오프 후 `TASK-010`(`AgentAdapter` 5종) 착수.
+- 다음 순서: **`MS-3` `TASK-009` `REQ-050` 최종 재검증 응답 확인** → `review.py pull` 반입·처리 → 사인오프 후 `TASK-010`(`AgentAdapter` 5종) 착수.
 
 ---
 
 ## 최근 결정/작업 메모
+
+- 2026-12-05: **`REQ-049` (`review_2026-12-05_003.md`, Critical 0 · Major 2 · Minor 0) 반입 및 R1~R2 전수 해소(`46eac6f`) → `REQ-050` 최종 재검증 발행·발송** — ① `worker.rs` `handle_run_completed`에서 `final_text > 256 KiB` 또는 비유한 `context_pct` 위반 시 `handle_run_failed`로 위임해 연결·소유권·취소·세대·멱등 검증 후 `failed` 마감·실패 요약 게시·`idle` 복구·`run.acked(failed)` 회신 및 후속 대기열 수거 보장(R1), ② `daemon.rs`에서 스트림 델타(유한 128, `try_send`)와 어댑터 종료 알림(무제한 `unbounded_channel`)을 완전 분리하고 `JoinHandle` 감독 태스크로 델타 폭주 중 패닉 시에도 정확히 1회 슬롯 해제·실패 보고·후속 진행 보장(R2) + `interface_contract.md` §3.2 동기화. 양 feature `fmt`/`clippy --locked` 경고 0건 · **Rust 147/147 통과**.
 
 - 2026-12-05: **`REQ-048` (`review_2026-12-05_002.md`, Critical 0 · Major 2 · Minor 0) 반입 및 R1~R2 전수 해소(`c648c0d`) → `REQ-049` 재검증 발행·발송** — ① `daemon.rs` `in_flight_adapter_runs` + `AdapterSlotGuard`로 서버 보고 집합(`active_runs`)과 실제 어댑터 생존 슬롯을 분리해 취소·데드맨 후 어댑터 실제 반환(`Finished`) 전까지 후속 작업 겹침 차단(R1), ② `transport/ws.rs` `error.details.{run_id, retryable}` 첨부 및 `daemon.rs` 확인 시한(`outcome_ack_timeout`)·백오프 재전송·확정 거절(`ERR_RUN_CANCELLED` 등) 즉시 정리·상한 초과 재연결 재조정 구현(R2) + `interface_contract.md` §3.2 동기화. 양 feature `fmt`/`clippy --locked` 경고 0건 · **Rust 145/145 통과**.
 
