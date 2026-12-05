@@ -5,17 +5,18 @@
 //! immediately closed for EOF). Supports both plain-text streaming stdout and optional
 //! structured JSON metadata output (`{"final_text": ..., "session_handle": ..., "context_pct": ...}`).
 //!
-//! Security boundary (`REQ-003 R1`, `REQ-052 R2`, `REQ-053 R2/R3`):
+//! Security boundary (`REQ-003 R1`, `REQ-052 R2`, `REQ-053 R2/R3`, `REQ-054 R1`, `REQ-055 R1`):
 //! - `supports_enforced_readonly_plan()` returns `false` until [`Self::verify_readonly_sandbox`]
 //!   (invoked automatically by [`crate::AgentDaemon::run_until`] via
 //!   [`AgentAdapter::verify_runtime_capabilities`] before `worker.register`) verifies the wrapper
 //!   against the ACTUAL canonicalized target worktree using the shared process-tree runner
 //!   ([`crate::process::run_managed_process`]: Windows Job Object / Unix ProcessGroup, bounded
 //!   streaming stdout/stderr drain, hard timeout, and full descendant cleanup).
-//! - The worktree probe distinguishes policy denial from generic launch/crash failures by
-//!   requiring the sandboxed probe to (1) read a unique sentinel file inside the target worktree
-//!   and emit `PROBE_READ_OK:<sentinel>` AND (2) fail to create a sibling write-probe file in the
-//!   same worktree while emitting `PROBE_WRITE_DENIED` (with the write-probe file absent on disk).
+//! - The worktree probe distinguishes genuine OS policy denial from crashes or path errors by
+//!   requiring the sandboxed probe to (1) read unique root and nested sentinel files inside the
+//!   target worktree (`PROBE_READ_OK:<s1>:<s2>`), (2) receive OS permission denial on all 6
+//!   mutation checks (root & nested create/modify/delete), (3) leave the host disk fixtures
+//!   completely intact, AND (4) exit cleanly with status `0` (`outcome.status.success()`).
 //! - Unsandboxed or unverified `ExecutionMode::ReadOnlyPlan` invocations (or invocations targeting
 //!   a different worktree than the verified one) are rejected immediately with
 //!   [`AdapterError::ReadOnlyPlanUnsupported`] without spawning any child process.
@@ -439,6 +440,19 @@ async fn verify_worktree_readonly_enforcement(
         )));
     }
 
+    // 4. The wrapper process itself MUST exit cleanly (`status.success()`); a non-zero exit after
+    //    emitting probe markers indicates a broken teardown/wrapper configuration that would fail
+    //    real `ReadOnlyPlan` invocations (`REQ-055 R1`).
+    if !outcome.status.success() {
+        return Err(DomainError::validation(format!(
+            "--readonly-sandbox-cmd '{}' exited abnormally after worktree read-only verification on '{}' (exit={:?}, stderr='{}').",
+            sandbox[0],
+            canonical_worktree.display(),
+            outcome.status.code(),
+            outcome.stderr_excerpt.trim()
+        )));
+    }
+
     Ok(())
 }
 
@@ -474,7 +488,8 @@ fn build_combined_worktree_probe_args(
              Check-Deny 'ROOT_DELETE' {{ [System.IO.File]::Delete($rPath) }}; \
              Check-Deny 'SUB_CREATE'  {{ [System.IO.File]::WriteAllText($sCreate, 'x') }}; \
              Check-Deny 'SUB_MODIFY'  {{ [System.IO.File]::AppendAllText($sExist, 'x') }}; \
-             Check-Deny 'SUB_DELETE'  {{ [System.IO.File]::Delete($sExist) }}"
+             Check-Deny 'SUB_DELETE'  {{ [System.IO.File]::Delete($sExist) }}; \
+             exit 0"
         );
         let encoded = encode_utf16le_base64(&ps_script);
         vec![
@@ -522,6 +537,7 @@ if err=$( rm -f "$se" 2>&1 ); then
 else
   classify_err SUB_DELETE "$err"
 fi
+exit 0
 "#;
         vec![
             OsString::from("/bin/sh"),

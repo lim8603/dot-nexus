@@ -1079,6 +1079,35 @@ trap 'chmod -R u+w "{mismatch_temp_str}"' EXIT
         ),
     );
 
+    // Wrapper that genuinely enforces OS read-only policy and runs the probe to completion, but
+    // exits non-zero during teardown -> MUST be rejected before advertising capability (`REQ-055 R1`).
+    let post_probe_fail_sandbox = write_passthrough_wrapper_script(
+        &bin_dir,
+        "post_probe_fail_sandbox",
+        r#"
+$argv = @($args)
+if ($argv.Count -eq 0) { exit 2 }
+$prog = $argv[0]
+$rest = if ($argv.Count -gt 1) { @($argv[1..($argv.Count - 1)]) } else { @() }
+$cwd = (Get-Location).ProviderPath
+& icacls $cwd /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)(RX)" | Out-Null
+try {
+    & $prog @rest
+} finally {
+    & icacls $cwd /reset /T | Out-Null
+}
+[Console]::Error.WriteLine("sandbox teardown failure")
+exit 42
+"#,
+        r#"
+chmod -R a-w .
+trap 'chmod -R u+w .' EXIT
+"$@"
+echo "sandbox teardown failure" >&2
+exit 42
+"#,
+    );
+
     // Crashing wrapper that exits 1 immediately without completing read verification -> MUST BE
     // REJECTED as an execution failure, NOT mistaken for write-deny policy (`REQ-053 R2`).
     let crashing_sandbox = write_mock_cli_script(
@@ -1245,6 +1274,26 @@ exit 0
         .expect_err("root-create-only wrapper leaving existing/nested files writable must fail");
     assert_eq!(partial_err.code, ErrorCode::ErrValidation);
     assert!(!partial_adapter.supports_enforced_readonly_plan());
+
+    // 2b-4. Wrapper that passes all probe markers & disk checks but exits non-zero on teardown
+    //       MUST fail verification and keep capability `false` (`REQ-055 R1`).
+    let mut post_fail_cfg = GenericCommandConfig::new(responder.clone(), Vec::new());
+    post_fail_cfg.readonly_sandbox_command =
+        Some(vec![post_probe_fail_sandbox.to_string_lossy().into_owned()]);
+    let post_fail_adapter =
+        GenericCommandAdapter::try_new(post_fail_cfg).expect("static config ok");
+    let post_fail_err = post_fail_adapter
+        .verify_readonly_sandbox(&worktree)
+        .await
+        .expect_err("wrapper exiting non-zero after probe markers must fail verification");
+    assert_eq!(post_fail_err.code, ErrorCode::ErrValidation);
+    assert!(
+        post_fail_err.message.contains("42")
+            && post_fail_err.message.contains("sandbox teardown failure"),
+        "expected exit code and stderr excerpt in error, got: {}",
+        post_fail_err.message
+    );
+    assert!(!post_fail_adapter.supports_enforced_readonly_plan());
 
     // 2c. Leader-exit wrapper leaving an open stdout-holding descendant MUST time out within the
     //     probe deadline AND terminate the surviving descendant tree (`REQ-053 R3`).
