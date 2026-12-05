@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
@@ -294,6 +294,7 @@ where
         validate_and_canonicalize_worktree(&spec.worktree_path).map_err(|err| {
             AdapterError::BackendFailure(format!("invalid adapter worktree: {}", err.message))
         })?;
+    let process_cwd = to_process_cwd(&canonical_worktree);
 
     let clean_env = build_clean_env(&spec.extra_allowed_env_keys, &spec.extra_env)?;
     let has_stdin = spec.stdin_bytes.is_some();
@@ -308,7 +309,7 @@ where
 
     let mut wrapped = TokioCommandWrap::with_new(&spec.program, |cmd| {
         cmd.args(&spec.args)
-            .current_dir(&canonical_worktree)
+            .current_dir(&process_cwd)
             .env_clear()
             .envs(clean_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .stdin(if has_stdin {
@@ -592,9 +593,43 @@ async fn terminate_child_tree(child: &mut Box<dyn TokioChildWrapper>) {
     }
 }
 
+/// Converts an OS-canonicalized physical worktree path into a child-process-friendly working
+/// directory. On Windows, `std::fs::canonicalize` adds a `\\?\` verbatim prefix that `cmd.exe`
+/// and Windows PowerShell 5.1 reject or misresolve as a current directory (falling back to
+/// `C:\Windows`). Stripping the verbatim prefix for standard-length physical drive/UNC paths
+/// preserves the already-resolved canonical target while keeping child shells in the real worktree.
+fn to_process_cwd(canonical: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(raw) = canonical.to_str() {
+            if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
+                let candidate = format!(r"\\{unc_rest}");
+                if candidate.len() < 248 {
+                    return PathBuf::from(candidate);
+                }
+            } else if let Some(drive_rest) = raw.strip_prefix(r"\\?\") {
+                let bytes = drive_rest.as_bytes();
+                if bytes.len() >= 3
+                    && bytes[0].is_ascii_alphabetic()
+                    && bytes[1] == b':'
+                    && bytes[2] == b'\\'
+                    && drive_rest.len() < 248
+                {
+                    return PathBuf::from(drive_rest);
+                }
+            }
+        }
+    }
+    canonical.to_path_buf()
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    use super::to_process_cwd;
     use super::{build_clean_env, contains_forbidden_token_value, is_forbidden_env_key};
+    #[cfg(windows)]
+    use std::path::Path;
 
     #[test]
     fn clean_env_blocks_hub_secrets_and_token_prefixes() {
@@ -625,5 +660,20 @@ mod tests {
             .expect("safe override allowed");
         assert!(clean.iter().any(|(k, v)| k == "CUSTOM_OK" && v == "hello"));
         assert!(!clean.iter().any(|(k, _)| is_forbidden_env_key(k)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn to_process_cwd_strips_verbatim_prefix_for_standard_windows_paths() {
+        assert_eq!(
+            to_process_cwd(Path::new(r"\\?\C:\Users\dev\repo")),
+            Path::new(r"C:\Users\dev\repo")
+        );
+        assert_eq!(
+            to_process_cwd(Path::new(r"\\?\UNC\server\share\repo")),
+            Path::new(r"\\server\share\repo")
+        );
+        let long_path = format!(r"\\?\C:\{}", "a".repeat(250));
+        assert_eq!(to_process_cwd(Path::new(&long_path)), Path::new(&long_path));
     }
 }

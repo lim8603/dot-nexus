@@ -1,23 +1,29 @@
-//! Generic Command adapter (`ADR-003`, `interface_contract.md` §5, `REQ-003 R1`, `REQ-052 R2/R4`).
+//! Generic Command adapter (`ADR-003`, `interface_contract.md` §5, `REQ-003 R1`,
+//! `REQ-052 R2/R4`, `REQ-053 R2/R3`).
 //!
 //! Executes a configured local executable + argv list with prompt piped over stdin (and
 //! immediately closed for EOF). Supports both plain-text streaming stdout and optional
 //! structured JSON metadata output (`{"final_text": ..., "session_handle": ..., "context_pct": ...}`).
 //!
-//! Security boundary (`REQ-003 R1`, `REQ-052 R2`):
-//! - `supports_enforced_readonly_plan()` returns `false` by default.
-//! - When `readonly_sandbox_command` is configured, [`GenericCommandAdapter::try_new`] actively
-//!   verifies that the wrapper executable exists and enforces read-only isolation in an external
-//!   temporary probe directory (read succeeds AND write fails with no file created). Unverified
-//!   or failing wrappers are rejected at construction/registration time with `ERR_VALIDATION`.
-//! - Unsandboxed `ExecutionMode::ReadOnlyPlan` invocations are rejected immediately with
+//! Security boundary (`REQ-003 R1`, `REQ-052 R2`, `REQ-053 R2/R3`):
+//! - `supports_enforced_readonly_plan()` returns `false` until [`Self::verify_readonly_sandbox`]
+//!   (invoked automatically by [`crate::AgentDaemon::run_until`] via
+//!   [`AgentAdapter::verify_runtime_capabilities`] before `worker.register`) verifies the wrapper
+//!   against the ACTUAL canonicalized target worktree using the shared process-tree runner
+//!   ([`crate::process::run_managed_process`]: Windows Job Object / Unix ProcessGroup, bounded
+//!   streaming stdout/stderr drain, hard timeout, and full descendant cleanup).
+//! - The worktree probe distinguishes policy denial from generic launch/crash failures by
+//!   requiring the sandboxed probe to (1) read a unique sentinel file inside the target worktree
+//!   and emit `PROBE_READ_OK:<sentinel>` AND (2) fail to create a sibling write-probe file in the
+//!   same worktree while emitting `PROBE_WRITE_DENIED` (with the write-probe file absent on disk).
+//! - Unsandboxed or unverified `ExecutionMode::ReadOnlyPlan` invocations (or invocations targeting
+//!   a different worktree than the verified one) are rejected immediately with
 //!   [`AdapterError::ReadOnlyPlanUnsupported`] without spawning any child process.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
-use std::process::{Command as StdCommand, Stdio};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use nexus_protocol::{AdapterKind, DomainError, ExecutionMode, TokenUsage, new_uuid_v7};
@@ -33,16 +39,20 @@ use crate::adapters::{
     EstimatedContextTracker, MAX_ADAPTER_FINAL_TEXT_BYTES, MAX_ADAPTER_REASONING_BYTES,
     append_bounded, compose_cli_prompt, emit_event, non_zero_exit_error,
 };
+use crate::daemon::validate_and_canonicalize_worktree;
 use crate::process::{
-    DEFAULT_MAX_STDOUT_TOTAL_BYTES, ManagedProcessSpec, build_clean_env,
-    contains_forbidden_token_value, is_forbidden_env_key, run_managed_process,
+    DEFAULT_MAX_STDOUT_TOTAL_BYTES, ManagedProcessSpec, contains_forbidden_token_value,
+    is_forbidden_env_key, run_managed_process,
 };
 
 /// Default model identifier reported for generic command workers.
 pub const DEFAULT_GENERIC_MODEL_ID: &str = "generic-command";
 
-/// Hard timeout for each self-probe command during `readonly_sandbox_command` verification.
-const SANDBOX_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Hard timeout for the sandbox verification probe executed via `run_managed_process`.
+const SANDBOX_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum stdout bytes accepted from the sandbox verification probe (`64 KiB`).
+const SANDBOX_PROBE_MAX_STDOUT_BYTES: usize = 64 * 1024;
 
 /// Extra framing overhead allowed for structured JSON output envelopes beyond text+reasoning caps.
 const JSON_ENVELOPE_OVERHEAD_BYTES: usize = 16 * 1024;
@@ -70,8 +80,8 @@ pub struct GenericCommandConfig {
     /// Stdin wire format (`PromptText` or `JsonEnvelope`).
     pub stdin_mode: GenericStdinMode,
     /// Optional OS-enforced read-only sandbox command prefix (e.g. `bwrap --ro-bind / / --`).
-    /// When `None`, `supports_enforced_readonly_plan()` returns `false` (`REQ-003 R1`).
-    /// When `Some`, [`GenericCommandAdapter::try_new`] verifies read-allow + write-deny isolation.
+    /// Must pass [`GenericCommandAdapter::verify_readonly_sandbox`] on the target worktree before
+    /// `supports_enforced_readonly_plan()` returns `true` (`REQ-053 R2/R3`).
     pub readonly_sandbox_command: Option<Vec<String>>,
     /// Explicit additional environment pairs validated by Clean Env (`R1`).
     pub extra_env: Vec<(String, String)>,
@@ -81,6 +91,8 @@ pub struct GenericCommandConfig {
     pub max_reasoning_bytes: usize,
     /// Maximum cumulative stdout bytes per run (defaults to `8 MiB`).
     pub max_stdout_total_bytes: usize,
+    /// Optional override for sandbox probe timeout (defaults to `5s`).
+    pub sandbox_probe_timeout: Duration,
 }
 
 impl GenericCommandConfig {
@@ -97,6 +109,7 @@ impl GenericCommandConfig {
             max_final_text_bytes: MAX_ADAPTER_FINAL_TEXT_BYTES,
             max_reasoning_bytes: MAX_ADAPTER_REASONING_BYTES,
             max_stdout_total_bytes: DEFAULT_MAX_STDOUT_TOTAL_BYTES,
+            sandbox_probe_timeout: SANDBOX_PROBE_TIMEOUT,
         }
     }
 }
@@ -119,19 +132,30 @@ struct GenericJsonOutput {
 #[derive(Debug)]
 pub struct GenericCommandAdapter {
     config: GenericCommandConfig,
-    verified_readonly_sandbox: bool,
+    /// Canonicalized worktree path on which `readonly_sandbox_command` passed live read-allow +
+    /// write-deny verification (`None` until verified, `REQ-053 R2`).
+    verified_readonly_worktree: Arc<Mutex<Option<PathBuf>>>,
     estimator: Arc<EstimatedContextTracker>,
 }
 
 impl GenericCommandAdapter {
-    /// Validates configuration (including active read-allow + write-deny verification when
-    /// `readonly_sandbox_command` is configured, `REQ-052 R2`) and creates a
-    /// [`GenericCommandAdapter`].
+    /// Validates static configuration and creates a [`GenericCommandAdapter`].
+    ///
+    /// Note: When `readonly_sandbox_command` is configured, `supports_enforced_readonly_plan()`
+    /// stays `false` until [`Self::verify_readonly_sandbox`] succeeds against the actual target
+    /// worktree (`REQ-053 R2/R3`).
     pub fn try_new(config: GenericCommandConfig) -> Result<Self, DomainError> {
         if config.program.as_os_str().is_empty() {
             return Err(DomainError::validation(
                 "GenericCommandAdapter requires a non-empty --adapter-bin executable path.",
             ));
+        }
+        if let Some(sandbox) = config.readonly_sandbox_command.as_ref() {
+            if sandbox.is_empty() || sandbox[0].trim().is_empty() {
+                return Err(DomainError::validation(
+                    "--readonly-sandbox-cmd must start with a non-empty sandbox executable.",
+                ));
+            }
         }
         for (k, v) in &config.extra_env {
             if is_forbidden_env_key(k) {
@@ -146,29 +170,69 @@ impl GenericCommandAdapter {
             }
         }
 
-        let verified_readonly_sandbox =
-            if let Some(sandbox) = config.readonly_sandbox_command.as_ref() {
-                verify_readonly_sandbox_wrapper(sandbox, &config.extra_env)?;
-                true
-            } else {
-                false
-            };
-
         Ok(Self {
             config,
-            verified_readonly_sandbox,
+            verified_readonly_worktree: Arc::new(Mutex::new(None)),
             estimator: Arc::new(EstimatedContextTracker::new_default()),
         })
     }
 
-    /// Resolves `(program, args)` for a single invocation, prepending the verified read-only
-    /// sandbox wrapper when `execution_mode == ExecutionMode::ReadOnlyPlan`.
+    /// Actively verifies `readonly_sandbox_command` against the ACTUAL target `worktree_path`
+    /// using the shared [`run_managed_process`] containment engine (`REQ-053 R2/R3`).
+    ///
+    /// When `readonly_sandbox_command` is `None`, this is a no-op (`supports_enforced_readonly_plan`
+    /// remains `false`).
+    pub async fn verify_readonly_sandbox(&self, worktree_path: &Path) -> Result<(), DomainError> {
+        let Some(sandbox) = self.config.readonly_sandbox_command.as_ref() else {
+            return Ok(());
+        };
+
+        // Reset verification state until this worktree passes all probes.
+        if let Ok(mut guard) = self.verified_readonly_worktree.lock() {
+            *guard = None;
+        }
+
+        let canonical_worktree = validate_and_canonicalize_worktree(worktree_path)?;
+
+        // If `program` specifies a filesystem path (contains a path separator), confirm it exists
+        // before advertising read-only plan capability (`REQ-053 R2`).
+        let prog_str = self.config.program.to_string_lossy();
+        if (prog_str.contains('/') || prog_str.contains('\\')) && !self.config.program.exists() {
+            return Err(DomainError::validation(format!(
+                "GenericCommandAdapter --adapter-bin '{}' does not exist.",
+                self.config.program.display()
+            )));
+        }
+
+        verify_worktree_readonly_enforcement(
+            sandbox,
+            &canonical_worktree,
+            &self.config.extra_env,
+            self.config.sandbox_probe_timeout,
+        )
+        .await?;
+
+        if let Ok(mut guard) = self.verified_readonly_worktree.lock() {
+            *guard = Some(canonical_worktree);
+        }
+        Ok(())
+    }
+
+    /// Resolves `(program, args)` for a single invocation, requiring `verified_readonly_worktree`
+    /// to match `canonical_worktree` when `execution_mode == ExecutionMode::ReadOnlyPlan`.
     pub fn resolve_command(
         &self,
         execution_mode: ExecutionMode,
+        canonical_worktree: &Path,
     ) -> Result<(OsString, Vec<OsString>), AdapterError> {
         if execution_mode == ExecutionMode::ReadOnlyPlan {
-            if !self.verified_readonly_sandbox {
+            let verified_matches = self
+                .verified_readonly_worktree
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .is_some_and(|verified_wt| verified_wt == canonical_worktree);
+            if !verified_matches {
                 return Err(AdapterError::ReadOnlyPlanUnsupported(
                     AdapterKind::GenericCommand,
                 ));
@@ -196,180 +260,195 @@ impl GenericCommandAdapter {
     }
 }
 
-/// Actively verifies that `sandbox` is executable and enforces real read-only isolation in an
-/// isolated external temporary directory (`REQ-052 R2`):
-/// 1. Reading a probe file inside the temp directory succeeds and returns the sentinel content.
-/// 2. Attempting to create a new file inside the temp directory fails (non-zero exit AND the file
-///    does NOT exist on disk afterward).
-fn verify_readonly_sandbox_wrapper(
+/// Runs a single combined read-allow + write-deny probe INSIDE `canonical_worktree` through
+/// `run_managed_process` (shared Job Object / ProcessGroup, bounded stdout/stderr drain, hard
+/// timeout, and full descendant cleanup, `REQ-053 R2/R3`).
+///
+/// The inner probe command MUST:
+/// 1. Read the host-created sentinel file inside `canonical_worktree` and print
+///    `PROBE_READ_OK:<sentinel>` (proving the sandbox + inner command actually executed in the
+///    target worktree — distinguishing real policy denial from launch errors/crashes), AND
+/// 2. Attempt to create a sibling probe file inside `canonical_worktree` and emit
+///    `PROBE_WRITE_DENIED` on failure (or `PROBE_WRITE_ALLOWED` on mutation).
+async fn verify_worktree_readonly_enforcement(
     sandbox: &[String],
+    canonical_worktree: &Path,
     extra_env: &[(String, String)],
+    probe_timeout: Duration,
 ) -> Result<(), DomainError> {
-    if sandbox.is_empty() || sandbox[0].trim().is_empty() {
-        return Err(DomainError::validation(
-            "--readonly-sandbox-cmd must start with a non-empty sandbox executable.",
-        ));
+    struct ProbeFilesGuard {
+        read_file: PathBuf,
+        write_file: PathBuf,
     }
-
-    let clean_env =
-        build_clean_env(&[], extra_env).map_err(|err| DomainError::validation(err.to_string()))?;
-
-    struct ProbeDirGuard(PathBuf);
-    impl Drop for ProbeDirGuard {
+    impl Drop for ProbeFilesGuard {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = std::fs::remove_file(&self.read_file);
+            let _ = std::fs::remove_file(&self.write_file);
         }
     }
 
-    let probe_dir = std::env::temp_dir().join(format!("dot-nexus-ro-probe-{}", new_uuid_v7()));
-    std::fs::create_dir_all(&probe_dir).map_err(|err| {
-        DomainError::validation(format!(
-            "failed to create temp probe directory for --readonly-sandbox-cmd verification: {err}"
-        ))
-    })?;
-    let _guard = ProbeDirGuard(probe_dir.clone());
+    let suffix = new_uuid_v7();
+    let read_name = format!(".dot-nexus-ro-probe-read-{suffix}.tmp");
+    let write_name = format!(".dot-nexus-ro-probe-write-{suffix}.tmp");
+    let read_file = canonical_worktree.join(&read_name);
+    let write_file = canonical_worktree.join(&write_name);
+    let sentinel = format!("dot-nexus-ro-sentinel-{suffix}");
 
-    let sentinel = format!("dot-nexus-ro-sentinel-{}", new_uuid_v7());
-    let read_file = probe_dir.join("probe_read.txt");
-    let write_file = probe_dir.join("probe_write.txt");
-    std::fs::write(&read_file, &sentinel).map_err(|err| {
-        DomainError::validation(format!(
-            "failed to prepare read probe file for --readonly-sandbox-cmd: {err}"
-        ))
-    })?;
+    tokio::fs::write(&read_file, &sentinel)
+        .await
+        .map_err(|err| {
+            DomainError::validation(format!(
+                "failed to prepare worktree read-only probe file in '{}': {err}",
+                canonical_worktree.display()
+            ))
+        })?;
+    let _cleanup = ProbeFilesGuard {
+        read_file: read_file.clone(),
+        write_file: write_file.clone(),
+    };
 
-    // 1. Read probe: MUST succeed and output the exact sentinel text.
-    let read_cmd = build_probe_read_args(&read_file);
-    let read_out = run_probe_command(sandbox, &read_cmd, &probe_dir, &clean_env)?;
-    if !read_out.status.success() {
-        return Err(DomainError::validation(format!(
-            "--readonly-sandbox-cmd '{}' failed read-only read probe (exit={:?}): {}",
+    let mut args: Vec<OsString> = sandbox[1..].iter().map(OsString::from).collect();
+    args.extend(build_combined_worktree_probe_args(&read_name, &write_name));
+
+    let spec = ManagedProcessSpec {
+        program: OsString::from(&sandbox[0]),
+        args,
+        worktree_path: canonical_worktree.to_path_buf(),
+        stdin_bytes: None,
+        extra_allowed_env_keys: Vec::new(),
+        extra_env: extra_env.to_vec(),
+        timeout: probe_timeout,
+        max_stdout_line_bytes: Some(SANDBOX_PROBE_MAX_STDOUT_BYTES),
+        max_stdout_total_bytes: Some(SANDBOX_PROBE_MAX_STDOUT_BYTES),
+    };
+
+    let (tx, _rx) = mpsc::channel(4);
+    let mut captured_stdout = String::new();
+    let outcome = run_managed_process(spec, CancellationToken::new(), &tx, |line| {
+        if !captured_stdout.is_empty() {
+            append_bounded(
+                &mut captured_stdout,
+                "\n",
+                SANDBOX_PROBE_MAX_STDOUT_BYTES,
+                "sandbox_probe_stdout",
+            )?;
+        }
+        append_bounded(
+            &mut captured_stdout,
+            &line,
+            SANDBOX_PROBE_MAX_STDOUT_BYTES,
+            "sandbox_probe_stdout",
+        )?;
+        Ok(Vec::new())
+    })
+    .await
+    .map_err(|err| {
+        DomainError::validation(format!(
+            "--readonly-sandbox-cmd '{}' verification probe failed on worktree '{}': {err}",
             sandbox[0],
-            read_out.status.code(),
-            String::from_utf8_lossy(&read_out.stderr).trim()
-        )));
-    }
-    let read_stdout = String::from_utf8_lossy(&read_out.stdout);
-    if !read_stdout.contains(&sentinel) {
+            canonical_worktree.display()
+        ))
+    })?;
+
+    let expected_read_marker = format!("PROBE_READ_OK:{sentinel}");
+    let read_verified = captured_stdout.contains(&expected_read_marker);
+    let write_denied_marker = captured_stdout.contains("PROBE_WRITE_DENIED");
+    let write_allowed_marker = captured_stdout.contains("PROBE_WRITE_ALLOWED");
+    let write_file_created = write_file.exists();
+
+    // 1. If `PROBE_READ_OK:<sentinel>` was NOT observed, the wrapper/probe failed to execute
+    //    properly (crash, missing binary, bad syntax) rather than enforcing a read-only policy!
+    if !read_verified {
         return Err(DomainError::validation(format!(
-            "--readonly-sandbox-cmd '{}' did not pass through expected read output during read-only probe.",
-            sandbox[0]
+            "--readonly-sandbox-cmd '{}' did not complete worktree read verification on '{}' (exit={:?}, stderr='{}').",
+            sandbox[0],
+            canonical_worktree.display(),
+            outcome.status.code(),
+            outcome.stderr_excerpt.trim()
         )));
     }
 
-    // 2. Write-deny probe: MUST fail (non-zero exit) AND leave `probe_write.txt` absent on disk.
-    let write_cmd = build_probe_write_args(&write_file);
-    let write_out = run_probe_command(sandbox, &write_cmd, &probe_dir, &clean_env)?;
-    if write_file.exists() || write_out.status.success() {
+    // 2. Write MUST have been denied by policy (explicit `PROBE_WRITE_DENIED`, no
+    //    `PROBE_WRITE_ALLOWED`, AND no file created in the actual worktree).
+    if write_file_created || write_allowed_marker || !write_denied_marker {
         return Err(DomainError::validation(format!(
-            "--readonly-sandbox-cmd '{}' failed read-only write-deny probe: wrapper allowed file mutation or exited 0.",
-            sandbox[0]
+            "--readonly-sandbox-cmd '{}' failed worktree read-only write-deny enforcement on '{}': mutation was allowed or write denial was not confirmed.",
+            sandbox[0],
+            canonical_worktree.display()
         )));
     }
 
     Ok(())
 }
 
-fn build_probe_read_args(read_file: &std::path::Path) -> Vec<OsString> {
+fn build_combined_worktree_probe_args(read_name: &str, write_name: &str) -> Vec<OsString> {
     #[cfg(windows)]
     {
+        // Encodes the PowerShell probe as UTF-16LE Base64 (`-EncodedCommand`) so NO shell
+        // metacharacters (`"`, `&`, `|`, `>`, `%`) ever pass through `.cmd` or OS sandbox wrappers.
+        let ps_script = format!(
+            "$ErrorActionPreference='Stop'; \
+             $s=(Get-Content -LiteralPath '{read_name}' -Raw).Trim(); \
+             Write-Output \"PROBE_READ_OK:$s\"; \
+             try {{ \
+               Set-Content -LiteralPath '{write_name}' -Value 'x' -NoNewline -ErrorAction Stop; \
+               Write-Output 'PROBE_WRITE_ALLOWED' \
+             }} catch {{ \
+               Write-Output 'PROBE_WRITE_DENIED' \
+             }}"
+        );
+        let encoded = encode_utf16le_base64(&ps_script);
         vec![
-            OsString::from("cmd.exe"),
-            OsString::from("/C"),
-            OsString::from(format!("type \"{}\"", read_file.display())),
+            OsString::from("powershell.exe"),
+            OsString::from("-NoProfile"),
+            OsString::from("-NonInteractive"),
+            OsString::from("-EncodedCommand"),
+            OsString::from(encoded),
         ]
     }
     #[cfg(unix)]
     {
+        // Reads `$1` in the target worktree, prints `PROBE_READ_OK:<sentinel>`, then attempts to
+        // create `$2` in the same worktree and reports whether write was allowed or denied.
         vec![
             OsString::from("/bin/sh"),
             OsString::from("-c"),
-            OsString::from("cat \"$1\""),
+            OsString::from(
+                "s=$(cat \"$1\") || exit 2; printf 'PROBE_READ_OK:%s\\n' \"$s\"; if (printf x > \"$2\") 2>/dev/null; then echo PROBE_WRITE_ALLOWED; exit 0; else echo PROBE_WRITE_DENIED; exit 0; fi",
+            ),
             OsString::from("sh"),
-            read_file.as_os_str().to_os_string(),
+            OsString::from(read_name),
+            OsString::from(write_name),
         ]
     }
 }
 
-fn build_probe_write_args(write_file: &std::path::Path) -> Vec<OsString> {
-    #[cfg(windows)]
-    {
-        let _ = write_file;
-        // Avoid `>` shell metacharacters that `.cmd` wrappers could misparse; `copy /Y` attempts
-        // an actual file creation in `probe_dir` (`probe_read.txt` -> `probe_write.txt`).
-        vec![
-            OsString::from("cmd.exe"),
-            OsString::from("/C"),
-            OsString::from("copy /Y probe_read.txt probe_write.txt"),
-        ]
+#[cfg(windows)]
+fn encode_utf16le_base64(input: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(input.len() * 2);
+    for unit in input.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
     }
-    #[cfg(unix)]
-    {
-        vec![
-            OsString::from("/bin/sh"),
-            OsString::from("-c"),
-            OsString::from("printf mutated > \"$1\""),
-            OsString::from("sh"),
-            write_file.as_os_str().to_os_string(),
-        ]
-    }
-}
-
-fn run_probe_command(
-    sandbox: &[String],
-    inner_args: &[OsString],
-    probe_dir: &std::path::Path,
-    clean_env: &[(String, String)],
-) -> Result<std::process::Output, DomainError> {
-    let mut cmd = StdCommand::new(&sandbox[0]);
-    cmd.args(&sandbox[1..])
-        .args(inner_args)
-        .current_dir(probe_dir)
-        .env_clear()
-        .envs(clean_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd.spawn().map_err(|err| {
-        DomainError::validation(format!(
-            "--readonly-sandbox-cmd '{}' could not be executed: {err}",
-            sandbox[0]
-        ))
-    })?;
-
-    let deadline = Instant::now() + SANDBOX_PROBE_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                return child.wait_with_output().map_err(|err| {
-                    DomainError::validation(format!(
-                        "--readonly-sandbox-cmd '{}' output read failed: {err}",
-                        sandbox[0]
-                    ))
-                });
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(DomainError::validation(format!(
-                        "--readonly-sandbox-cmd '{}' timed out during read-only verification probe.",
-                        sandbox[0]
-                    )));
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(DomainError::validation(format!(
-                    "--readonly-sandbox-cmd '{}' wait failed: {err}",
-                    sandbox[0]
-                )));
-            }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
         }
     }
+    out
 }
 
 #[async_trait]
@@ -383,7 +462,14 @@ impl AgentAdapter for GenericCommandAdapter {
     }
 
     fn supports_enforced_readonly_plan(&self) -> bool {
-        self.verified_readonly_sandbox
+        self.verified_readonly_worktree
+            .lock()
+            .ok()
+            .is_some_and(|g| g.is_some())
+    }
+
+    async fn verify_runtime_capabilities(&self, worktree_path: &Path) -> Result<(), DomainError> {
+        self.verify_readonly_sandbox(worktree_path).await
     }
 
     async fn invoke(
@@ -392,8 +478,14 @@ impl AgentAdapter for GenericCommandAdapter {
         cancel: CancellationToken,
         events: mpsc::Sender<AdapterEvent>,
     ) -> Result<AdapterInvokeResult, AdapterError> {
-        // Reject unsandboxed `ReadOnlyPlan` BEFORE touching process execution (`REQ-003 R1`).
-        let (program, args) = self.resolve_command(req.execution_mode)?;
+        let canonical_worktree =
+            validate_and_canonicalize_worktree(&req.worktree_path).map_err(|err| {
+                AdapterError::BackendFailure(format!("invalid adapter worktree: {}", err.message))
+            })?;
+
+        // Reject unsandboxed or unverified-worktree `ReadOnlyPlan` BEFORE spawning (`REQ-003 R1`,
+        // `REQ-053 R2`).
+        let (program, args) = self.resolve_command(req.execution_mode, &canonical_worktree)?;
 
         let stdin_bytes = match self.config.stdin_mode {
             GenericStdinMode::PromptText => compose_cli_prompt(
@@ -410,7 +502,7 @@ impl AgentAdapter for GenericCommandAdapter {
                     "prompt": req.prompt,
                     "system_skills_block": req.system_skills_block,
                     "session_handle": req.session_handle,
-                    "worktree_path": req.worktree_path.to_string_lossy(),
+                    "worktree_path": canonical_worktree.to_string_lossy(),
                 });
                 serde_json::to_vec(&envelope).map_err(|err| {
                     AdapterError::BackendFailure(format!(
@@ -430,7 +522,7 @@ impl AgentAdapter for GenericCommandAdapter {
         let spec = ManagedProcessSpec {
             program,
             args,
-            worktree_path: req.worktree_path.clone(),
+            worktree_path: canonical_worktree,
             stdin_bytes: Some(stdin_bytes),
             extra_allowed_env_keys: Vec::new(),
             extra_env: self.config.extra_env.clone(),
@@ -534,7 +626,6 @@ impl AgentAdapter for GenericCommandAdapter {
                 });
             }
 
-            // Started with `{` but wasn't structured JSON -> enforce plain-text byte limit now.
             if output_buf.len() > max_final_bytes {
                 return Err(AdapterError::ParseError(format!(
                     "adapter final_text exceeded maximum limit of {max_final_bytes} bytes"
@@ -563,7 +654,7 @@ impl AgentAdapter for GenericCommandAdapter {
 mod tests {
     use std::time::Duration;
 
-    use nexus_protocol::{AdapterKind, ExecutionMode};
+    use nexus_protocol::{AdapterKind, ExecutionMode, new_uuid_v7};
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
 
@@ -572,6 +663,8 @@ mod tests {
 
     #[tokio::test]
     async fn generic_adapter_rejects_readonly_plan_without_sandbox() {
+        let wt = std::env::temp_dir().join(format!("dot-nexus-gen-ro-{}", new_uuid_v7()));
+        std::fs::create_dir_all(&wt).expect("mkdir");
         let adapter = GenericCommandAdapter::try_new(GenericCommandConfig::new("echo", vec![]))
             .expect("valid config");
         assert!(!adapter.supports_enforced_readonly_plan());
@@ -584,7 +677,7 @@ mod tests {
             prompt: "draft plan".to_owned(),
             system_skills_block: None,
             session_handle: None,
-            worktree_path: std::env::temp_dir(),
+            worktree_path: wt.clone(),
             timeout: Duration::from_secs(5),
         };
         let err = adapter
@@ -596,16 +689,27 @@ mod tests {
             AdapterError::ReadOnlyPlanUnsupported(AdapterKind::GenericCommand)
         ));
         assert!(rx.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(&wt);
     }
 
-    #[test]
-    fn generic_adapter_rejects_missing_or_unverified_sandbox_wrapper() {
+    #[tokio::test]
+    async fn generic_adapter_stays_unverified_until_worktree_probe_passes_and_rejects_missing_binary()
+     {
+        let wt = std::env::temp_dir().join(format!("dot-nexus-gen-sbx-{}", new_uuid_v7()));
+        std::fs::create_dir_all(&wt).expect("mkdir");
         let mut missing_cfg = GenericCommandConfig::new("my-agent", vec![]);
         missing_cfg.readonly_sandbox_command =
             Some(vec!["definitely-nonexistent-sandbox-bin-xyz".to_owned()]);
+        let adapter = GenericCommandAdapter::try_new(missing_cfg).expect("static config ok");
         assert!(
-            GenericCommandAdapter::try_new(missing_cfg).is_err(),
-            "missing sandbox binary must be rejected during construction"
+            !adapter.supports_enforced_readonly_plan(),
+            "must NOT advertise readonly capability prior to live worktree verification"
         );
+        assert!(
+            adapter.verify_readonly_sandbox(&wt).await.is_err(),
+            "missing sandbox binary must fail worktree verification"
+        );
+        assert!(!adapter.supports_enforced_readonly_plan());
+        let _ = std::fs::remove_dir_all(&wt);
     }
 }

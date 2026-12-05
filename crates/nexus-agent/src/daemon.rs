@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -383,6 +383,11 @@ impl AgentDaemon {
         validate_worker_id(&self.config.worker_id)?;
         let canonical_worktree = validate_and_canonicalize_worktree(&self.config.worktree_path)?;
         validate_disconnect_grace(self.config.disconnect_grace)?;
+        // Verify runtime adapter capabilities (e.g., worktree read-only sandbox enforcement)
+        // BEFORE registering and advertising capabilities to the hub (`REQ-053 R2/R3`).
+        self.adapter
+            .verify_runtime_capabilities(&canonical_worktree)
+            .await?;
 
         let (ws_url, is_tls) =
             build_worker_ws_url(&self.config.hub_url, self.config.allow_insecure_http)?;
@@ -438,6 +443,7 @@ impl AgentDaemon {
             active_runs: HashMap::new(),
             in_flight_adapter_runs: HashSet::new(),
             pending_dispatches: VecDeque::new(),
+            pending_session_commits: VecDeque::new(),
             active_generation: 1,
             active_session_handle: None,
             assigned_skills: Vec::new(),
@@ -655,6 +661,17 @@ struct LocalActiveRun {
     outcome_next_retry_at: Option<tokio::time::Instant>,
 }
 
+/// Staged local adapter session commit awaiting durable persistence after hub `Succeeded` ack
+/// (`REQ-053 R4`). Retained across transient disk errors so subsequent acks or the next dispatch
+/// retry persistence instead of silently continuing with missing turn history.
+#[derive(Debug, Clone)]
+struct PendingSessionCommit {
+    run_id: String,
+    generation: u64,
+    session_handle: Option<String>,
+    context_metric: ContextMetric,
+}
+
 struct DaemonRuntime {
     worker_id: String,
     adapter: Arc<dyn AgentAdapter>,
@@ -679,6 +696,9 @@ struct DaemonRuntime {
     /// `dispatch.request` frames arrive back-to-back or while a cancelled adapter is still exiting
     /// (`REQ-047 R1`, `REQ-048 R1`).
     pending_dispatches: VecDeque<DispatchRequestPayload>,
+    /// Hub-confirmed `Succeeded` turns whose local adapter session history has not yet been
+    /// durably committed (`REQ-053 R4`).
+    pending_session_commits: VecDeque<PendingSessionCommit>,
     active_generation: u64,
     active_session_handle: Option<String>,
     assigned_skills: Vec<SyncedSkillPayload>,
@@ -719,6 +739,36 @@ impl DaemonRuntime {
 
     fn has_in_flight_adapter(&self) -> bool {
         !self.in_flight_adapter_runs.is_empty()
+    }
+
+    /// Attempts to durably commit every hub-confirmed `Succeeded` turn in FIFO order
+    /// (`REQ-053 R4`). Stops on the first failure without dropping the pending entry so the next
+    /// ack or dispatch retries persistence and never resumes with a missing turn.
+    async fn flush_pending_session_commits(&mut self) -> Result<(), String> {
+        while let Some(front) = self.pending_session_commits.front().cloned() {
+            match self.adapter.commit_run_session(&front.run_id).await {
+                Ok(()) => {
+                    self.pending_session_commits.pop_front();
+                    if front.generation == self.active_generation {
+                        if front.session_handle.is_some() {
+                            self.active_session_handle = front.session_handle;
+                        }
+                        self.turn_count_in_gen = self.turn_count_in_gen.saturating_add(1);
+                        self.apply_context_metric(front.context_metric);
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        worker_id = %self.worker_id,
+                        run_id = %front.run_id,
+                        error = %err,
+                        "local adapter session history commit failed; keeping turn pending for retry"
+                    );
+                    return Err(err.to_string());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn next_outcome_retry(&self) -> Option<(String, tokio::time::Instant)> {
@@ -1254,6 +1304,10 @@ async fn run_connected_session(
                             );
                         }
                     }
+                } else {
+                    // Run was already removed from `active_runs` (e.g., cancelled while in-flight);
+                    // discard any late staged session turn unconditionally (`REQ-053 R4`).
+                    adapter.discard_run_session(&run_id).await;
                 }
 
                 // Now that the local adapter slot is genuinely free, start any buffered
@@ -1631,6 +1685,18 @@ async fn start_dispatch_request(
     // spawned task finishes and emits `LocalRunEvent::Finished` (`REQ-048 R1`).
     runtime.in_flight_adapter_runs.insert(run_id.clone());
 
+    // Retry any pending hub-confirmed local session commits BEFORE starting the next run so a
+    // resumed session NEVER executes with a missing committed turn (`REQ-053 R4`).
+    if let Err(commit_err) = runtime.flush_pending_session_commits().await {
+        let _ = runtime.finished_tx.send(LocalRunFinished {
+            run_id: run_id.clone(),
+            outcome: LocalRunOutcome::Failed(format!(
+                "ERR_INTERNAL: previous committed session turn failed to persist locally; refusing to continue with incomplete history: {commit_err}"
+            )),
+        });
+        return true;
+    }
+
     let skills_slice = if !req.assigned_skills.is_empty() {
         req.assigned_skills.as_slice()
     } else {
@@ -1708,16 +1774,30 @@ async fn start_dispatch_request(
         // deterministically deliver exactly one `LocalRunFinished` over the unbounded channel
         // (`REQ-049 R2`). On timeout, signal `run_cancel` FIRST and await adapter cleanup so the
         // entire OS process tree terminates BEFORE the local execution slot is released
-        // (`REQ-052 R1`).
+        // (`REQ-052 R1`). An atomic finish-race latch ensures a late `Ok` returned after timeout
+        // or cancellation can NEVER be promoted to `run.completed` (`REQ-053 R1`).
+        const RACE_RUNNING: u8 = 0;
+        const RACE_COMPLETED: u8 = 1;
+        const RACE_TIMED_OUT: u8 = 2;
+
         let adapter_for_discard = Arc::clone(&adapter_clone);
         let invoke_handle = tokio::spawn(async move {
-            let timed_out = Arc::new(AtomicBool::new(false));
+            let race = Arc::new(AtomicU8::new(RACE_RUNNING));
             let timer_cancel = run_cancel.clone();
-            let timer_flag = Arc::clone(&timed_out);
+            let timer_race = Arc::clone(&race);
             let timer = tokio::spawn(async move {
                 tokio::time::sleep(run_timeout).await;
-                timer_flag.store(true, Ordering::SeqCst);
-                timer_cancel.cancel();
+                if timer_race
+                    .compare_exchange(
+                        RACE_RUNNING,
+                        RACE_TIMED_OUT,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
+                {
+                    timer_cancel.cancel();
+                }
             });
 
             let res = adapter_clone
@@ -1725,11 +1805,28 @@ async fn start_dispatch_request(
                 .await;
             timer.abort();
 
-            match res {
-                Err(AdapterError::Cancelled(_)) if timed_out.load(Ordering::SeqCst) => {
+            match race.compare_exchange(
+                RACE_RUNNING,
+                RACE_COMPLETED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    // Returned before the hard deadline; still reject late `Ok` if externally
+                    // cancelled (Kill Switch / deadman / shutdown, `REQ-053 R1`).
+                    if run_cancel.is_cancelled() {
+                        Err(AdapterError::Cancelled(
+                            "run cancelled prior to adapter completion".to_owned(),
+                        ))
+                    } else {
+                        res
+                    }
+                }
+                Err(_) => {
+                    // Timeout won the race FIRST: ALWAYS surface `TimedOut` regardless of whether
+                    // the adapter returned `Ok` or `Err(Cancelled)` during cleanup (`REQ-053 R1`).
                     Err(AdapterError::TimedOut(run_timeout))
                 }
-                other => other,
             }
         });
 
@@ -1815,10 +1912,12 @@ fn validate_adapter_result(res: &AdapterInvokeResult) -> Result<(), String> {
 }
 
 /// Drops a locally buffered run ONLY AFTER the hub durably acknowledges commit via `run.acked`
-/// or `worker.registered.acknowledged_runs` (`REQ-047 R2`, `REQ-050 R2`, `REQ-052 R5`).
+/// or `worker.registered.acknowledged_runs` (`REQ-047 R2`, `REQ-050 R2`, `REQ-052 R5`, `REQ-053 R4`).
 ///
-/// Applies `session_handle`, `turn_count_in_gen`, `context_metric`, and commits staged adapter
-/// session history ONLY when the hub confirmed `committed_status == WorkerRunStatus::Succeeded`.
+/// Enqueues hub-confirmed `Succeeded` turns into `pending_session_commits` and flushes them in
+/// order; if local persistence fails transiently, the pending commit stays queued (and local
+/// handle/metrics are NOT advanced prematurely) so duplicate acks or the next dispatch retry
+/// persistence cleanly.
 async fn apply_acknowledged_run(
     runtime: &mut DaemonRuntime,
     adapter: &Arc<dyn AgentAdapter>,
@@ -1832,28 +1931,38 @@ async fn apply_acknowledged_run(
         completed_entry.cancel.cancel();
         if committed_status == WorkerRunStatus::Succeeded {
             if let Some(LocalRunOutcome::Completed(res)) = completed_entry.pending_outcome.take() {
-                if let Err(err) = adapter.commit_run_session(run_id).await {
-                    tracing::warn!(
-                        worker_id = %runtime.worker_id,
-                        run_id = %run_id,
-                        error = %err,
-                        "failed to commit staged adapter session history after hub Succeeded ack"
-                    );
+                if !runtime
+                    .pending_session_commits
+                    .iter()
+                    .any(|p| p.run_id == run_id)
+                {
+                    runtime
+                        .pending_session_commits
+                        .push_back(PendingSessionCommit {
+                            run_id: run_id.to_owned(),
+                            generation: completed_entry.generation,
+                            session_handle: res.session_handle,
+                            context_metric: res.context_metric,
+                        });
                 }
-                if completed_entry.generation == runtime.active_generation {
-                    if res.session_handle.is_some() {
-                        runtime.active_session_handle = res.session_handle;
-                    }
-                    runtime.turn_count_in_gen = runtime.turn_count_in_gen.saturating_add(1);
-                    runtime.apply_context_metric(res.context_metric);
-                }
+                let _ = runtime.flush_pending_session_commits().await;
             } else {
                 adapter.discard_run_session(run_id).await;
             }
         } else {
+            runtime
+                .pending_session_commits
+                .retain(|p| p.run_id != run_id);
             adapter.discard_run_session(run_id).await;
         }
-    } else if committed_status != WorkerRunStatus::Succeeded {
+    } else if committed_status == WorkerRunStatus::Succeeded {
+        // Duplicate `run.acked(Succeeded)` or reconnect ack while a prior local persistence error
+        // is still pending -> retry flushing queued commits (`REQ-053 R4`).
+        let _ = runtime.flush_pending_session_commits().await;
+    } else {
+        runtime
+            .pending_session_commits
+            .retain(|p| p.run_id != run_id);
         adapter.discard_run_session(run_id).await;
     }
 }
@@ -2087,10 +2196,18 @@ pub fn validate_worker_id(id: &str) -> Result<(), DomainError> {
 }
 
 /// Validates that `--worktree` exists, is a directory, and that BOTH its input path and its
-/// OS-canonicalized physical path (resolving symlinks and Windows junctions) plus every ancestor
+/// OS-canonicalized physical path (resolving symlinks and Windows junctions) plus EVERY ancestor
 /// directory are isolated outside `.nexus/` and any directory containing `nexus.db`
-/// (`R1`, `REQ-052 R3`). Returns the verified canonical path for direct use as `current_dir`.
+/// (`R1`, `REQ-052 R3`, `REQ-053 R5`). Fails closed on any non-`NotFound` metadata error
+/// (including `PermissionDenied`) so unverified ancestors are never skipped.
 pub fn validate_and_canonicalize_worktree(path: &Path) -> Result<PathBuf, DomainError> {
+    validate_worktree_with_probe(path, |candidate| std::fs::metadata(candidate).map(|_| ()))
+}
+
+fn validate_worktree_with_probe<F>(path: &Path, mut probe_hub_db: F) -> Result<PathBuf, DomainError>
+where
+    F: FnMut(&Path) -> std::io::Result<()>,
+{
     if path.as_os_str().is_empty() {
         return Err(DomainError::validation(
             "--worktree path must not be empty.",
@@ -2154,25 +2271,20 @@ pub fn validate_and_canonicalize_worktree(path: &Path) -> Result<PathBuf, Domain
         }
     }
 
-    // Check the resolved directory AND all of its ancestors for `nexus.db` (catches nested
-    // subdirectories or junctions inside a renamed hub data directory).
-    for (depth, ancestor) in canonical.ancestors().enumerate() {
+    // Check the resolved directory AND ALL of its ancestors for `nexus.db`, failing closed on
+    // any non-`NotFound` error (including `PermissionDenied`, `REQ-053 R5`).
+    for ancestor in canonical.ancestors() {
         let candidate = ancestor.join("nexus.db");
-        match std::fs::metadata(&candidate) {
-            Ok(_) => {
+        match probe_hub_db(&candidate) {
+            Ok(()) => {
                 return Err(DomainError::validation(
                     "--worktree must not point to or reside inside a hub data directory containing 'nexus.db'.",
                 ));
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && depth > 0 => {
-                // Restricted parent directory above user's worktree; cannot contain the user's
-                // hub DB, so stop walking further up safely.
-                break;
-            }
             Err(err) => {
                 return Err(DomainError::validation(format!(
-                    "--worktree hub boundary check failed at '{}': {err}",
+                    "--worktree hub boundary check failed (fail-closed) at '{}': {err}",
                     candidate.display()
                 )));
             }
@@ -2400,5 +2512,41 @@ mod tests {
         let err = validate_adapter_result(&over_res)
             .expect_err("reasoning_text > 256 KiB must be rejected");
         assert!(err.contains("reasoning_text"));
+    }
+
+    #[test]
+    fn worktree_validation_fails_closed_on_ancestor_permission_denied() {
+        use nexus_protocol::ErrorCode;
+
+        use super::validate_worktree_with_probe;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "dot-nexus-r5-perm-test-{}",
+            nexus_protocol::new_uuid_v7()
+        ));
+        let child = tmp.join("workspace");
+        std::fs::create_dir_all(&child).expect("mkdir");
+        let canonical_child = std::fs::canonicalize(&child).expect("canonicalize");
+        let parent_db = canonical_child.parent().expect("parent").join("nexus.db");
+
+        // Simulate `PermissionDenied` on an ancestor `nexus.db` probe -> MUST fail closed (`REQ-053 R5`).
+        let err = validate_worktree_with_probe(&child, |candidate| {
+            if candidate == parent_db {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated ancestor access denied",
+                ))
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "not found",
+                ))
+            }
+        })
+        .expect_err("PermissionDenied on ancestor must fail closed");
+        assert_eq!(err.code, ErrorCode::ErrValidation);
+        assert!(err.message.contains("fail-closed"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

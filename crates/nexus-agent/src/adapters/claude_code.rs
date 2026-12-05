@@ -164,6 +164,15 @@ impl ClaudeCodeAdapter {
     }
 }
 
+/// Atomic per-LLM-call metadata pairing (`REQ-053 R6`) so a newer call's `model` can never be
+/// combined with an earlier call's `usage`.
+#[derive(Debug, Clone, Default)]
+struct ClaudeCallSnapshot {
+    message_id: Option<String>,
+    model: Option<String>,
+    usage: Option<TokenUsage>,
+}
+
 #[derive(Debug)]
 struct ClaudeStreamAccumulator {
     max_final_text_bytes: usize,
@@ -178,9 +187,9 @@ struct ClaudeStreamAccumulator {
     result_error_message: Option<String>,
     saw_stream_text_delta: bool,
     saw_stream_reasoning_delta: bool,
-    last_assistant_model: Option<String>,
-    last_turn_usage: Option<TokenUsage>,
+    last_call: Option<ClaudeCallSnapshot>,
     final_iteration_usage: Option<TokenUsage>,
+    final_iteration_model: Option<String>,
     context_window: Option<u64>,
     parsed_json_events: usize,
 }
@@ -200,9 +209,9 @@ impl Default for ClaudeStreamAccumulator {
             result_error_message: None,
             saw_stream_text_delta: false,
             saw_stream_reasoning_delta: false,
-            last_assistant_model: None,
-            last_turn_usage: None,
+            last_call: None,
             final_iteration_usage: None,
+            final_iteration_model: None,
             context_window: None,
             parsed_json_events: 0,
         }
@@ -268,6 +277,48 @@ impl ClaudeStreamAccumulator {
         Ok(emitted)
     }
 
+    fn record_call_message(&mut self, msg: &Value) {
+        let msg_id = msg
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let model = msg
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let usage = msg.get("usage").and_then(parse_claude_usage);
+
+        // Merge ONLY when `message.id` is present and matches the active call's `message.id`;
+        // any new call replaces `last_call` atomically so fields never bleed across calls
+        // (`REQ-053 R6`).
+        let same_call = msg_id.is_some()
+            && self
+                .last_call
+                .as_ref()
+                .and_then(|c| c.message_id.as_deref())
+                == msg_id.as_deref();
+        if same_call {
+            if let Some(call) = self.last_call.as_mut() {
+                if model.is_some() {
+                    call.model = model;
+                }
+                if usage.is_some() {
+                    call.usage = usage;
+                }
+            }
+        } else {
+            self.last_call = Some(ClaudeCallSnapshot {
+                message_id: msg_id,
+                model,
+                usage,
+            });
+        }
+    }
+
     fn handle_stream_event(
         &mut self,
         val: &Value,
@@ -315,17 +366,7 @@ impl ClaudeStreamAccumulator {
             }
             Some("message_start") => {
                 if let Some(msg) = inner.get("message") {
-                    if let Some(m) = msg
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        self.last_assistant_model = Some(m.to_owned());
-                    }
-                    if let Some(usage) = msg.get("usage").and_then(parse_claude_usage) {
-                        self.last_turn_usage = Some(usage);
-                    }
+                    self.record_call_message(msg);
                 }
             }
             _ => {}
@@ -341,17 +382,7 @@ impl ClaudeStreamAccumulator {
         let Some(msg) = val.get("message") else {
             return Ok(());
         };
-        if let Some(m) = msg
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            self.last_assistant_model = Some(m.to_owned());
-        }
-        if let Some(usage) = msg.get("usage").and_then(parse_claude_usage) {
-            self.last_turn_usage = Some(usage);
-        }
+        self.record_call_message(msg);
         if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
             for block in blocks {
                 match block.get("type").and_then(Value::as_str) {
@@ -418,22 +449,40 @@ impl ClaudeStreamAccumulator {
             self.result_text = Some(res_text.to_owned());
         }
 
-        // CRITICAL (`B1`, `ADR-003`, `REQ-052 R7`): Extract ONLY the LAST LLM iteration's usage
-        // (`usage.iterations[-1]`). Top-level `result.usage` without `iterations` is NOT proved to
-        // be single-turn scoped, so we NEVER promote it as an `Exact` numerator (falling back to
-        // `last_turn_usage` from the final `assistant` event or `ContextMetric::Estimated`).
-        if let Some(last_iter) = val
+        // CRITICAL (`B1`, `ADR-003`, `REQ-052 R7`, `REQ-053 R6`): Extract ONLY the LAST LLM
+        // iteration's usage (`usage.iterations[-1]`) paired with its own model (or the active
+        // call snapshot's paired `(model, usage)`). Never combine usage from one call with model
+        // from another call, and never promote top-level `result.usage` as an `Exact` numerator.
+        if let Some(last_iter_val) = val
             .get("usage")
             .and_then(|u| u.get("iterations"))
             .and_then(Value::as_array)
             .and_then(|arr| arr.last())
-            .and_then(parse_claude_usage)
         {
-            self.final_iteration_usage = Some(last_iter);
+            if let Some(last_iter) = parse_claude_usage(last_iter_val) {
+                self.final_iteration_usage = Some(last_iter);
+                self.final_iteration_model = last_iter_val
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+            }
         }
 
-        self.context_window =
-            extract_claude_context_window(val, self.last_assistant_model.as_deref(), model_hint);
+        let paired_model = if self.final_iteration_usage.is_some() {
+            self.final_iteration_model
+                .as_deref()
+                .or_else(|| self.last_call.as_ref().and_then(|c| c.model.as_deref()))
+        } else {
+            // Only use `last_call.model` when that SAME call also supplied `usage` (`REQ-053 R6`).
+            self.last_call
+                .as_ref()
+                .filter(|c| c.usage.is_some())
+                .and_then(|c| c.model.as_deref())
+        };
+
+        self.context_window = extract_claude_context_window(val, paired_model, model_hint);
         Ok(())
     }
 }
@@ -664,7 +713,9 @@ impl AgentAdapter for ClaudeCodeAdapter {
             None
         };
 
-        let last_usage = acc.final_iteration_usage.or(acc.last_turn_usage);
+        let last_usage = acc
+            .final_iteration_usage
+            .or_else(|| acc.last_call.as_ref().and_then(|c| c.usage));
         let context_window = acc.context_window.or(self.config.context_window_override);
         let context_metric = last_usage
             .and_then(|u| {
@@ -762,7 +813,7 @@ mod tests {
         )
         .expect("line ok");
         assert!(acc1.final_iteration_usage.is_none());
-        assert!(acc1.last_turn_usage.is_none());
+        assert!(acc1.last_call.as_ref().and_then(|c| c.usage).is_none());
 
         // 2. Multiple models with different contextWindow sizes and no proven active model must
         //    yield `context_window == None` (`REQ-052 R7`).
@@ -775,11 +826,11 @@ mod tests {
         assert!(acc2.final_iteration_usage.is_some());
         assert!(acc2.context_window.is_none());
 
-        // 3. When `assistant.message.model` identifies the last call's model, that model's exact
-        //    contextWindow is selected even when multiple models exist.
+        // 3. When `assistant.message.model` and `usage` come from the SAME call, that model's
+        //    exact contextWindow is selected even when multiple models exist.
         let mut acc3 = ClaudeStreamAccumulator::default();
         acc3.handle_line(
-            r#"{"type":"assistant","message":{"model":"claude-haiku","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":20000,"output_tokens":10}}}"#,
+            r#"{"type":"assistant","message":{"id":"msg_1","model":"claude-haiku","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":20000,"output_tokens":10}}}"#,
             DEFAULT_CLAUDE_MODEL_ID,
         )
         .expect("assistant ok");
@@ -789,6 +840,33 @@ mod tests {
         )
         .expect("result ok");
         assert_eq!(acc3.context_window, Some(200_000));
+
+        // 4. R6 regression: Call 1 provides `usage` and Call 2 provides only `model` (no usage,
+        //    no iterations) -> MUST NOT mix Call 1's usage with Call 2's model window!
+        let mut acc4 = ClaudeStreamAccumulator::default();
+        acc4.handle_line(
+            r#"{"type":"assistant","message":{"id":"msg_1","model":"claude-haiku","content":[{"type":"text","text":"step1"}],"usage":{"input_tokens":20000,"output_tokens":10}}}"#,
+            DEFAULT_CLAUDE_MODEL_ID,
+        )
+        .expect("call 1 ok");
+        acc4.handle_line(
+            r#"{"type":"assistant","message":{"id":"msg_2","model":"claude-opus-1m","content":[{"type":"text","text":"step2"}]}}"#,
+            DEFAULT_CLAUDE_MODEL_ID,
+        )
+        .expect("call 2 ok");
+        acc4.handle_line(
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"step2","modelUsage":{"claude-haiku":{"contextWindow":200000},"claude-opus-1m":{"contextWindow":1000000}}}"#,
+            DEFAULT_CLAUDE_MODEL_ID,
+        )
+        .expect("result ok");
+        assert!(
+            acc4.last_call.as_ref().and_then(|c| c.usage).is_none(),
+            "Call 2 without usage must clear Call 1's usage"
+        );
+        assert!(
+            acc4.context_window.is_none(),
+            "Call 2 without paired usage must not bind a mismatched model window"
+        );
     }
 
     #[test]

@@ -1,10 +1,10 @@
 //! `AgentAdapter` port trait and invocation contract (`interface_contract.md` §5, `ADR-003`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use nexus_protocol::{AdapterKind, ContextMetric, ExecutionMode, TokenUsage};
+use nexus_protocol::{AdapterKind, ContextMetric, DomainError, ExecutionMode, TokenUsage};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -86,6 +86,13 @@ pub trait AgentAdapter: Send + Sync {
     /// Returns `true` only if the adapter enforces read-only plan isolation
     /// via CLI/API policy or an OS sandbox wrapper (`REQ-003 R1`).
     fn supports_enforced_readonly_plan(&self) -> bool;
+
+    /// Actively verifies runtime capabilities (such as read-only sandbox enforcement on the
+    /// canonicalized target worktree) BEFORE the daemon registers and advertises capabilities
+    /// to the hub (`REQ-053 R2/R3`).
+    async fn verify_runtime_capabilities(&self, _worktree_path: &Path) -> Result<(), DomainError> {
+        Ok(())
+    }
 
     /// Invokes the underlying CLI or HTTP LLM backend with cancellation and streaming events.
     async fn invoke(

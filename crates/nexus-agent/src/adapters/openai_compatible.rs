@@ -409,13 +409,17 @@ async fn persist_history_atomic(
 }
 
 /// Chunk-boundary-independent SSE line decoder enforcing identical per-line and cumulative
-/// byte limits across streaming SSE and header-stripped SSE fallback (`REQ-052 R4/R8`).
+/// byte limits across streaming SSE and header-stripped SSE fallback, including CRLF split
+/// across chunk boundaries (`REQ-052 R4/R8`, `REQ-053 R7`).
 #[derive(Debug)]
 pub struct SseLineParser {
     max_line_bytes: usize,
     max_total_bytes: usize,
     total_bytes: usize,
     pending_line: Vec<u8>,
+    /// Defers a trailing `\r` at chunk end until the next byte clarifies whether it forms `\r\n`
+    /// (`REQ-053 R7`).
+    pending_cr: bool,
 }
 
 impl SseLineParser {
@@ -427,12 +431,13 @@ impl SseLineParser {
             max_total_bytes: max_total_bytes.max(1),
             total_bytes: 0,
             pending_line: Vec::new(),
+            pending_cr: false,
         }
     }
 
-    /// Pushes raw HTTP chunk bytes and returns every complete line terminated by `\n`.
-    /// Per-line length is evaluated ONLY up to each `\n` boundary so chunk fragmentation never
-    /// changes validation outcomes (`REQ-052 R8`).
+    /// Pushes raw HTTP chunk bytes and returns every complete line terminated by `\n` or `\r\n`.
+    /// Per-line length excludes the line terminator consistently even when `\r` and `\n` arrive
+    /// in separate chunks (`REQ-052 R8`, `REQ-053 R7`).
     pub fn push_bytes(&mut self, chunk: &[u8]) -> Result<Vec<String>, AdapterError> {
         self.total_bytes = self.total_bytes.saturating_add(chunk.len());
         if self.total_bytes > self.max_total_bytes {
@@ -443,40 +448,40 @@ impl SseLineParser {
         }
 
         let mut lines = Vec::new();
-        let mut cursor = 0usize;
-        while cursor < chunk.len() {
-            let rest = &chunk[cursor..];
-            match rest.iter().position(|&b| b == b'\n') {
-                Some(nl_offset) => {
-                    let segment = &rest[..nl_offset];
-                    let trimmed_seg = segment.strip_suffix(b"\r").unwrap_or(segment);
-                    if self.pending_line.len().saturating_add(trimmed_seg.len())
-                        > self.max_line_bytes
-                    {
-                        return Err(AdapterError::ParseError(format!(
-                            "SSE line exceeded maximum limit of {} bytes",
-                            self.max_line_bytes
-                        )));
-                    }
-                    self.pending_line.extend_from_slice(trimmed_seg);
-                    while self.pending_line.last() == Some(&b'\r') {
-                        self.pending_line.pop();
-                    }
+        for &b in chunk {
+            if self.pending_cr {
+                self.pending_cr = false;
+                if b == b'\n' {
+                    // Deferred `\r` + current `\n` formed a CRLF line terminator.
                     let line = String::from_utf8_lossy(&self.pending_line).into_owned();
                     self.pending_line.clear();
                     lines.push(line);
-                    cursor += nl_offset + 1;
+                    continue;
                 }
-                None => {
-                    if self.pending_line.len().saturating_add(rest.len()) > self.max_line_bytes {
-                        return Err(AdapterError::ParseError(format!(
-                            "SSE line exceeded maximum limit of {} bytes",
-                            self.max_line_bytes
-                        )));
-                    }
-                    self.pending_line.extend_from_slice(rest);
-                    break;
+                // Previous `\r` was NOT followed by `\n`: treat it as content now.
+                if self.pending_line.len() >= self.max_line_bytes {
+                    return Err(AdapterError::ParseError(format!(
+                        "SSE line exceeded maximum limit of {} bytes",
+                        self.max_line_bytes
+                    )));
                 }
+                self.pending_line.push(b'\r');
+            }
+
+            if b == b'\r' {
+                self.pending_cr = true;
+            } else if b == b'\n' {
+                let line = String::from_utf8_lossy(&self.pending_line).into_owned();
+                self.pending_line.clear();
+                lines.push(line);
+            } else {
+                if self.pending_line.len() >= self.max_line_bytes {
+                    return Err(AdapterError::ParseError(format!(
+                        "SSE line exceeded maximum limit of {} bytes",
+                        self.max_line_bytes
+                    )));
+                }
+                self.pending_line.push(b);
             }
         }
         Ok(lines)
@@ -484,11 +489,9 @@ impl SseLineParser {
 
     /// Flushes any trailing line that lacked a final `\n` at EOF.
     pub fn finish(&mut self) -> Option<String> {
+        self.pending_cr = false;
         if self.pending_line.is_empty() {
             return None;
-        }
-        while self.pending_line.last() == Some(&b'\r') {
-            self.pending_line.pop();
         }
         let line = String::from_utf8_lossy(&self.pending_line).into_owned();
         self.pending_line.clear();
@@ -1200,5 +1203,34 @@ mod tests {
         // Cumulative total > 25 bytes MUST fail even when every line is <= 10 bytes (`REQ-052 R4`).
         let mut over_total = SseLineParser::new(10, 25);
         assert!(over_total.push_bytes(payload).is_err());
+
+        // R7 regression: exact-limit (10-byte) CRLF line MUST succeed identically whether delivered
+        // in one chunk OR split right between `\r` and `\n`!
+        let crlf_payload = b"data: 1234\r\ndata: 5678\r\n";
+        let mut crlf_one = SseLineParser::new(10, 64);
+        let one = crlf_one
+            .push_bytes(crlf_payload)
+            .expect("single chunk CRLF at exact limit");
+        assert_eq!(one, vec!["data: 1234", "data: 5678"]);
+
+        let mut crlf_split = SseLineParser::new(10, 64);
+        let mut split_out = Vec::new();
+        // Split right after `\r` (index 11) so chunk 1 ends with `\r` and chunk 2 starts with `\n`.
+        split_out.extend(
+            crlf_split
+                .push_bytes(&crlf_payload[..11])
+                .expect("chunk ending in CR at exact limit must defer judgment"),
+        );
+        split_out.extend(
+            crlf_split
+                .push_bytes(&crlf_payload[11..23])
+                .expect("second chunk ending in CR must defer judgment"),
+        );
+        split_out.extend(
+            crlf_split
+                .push_bytes(&crlf_payload[23..])
+                .expect("final LF completes line"),
+        );
+        assert_eq!(split_out, one);
     }
 }
