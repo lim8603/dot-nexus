@@ -141,6 +141,13 @@ enum ScriptedBehavior {
         release_rx: oneshot::Receiver<Result<String, String>>,
         cancelled_tx: Option<oneshot::Sender<()>>,
     },
+    /// Observes cancellation and intentionally holds the local adapter slot until `allow_exit_rx`
+    /// fires, reproducing slow child process teardown (`REQ-048 R1`).
+    CancelCleanupGated {
+        started_tx: oneshot::Sender<String>,
+        cancel_observed_tx: oneshot::Sender<()>,
+        allow_exit_rx: oneshot::Receiver<()>,
+    },
 }
 
 struct ScriptedAdapter {
@@ -241,6 +248,19 @@ impl AgentAdapter for ScriptedAdapter {
                         }
                     }
                 }
+            }
+            ScriptedBehavior::CancelCleanupGated {
+                started_tx,
+                cancel_observed_tx,
+                allow_exit_rx,
+            } => {
+                let _ = started_tx.send(req.run_id.clone());
+                cancel.cancelled().await;
+                let _ = cancel_observed_tx.send(());
+                let _ = allow_exit_rx.await;
+                Err(AdapterError::Cancelled(
+                    "cancelled after cleanup completed".to_owned(),
+                ))
             }
         }
     }
@@ -1828,6 +1848,382 @@ async fn daemon_reconnects_on_4002_saturation_and_cancels_run_while_4001_kick_ex
     assert_eq!(kick_err.code, nexus_protocol::ErrorCode::ErrStaleConnection);
 
     proxy.stop().await;
+    hub_shutdown.cancel();
+    let _ = hub_handle.await;
+    let _ = std::fs::remove_dir_all(&worktree);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn daemon_holds_execution_slot_until_cancelled_or_deadman_adapter_actually_exits() {
+    let (state, hub_addr, worker_token, hub_shutdown, hub_handle, data_dir) =
+        start_hub_for_daemon().await;
+    let proxy = ControllableTcpProxy::start(hub_addr).await;
+    let worktree = make_temp_dir("dot-nexus-wt-r1-slot");
+
+    let (started_a_tx, started_a_rx) = oneshot::channel();
+    let (cancel_obs_a_tx, cancel_obs_a_rx) = oneshot::channel();
+    let (allow_exit_a_tx, allow_exit_a_rx) = oneshot::channel();
+
+    let (started_c_tx, started_c_rx) = oneshot::channel();
+    let (cancel_obs_c_tx, cancel_obs_c_rx) = oneshot::channel();
+    let (allow_exit_c_tx, allow_exit_c_rx) = oneshot::channel();
+
+    let adapter = Arc::new(ScriptedAdapter::new(vec![
+        // A: explicitly cancelled, holds cleanup until released.
+        ScriptedBehavior::CancelCleanupGated {
+            started_tx: started_a_tx,
+            cancel_observed_tx: cancel_obs_a_tx,
+            allow_exit_rx: allow_exit_a_rx,
+        },
+        // B: queued behind A, MUST NOT start until A finishes exiting.
+        ScriptedBehavior::ImmediateSuccess {
+            deltas: Vec::new(),
+            final_text: "after-cancel-cleanup-B".to_owned(),
+        },
+        // C: cancelled via disconnect deadman timer, holds cleanup across reconnect until released.
+        ScriptedBehavior::CancelCleanupGated {
+            started_tx: started_c_tx,
+            cancel_observed_tx: cancel_obs_c_tx,
+            allow_exit_rx: allow_exit_c_rx,
+        },
+        // D: queued while offline and dispatched on reconnect, MUST NOT start until C exits.
+        ScriptedBehavior::ImmediateSuccess {
+            deltas: Vec::new(),
+            final_text: "after-deadman-cleanup-D".to_owned(),
+        },
+    ]));
+
+    let mut cfg = AgentDaemonConfig::with_defaults(
+        format!("http://{}", proxy.local_addr),
+        "slot-worker",
+        AdapterKind::ClaudeCode,
+        &worktree,
+    );
+    cfg.worker_token = Some(worker_token);
+    cfg.disconnect_grace = Duration::from_secs(5);
+    cfg.reconnect_initial_backoff = Duration::from_millis(80);
+    cfg.reconnect_max_backoff = Duration::from_millis(120);
+    cfg.heartbeat_interval = Duration::from_secs(30);
+
+    let daemon = AgentDaemon::with_adapter(cfg, adapter.clone());
+    let mut state_rx = daemon.subscribe_state();
+    let daemon_shutdown = CancellationToken::new();
+    let daemon_handle = {
+        let d = daemon.clone();
+        let s = daemon_shutdown.clone();
+        tokio::spawn(async move { d.run_until(s).await })
+    };
+    let _ = wait_for_daemon_connected(&mut state_rx, 1).await;
+
+    // --- Part 1: Explicit cancel of A while B is queued ---
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@slot-worker job-A".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post A");
+    let run_a_id = tokio::time::timeout(Duration::from_secs(5), started_a_rx)
+        .await
+        .expect("A started")
+        .expect("recv A");
+
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@slot-worker job-B".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post B");
+
+    // Cancel A -> hub immediately drains B over WS, but A is still tearing down!
+    state
+        .dispatch
+        .cancel_single_run("slot-worker", &run_a_id, CancelReason::Timeout)
+        .await
+        .expect("cancel A");
+    tokio::time::timeout(Duration::from_secs(3), cancel_obs_a_rx)
+        .await
+        .expect("A observed cancel")
+        .expect("recv obs A");
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        adapter.invocations.load(Ordering::SeqCst),
+        1,
+        "B MUST NOT invoke adapter while cancelled A is still cleaning up"
+    );
+
+    // Release A's teardown -> B now starts exactly once and posts its result!
+    allow_exit_a_tx.send(()).expect("allow A exit");
+    let msg_b = wait_for_room_message_containing(&state, "general", "after-cancel-cleanup-B").await;
+    assert_eq!(msg_b.sender_id, "slot-worker");
+    assert_eq!(adapter.invocations.load(Ordering::SeqCst), 2);
+
+    // Wait for B's `run.acked` so hub & daemon are cleanly idle before Part 2.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if state_rx.borrow().active_run_ids.is_empty() {
+                return;
+            }
+            state_rx.changed().await.expect("watch alive");
+        }
+    })
+    .await
+    .expect("B acknowledged");
+
+    // --- Part 2: Disconnect deadman expiry of C, reconnect while C is still cleaning up ---
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@slot-worker job-C".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post C");
+    let _run_c_id = tokio::time::timeout(Duration::from_secs(5), started_c_rx)
+        .await
+        .expect("C started")
+        .expect("recv C");
+
+    proxy.sever_and_pause();
+    tokio::time::timeout(Duration::from_secs(9), cancel_obs_c_rx)
+        .await
+        .expect("deadman timer cancelled C")
+        .expect("recv obs C");
+
+    // Reserve D while offline, then reconnect while C has NOT exited yet!
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@slot-worker job-D".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post D");
+
+    proxy.resume_accepting();
+    let _ = wait_for_daemon_connected(&mut state_rx, 2).await;
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        adapter.invocations.load(Ordering::SeqCst),
+        3,
+        "D MUST NOT invoke adapter after deadman reconnect until C finishes exiting"
+    );
+
+    allow_exit_c_tx.send(()).expect("allow C exit");
+    let msg_d =
+        wait_for_room_message_containing(&state, "general", "after-deadman-cleanup-D").await;
+    assert_eq!(msg_d.sender_id, "slot-worker");
+    assert_eq!(adapter.invocations.load(Ordering::SeqCst), 4);
+
+    daemon_shutdown.cancel();
+    daemon_handle
+        .await
+        .expect("join daemon")
+        .expect("clean exit");
+    proxy.stop().await;
+    hub_shutdown.cancel();
+    let _ = hub_handle.await;
+    let _ = std::fs::remove_dir_all(&worktree);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn daemon_retries_unacked_outcome_on_live_socket_after_sqlite_commit_failure_and_advances_queue()
+ {
+    let (state, hub_addr, worker_token, hub_shutdown, hub_handle, data_dir) =
+        start_hub_for_daemon().await;
+    let worktree = make_temp_dir("dot-nexus-wt-r2-live-retry");
+
+    let (started_a_tx, started_a_rx) = oneshot::channel();
+    let (release_a_tx, release_a_rx) = oneshot::channel();
+
+    let adapter = Arc::new(ScriptedAdapter::new(vec![
+        ScriptedBehavior::Gated {
+            started_tx: started_a_tx,
+            release_rx: release_a_rx,
+            cancelled_tx: None,
+        },
+        ScriptedBehavior::ImmediateSuccess {
+            deltas: Vec::new(),
+            final_text: "r2-live-b-unblocked".to_owned(),
+        },
+    ]));
+
+    let mut cfg = AgentDaemonConfig::with_defaults(
+        format!("http://{hub_addr}"),
+        "r2live-worker",
+        AdapterKind::ClaudeCode,
+        &worktree,
+    );
+    cfg.worker_token = Some(worker_token);
+    cfg.outcome_ack_timeout = Duration::from_millis(400);
+    cfg.outcome_retry_backoff = Duration::from_millis(80);
+    cfg.heartbeat_interval = Duration::from_secs(30);
+
+    let daemon = AgentDaemon::with_adapter(cfg, adapter.clone());
+    let mut state_rx = daemon.subscribe_state();
+    let daemon_shutdown = CancellationToken::new();
+    let daemon_handle = {
+        let d = daemon.clone();
+        let s = daemon_shutdown.clone();
+        tokio::spawn(async move { d.run_until(s).await })
+    };
+    let snap1 = wait_for_daemon_connected(&mut state_rx, 1).await;
+    assert_eq!(snap1.conn_epoch, 1);
+
+    // Start A and queue B behind it.
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@r2live-worker job-a".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post A");
+    let run_a_id = tokio::time::timeout(Duration::from_secs(5), started_a_rx)
+        .await
+        .expect("A started")
+        .expect("recv A");
+
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@r2live-worker job-b".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post B");
+
+    // Inject a transient SQLite failure on updating `run_a_id` to `succeeded` while keeping the
+    // WebSocket connection alive!
+    let run_a_for_trigger = run_a_id.clone();
+    state
+        .store
+        .write(move |tx| {
+            tx.execute_batch(&format!(
+                "CREATE TRIGGER fail_run_a_commit_once
+                 BEFORE UPDATE OF status ON worker_runs
+                 WHEN NEW.run_id = '{run_a_for_trigger}' AND NEW.status = 'succeeded'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated_transient_commit_failure');
+                 END;"
+            ))
+            .expect("install abort trigger");
+            Ok(())
+        })
+        .await
+        .expect("install trigger");
+
+    // Release A -> first `run.completed` fails SQLite commit and receives retryable `ERR_INTERNAL`
+    // while WS stays connected at epoch 1!
+    release_a_tx
+        .send(Ok("r2-live-a-committed".to_owned()))
+        .expect("release A");
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        state_rx.borrow().connected,
+        "WS connection must stay open across transient SQLite commit error"
+    );
+    assert_eq!(
+        state_rx.borrow().active_run_ids,
+        vec![run_a_id.clone()],
+        "daemon must retain unacknowledged run_a after transient commit failure"
+    );
+
+    // Clear the transient fault without touching the socket -> daemon's retry loop MUST
+    // re-submit `run.completed` on the live socket, commit A once, receive `run.acked`, and
+    // unblock queued B!
+    state
+        .store
+        .write(|tx| {
+            tx.execute_batch("DROP TRIGGER IF EXISTS fail_run_a_commit_once;")
+                .expect("drop abort trigger");
+            Ok(())
+        })
+        .await
+        .expect("drop trigger");
+
+    let msg_a = wait_for_room_message_containing(&state, "general", "r2-live-a-committed").await;
+    assert_eq!(msg_a.sender_id, "r2live-worker");
+    let msg_b = wait_for_room_message_containing(&state, "general", "r2-live-b-unblocked").await;
+    assert_eq!(msg_b.sender_id, "r2live-worker");
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if state_rx.borrow().active_run_ids.is_empty() {
+                return;
+            }
+            state_rx.changed().await.expect("watch alive");
+        }
+    })
+    .await
+    .expect("all runs acknowledged and cleared");
+
+    // Verify A was committed exactly once on the SAME live socket (epoch 1) and B executed once.
+    assert_eq!(state_rx.borrow().conn_epoch, 1);
+    let msgs = state
+        .room
+        .list_messages(&admin_actor(), "general", Default::default())
+        .await
+        .expect("list messages");
+    assert_eq!(
+        msgs.messages
+            .iter()
+            .filter(|m| m.body_md == "r2-live-a-committed")
+            .count(),
+        1
+    );
+    assert_eq!(
+        msgs.messages
+            .iter()
+            .filter(|m| m.body_md == "r2-live-b-unblocked")
+            .count(),
+        1
+    );
+    assert_eq!(adapter.invocations.load(Ordering::SeqCst), 2);
+
+    daemon_shutdown.cancel();
+    daemon_handle
+        .await
+        .expect("join daemon")
+        .expect("clean exit");
     hub_shutdown.cancel();
     let _ = hub_handle.await;
     let _ = std::fs::remove_dir_all(&worktree);

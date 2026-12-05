@@ -78,6 +78,18 @@ pub const DEFAULT_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(5);
 /// Default per-run execution timeout passed into `AgentAdapter::invoke`.
 pub const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Default time to wait for a hub `run.acked` frame before re-submitting an unacknowledged
+/// `run.completed` / `run.failed` frame on the live connection (`REQ-048 R2`).
+pub const DEFAULT_OUTCOME_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Default initial retry backoff after receiving a retryable hub storage error (`ErrInternal`)
+/// while the WebSocket connection stays open (`REQ-048 R2`).
+pub const DEFAULT_OUTCOME_RETRY_BACKOFF: Duration = Duration::from_millis(200);
+
+/// Maximum in-session send attempts (initial + retries) for a single unacknowledged run outcome
+/// before forcing a reconnect + `worker.register` reconciliation (`REQ-048 R2`).
+const MAX_IN_SESSION_OUTCOME_ATTEMPTS: u32 = 4;
+
 /// Maximum aggregate compiled skill prompt size (`64 KiB`, `FR-017`).
 const MAX_WORKER_SKILLS_BYTES: usize = 64 * 1024;
 
@@ -130,6 +142,10 @@ pub struct AgentDaemonConfig {
     pub reconnect_max_backoff: Duration,
     /// Hard execution timeout per adapter invocation (`default 300s`).
     pub run_timeout: Duration,
+    /// Time to wait for `run.acked` before retrying an unacknowledged terminal report (`default 2s`, `REQ-048 R2`).
+    pub outcome_ack_timeout: Duration,
+    /// Initial backoff before retrying a retryable hub commit error on the live socket (`default 200ms`, `REQ-048 R2`).
+    pub outcome_retry_backoff: Duration,
     /// Tombstone cache TTL (`default 10m`, `interface_contract.md` §3.2).
     pub tombstone_ttl: Duration,
     /// Tombstone cache capacity (`default 1024`, `interface_contract.md` §3.2).
@@ -166,6 +182,8 @@ impl AgentDaemonConfig {
             reconnect_initial_backoff: DEFAULT_RECONNECT_INITIAL_BACKOFF,
             reconnect_max_backoff: DEFAULT_RECONNECT_MAX_BACKOFF,
             run_timeout: DEFAULT_RUN_TIMEOUT,
+            outcome_ack_timeout: DEFAULT_OUTCOME_ACK_TIMEOUT,
+            outcome_retry_backoff: DEFAULT_OUTCOME_RETRY_BACKOFF,
             tombstone_ttl: DEFAULT_TOMBSTONE_TTL,
             tombstone_capacity: DEFAULT_TOMBSTONE_CAPACITY,
         }
@@ -356,6 +374,7 @@ impl AgentDaemon {
                 self.config.tombstone_ttl,
             ),
             active_runs: HashMap::new(),
+            in_flight_adapter_runs: HashSet::new(),
             pending_dispatches: VecDeque::new(),
             active_generation: 1,
             active_session_handle: None,
@@ -557,9 +576,13 @@ struct LocalActiveRun {
     cancel: CancellationToken,
     cancelled_by_control: Arc<AtomicBool>,
     pending_outcome: Option<LocalRunOutcome>,
-    /// Connection epoch on which `pending_outcome` was last written to the socket; cleared across
-    /// reconnects so unacknowledged runs are re-submitted when rebound (`REQ-047 R2`).
+    /// Connection epoch on which `pending_outcome` was last written to the socket; cleared on
+    /// retry or reconnect so unacknowledged outcomes are re-submitted (`REQ-047 R2`, `REQ-048 R2`).
     outcome_sent_epoch: Option<u64>,
+    /// Number of send attempts made for `pending_outcome` within the current connection epoch.
+    outcome_attempts_in_epoch: u32,
+    /// Next deadline to retry sending `pending_outcome` (or reconnect once attempts exhaust).
+    outcome_next_retry_at: Option<tokio::time::Instant>,
 }
 
 struct DaemonRuntime {
@@ -574,9 +597,16 @@ struct DaemonRuntime {
     instance_id: String,
     pending_takeover_ticket: Option<SecretToken>,
     tombstones: CancelledRunTombstones,
+    /// Server-reportable runs (`active_run_ids` in `worker.register` and outcome submission).
     active_runs: HashMap<String, LocalActiveRun>,
+    /// Local adapter execution slots currently alive on background tasks. Entries are inserted
+    /// immediately before spawning the adapter and removed ONLY when `LocalRunEvent::Finished`
+    /// arrives after the adapter actually returns, preventing cancelled/deadman-expired runs from
+    /// overlapping with the next dispatched run (`REQ-048 R1`).
+    in_flight_adapter_runs: HashSet<String>,
     /// Defensive per-daemon FIFO queue preventing concurrent adapter invocations if multiple
-    /// `dispatch.request` frames arrive back-to-back (`REQ-047 R1`).
+    /// `dispatch.request` frames arrive back-to-back or while a cancelled adapter is still exiting
+    /// (`REQ-047 R1`, `REQ-048 R1`).
     pending_dispatches: VecDeque<DispatchRequestPayload>,
     active_generation: u64,
     active_session_handle: Option<String>,
@@ -610,9 +640,20 @@ impl DaemonRuntime {
     }
 
     fn has_in_flight_adapter(&self) -> bool {
+        !self.in_flight_adapter_runs.is_empty()
+    }
+
+    fn next_outcome_retry(&self) -> Option<(String, tokio::time::Instant)> {
         self.active_runs
-            .values()
-            .any(|entry| entry.pending_outcome.is_none())
+            .iter()
+            .filter_map(|(rid, entry)| {
+                if entry.pending_outcome.is_some() {
+                    entry.outcome_next_retry_at.map(|at| (rid.clone(), at))
+                } else {
+                    None
+                }
+            })
+            .min_by_key(|(_, at)| *at)
     }
 
     fn cancel_all_active_runs(&mut self, reason: &str) {
@@ -626,6 +667,8 @@ impl DaemonRuntime {
             reason,
             "cancelling all locally active runs"
         );
+        // NOTE: Do NOT clear `in_flight_adapter_runs` here (`REQ-048 R1`); each local adapter
+        // slot stays occupied until its background task actually exits and emits `Finished`.
         for (_, entry) in self.active_runs.drain() {
             entry.cancelled_by_control.store(true, Ordering::SeqCst);
             entry.cancel.cancel();
@@ -641,6 +684,8 @@ impl DaemonRuntime {
             LocalRunEvent::Finished {
                 run_id, outcome, ..
             } => {
+                // Local adapter task has actually terminated; release its execution slot (`REQ-048 R1`).
+                self.in_flight_adapter_runs.remove(&run_id);
                 if let Some(entry) = self.active_runs.get_mut(&run_id) {
                     if !entry.cancelled_by_control.load(Ordering::SeqCst) {
                         entry.pending_outcome = Some(outcome);
@@ -926,8 +971,23 @@ async fn run_connected_session(
         ids
     };
 
+    // Reset per-epoch retry state on every rebound run before re-submitting over the new epoch.
+    for entry in runtime.active_runs.values_mut() {
+        entry.outcome_sent_epoch = None;
+        entry.outcome_attempts_in_epoch = 0;
+        entry.outcome_next_retry_at = None;
+    }
+
     for rid in ready_ids {
-        if !flush_active_run_outcome(ws_stream, runtime, conn_epoch, &rid).await {
+        if !flush_active_run_outcome(
+            ws_stream,
+            runtime,
+            conn_epoch,
+            &rid,
+            config.outcome_ack_timeout,
+        )
+        .await
+        {
             return SessionOutcome::Disconnected(
                 "failed while flushing rebound run outcome".to_owned(),
             );
@@ -947,11 +1007,49 @@ async fn run_connected_session(
     let mut last_activity = Instant::now();
 
     loop {
+        let next_outcome_retry = runtime.next_outcome_retry();
         tokio::select! {
             biased;
 
             () = shutdown.cancelled() => {
                 return SessionOutcome::Shutdown;
+            }
+
+            retry_run_id = wait_for_outcome_retry(next_outcome_retry) => {
+                let should_reconnect = runtime.active_runs.get(&retry_run_id).is_some_and(|e| {
+                    e.pending_outcome.is_some()
+                        && e.outcome_attempts_in_epoch >= MAX_IN_SESSION_OUTCOME_ATTEMPTS
+                });
+                if should_reconnect {
+                    tracing::warn!(
+                        worker_id = %runtime.worker_id,
+                        run_id = %retry_run_id,
+                        attempts = MAX_IN_SESSION_OUTCOME_ATTEMPTS,
+                        "run outcome remained unacknowledged after max in-session retries; reconnecting to reconcile"
+                    );
+                    return SessionOutcome::Disconnected(format!(
+                        "run '{retry_run_id}' outcome ack timed out; reconnecting to reconcile"
+                    ));
+                }
+                if let Some(entry) = runtime.active_runs.get_mut(&retry_run_id) {
+                    if entry.pending_outcome.is_some() {
+                        entry.outcome_sent_epoch = None;
+                        entry.outcome_next_retry_at = None;
+                    }
+                }
+                if !flush_active_run_outcome(
+                    ws_stream,
+                    runtime,
+                    conn_epoch,
+                    &retry_run_id,
+                    config.outcome_ack_timeout,
+                )
+                .await
+                {
+                    return SessionOutcome::Disconnected(
+                        "run completion/failure retry send failed".to_owned(),
+                    );
+                }
             }
 
             _ = ping_interval.tick() => {
@@ -970,7 +1068,7 @@ async fn run_connected_session(
             }
 
             _ = heartbeat_interval.tick() => {
-                let status = if runtime.active_runs.is_empty() {
+                let status = if runtime.active_runs.is_empty() && !runtime.has_in_flight_adapter() {
                     WorkerStatus::Idle
                 } else {
                     WorkerStatus::Busy
@@ -1004,33 +1102,35 @@ async fn run_connected_session(
                         }
                     }
                     LocalRunEvent::Finished { run_id, outcome, .. } => {
-                        let Some(entry) = runtime.active_runs.get_mut(&run_id) else {
-                            continue;
-                        };
-                        if entry.cancelled_by_control.load(Ordering::SeqCst) {
-                            runtime.active_runs.remove(&run_id);
-                            if !start_next_pending_dispatch(
-                                ws_stream,
-                                conn_epoch,
-                                config.run_timeout,
-                                adapter,
-                                runtime,
-                            )
-                            .await
-                            {
-                                return SessionOutcome::Disconnected(
-                                    "run.started send failed".to_owned(),
-                                );
+                        // Release the local adapter execution slot ONLY now that the adapter task
+                        // has actually returned (`REQ-048 R1`).
+                        runtime.in_flight_adapter_runs.remove(&run_id);
+
+                        if let Some(entry) = runtime.active_runs.get_mut(&run_id) {
+                            if entry.cancelled_by_control.load(Ordering::SeqCst) {
+                                runtime.active_runs.remove(&run_id);
+                            } else {
+                                entry.pending_outcome = Some(outcome);
+                                if !flush_active_run_outcome(
+                                    ws_stream,
+                                    runtime,
+                                    conn_epoch,
+                                    &run_id,
+                                    config.outcome_ack_timeout,
+                                )
+                                .await
+                                {
+                                    // Entry stays in `runtime.active_runs` with `pending_outcome`
+                                    // preserved for rebind upon reconnect within `disconnect_grace`.
+                                    return SessionOutcome::Disconnected(
+                                        "run completion/failure send failed".to_owned(),
+                                    );
+                                }
                             }
-                            publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
-                            continue;
                         }
-                        entry.pending_outcome = Some(outcome);
-                        if !flush_active_run_outcome(ws_stream, runtime, conn_epoch, &run_id).await {
-                            // Entry stays in `runtime.active_runs` with `pending_outcome` preserved
-                            // for rebind upon reconnect within `disconnect_grace`.
-                            return SessionOutcome::Disconnected("run completion/failure send failed".to_owned());
-                        }
+
+                        // Now that the local adapter slot is genuinely free, start any buffered
+                        // dispatch that waited for the previous (possibly cancelled) adapter to exit.
                         if !start_next_pending_dispatch(
                             ws_stream,
                             conn_epoch,
@@ -1119,15 +1219,106 @@ async fn run_connected_session(
                                 );
                             }
                             Ok(WorkerServerFrame::Error(err_body)) => {
-                                let domain_err = DomainError::new(err_body.code, err_body.message);
-                                if domain_err.code == ErrorCode::ErrStaleConnection {
+                                let err_code = err_body.code;
+                                let err_details = err_body.details;
+                                let domain_err = DomainError::with_details(
+                                    err_code,
+                                    err_body.message,
+                                    err_details.clone(),
+                                );
+                                if err_code == ErrorCode::ErrStaleConnection {
                                     return SessionOutcome::Fatal(domain_err);
                                 }
-                                tracing::warn!(
-                                    worker_id = %runtime.worker_id,
-                                    error = %domain_err,
-                                    "hub reported non-fatal worker WS error"
-                                );
+                                if let Some(run_id) = err_details
+                                    .get("run_id")
+                                    .and_then(serde_json::Value::as_str)
+                                {
+                                    let retryable = err_details
+                                        .get("retryable")
+                                        .and_then(serde_json::Value::as_bool)
+                                        .unwrap_or(matches!(
+                                            err_code,
+                                            ErrorCode::ErrInternal
+                                                | ErrorCode::ErrInsufficientStorage
+                                        ));
+                                    if retryable {
+                                        let should_reconnect = runtime
+                                            .active_runs
+                                            .get_mut(run_id)
+                                            .is_some_and(|entry| {
+                                                if entry.pending_outcome.is_none() {
+                                                    return false;
+                                                }
+                                                if entry.outcome_attempts_in_epoch
+                                                    >= MAX_IN_SESSION_OUTCOME_ATTEMPTS
+                                                {
+                                                    return true;
+                                                }
+                                                let exp = entry
+                                                    .outcome_attempts_in_epoch
+                                                    .saturating_sub(1)
+                                                    .min(4);
+                                                let delay = config
+                                                    .outcome_retry_backoff
+                                                    .saturating_mul(1u32 << exp)
+                                                    .min(config.outcome_ack_timeout);
+                                                entry.outcome_next_retry_at =
+                                                    Some(tokio::time::Instant::now() + delay);
+                                                false
+                                            });
+                                        if should_reconnect {
+                                            tracing::warn!(
+                                                worker_id = %runtime.worker_id,
+                                                run_id = %run_id,
+                                                error = %domain_err,
+                                                "retryable hub commit error persisted; reconnecting to reconcile"
+                                            );
+                                            return SessionOutcome::Disconnected(format!(
+                                                "retryable commit error for run '{run_id}'; reconnecting"
+                                            ));
+                                        }
+                                        tracing::warn!(
+                                            worker_id = %runtime.worker_id,
+                                            run_id = %run_id,
+                                            error = %domain_err,
+                                            "hub reported retryable commit error; scheduled outcome retry"
+                                        );
+                                    } else {
+                                        // Definitive rejection (e.g. `ERR_RUN_CANCELLED`,
+                                        // `ERR_NOT_FOUND`, `ERR_VALIDATION`): stop retrying
+                                        // immediately (`REQ-048 R2`).
+                                        if err_code == ErrorCode::ErrRunCancelled {
+                                            runtime
+                                                .tombstones
+                                                .insert(run_id.to_owned(), Instant::now());
+                                        }
+                                        if let Some(entry) = runtime.active_runs.remove(run_id) {
+                                            entry
+                                                .cancelled_by_control
+                                                .store(true, Ordering::SeqCst);
+                                            entry.cancel.cancel();
+                                        }
+                                        publish_connected_state(
+                                            state_tx,
+                                            runtime,
+                                            conn_epoch,
+                                            &connection_id,
+                                            &conn_token,
+                                        );
+                                        tracing::warn!(
+                                            worker_id = %runtime.worker_id,
+                                            run_id = %run_id,
+                                            error = %domain_err,
+                                            "hub definitively rejected run outcome; dropped local entry"
+                                        );
+                                    }
+                                } else {
+                                    tracing::warn!(
+                                        worker_id = %runtime.worker_id,
+                                        error = %domain_err,
+                                        "hub reported non-fatal worker WS error"
+                                    );
+                                }
                             }
                             Err(err) => {
                                 tracing::warn!(
@@ -1206,6 +1397,7 @@ async fn handle_dispatch_request(
         return true;
     }
     if runtime.active_runs.contains_key(&req.run_id)
+        || runtime.in_flight_adapter_runs.contains(&req.run_id)
         || runtime
             .pending_dispatches
             .iter()
@@ -1291,6 +1483,8 @@ async fn start_dispatch_request(
             cancelled_by_control: Arc::clone(&cancelled_by_control),
             pending_outcome: None,
             outcome_sent_epoch: None,
+            outcome_attempts_in_epoch: 0,
+            outcome_next_retry_at: None,
         },
     );
 
@@ -1304,6 +1498,10 @@ async fn start_dispatch_request(
         runtime.active_runs.remove(&run_id);
         return false;
     }
+
+    // Reserve the local execution slot BEFORE spawning the adapter task; released ONLY when the
+    // spawned task finishes and emits `LocalRunEvent::Finished` (`REQ-048 R1`).
+    runtime.in_flight_adapter_runs.insert(run_id.clone());
 
     let skills_slice = if !req.assigned_skills.is_empty() {
         req.assigned_skills.as_slice()
@@ -1331,6 +1529,29 @@ async fn start_dispatch_request(
     let run_ev_tx = runtime.run_ev_tx.clone();
 
     tokio::spawn(async move {
+        struct AdapterSlotGuard {
+            run_id: String,
+            tx: mpsc::Sender<LocalRunEvent>,
+            completed: bool,
+        }
+        impl Drop for AdapterSlotGuard {
+            fn drop(&mut self) {
+                if !self.completed {
+                    let _ = self.tx.try_send(LocalRunEvent::Finished {
+                        run_id: self.run_id.clone(),
+                        outcome: LocalRunOutcome::Failed(
+                            "adapter task terminated unexpectedly".to_owned(),
+                        ),
+                    });
+                }
+            }
+        }
+        let mut slot_guard = AdapterSlotGuard {
+            run_id: run_id.clone(),
+            tx: run_ev_tx.clone(),
+            completed: false,
+        };
+
         let (adapter_tx, mut adapter_rx) = mpsc::channel::<AdapterEvent>(32);
         let delta_tx = run_ev_tx.clone();
         let delta_run_id = run_id.clone();
@@ -1369,6 +1590,7 @@ async fn start_dispatch_request(
             Err(err) => LocalRunOutcome::Failed(err.to_string()),
         };
 
+        slot_guard.completed = true;
         let _ = run_ev_tx
             .send(LocalRunEvent::Finished { run_id, outcome })
             .await;
@@ -1418,12 +1640,13 @@ fn apply_acknowledged_run(runtime: &mut DaemonRuntime, run_id: &str) {
 
 /// Sends `pending_outcome` for `run_id` over `ws_stream` while RETAINING the entry and outcome in
 /// `runtime.active_runs` until the hub confirms durable SQLite commit via `run.acked` or
-/// `worker.registered.acknowledged_run_ids` (`REQ-047 R2`).
+/// `worker.registered.acknowledged_run_ids` (`REQ-047 R2`, `REQ-048 R2`).
 async fn flush_active_run_outcome(
     ws_stream: &mut WsStream,
     runtime: &mut DaemonRuntime,
     conn_epoch: u64,
     run_id: &str,
+    outcome_ack_timeout: Duration,
 ) -> bool {
     let Some(entry) = runtime.active_runs.get(run_id) else {
         return true;
@@ -1473,8 +1696,20 @@ async fn flush_active_run_outcome(
 
     if let Some(entry) = runtime.active_runs.get_mut(run_id) {
         entry.outcome_sent_epoch = Some(conn_epoch);
+        entry.outcome_attempts_in_epoch = entry.outcome_attempts_in_epoch.saturating_add(1);
+        entry.outcome_next_retry_at = Some(tokio::time::Instant::now() + outcome_ack_timeout);
     }
     true
+}
+
+async fn wait_for_outcome_retry(next: Option<(String, tokio::time::Instant)>) -> String {
+    match next {
+        Some((run_id, at)) => {
+            tokio::time::sleep_until(at).await;
+            run_id
+        }
+        None => std::future::pending().await,
+    }
 }
 
 async fn send_client_frame(ws_stream: &mut WsStream, frame: &WorkerClientFrame) -> bool {

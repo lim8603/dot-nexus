@@ -478,7 +478,19 @@ async fn ws_worker_conflict_takeover_stale_generation_and_cancelled_completion_g
     )
     .await;
     match next_worker_frame(&mut ws2).await {
-        WorkerServerFrame::Error(e) => assert_eq!(e.code, ErrorCode::ErrRunCancelled),
+        WorkerServerFrame::Error(e) => {
+            assert_eq!(e.code, ErrorCode::ErrRunCancelled);
+            assert_eq!(
+                e.details.get("run_id").and_then(serde_json::Value::as_str),
+                Some(dispatched.run_id.as_str())
+            );
+            assert_eq!(
+                e.details
+                    .get("retryable")
+                    .and_then(serde_json::Value::as_bool),
+                Some(false)
+            );
+        }
         other => panic!("expected ErrRunCancelled, got {other:?}"),
     }
 

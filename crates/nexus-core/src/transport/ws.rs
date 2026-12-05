@@ -432,29 +432,37 @@ async fn serve_worker_socket(
                                         .await
                                         .map(|status| {
                                             FrameAction::RunAcked(RunAckedPayload {
-                                                run_id: rid,
+                                                run_id: rid.clone(),
                                                 status,
                                             })
                                         })
+                                        .map_err(|err| attach_run_error_details(err, &rid))
                                 }
                                 Ok(WorkerClientFrame::RunFailed {
                                     run_id,
                                     conn_epoch,
                                     generation,
                                     error_message,
-                                }) => state
-                                    .worker
-                                    .handle_run_failed(
-                                        &session,
-                                        &run_id,
-                                        conn_epoch,
-                                        generation,
-                                        error_message,
-                                    )
-                                    .await
-                                    .map(|status| {
-                                        FrameAction::RunAcked(RunAckedPayload { run_id, status })
-                                    }),
+                                }) => {
+                                    let rid = run_id.clone();
+                                    state
+                                        .worker
+                                        .handle_run_failed(
+                                            &session,
+                                            &run_id,
+                                            conn_epoch,
+                                            generation,
+                                            error_message,
+                                        )
+                                        .await
+                                        .map(|status| {
+                                            FrameAction::RunAcked(RunAckedPayload {
+                                                run_id,
+                                                status,
+                                            })
+                                        })
+                                        .map_err(|err| attach_run_error_details(err, &rid))
+                                }
                                 Ok(
                                     WorkerClientFrame::HandoffPhase1Saved { .. }
                                     | WorkerClientFrame::HandoffCommit { .. },
@@ -535,6 +543,24 @@ async fn serve_worker_socket(
         .detach_and_disconnect(&session.worker_id, &session.connection_id)
         .await;
     drop_guard.disarm();
+}
+
+fn attach_run_error_details(mut err: DomainError, run_id: &str) -> DomainError {
+    let retryable = matches!(
+        err.code,
+        ErrorCode::ErrInternal | ErrorCode::ErrInsufficientStorage
+    );
+    if !err.details.is_object() {
+        err.details = serde_json::json!({});
+    }
+    if let Some(obj) = err.details.as_object_mut() {
+        obj.insert(
+            "run_id".to_owned(),
+            serde_json::Value::String(run_id.to_owned()),
+        );
+        obj.insert("retryable".to_owned(), serde_json::Value::Bool(retryable));
+    }
+    err
 }
 
 fn spawn_drain_next_queued_run(worker_svc: WorkerService, worker_id: String) {
