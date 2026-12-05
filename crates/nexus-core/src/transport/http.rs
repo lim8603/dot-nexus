@@ -20,15 +20,15 @@ use axum::{Json, Router};
 use cap_std::fs::Dir;
 use nexus_protocol::{
     AcquireLockRequest, AcquireLockResponse, AttachmentDto, AuthModeResponse,
-    CancelLockWaitResponse, CreateHumanRequest, CreateRoomRequest, DomainError, ErrorCode,
-    HealthResponse, HumanAccountDto, HumanIdentity, HumanListResponse, HumanWithTokenResponse,
-    HumansPresenceResponse, KillSwitchRequest, KillSwitchResponse, KillSwitchStateDto,
-    LockListResponse, LoginRequest, LogoutResponse, MessageDto, MessageListResponse,
-    NoAuthSessionRequest, PostMessageRequest, ReleaseLockRequest, ReleaseLockResponse,
-    RenewLockRequest, ResourceLockDto, ResumeKillSwitchRequest, RevokeHumanResponse,
-    RoomListResponse, RoomSummary, SecretToken, SetRoomBudgetRequest, SetRoomLeaderRequest,
-    TakeoverTicketResponse, TransferLeaderRequest, UpdateHumanRequest, WorkerKickResponse,
-    WorkerListResponse, WorkerTokenResponse, new_uuid_v7,
+    CancelLockWaitResponse, ConfirmLockDeliveryRequest, ConfirmLockDeliveryResponse,
+    CreateHumanRequest, CreateRoomRequest, DomainError, ErrorCode, HealthResponse, HumanAccountDto,
+    HumanIdentity, HumanListResponse, HumanWithTokenResponse, HumansPresenceResponse,
+    KillSwitchRequest, KillSwitchResponse, KillSwitchStateDto, LockListResponse, LoginRequest,
+    LogoutResponse, MessageDto, MessageListResponse, NoAuthSessionRequest, PostMessageRequest,
+    ReleaseLockRequest, ReleaseLockResponse, RenewLockRequest, ResourceLockDto,
+    ResumeKillSwitchRequest, RevokeHumanResponse, RoomListResponse, RoomSummary, SecretToken,
+    SetRoomBudgetRequest, SetRoomLeaderRequest, TakeoverTicketResponse, TransferLeaderRequest,
+    UpdateHumanRequest, WorkerKickResponse, WorkerListResponse, WorkerTokenResponse, new_uuid_v7,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -208,6 +208,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/v1/locks/{resource}/release",
             post(release_lock_handler),
+        )
+        .route(
+            "/api/v1/locks/{resource}/confirm",
+            post(confirm_lock_delivery_handler),
         )
         .route(
             "/api/v1/locks/{resource}/wait",
@@ -1064,6 +1068,19 @@ async fn release_lock_handler(
     Json(req): Json<ReleaseLockRequest>,
 ) -> Result<Json<ReleaseLockResponse>, ApiError> {
     let resp = state.lock.release_lock(&auth.actor, &resource, req).await?;
+    Ok(Json(resp))
+}
+
+async fn confirm_lock_delivery_handler(
+    State(state): State<Arc<AppState>>,
+    SharedActor(auth): SharedActor,
+    Path(resource): Path<String>,
+    Json(req): Json<ConfirmLockDeliveryRequest>,
+) -> Result<Json<ConfirmLockDeliveryResponse>, ApiError> {
+    let resp = state
+        .lock
+        .confirm_lock_delivery(&auth.actor, &resource, req)
+        .await?;
     Ok(Json(resp))
 }
 

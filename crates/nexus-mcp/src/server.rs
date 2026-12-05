@@ -27,8 +27,9 @@ use crate::session::{
     DEFAULT_WS_PONG_TIMEOUT, McpSessionConfig, McpSessionHandle, McpSessionState,
 };
 use crate::tools::{
-    PendingLockAcquisition, ToolExecError, build_v0_1_base_registry, execute_validated_tool_call,
-    parse_and_validate_tool_call, rollback_pending_lock_acquisition,
+    LockDeliveryLedger, PendingLockAcquisition, ToolExecError, build_v0_1_base_registry,
+    confirm_delivered_lock_acquisition, confirm_many_delivered_locks, execute_validated_tool_call,
+    parse_and_validate_tool_call, rollback_many_pending_locks, rollback_pending_lock_acquisition,
 };
 
 /// Default maximum accepted single NDJSON request line over stdio (`2 MiB`).
@@ -42,17 +43,181 @@ pub const JSONRPC_ERR_SERVER_OVERLOADED: i32 = -32000;
 /// Bounded queue capacity for serialized stdout JSON-RPC response lines.
 const STDOUT_QUEUE_CAPACITY: usize = 256;
 /// Maximum time tool-call tasks wait to enqueue and flush a response line before treating stdout
-/// as stalled/broken (`REQ-057 R2`).
+/// as stalled/broken (`REQ-057 R2`, `REQ-058 R2`).
 const STDOUT_DELIVER_TIMEOUT: Duration = Duration::from_millis(500);
-/// Maximum time shutdown waits for the stdout writer to drain already-queued lines (`REQ-056 R4`).
+/// Maximum time shutdown waits for the stdout writer to drain already-queued lines on clean EOF
+/// (`REQ-056 R4`). On error/stall shutdowns remaining frames are aborted without draining (`REQ-058 R2`).
 const STDOUT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
-/// Maximum time shutdown waits for cancelled in-flight tasks (and pending lock rollbacks) to unwind
-/// BEFORE closing the hub WS session (`REQ-057 R2`).
-const IN_FLIGHT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum time shutdown waits for cancelled in-flight tasks (and retried lock rollbacks/confirms)
+/// to unwind BEFORE closing the hub WS session (`REQ-057 R2`, `REQ-058 R3`).
+const IN_FLIGHT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameState {
+    /// Queued in `out_tx`, not yet claimed for writing by `writer_task`.
+    Queued,
+    /// Atomically claimed by `writer_task`; OS/stream write is in progress.
+    Writing,
+    /// Written and flushed cleanly to stdout (`REQ-058 R2`).
+    Written,
+    /// Aborted prior to write or failed during write (`REQ-058 R2`).
+    Aborted,
+}
+
+/// Shared single-authority delivery state between a request task and `writer_task` (`REQ-058 R2`).
+///
+/// Guarantees that a frame is EITHER written+flushed (and its leases marked delivered) OR aborted
+/// with zero bytes written (and its leases eligible for rollback) — never both.
+struct FrameDeliverySlot {
+    state: Mutex<FrameState>,
+    done_tx: Mutex<Option<oneshot::Sender<bool>>>,
+}
+
+impl FrameDeliverySlot {
+    fn new() -> (Arc<Self>, oneshot::Receiver<bool>) {
+        let (tx, rx) = oneshot::channel();
+        (
+            Arc::new(Self {
+                state: Mutex::new(FrameState::Queued),
+                done_tx: Mutex::new(Some(tx)),
+            }),
+            rx,
+        )
+    }
+
+    /// Atomically transitions `Queued -> Aborted` if `writer_task` has not yet claimed the frame.
+    fn try_abort_if_queued(&self) -> FrameState {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *guard == FrameState::Queued {
+            *guard = FrameState::Aborted;
+            drop(guard);
+            if let Some(tx) = self
+                .done_tx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+            {
+                let _ = tx.send(false);
+            }
+            FrameState::Aborted
+        } else {
+            *guard
+        }
+    }
+
+    fn finish(&self, written: bool) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = if written {
+            FrameState::Written
+        } else {
+            FrameState::Aborted
+        };
+        drop(guard);
+        if let Some(tx) = self
+            .done_tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = tx.send(written);
+        }
+    }
+}
 
 struct OutMessage {
     line: String,
-    ack: Option<oneshot::Sender<bool>>,
+    slot: Option<Arc<FrameDeliverySlot>>,
+    in_flight_entries: Vec<(JsonRpcId, CancellationToken)>,
+    acquired_locks: Vec<(String, u64)>,
+}
+
+impl OutMessage {
+    fn control(line: String) -> Self {
+        Self {
+            line,
+            slot: None,
+            in_flight_entries: Vec::new(),
+            acquired_locks: Vec::new(),
+        }
+    }
+
+    /// Atomically checks cancellation of all associated `in_flight_entries`, unregisters them,
+    /// and transitions `slot` from `Queued -> Writing`. Returns `false` if already aborted or
+    /// any element was cancelled prior to write start (`REQ-058 R2`).
+    fn claim_for_writing(
+        &self,
+        in_flight: &Arc<Mutex<HashMap<JsonRpcId, CancellationToken>>>,
+    ) -> bool {
+        if !self.in_flight_entries.is_empty() {
+            let mut map = in_flight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let any_cancelled = self
+                .in_flight_entries
+                .iter()
+                .any(|(_, tok)| tok.is_cancelled());
+            if any_cancelled {
+                // Remove only cancelled IDs so batch tasks can re-emit remaining active items.
+                for (id, tok) in &self.in_flight_entries {
+                    if tok.is_cancelled() {
+                        map.remove(id);
+                    }
+                }
+                if let Some(slot) = &self.slot {
+                    slot.finish(false);
+                }
+                return false;
+            }
+            if let Some(slot) = &self.slot {
+                let mut state = slot
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if *state != FrameState::Queued {
+                    return false;
+                }
+                *state = FrameState::Writing;
+            }
+            for (id, _) in &self.in_flight_entries {
+                map.remove(id);
+            }
+            return true;
+        }
+
+        if let Some(slot) = &self.slot {
+            let mut state = slot
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *state != FrameState::Queued {
+                return false;
+            }
+            *state = FrameState::Writing;
+        }
+        true
+    }
+
+    fn abort_from_writer(&self) {
+        if let Some(slot) = &self.slot {
+            slot.finish(false);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeliveryDecision {
+    /// `writer_task` wrote and flushed this exact frame to stdout (and recorded leases in ledger).
+    Written,
+    /// Cancelled before `writer_task` started writing this frame; zero bytes written; session stays alive.
+    CancelledBeforeWrite,
+    /// Timed out, channel closed, or writer failed/aborted; session must terminate and leases roll back.
+    Aborted,
 }
 
 /// Parsed top-level JSON-RPC 2.0 NDJSON line (either a single object or an MCP `2025-03-26` batch).
@@ -225,46 +390,69 @@ impl McpServer {
             let _ = obs_tx.send(session.subscribe());
         }
 
+        let in_flight: Arc<Mutex<HashMap<JsonRpcId, CancellationToken>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let ledger = Arc::new(LockDeliveryLedger::default());
+
         let (out_tx, mut out_rx) = mpsc::channel::<OutMessage>(STDOUT_QUEUE_CAPACITY);
         let writer_force_stop = CancellationToken::new();
         let writer_stop_clone = writer_force_stop.clone();
         let writer_shutdown = internal_shutdown.clone();
+        let writer_in_flight = Arc::clone(&in_flight);
+        let writer_ledger = Arc::clone(&ledger);
         let writer_task = tokio::spawn(async move {
+            let mut failed_or_stopped = false;
             while let Some(msg) = out_rx.recv().await {
+                if writer_stop_clone.is_cancelled() {
+                    msg.abort_from_writer();
+                    failed_or_stopped = true;
+                    break;
+                }
+                if !msg.claim_for_writing(&writer_in_flight) {
+                    continue;
+                }
                 let write_res = tokio::select! {
                     biased;
-                    () = writer_stop_clone.cancelled() => {
-                        if let Some(ack) = msg.ack {
-                            let _ = ack.send(false);
-                        }
-                        break;
-                    }
+                    () = writer_stop_clone.cancelled() => Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "MCP stdout writer force-stopped",
+                    )),
                     res = write_ndjson_line(&mut writer, &msg.line) => res,
                 };
                 match write_res {
                     Ok(()) => {
-                        if let Some(ack) = msg.ack {
-                            let _ = ack.send(true);
+                        for (resource, lease_id) in &msg.acquired_locks {
+                            writer_ledger.mark_delivered(resource, *lease_id);
+                        }
+                        if let Some(slot) = &msg.slot {
+                            slot.finish(true);
                         }
                     }
                     Err(_) => {
-                        if let Some(ack) = msg.ack {
-                            let _ = ack.send(false);
+                        if let Some(slot) = &msg.slot {
+                            slot.finish(false);
                         }
+                        writer_stop_clone.cancel();
                         writer_shutdown.cancel();
+                        failed_or_stopped = true;
                         break;
                     }
                 }
             }
-            let _ = tokio::select! {
-                biased;
-                () = writer_stop_clone.cancelled() => Ok(()),
-                res = writer.flush() => res,
-            };
+            if failed_or_stopped {
+                // Never drain subsequent queued frames after a write failure or forced stop (`REQ-058 R2`).
+                while let Ok(rem) = out_rx.try_recv() {
+                    rem.abort_from_writer();
+                }
+            } else {
+                let _ = tokio::select! {
+                    biased;
+                    () = writer_stop_clone.cancelled() => Ok(()),
+                    res = writer.flush() => res,
+                };
+            }
         });
 
-        let in_flight: Arc<Mutex<HashMap<JsonRpcId, CancellationToken>>> =
-            Arc::new(Mutex::new(HashMap::new()));
         let max_tools = self.config.max_concurrent_tool_calls;
         let tool_semaphore = Arc::new(Semaphore::new(max_tools));
         let mut request_tasks: JoinSet<()> = JoinSet::new();
@@ -297,7 +485,12 @@ impl McpServer {
                         ),
                         None,
                     );
-                    if !try_send_control_response(&out_tx, &resp, &internal_shutdown) {
+                    if !try_send_control_response(
+                        &out_tx,
+                        &resp,
+                        &writer_force_stop,
+                        &internal_shutdown,
+                    ) {
                         break;
                     }
                 }
@@ -309,7 +502,12 @@ impl McpServer {
 
                     match parse_jsonrpc_message(trimmed) {
                         Err(err_resp) => {
-                            if !try_send_control_response(&out_tx, &err_resp, &internal_shutdown) {
+                            if !try_send_control_response(
+                                &out_tx,
+                                &err_resp,
+                                &writer_force_stop,
+                                &internal_shutdown,
+                            ) {
                                 break;
                             }
                         }
@@ -324,7 +522,12 @@ impl McpServer {
                             // (`REQ-056 R3`, `REQ-057 R2`).
                             if req.method != "tools/call" {
                                 let resp = dispatch_control_request(req, &self.registry);
-                                if !try_send_control_response(&out_tx, &resp, &internal_shutdown) {
+                                if !try_send_control_response(
+                                    &out_tx,
+                                    &resp,
+                                    &writer_force_stop,
+                                    &internal_shutdown,
+                                ) {
                                     break;
                                 }
                                 continue;
@@ -344,6 +547,7 @@ impl McpServer {
                                     if !try_send_control_response(
                                         &out_tx,
                                         &resp,
+                                        &writer_force_stop,
                                         &internal_shutdown,
                                     ) {
                                         break;
@@ -359,8 +563,10 @@ impl McpServer {
                                 registry: Arc::clone(&self.registry),
                                 rest: Arc::clone(&self.rest),
                                 session: Arc::clone(&session),
+                                ledger: Arc::clone(&ledger),
                                 ready_timeout: self.config.session_ready_timeout,
                                 server_shutdown: internal_shutdown.clone(),
+                                writer_force_stop: writer_force_stop.clone(),
                             };
                             let out_tx_clone = out_tx.clone();
                             let in_flight_clone = Arc::clone(&in_flight);
@@ -370,38 +576,92 @@ impl McpServer {
                                 let (resp, pending_lock) =
                                     handle_tools_call(req, &ctx, &req_cancel).await;
 
-                                // Atomically unregister AND inspect cancellation immediately before
-                                // emitting to stdout so late `notifications/cancelled` cannot race
-                                // past lock rollback (`REQ-057 R2`).
-                                if unregister_and_check_cancelled(
-                                    &in_flight_clone,
-                                    &req_id,
-                                    &req_cancel,
-                                ) {
+                                if req_cancel.is_cancelled() {
+                                    unregister_in_flight(&in_flight_clone, &req_id);
                                     if let Some(pending) = pending_lock {
-                                        rollback_pending_lock_acquisition(&ctx.rest, &pending)
-                                            .await;
+                                        let confirmed = rollback_pending_lock_acquisition(
+                                            &ctx.rest,
+                                            &ctx.ledger,
+                                            &pending,
+                                        )
+                                        .await;
+                                        if !confirmed {
+                                            ctx.server_shutdown.cancel();
+                                        }
                                     }
                                     return;
                                 }
 
-                                let delivered = match serde_json::to_string(&resp) {
-                                    Ok(encoded) => {
-                                        deliver_response_confirmed(
-                                            &out_tx_clone,
-                                            encoded,
-                                            &ctx.server_shutdown,
-                                        )
-                                        .await
-                                    }
-                                    Err(_) => false,
-                                };
-                                if !delivered {
+                                let Ok(encoded) = serde_json::to_string(&resp) else {
+                                    unregister_in_flight(&in_flight_clone, &req_id);
                                     if let Some(pending) = pending_lock {
-                                        rollback_pending_lock_acquisition(&ctx.rest, &pending)
-                                            .await;
+                                        let _ = rollback_pending_lock_acquisition(
+                                            &ctx.rest,
+                                            &ctx.ledger,
+                                            &pending,
+                                        )
+                                        .await;
                                     }
+                                    ctx.writer_force_stop.cancel();
                                     ctx.server_shutdown.cancel();
+                                    return;
+                                };
+
+                                let acquired_locks: Vec<(String, u64)> = pending_lock
+                                    .as_ref()
+                                    .and_then(|p| {
+                                        p.acquired_lease_id.map(|lid| (p.resource.clone(), lid))
+                                    })
+                                    .into_iter()
+                                    .collect();
+
+                                let decision = deliver_frame_authoritative(
+                                    &out_tx_clone,
+                                    encoded,
+                                    vec![(req_id.clone(), req_cancel.clone())],
+                                    acquired_locks,
+                                    std::slice::from_ref(&req_cancel),
+                                    &ctx.writer_force_stop,
+                                    &ctx.server_shutdown,
+                                )
+                                .await;
+
+                                match decision {
+                                    DeliveryDecision::Written => {
+                                        if let Some(pending) = pending_lock {
+                                            let _ = confirm_delivered_lock_acquisition(
+                                                &ctx.rest, &pending,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                    DeliveryDecision::CancelledBeforeWrite => {
+                                        unregister_in_flight(&in_flight_clone, &req_id);
+                                        if let Some(pending) = pending_lock {
+                                            let confirmed = rollback_pending_lock_acquisition(
+                                                &ctx.rest,
+                                                &ctx.ledger,
+                                                &pending,
+                                            )
+                                            .await;
+                                            if !confirmed {
+                                                ctx.server_shutdown.cancel();
+                                            }
+                                        }
+                                    }
+                                    DeliveryDecision::Aborted => {
+                                        unregister_in_flight(&in_flight_clone, &req_id);
+                                        if let Some(pending) = pending_lock {
+                                            let _ = rollback_pending_lock_acquisition(
+                                                &ctx.rest,
+                                                &ctx.ledger,
+                                                &pending,
+                                            )
+                                            .await;
+                                        }
+                                        ctx.writer_force_stop.cancel();
+                                        ctx.server_shutdown.cancel();
+                                    }
                                 }
                             });
                         }
@@ -475,8 +735,10 @@ impl McpServer {
                                 registry: Arc::clone(&self.registry),
                                 rest: Arc::clone(&self.rest),
                                 session: Arc::clone(&session),
+                                ledger: Arc::clone(&ledger),
                                 ready_timeout: self.config.session_ready_timeout,
                                 server_shutdown: internal_shutdown.clone(),
+                                writer_force_stop: writer_force_stop.clone(),
                             });
                             let out_tx_clone = out_tx.clone();
                             let in_flight_clone = Arc::clone(&in_flight);
@@ -491,14 +753,14 @@ impl McpServer {
                                 }
 
                                 let mut sub_tasks: JoinSet<BatchToolOutcome> = JoinSet::new();
-                                let mut ordered: Vec<Option<JsonRpcResponse>> =
+                                let mut immediate_responses: Vec<Option<JsonRpcResponse>> =
                                     vec![None; batch_plan.len()];
-                                let mut tool_outcomes: Vec<BatchToolOutcome> = Vec::new();
+                                let mut active_tools: Vec<BatchToolOutcome> = Vec::new();
 
                                 for (idx, step) in batch_plan.into_iter().enumerate() {
                                     match step {
                                         BatchItemPlan::ImmediateResponse(resp) => {
-                                            ordered[idx] = Some(resp);
+                                            immediate_responses[idx] = Some(resp);
                                         }
                                         BatchItemPlan::ToolCall {
                                             req,
@@ -512,8 +774,9 @@ impl McpServer {
                                                 let (resp, pending_lock) =
                                                     handle_tools_call(req, &ctx_i, &req_cancel)
                                                         .await;
-                                                // Keep `req_id` registered in `in_flight` until the
-                                                // whole batch is ready to write to stdout (`REQ-057 R2`).
+                                                // Keep `req_id` registered in `in_flight` until
+                                                // `writer_task` claims this batch frame for writing
+                                                // (`REQ-057 R2`, `REQ-058 R2`).
                                                 BatchToolOutcome {
                                                     idx,
                                                     req_id,
@@ -528,59 +791,172 @@ impl McpServer {
 
                                 while let Some(joined) = sub_tasks.join_next().await {
                                     if let Ok(outcome) = joined {
-                                        tool_outcomes.push(outcome);
+                                        active_tools.push(outcome);
                                     }
                                 }
 
-                                let mut cancelled_locks: Vec<PendingLockAcquisition> = Vec::new();
-                                let mut active_locks: Vec<PendingLockAcquisition> = Vec::new();
-                                {
-                                    let mut map = in_flight_clone
-                                        .lock()
-                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                    for outcome in tool_outcomes {
-                                        map.remove(&outcome.req_id);
-                                        if outcome.req_cancel.is_cancelled() {
-                                            if let Some(pending) = outcome.pending_lock {
-                                                cancelled_locks.push(pending);
-                                            }
-                                        } else {
-                                            ordered[outcome.idx] = Some(outcome.resp);
-                                            if let Some(pending) = outcome.pending_lock {
-                                                active_locks.push(pending);
+                                // Loop so if an individual batch item is cancelled while this batch
+                                // frame sits in `out_tx`, `writer_task` skips the stale frame and
+                                // we roll back the cancelled item then re-emit the remaining items
+                                // (`REQ-058 R2`).
+                                loop {
+                                    let mut still_active = Vec::with_capacity(active_tools.len());
+                                    let mut cancelled_locks: Vec<PendingLockAcquisition> =
+                                        Vec::new();
+                                    {
+                                        let mut map = in_flight_clone
+                                            .lock()
+                                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                        for item in active_tools {
+                                            if item.req_cancel.is_cancelled() {
+                                                map.remove(&item.req_id);
+                                                if let Some(pending) = item.pending_lock {
+                                                    cancelled_locks.push(pending);
+                                                }
+                                            } else {
+                                                still_active.push(item);
                                             }
                                         }
                                     }
-                                }
+                                    active_tools = still_active;
 
-                                for pending in cancelled_locks {
-                                    rollback_pending_lock_acquisition(&ctx.rest, &pending).await;
-                                }
+                                    if !cancelled_locks.is_empty() {
+                                        let confirmed = rollback_many_pending_locks(
+                                            &ctx.rest,
+                                            &ctx.ledger,
+                                            cancelled_locks,
+                                        )
+                                        .await;
+                                        if !confirmed {
+                                            ctx.server_shutdown.cancel();
+                                        }
+                                    }
 
-                                let responses: Vec<JsonRpcResponse> =
-                                    ordered.into_iter().flatten().collect();
-                                if responses.is_empty() {
-                                    return;
-                                }
+                                    let mut ordered: Vec<Option<JsonRpcResponse>> =
+                                        immediate_responses.clone();
+                                    for item in &active_tools {
+                                        ordered[item.idx] = Some(item.resp.clone());
+                                    }
+                                    let responses: Vec<JsonRpcResponse> =
+                                        ordered.into_iter().flatten().collect();
+                                    if responses.is_empty() {
+                                        break;
+                                    }
 
-                                let delivered = if ctx.server_shutdown.is_cancelled() {
-                                    false
-                                } else if let Ok(encoded) = serde_json::to_string(&responses) {
-                                    deliver_response_confirmed(
+                                    if ctx.server_shutdown.is_cancelled() {
+                                        let remaining_locks: Vec<PendingLockAcquisition> =
+                                            active_tools
+                                                .into_iter()
+                                                .filter_map(|t| {
+                                                    unregister_in_flight(
+                                                        &in_flight_clone,
+                                                        &t.req_id,
+                                                    );
+                                                    t.pending_lock
+                                                })
+                                                .collect();
+                                        let _ = rollback_many_pending_locks(
+                                            &ctx.rest,
+                                            &ctx.ledger,
+                                            remaining_locks,
+                                        )
+                                        .await;
+                                        break;
+                                    }
+
+                                    let Ok(encoded) = serde_json::to_string(&responses) else {
+                                        let remaining_locks: Vec<PendingLockAcquisition> =
+                                            active_tools
+                                                .into_iter()
+                                                .filter_map(|t| {
+                                                    unregister_in_flight(
+                                                        &in_flight_clone,
+                                                        &t.req_id,
+                                                    );
+                                                    t.pending_lock
+                                                })
+                                                .collect();
+                                        let _ = rollback_many_pending_locks(
+                                            &ctx.rest,
+                                            &ctx.ledger,
+                                            remaining_locks,
+                                        )
+                                        .await;
+                                        ctx.writer_force_stop.cancel();
+                                        ctx.server_shutdown.cancel();
+                                        break;
+                                    };
+
+                                    let in_flight_entries: Vec<(JsonRpcId, CancellationToken)> =
+                                        active_tools
+                                            .iter()
+                                            .map(|t| (t.req_id.clone(), t.req_cancel.clone()))
+                                            .collect();
+                                    let cancel_tokens: Vec<CancellationToken> =
+                                        active_tools.iter().map(|t| t.req_cancel.clone()).collect();
+                                    let acquired_locks: Vec<(String, u64)> = active_tools
+                                        .iter()
+                                        .filter_map(|t| {
+                                            t.pending_lock.as_ref().and_then(|p| {
+                                                p.acquired_lease_id
+                                                    .map(|lid| (p.resource.clone(), lid))
+                                            })
+                                        })
+                                        .collect();
+
+                                    let decision = deliver_frame_authoritative(
                                         &out_tx_clone,
                                         encoded,
+                                        in_flight_entries,
+                                        acquired_locks,
+                                        &cancel_tokens,
+                                        &ctx.writer_force_stop,
                                         &ctx.server_shutdown,
                                     )
-                                    .await
-                                } else {
-                                    false
-                                };
-                                if !delivered {
-                                    for pending in active_locks {
-                                        rollback_pending_lock_acquisition(&ctx.rest, &pending)
+                                    .await;
+
+                                    match decision {
+                                        DeliveryDecision::Written => {
+                                            let delivered_locks: Vec<PendingLockAcquisition> =
+                                                active_tools
+                                                    .into_iter()
+                                                    .filter_map(|t| t.pending_lock)
+                                                    .collect();
+                                            confirm_many_delivered_locks(
+                                                &ctx.rest,
+                                                delivered_locks,
+                                            )
                                             .await;
+                                            break;
+                                        }
+                                        DeliveryDecision::CancelledBeforeWrite => {
+                                            // Re-run loop to filter/rollback the newly cancelled
+                                            // batch element(s) and re-emit remaining active items.
+                                            continue;
+                                        }
+                                        DeliveryDecision::Aborted => {
+                                            let remaining_locks: Vec<PendingLockAcquisition> =
+                                                active_tools
+                                                    .into_iter()
+                                                    .filter_map(|t| {
+                                                        unregister_in_flight(
+                                                            &in_flight_clone,
+                                                            &t.req_id,
+                                                        );
+                                                        t.pending_lock
+                                                    })
+                                                    .collect();
+                                            let _ = rollback_many_pending_locks(
+                                                &ctx.rest,
+                                                &ctx.ledger,
+                                                remaining_locks,
+                                            )
+                                            .await;
+                                            ctx.writer_force_stop.cancel();
+                                            ctx.server_shutdown.cancel();
+                                            break;
+                                        }
                                     }
-                                    ctx.server_shutdown.cancel();
                                 }
                             });
                         }
@@ -597,12 +973,13 @@ impl McpServer {
             }
         }
 
-        // Shutdown sequence (`REQ-056 R4`, `REQ-057 R2`):
+        // Shutdown sequence (`REQ-056 R4`, `REQ-057 R2`, `REQ-058 R2/R3`):
         // 1. Cancel all in-flight tool calls while keeping the WS `dnx_c_` token alive briefly so
-        //    any undelivered `acquire_lock` rolls back on the hub before WS teardown.
+        //    any undelivered `acquire_lock` rolls back and any written lock confirms on the hub
+        //    before WS teardown.
         internal_shutdown.cancel();
 
-        // 2. Reap in-flight tasks (and their pending lock rollbacks) before tearing down WS.
+        // 2. Reap in-flight tasks (and their retried lock rollbacks/confirms) before tearing down WS.
         let _ = tokio::time::timeout(IN_FLIGHT_SHUTDOWN_TIMEOUT, async {
             while request_tasks.join_next().await.is_some() {}
         })
@@ -611,17 +988,27 @@ impl McpServer {
         while request_tasks.join_next().await.is_some() {}
 
         // 3. Close the background WS session BEFORE draining stdout — ensuring hub orphan
-        //    `lock_waiters` cleanup NEVER depends on a blocked/unread stdout pipe!
+        //    `lock_waiters` AND unconfirmed (`delivery_confirmed = 0`) locks are atomically cleaned
+        //    up even if a rollback REST call failed or exceeded shutdown timeout!
         session_shutdown.cancel();
         if let Ok(owned_session) = Arc::try_unwrap(session) {
             owned_session.close().await;
         }
 
-        // 4. Give the stdout writer a short bounded drain window, then force-stop and abort it if
-        //    the MCP host stopped reading stdout (`REQ-056 R4`, `REQ-057 R3`).
+        // 4. Stop/drain the stdout writer: on error/stall (`writer_force_stop` already cancelled),
+        //    abort immediately without draining queued responses; on clean EOF, allow a short
+        //    bounded drain window (`REQ-056 R4`, `REQ-058 R2`).
         drop(out_tx);
         let mut writer_task = writer_task;
-        if tokio::time::timeout(STDOUT_SHUTDOWN_DRAIN_TIMEOUT, &mut writer_task)
+        if writer_force_stop.is_cancelled() {
+            if tokio::time::timeout(Duration::from_millis(50), &mut writer_task)
+                .await
+                .is_err()
+            {
+                writer_task.abort();
+                let _ = writer_task.await;
+            }
+        } else if tokio::time::timeout(STDOUT_SHUTDOWN_DRAIN_TIMEOUT, &mut writer_task)
             .await
             .is_err()
         {
@@ -638,8 +1025,10 @@ struct ToolDispatchContext {
     registry: Arc<McpToolRegistry>,
     rest: Arc<HubRestClient>,
     session: Arc<McpSessionHandle>,
+    ledger: Arc<LockDeliveryLedger>,
     ready_timeout: Duration,
     server_shutdown: CancellationToken,
+    writer_force_stop: CancellationToken,
 }
 
 enum BatchItemPlan {
@@ -868,16 +1257,14 @@ fn register_in_flight(
     }
 }
 
-fn unregister_and_check_cancelled(
+fn unregister_in_flight(
     in_flight: &Arc<Mutex<HashMap<JsonRpcId, CancellationToken>>>,
     id: &JsonRpcId,
-    token: &CancellationToken,
-) -> bool {
+) {
     let mut map = in_flight
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     map.remove(id);
-    token.is_cancelled()
 }
 
 fn handle_notification(
@@ -1048,7 +1435,16 @@ async fn handle_tools_call(
         }
     };
 
-    match execute_validated_tool_call(validated, &ctx.rest, &conn_token, req_cancel).await {
+    match execute_validated_tool_call(
+        validated,
+        &ctx.rest,
+        &conn_token,
+        &ctx.ledger,
+        req_cancel,
+        &ctx.server_shutdown,
+    )
+    .await
+    {
         Ok((payload, pending_lock)) => (
             JsonRpcResponse::ok(req.id, format_tool_success_result(payload)),
             pending_lock,
@@ -1105,45 +1501,66 @@ fn format_tool_error_result(err: &DomainError) -> Value {
     })
 }
 
-/// Non-blocking enqueue for immediate control/error responses on the stdin loop (`REQ-057 R2`).
+/// Non-blocking enqueue for immediate control/error responses on the stdin loop (`REQ-057 R2`,
+/// `REQ-058 R2`).
 ///
 /// Never stalls the stdin loop and never silently drops a response while keeping the session open:
-/// if the stdout queue is full or closed, triggers `shutdown` and returns `false`.
+/// if the stdout queue is full or closed, force-stops the writer (preventing trailing drains) and
+/// triggers `shutdown`.
 fn try_send_control_response(
     tx: &mpsc::Sender<OutMessage>,
     resp: &JsonRpcResponse,
+    writer_force_stop: &CancellationToken,
     shutdown: &CancellationToken,
 ) -> bool {
     let Ok(encoded) = serde_json::to_string(resp) else {
+        writer_force_stop.cancel();
         shutdown.cancel();
         return false;
     };
-    match tx.try_send(OutMessage {
-        line: encoded,
-        ack: None,
-    }) {
+    match tx.try_send(OutMessage::control(encoded)) {
         Ok(()) => true,
         Err(mpsc::error::TrySendError::Full(_) | mpsc::error::TrySendError::Closed(_)) => {
             tracing::warn!(
                 "MCP stdout queue full or closed while emitting control response; terminating session"
             );
+            writer_force_stop.cancel();
             shutdown.cancel();
             false
         }
     }
 }
 
-/// Enqueues a response line and awaits confirmation that `writer_task` wrote and flushed it to
-/// stdout (`REQ-057 R2`). Returns `false` if enqueue or flush fails or times out.
-async fn deliver_response_confirmed(
+async fn wait_any_cancelled(tokens: &[CancellationToken]) {
+    if tokens.is_empty() {
+        std::future::pending::<()>().await;
+    }
+    if tokens.iter().any(CancellationToken::is_cancelled) {
+        return;
+    }
+    let futs: Vec<_> = tokens.iter().map(|t| Box::pin(t.cancelled())).collect();
+    let _ = futures_util::future::select_all(futs).await;
+}
+
+/// Enqueues a response frame with a shared [`FrameDeliverySlot`] so `writer_task` and the caller
+/// always reach the exact same single decision (`Written` vs `CancelledBeforeWrite` vs `Aborted`,
+/// `REQ-058 R2`).
+#[allow(clippy::too_many_arguments)]
+async fn deliver_frame_authoritative(
     tx: &mpsc::Sender<OutMessage>,
     encoded: String,
+    in_flight_entries: Vec<(JsonRpcId, CancellationToken)>,
+    acquired_locks: Vec<(String, u64)>,
+    cancel_tokens: &[CancellationToken],
+    writer_force_stop: &CancellationToken,
     shutdown: &CancellationToken,
-) -> bool {
-    let (ack_tx, ack_rx) = oneshot::channel::<bool>();
+) -> DeliveryDecision {
+    let (slot, mut done_rx) = FrameDeliverySlot::new();
     let msg = OutMessage {
         line: encoded,
-        ack: Some(ack_tx),
+        slot: Some(Arc::clone(&slot)),
+        in_flight_entries,
+        acquired_locks,
     };
 
     let enqueued = match tx.try_send(msg) {
@@ -1153,7 +1570,14 @@ async fn deliver_response_confirmed(
             let send_fut = tx.send(msg);
             tokio::select! {
                 biased;
-                () = shutdown.cancelled() => false,
+                () = shutdown.cancelled() => return DeliveryDecision::Aborted,
+                () = wait_any_cancelled(cancel_tokens) => {
+                    return if shutdown.is_cancelled() {
+                        DeliveryDecision::Aborted
+                    } else {
+                        DeliveryDecision::CancelledBeforeWrite
+                    };
+                }
                 res = tokio::time::timeout(STDOUT_DELIVER_TIMEOUT, send_fut) => {
                     res.is_ok_and(|r| r.is_ok())
                 }
@@ -1165,20 +1589,82 @@ async fn deliver_response_confirmed(
         tracing::warn!(
             "MCP stdout queue failed to accept response within timeout; terminating session"
         );
-        return false;
+        writer_force_stop.cancel();
+        shutdown.cancel();
+        return DeliveryDecision::Aborted;
     }
 
-    let flushed = tokio::select! {
+    tokio::select! {
         biased;
-        () = shutdown.cancelled() => false,
-        res = tokio::time::timeout(STDOUT_DELIVER_TIMEOUT, ack_rx) => {
-            matches!(res, Ok(Ok(true)))
+        res = &mut done_rx => {
+            match res {
+                Ok(true) => DeliveryDecision::Written,
+                Ok(false) | Err(_) => {
+                    if !shutdown.is_cancelled() && cancel_tokens.iter().any(CancellationToken::is_cancelled) {
+                        DeliveryDecision::CancelledBeforeWrite
+                    } else {
+                        DeliveryDecision::Aborted
+                    }
+                }
+            }
         }
-    };
-    if !flushed {
-        tracing::warn!(
-            "MCP stdout writer failed to flush response within timeout; terminating session"
-        );
+        () = shutdown.cancelled() => {
+            match slot.try_abort_if_queued() {
+                FrameState::Aborted => {
+                    writer_force_stop.cancel();
+                    DeliveryDecision::Aborted
+                }
+                FrameState::Written => DeliveryDecision::Written,
+                FrameState::Writing | FrameState::Queued => {
+                    writer_force_stop.cancel();
+                    match tokio::time::timeout(Duration::from_millis(200), &mut done_rx).await {
+                        Ok(Ok(true)) => DeliveryDecision::Written,
+                        _ => DeliveryDecision::Aborted,
+                    }
+                }
+            }
+        }
+        () = wait_any_cancelled(cancel_tokens) => {
+            match slot.try_abort_if_queued() {
+                FrameState::Aborted => DeliveryDecision::CancelledBeforeWrite,
+                FrameState::Written => DeliveryDecision::Written,
+                FrameState::Writing | FrameState::Queued => {
+                    // Writer already began writing this frame; wait for its single authoritative decision.
+                    match tokio::time::timeout(STDOUT_DELIVER_TIMEOUT, &mut done_rx).await {
+                        Ok(Ok(true)) => DeliveryDecision::Written,
+                        Ok(Ok(false)) | Ok(Err(_)) => DeliveryDecision::Aborted,
+                        Err(_) => {
+                            writer_force_stop.cancel();
+                            shutdown.cancel();
+                            match tokio::time::timeout(Duration::from_millis(200), &mut done_rx).await {
+                                Ok(Ok(true)) => DeliveryDecision::Written,
+                                _ => DeliveryDecision::Aborted,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        () = tokio::time::sleep(STDOUT_DELIVER_TIMEOUT) => {
+            tracing::warn!(
+                "MCP stdout writer failed to flush response within timeout; terminating session"
+            );
+            match slot.try_abort_if_queued() {
+                FrameState::Aborted => {
+                    writer_force_stop.cancel();
+                    shutdown.cancel();
+                    DeliveryDecision::Aborted
+                }
+                FrameState::Written => DeliveryDecision::Written,
+                FrameState::Writing | FrameState::Queued => {
+                    writer_force_stop.cancel();
+                    shutdown.cancel();
+                    match tokio::time::timeout(Duration::from_millis(200), &mut done_rx).await {
+                        Ok(Ok(true)) => DeliveryDecision::Written,
+                        _ => DeliveryDecision::Aborted,
+                    }
+                }
+            }
+        }
     }
-    flushed
 }

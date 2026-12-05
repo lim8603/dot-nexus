@@ -1,17 +1,21 @@
 //! `v0.1` base 10 MCP tool definitions, input validation, and Hub REST dispatch
 //! (`interface_contract.md` §4, `ADR-004`, `BR-007`, `TASK-011`).
 
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
 use nexus_protocol::mcp::{McpMilestoneGate, McpToolDefinition};
 use nexus_protocol::{
-    AcquireLockRequest, AcquireLockResponse, CancelLockWaitResponse, DomainError, LeaderType,
-    LockListResponse, MessageDto, MessageListResponse, PostMessageRequest, ReleaseLockRequest,
-    ReleaseLockResponse, RenewLockRequest, ResourceLockDto, RoomListResponse, RoomSummary,
-    SecretToken, TransferLeaderRequest, WorkerListResponse, new_uuid_v7,
+    AcquireLockRequest, AcquireLockResponse, CancelLockWaitResponse, ConfirmLockDeliveryRequest,
+    ConfirmLockDeliveryResponse, DomainError, ErrorCode, LeaderType, LockListResponse, MessageDto,
+    MessageListResponse, PostMessageRequest, ReleaseLockRequest, ReleaseLockResponse,
+    RenewLockRequest, ResourceLockDto, RoomListResponse, RoomSummary, SecretToken,
+    TransferLeaderRequest, WorkerListResponse, new_uuid_v7,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::McpToolRegistry;
@@ -31,43 +35,320 @@ const MAX_WAIT_TIMEOUT_SEC: u64 = 120;
 const MIN_QUEUE_TIMEOUT_SEC: u64 = 10;
 const MAX_QUEUE_TIMEOUT_SEC: u64 = 3_600;
 const MAX_INBOX_LIMIT: usize = 200;
-const CANCEL_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
+const ROLLBACK_MAX_ATTEMPTS: usize = 3;
+const ROLLBACK_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(1_200);
+const ROLLBACK_RETRY_BASE_BACKOFF: Duration = Duration::from_millis(100);
+const CONFIRM_MAX_ATTEMPTS: usize = 3;
+const CONFIRM_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(1_200);
+
+/// Tracks stdout-confirmed delivered leases and overlapping undelivered references to the same
+/// `(resource, lease_id)` within an MCP session (`REQ-058 R1`).
+///
+/// Prevents a cancelled earlier acquisition `A` from releasing a `lease_id` that was already
+/// delivered to the host via a concurrent/subsequent call `B` (or is still awaiting emission in `B`),
+/// while still releasing the lease via all collected `origin_request_ids` if every overlapping call
+/// is cancelled or fails before stdout delivery.
+#[derive(Debug, Default)]
+pub(crate) struct LockDeliveryLedger {
+    inner: StdMutex<LockLedgerInner>,
+}
+
+#[derive(Debug, Default)]
+struct LockLedgerInner {
+    delivered: HashSet<(String, u64)>,
+    pending: HashMap<(String, u64), PendingLeaseGroup>,
+}
+
+#[derive(Debug, Default)]
+struct PendingLeaseGroup {
+    active_count: usize,
+    origin_request_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct LockRollbackPlan {
+    request_ids: Vec<String>,
+    release_if_acquired: bool,
+}
+
+impl LockDeliveryLedger {
+    pub(crate) fn register_acquired(&self, resource: &str, lease_id: u64, request_id: &str) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let group = inner
+            .pending
+            .entry((resource.to_owned(), lease_id))
+            .or_default();
+        group.active_count = group.active_count.saturating_add(1);
+        if !group.origin_request_ids.iter().any(|rid| rid == request_id) {
+            group.origin_request_ids.push(request_id.to_owned());
+        }
+    }
+
+    pub(crate) fn mark_delivered(&self, resource: &str, lease_id: u64) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = (resource.to_owned(), lease_id);
+        inner.delivered.insert(key.clone());
+        if let Some(group) = inner.pending.get_mut(&key) {
+            group.active_count = group.active_count.saturating_sub(1);
+            if group.active_count == 0 {
+                inner.pending.remove(&key);
+            }
+        }
+    }
+
+    pub(crate) fn clear_released(&self, resource: &str, lease_id: u64) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.delivered.remove(&(resource.to_owned(), lease_id));
+    }
+
+    fn resolve_rollback_plan(&self, pending: &PendingLockAcquisition) -> LockRollbackPlan {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(lease_id) = pending.acquired_lease_id else {
+            return LockRollbackPlan {
+                request_ids: vec![pending.request_id.clone()],
+                release_if_acquired: true,
+            };
+        };
+
+        let key = (pending.resource.clone(), lease_id);
+        if let Some(group) = inner.pending.get_mut(&key) {
+            group.active_count = group.active_count.saturating_sub(1);
+        }
+        let already_delivered = inner.delivered.contains(&key);
+        let remaining_active = inner.pending.get(&key).map_or(0, |g| g.active_count);
+        if already_delivered || remaining_active > 0 {
+            return LockRollbackPlan {
+                request_ids: vec![pending.request_id.clone()],
+                release_if_acquired: false,
+            };
+        }
+
+        let mut ids = inner
+            .pending
+            .remove(&key)
+            .map(|g| g.origin_request_ids)
+            .unwrap_or_default();
+        if !ids.iter().any(|rid| rid == &pending.request_id) {
+            ids.push(pending.request_id.clone());
+        }
+        LockRollbackPlan {
+            request_ids: ids,
+            release_if_acquired: true,
+        }
+    }
+}
 
 /// Identifies an `acquire_lock` call whose response has not yet been confirmed written to stdio
-/// (`REQ-057 R1/R2`).
-///
-/// Rolling back via `DELETE /api/v1/locks/{resource}/wait?request_id=<id>&release_if_acquired=true`
-/// atomically removes only a wait row or lease originated by this specific `request_id` on the hub,
-/// preserving any earlier queued turn or pre-existing ownership.
+/// (`REQ-057 R1/R2`, `REQ-058 R1/R3`).
 #[derive(Debug, Clone)]
 pub(crate) struct PendingLockAcquisition {
     pub(crate) resource: String,
     pub(crate) request_id: String,
     pub(crate) conn_token: SecretToken,
+    pub(crate) acquired_lease_id: Option<u64>,
 }
 
-/// Atomically rolls back any hub lock waiter or newly acquired/promoted lease attributed to
-/// `pending.request_id` (`REQ-057 R1/R2`).
+/// Atomically rolls back any hub lock waiter or unconfirmed lease attributed to `pending`
+/// (`REQ-057 R1/R2`, `REQ-058 R1/R3`).
 ///
-/// Uses an independent non-cancelled token with a bounded HTTP timeout so rollback completes even
-/// while the MCP server is shutting down (before `McpSessionHandle::close` drops `dnx_c_`).
+/// Returns `true` when every required hub rollback request was authoritatively confirmed; returns
+/// `false` if any rollback remained unconfirmed after retries (caller MUST terminate the session so
+/// hub WS disconnect cleanup releases any remaining `delivery_confirmed = 0` leases).
 pub(crate) async fn rollback_pending_lock_acquisition(
     rest: &HubRestClient,
+    ledger: &LockDeliveryLedger,
     pending: &PendingLockAcquisition,
-) {
+) -> bool {
+    let plan = ledger.resolve_rollback_plan(pending);
+    let mut set: JoinSet<bool> = JoinSet::new();
+    for rid in plan.request_ids {
+        let rest_i = rest.clone();
+        let resource = pending.resource.clone();
+        let token = pending.conn_token.clone();
+        let release_if_acquired = plan.release_if_acquired;
+        set.spawn(async move {
+            delete_lock_wait_with_retries(&rest_i, &resource, &rid, release_if_acquired, &token)
+                .await
+        });
+    }
+
+    let mut all_confirmed = true;
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(true) => {}
+            Ok(false) | Err(_) => all_confirmed = false,
+        }
+    }
+    if !all_confirmed {
+        tracing::error!(
+            resource = %pending.resource,
+            request_id = %pending.request_id,
+            release_if_acquired = plan.release_if_acquired,
+            "hub lock rollback remained unconfirmed after retries"
+        );
+    }
+    all_confirmed
+}
+
+/// Executes multiple pending lock rollbacks concurrently (`REQ-058 R3`) and returns `true` only if
+/// every rollback was confirmed by the hub.
+pub(crate) async fn rollback_many_pending_locks(
+    rest: &HubRestClient,
+    ledger: &LockDeliveryLedger,
+    pendings: Vec<PendingLockAcquisition>,
+) -> bool {
+    if pendings.is_empty() {
+        return true;
+    }
+    let plans: Vec<(String, SecretToken, LockRollbackPlan)> = pendings
+        .into_iter()
+        .map(|p| {
+            let plan = ledger.resolve_rollback_plan(&p);
+            (p.resource, p.conn_token, plan)
+        })
+        .collect();
+
+    let mut set: JoinSet<bool> = JoinSet::new();
+    for (resource, token, plan) in plans {
+        for rid in plan.request_ids {
+            let rest_i = rest.clone();
+            let res_i = resource.clone();
+            let tok_i = token.clone();
+            let rel = plan.release_if_acquired;
+            set.spawn(async move {
+                delete_lock_wait_with_retries(&rest_i, &res_i, &rid, rel, &tok_i).await
+            });
+        }
+    }
+
+    let mut all_confirmed = true;
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(true) => {}
+            Ok(false) | Err(_) => all_confirmed = false,
+        }
+    }
+    all_confirmed
+}
+
+async fn delete_lock_wait_with_retries(
+    rest: &HubRestClient,
+    resource: &str,
+    request_id: &str,
+    release_if_acquired: bool,
+    conn_token: &SecretToken,
+) -> bool {
     let no_cancel = CancellationToken::new();
-    let _ = rest
-        .delete_json_with_query::<CancelLockWaitResponse>(
-            &["api", "v1", "locks", &pending.resource, "wait"],
-            &[
-                ("request_id", pending.request_id.clone()),
-                ("release_if_acquired", "true".to_owned()),
-            ],
-            &pending.conn_token,
-            CANCEL_CLEANUP_TIMEOUT,
-            &no_cancel,
-        )
-        .await;
+    let release_flag = if release_if_acquired { "true" } else { "false" };
+    for attempt in 1..=ROLLBACK_MAX_ATTEMPTS {
+        let res = rest
+            .delete_json_with_query::<CancelLockWaitResponse>(
+                &["api", "v1", "locks", resource, "wait"],
+                &[
+                    ("request_id", request_id.to_owned()),
+                    ("release_if_acquired", release_flag.to_owned()),
+                ],
+                conn_token,
+                ROLLBACK_ATTEMPT_TIMEOUT,
+                &no_cancel,
+            )
+            .await;
+        match res {
+            Ok(_) => return true,
+            Err(err) => {
+                tracing::warn!(
+                    resource = %resource,
+                    request_id = %request_id,
+                    attempt,
+                    error_code = %err.code.as_str(),
+                    error = %err.message,
+                    "hub lock rollback attempt failed"
+                );
+                if matches!(
+                    err.code,
+                    ErrorCode::ErrValidation
+                        | ErrorCode::ErrUnauthorized
+                        | ErrorCode::ErrHumanPrivilegeRequired
+                ) {
+                    return false;
+                }
+                if attempt < ROLLBACK_MAX_ATTEMPTS {
+                    tokio::time::sleep(ROLLBACK_RETRY_BASE_BACKOFF * attempt as u32).await;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Confirms on the hub that a lease response has been flushed to stdout (`POST /api/v1/locks/{resource}/confirm`,
+/// `REQ-058 R1/R3`).
+pub(crate) async fn confirm_delivered_lock_acquisition(
+    rest: &HubRestClient,
+    pending: &PendingLockAcquisition,
+) -> bool {
+    let Some(lease_id) = pending.acquired_lease_id else {
+        return true;
+    };
+    let no_cancel = CancellationToken::new();
+    let req = ConfirmLockDeliveryRequest { lease_id };
+    for attempt in 1..=CONFIRM_MAX_ATTEMPTS {
+        let res = rest
+            .post_json::<ConfirmLockDeliveryRequest, ConfirmLockDeliveryResponse>(
+                &["api", "v1", "locks", &pending.resource, "confirm"],
+                &req,
+                &pending.conn_token,
+                CONFIRM_ATTEMPT_TIMEOUT,
+                &no_cancel,
+            )
+            .await;
+        match res {
+            Ok(_) => return true,
+            Err(err) => {
+                tracing::warn!(
+                    resource = %pending.resource,
+                    lease_id,
+                    attempt,
+                    error_code = %err.code.as_str(),
+                    error = %err.message,
+                    "hub lock delivery confirmation attempt failed"
+                );
+                if attempt < CONFIRM_MAX_ATTEMPTS {
+                    tokio::time::sleep(ROLLBACK_RETRY_BASE_BACKOFF * attempt as u32).await;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Confirms multiple stdout-delivered leases concurrently (`REQ-058 R1/R3`).
+pub(crate) async fn confirm_many_delivered_locks(
+    rest: &HubRestClient,
+    pendings: Vec<PendingLockAcquisition>,
+) {
+    let mut set: JoinSet<()> = JoinSet::new();
+    for pending in pendings {
+        if pending.acquired_lease_id.is_some() {
+            let rest_i = rest.clone();
+            set.spawn(async move {
+                let _ = confirm_delivered_lock_acquisition(&rest_i, &pending).await;
+            });
+        }
+    }
+    while set.join_next().await.is_some() {}
 }
 
 /// Outcome classification for executing a registered MCP tool.
@@ -515,13 +796,14 @@ pub(crate) enum ValidatedToolCall {
 /// Executes a pre-validated MCP tool call against the hub REST API using ONLY `conn_token` (`dnx_c_`).
 ///
 /// For `acquire_lock`, also returns a [`PendingLockAcquisition`] handle so the stdio server can
-/// atomically roll back any newly created wait entry or lease if the call is cancelled or fails to
-/// flush to stdout before reaching the host (`REQ-057 R1/R2`).
+/// confirm delivery after stdout flush or atomically roll back on cancellation/failure (`REQ-058`).
 pub(crate) async fn execute_validated_tool_call(
     call: ValidatedToolCall,
     rest: &HubRestClient,
     conn_token: &SecretToken,
+    ledger: &LockDeliveryLedger,
     req_cancel: &CancellationToken,
+    server_shutdown: &CancellationToken,
 ) -> Result<(Value, Option<PendingLockAcquisition>), ToolExecError> {
     match call {
         ValidatedToolCall::Post(args) => {
@@ -608,7 +890,15 @@ pub(crate) async fn execute_validated_tool_call(
             Ok((val, None))
         }
         ValidatedToolCall::AcquireLock(args) => {
-            execute_acquire_lock_with_request_id(args, rest, conn_token, req_cancel).await
+            execute_acquire_lock_with_request_id(
+                args,
+                rest,
+                conn_token,
+                ledger,
+                req_cancel,
+                server_shutdown,
+            )
+            .await
         }
         ValidatedToolCall::CancelLockWait(args) => {
             let resp: CancelLockWaitResponse = rest
@@ -659,6 +949,9 @@ pub(crate) async fn execute_validated_tool_call(
                 )
                 .await
                 .map_err(ToolExecError::HubError)?;
+            if resp.released {
+                ledger.clear_released(&args.resource, args.lease_id);
+            }
             let val = serde_json::to_value(resp).map_err(|err| {
                 ToolExecError::HubError(DomainError::new(
                     nexus_protocol::ErrorCode::ErrInternal,
@@ -726,20 +1019,22 @@ pub(crate) async fn execute_validated_tool_call(
     }
 }
 
-/// Executes `acquire_lock` with a fresh per-call `request_id` (`REQ-057 R1/R2`).
+/// Executes `acquire_lock` with a fresh per-call `request_id` and `require_delivery_ack = true`
+/// (`REQ-057 R1/R2`, `REQ-058 R1/R3`).
 ///
-/// If cancelled at any point before returning, invokes `rollback_pending_lock_acquisition` so the
-/// hub DB atomically records a cancellation tombstone and rolls back ONLY any wait entry or lease
-/// originated by this `request_id` (preserving prior queued turns and existing ownership).
+/// Rolls back via `request_id` both on explicit cancellation AND on ambiguous transport/timeout
+/// failures where the hub may have committed the lock before the HTTP response was lost.
 async fn execute_acquire_lock_with_request_id(
     args: AcquireLockArgs,
     rest: &HubRestClient,
     conn_token: &SecretToken,
+    ledger: &LockDeliveryLedger,
     req_cancel: &CancellationToken,
+    server_shutdown: &CancellationToken,
 ) -> Result<(Value, Option<PendingLockAcquisition>), ToolExecError> {
     if req_cancel.is_cancelled() {
         return Err(ToolExecError::HubError(DomainError::new(
-            nexus_protocol::ErrorCode::ErrStaleConnection,
+            ErrorCode::ErrStaleConnection,
             "MCP acquire_lock request cancelled prior to hub submission.",
         )));
     }
@@ -748,10 +1043,11 @@ async fn execute_acquire_lock_with_request_id(
     let wait_sec = args.wait_timeout_sec.unwrap_or(DEFAULT_WAIT_TIMEOUT_SEC);
     let http_timeout = Duration::from_secs(wait_sec) + BOUNDED_WAIT_TIMEOUT_MARGIN;
     let resource = args.resource;
-    let pending = PendingLockAcquisition {
+    let mut pending = PendingLockAcquisition {
         resource: resource.clone(),
         request_id: request_id.clone(),
         conn_token: conn_token.clone(),
+        acquired_lease_id: None,
     };
     let req = AcquireLockRequest {
         reason: args.reason,
@@ -759,6 +1055,7 @@ async fn execute_acquire_lock_with_request_id(
         wait_timeout_sec: args.wait_timeout_sec,
         queue_timeout_sec: args.queue_timeout_sec,
         request_id: Some(request_id),
+        require_delivery_ack: true,
     };
 
     let acquire_segments = ["api", "v1", "locks", resource.as_str(), "acquire"];
@@ -773,20 +1070,46 @@ async fn execute_acquire_lock_with_request_id(
         .await;
 
     if req_cancel.is_cancelled() {
-        // Whether `POST /acquire` reached the hub before or after this cancellation, a single
-        // atomic `DELETE /wait?request_id=<id>&release_if_acquired=true` records the tombstone and
-        // rolls back only state originated by `pending.request_id`.
-        rollback_pending_lock_acquisition(rest, &pending).await;
+        // Whether `POST /acquire` reached the hub before or after this cancellation, roll back
+        // via `request_id`. If rollback stays unconfirmed, terminate the session so hub WS
+        // disconnect cleanup releases any `delivery_confirmed = 0` lease (`REQ-058 R3`).
+        let confirmed = rollback_pending_lock_acquisition(rest, ledger, &pending).await;
+        if !confirmed {
+            server_shutdown.cancel();
+        }
         return Err(ToolExecError::HubError(DomainError::new(
-            nexus_protocol::ErrorCode::ErrStaleConnection,
+            ErrorCode::ErrStaleConnection,
             "MCP acquire_lock request cancelled by client.",
         )));
     }
 
-    let resp = outcome.map_err(ToolExecError::HubError)?;
+    let resp = match outcome {
+        Ok(resp) => resp,
+        Err(err) => {
+            // If the HTTP response was lost or timed out after the hub may have committed the
+            // lock, roll back via `request_id` even though `req_cancel` was not triggered
+            // (`REQ-058 R3`).
+            if matches!(
+                err.code,
+                ErrorCode::ErrInternal | ErrorCode::ErrStaleConnection
+            ) {
+                let confirmed = rollback_pending_lock_acquisition(rest, ledger, &pending).await;
+                if !confirmed {
+                    server_shutdown.cancel();
+                }
+            }
+            return Err(ToolExecError::HubError(err));
+        }
+    };
+
+    if let AcquireLockResponse::Acquired { ref lock } = resp {
+        pending.acquired_lease_id = Some(lock.lease_id);
+        ledger.register_acquired(&resource, lock.lease_id, &pending.request_id);
+    }
+
     let val = serde_json::to_value(resp).map_err(|err| {
         ToolExecError::HubError(DomainError::new(
-            nexus_protocol::ErrorCode::ErrInternal,
+            ErrorCode::ErrInternal,
             format!("Failed to serialize acquire_lock response: {err}"),
         ))
     })?;

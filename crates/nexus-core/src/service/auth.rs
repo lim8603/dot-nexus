@@ -40,8 +40,9 @@ use crate::infra::tls::{ExportedCaInfo, export_ca_pem};
 use crate::ports::{Clock, EventPublisher};
 use crate::service::dispatch::{query_kill_switch_state, query_worker_run_dto_in_tx};
 use crate::service::lock::{
-    LockNotifierRegistry, bump_and_query_lock_snapshot_in_tx,
+    LockNotifierRegistry, UnconfirmedLockSelector, bump_and_query_lock_snapshot_in_tx,
     collect_waiter_resources_by_conn_in_tx, collect_waiter_resources_by_worker_in_tx,
+    release_unconfirmed_locks_in_tx,
 };
 use crate::service::room::query_worker_by_id;
 
@@ -1790,12 +1791,13 @@ impl AuthService {
         let target_post = target_id.clone();
         let raw_token = generate_worker_specific_token(&target_id);
         let token_hash_hex = sha256_hex(raw_token.expose().as_bytes());
-        let now_str = format_utc_ts(self.clock.now_utc());
+        let now = self.clock.now_utc();
+        let now_str = format_utc_ts(now);
         let runtime_post = Arc::clone(&self.runtime);
         let events_post = Arc::clone(&self.events);
         let lock_notifiers_post = self.lock_notifiers.clone();
 
-        let (new_epoch, _, _, _) = self
+        let (new_epoch, _, _, _, _) = self
             .store
             .write_with_post_commit(
                 move |tx| {
@@ -1818,8 +1820,9 @@ impl AuthService {
                         )));
                     }
 
-                    // Purge FIFO lock waiters for the kicked worker atomically (`US-003 AC-2`).
-                    let affected_resources =
+                    // Purge FIFO lock waiters AND unconfirmed locks for the revoked worker atomically
+                    // (`US-003 AC-2`, `REQ-058 R3`).
+                    let mut affected_resources =
                         collect_waiter_resources_by_worker_in_tx(tx, &target_id)?;
                     let removed_waiters = tx
                         .execute(
@@ -1827,7 +1830,14 @@ impl AuthService {
                             params![target_id],
                         )
                         .map_err(map_sqlite_err)?;
-                    let lock_snapshot = if removed_waiters > 0 {
+                    let unconfirmed = release_unconfirmed_locks_in_tx(
+                        tx,
+                        UnconfirmedLockSelector::Worker(&target_id),
+                        now,
+                        &now_str,
+                    )?;
+                    affected_resources.extend(unconfirmed.affected_resources);
+                    let lock_snapshot = if removed_waiters > 0 || unconfirmed.released_count > 0 {
                         Some(bump_and_query_lock_snapshot_in_tx(tx, &now_str)?)
                     } else {
                         None
@@ -1845,10 +1855,11 @@ impl AuthService {
                         u64::try_from(epoch).unwrap_or(0),
                         lock_snapshot,
                         affected_resources,
+                        unconfirmed.promoted,
                         worker_summary,
                     ))
                 },
-                move |(_, lock_snapshot, affected_resources, worker_summary)| {
+                move |(_, lock_snapshot, affected_resources, promoted, worker_summary)| {
                     {
                         let mut rt = runtime_post
                             .write()
@@ -1863,6 +1874,14 @@ impl AuthService {
                             locks: snap.locks.clone(),
                             waiters: snap.waiters.clone(),
                             revision: snap.revision,
+                        });
+                    }
+                    for (wid, cid, lock) in promoted {
+                        events_post.publish(DomainEvent::LockPromoted {
+                            worker_id: wid.clone(),
+                            connection_id: cid.clone(),
+                            resource_name: lock.resource_name.clone(),
+                            lock: lock.clone(),
                         });
                     }
                     if !affected_resources.is_empty() {
@@ -1892,12 +1911,13 @@ impl AuthService {
 
         let target_id = worker_id.to_owned();
         let target_post = target_id.clone();
-        let now_str = format_utc_ts(self.clock.now_utc());
+        let now = self.clock.now_utc();
+        let now_str = format_utc_ts(now);
         let runtime_post = Arc::clone(&self.runtime);
         let events_post = Arc::clone(&self.events);
         let lock_notifiers_post = self.lock_notifiers.clone();
 
-        let (new_epoch, _, _, _) = self
+        let (new_epoch, _, _, _, _) = self
             .store
             .write_with_post_commit(
                 move |tx| {
@@ -1919,8 +1939,9 @@ impl AuthService {
                         )));
                     }
 
-                    // Purge FIFO lock waiters for the kicked worker atomically (`US-003 AC-2`).
-                    let affected_resources =
+                    // Purge FIFO lock waiters AND unconfirmed locks for the kicked worker atomically
+                    // (`US-003 AC-2`, `REQ-058 R3`).
+                    let mut affected_resources =
                         collect_waiter_resources_by_worker_in_tx(tx, &target_id)?;
                     let removed_waiters = tx
                         .execute(
@@ -1928,7 +1949,14 @@ impl AuthService {
                             params![target_id],
                         )
                         .map_err(map_sqlite_err)?;
-                    let lock_snapshot = if removed_waiters > 0 {
+                    let unconfirmed = release_unconfirmed_locks_in_tx(
+                        tx,
+                        UnconfirmedLockSelector::Worker(&target_id),
+                        now,
+                        &now_str,
+                    )?;
+                    affected_resources.extend(unconfirmed.affected_resources);
+                    let lock_snapshot = if removed_waiters > 0 || unconfirmed.released_count > 0 {
                         Some(bump_and_query_lock_snapshot_in_tx(tx, &now_str)?)
                     } else {
                         None
@@ -1946,10 +1974,11 @@ impl AuthService {
                         u64::try_from(epoch).unwrap_or(0),
                         lock_snapshot,
                         affected_resources,
+                        unconfirmed.promoted,
                         worker_summary,
                     ))
                 },
-                move |(_, lock_snapshot, affected_resources, worker_summary)| {
+                move |(_, lock_snapshot, affected_resources, promoted, worker_summary)| {
                     {
                         let mut rt = runtime_post
                             .write()
@@ -1964,6 +1993,14 @@ impl AuthService {
                             locks: snap.locks.clone(),
                             waiters: snap.waiters.clone(),
                             revision: snap.revision,
+                        });
+                    }
+                    for (wid, cid, lock) in promoted {
+                        events_post.publish(DomainEvent::LockPromoted {
+                            worker_id: wid.clone(),
+                            connection_id: cid.clone(),
+                            resource_name: lock.resource_name.clone(),
+                            lock: lock.clone(),
                         });
                     }
                     if !affected_resources.is_empty() {
@@ -2168,6 +2205,7 @@ impl AuthService {
             reconciled_cleanup_ids: Vec<String>,
             lock_snapshot: Option<nexus_protocol::LockListResponse>,
             affected_lock_resources: Vec<String>,
+            promoted_locks: Vec<(String, String, nexus_protocol::ResourceLockDto)>,
             worker_summary: Option<WorkerSummary>,
             updated_runs: Vec<WorkerRunDto>,
         }
@@ -2477,8 +2515,9 @@ impl AuthService {
                         (1, None)
                     };
 
-                    // Remove any orphaned FIFO lock wait entries from superseded connections (`US-003 AC-2`).
-                    let affected_lock_resources =
+                    // Remove any orphaned FIFO lock wait entries AND unconfirmed locks from superseded
+                    // connections (`US-003 AC-2`, `REQ-058 R3`).
+                    let mut affected_lock_resources =
                         collect_waiter_resources_by_worker_in_tx(tx, &target_id)?;
                     let removed_waiters = tx
                         .execute(
@@ -2487,7 +2526,17 @@ impl AuthService {
                             params![target_id, conn_id_tx],
                         )
                         .map_err(map_sqlite_err)?;
-                    let lock_snapshot = if removed_waiters > 0 {
+                    let unconfirmed = release_unconfirmed_locks_in_tx(
+                        tx,
+                        UnconfirmedLockSelector::WorkerExceptConnection {
+                            worker_id: &target_id,
+                            active_connection_id: &conn_id_tx,
+                        },
+                        now,
+                        &now_str,
+                    )?;
+                    affected_lock_resources.extend(unconfirmed.affected_resources);
+                    let lock_snapshot = if removed_waiters > 0 || unconfirmed.released_count > 0 {
                         Some(bump_and_query_lock_snapshot_in_tx(tx, &now_str)?)
                     } else {
                         None
@@ -2540,6 +2589,7 @@ impl AuthService {
                         reconciled_cleanup_ids,
                         lock_snapshot,
                         affected_lock_resources,
+                        promoted_locks: unconfirmed.promoted,
                         worker_summary,
                         updated_runs,
                     })
@@ -2579,6 +2629,14 @@ impl AuthService {
                             locks: snap.locks.clone(),
                             waiters: snap.waiters.clone(),
                             revision: snap.revision,
+                        });
+                    }
+                    for (wid, cid, lock) in &res.promoted_locks {
+                        events_post.publish(DomainEvent::LockPromoted {
+                            worker_id: wid.clone(),
+                            connection_id: cid.clone(),
+                            resource_name: lock.resource_name.clone(),
+                            lock: lock.clone(),
                         });
                     }
                     if !res.affected_lock_resources.is_empty() {
@@ -2745,6 +2803,7 @@ impl AuthService {
             reconciled_cleanup_ids: Vec<String>,
             lock_snapshot: Option<nexus_protocol::LockListResponse>,
             affected_lock_resources: Vec<String>,
+            promoted_locks: Vec<(String, String, nexus_protocol::ResourceLockDto)>,
         }
 
         let established = self
@@ -2847,9 +2906,10 @@ impl AuthService {
                     )
                     .map_err(map_sqlite_err)?;
 
-                    // Any FIFO lock wait entries from a superseded connection of this worker are
-                    // orphaned by the socket replacement and removed atomically (`US-003 AC-2`).
-                    let affected_lock_resources =
+                    // Any FIFO lock wait entries AND unconfirmed locks from a superseded connection of
+                    // this worker are orphaned by the socket replacement and removed atomically
+                    // (`US-003 AC-2`, `REQ-058 R3`).
+                    let mut affected_lock_resources =
                         collect_waiter_resources_by_worker_in_tx(tx, &target_id)?;
                     let removed_waiters = tx
                         .execute(
@@ -2858,7 +2918,17 @@ impl AuthService {
                             params![target_id, conn_id_tx],
                         )
                         .map_err(map_sqlite_err)?;
-                    let lock_snapshot = if removed_waiters > 0 {
+                    let unconfirmed = release_unconfirmed_locks_in_tx(
+                        tx,
+                        UnconfirmedLockSelector::WorkerExceptConnection {
+                            worker_id: &target_id,
+                            active_connection_id: &conn_id_tx,
+                        },
+                        now,
+                        &now_str,
+                    )?;
+                    affected_lock_resources.extend(unconfirmed.affected_resources);
+                    let lock_snapshot = if removed_waiters > 0 || unconfirmed.released_count > 0 {
                         Some(bump_and_query_lock_snapshot_in_tx(tx, &now_str)?)
                     } else {
                         None
@@ -2878,6 +2948,7 @@ impl AuthService {
                         reconciled_cleanup_ids,
                         lock_snapshot,
                         affected_lock_resources,
+                        promoted_locks: unconfirmed.promoted,
                     })
                 },
                 move |res| {
@@ -2909,6 +2980,14 @@ impl AuthService {
                             locks: snap.locks.clone(),
                             waiters: snap.waiters.clone(),
                             revision: snap.revision,
+                        });
+                    }
+                    for (wid, cid, lock) in &res.promoted_locks {
+                        events_post.publish(DomainEvent::LockPromoted {
+                            worker_id: wid.clone(),
+                            connection_id: cid.clone(),
+                            resource_name: lock.resource_name.clone(),
+                            lock: lock.clone(),
                         });
                     }
                     if !res.affected_lock_resources.is_empty() {
@@ -2990,7 +3069,8 @@ impl AuthService {
     pub async fn disconnect_worker_session(&self, connection_id: &str) -> Result<(), DomainError> {
         let conn_tx = connection_id.to_owned();
         let conn_post = conn_tx.clone();
-        let now_str = format_utc_ts(self.clock.now_utc());
+        let now = self.clock.now_utc();
+        let now_str = format_utc_ts(now);
         let runtime_post = Arc::clone(&self.runtime);
         let events_post = Arc::clone(&self.events);
         let lock_notifiers_post = self.lock_notifiers.clone();
@@ -3027,21 +3107,37 @@ impl AuthService {
                         None
                     };
 
-                    let affected_resources = collect_waiter_resources_by_conn_in_tx(tx, &conn_tx)?;
+                    let mut affected_resources =
+                        collect_waiter_resources_by_conn_in_tx(tx, &conn_tx)?;
                     let removed_waiters = tx
                         .execute(
                             "DELETE FROM lock_waiters WHERE connection_id = ?1",
                             params![conn_tx],
                         )
                         .map_err(map_sqlite_err)?;
-                    let lock_snapshot = if removed_waiters > 0 {
+                    // Release any unconfirmed (`delivery_confirmed = 0`) locks held by this closing
+                    // connection and atomically promote the next eligible FIFO waiter (`REQ-058 R3`).
+                    // Confirmed locks (`delivery_confirmed = 1`) are preserved until TTL/release (`ADR-004`).
+                    let unconfirmed = release_unconfirmed_locks_in_tx(
+                        tx,
+                        UnconfirmedLockSelector::Connection(&conn_tx),
+                        now,
+                        &now_str,
+                    )?;
+                    affected_resources.extend(unconfirmed.affected_resources);
+                    let lock_snapshot = if removed_waiters > 0 || unconfirmed.released_count > 0 {
                         Some(bump_and_query_lock_snapshot_in_tx(tx, &now_str)?)
                     } else {
                         None
                     };
-                    Ok((lock_snapshot, affected_resources, worker_summary))
+                    Ok((
+                        lock_snapshot,
+                        affected_resources,
+                        unconfirmed.promoted,
+                        worker_summary,
+                    ))
                 },
-                move |(lock_snapshot, affected_resources, worker_summary)| {
+                move |(lock_snapshot, affected_resources, promoted, worker_summary)| {
                     {
                         let mut rt = runtime_post
                             .write()
@@ -3056,6 +3152,14 @@ impl AuthService {
                             locks: snap.locks.clone(),
                             waiters: snap.waiters.clone(),
                             revision: snap.revision,
+                        });
+                    }
+                    for (wid, cid, lock) in promoted {
+                        events_post.publish(DomainEvent::LockPromoted {
+                            worker_id: wid.clone(),
+                            connection_id: cid.clone(),
+                            resource_name: lock.resource_name.clone(),
+                            lock: lock.clone(),
                         });
                     }
                     if !affected_resources.is_empty() {

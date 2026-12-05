@@ -9,9 +9,10 @@ use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Duration, Utc};
 use nexus_protocol::{
-    AcquireLockRequest, AcquireLockResponse, CancelLockWaitResponse, DomainError, ErrorCode,
-    LockListResponse, LockWaiterDto, MessageDto, ReleaseLockRequest, ReleaseLockResponse,
-    RenewLockRequest, ResourceLockDto, SenderType, new_uuid_v7,
+    AcquireLockRequest, AcquireLockResponse, CancelLockWaitResponse, ConfirmLockDeliveryRequest,
+    ConfirmLockDeliveryResponse, DomainError, ErrorCode, LockListResponse, LockWaiterDto,
+    MessageDto, ReleaseLockRequest, ReleaseLockResponse, RenewLockRequest, ResourceLockDto,
+    SenderType, new_uuid_v7,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 use tokio::sync::Notify;
@@ -376,6 +377,7 @@ impl LockService {
             Some(raw) => Some(validate_lock_request_id(raw)?),
             None => None,
         };
+        let require_delivery_ack = req.require_delivery_ack;
 
         let initial = self
             .try_acquire_once(
@@ -387,6 +389,7 @@ impl LockService {
                 ttl_sec,
                 queue_timeout_sec,
                 request_id_opt.as_deref(),
+                require_delivery_ack,
             )
             .await?;
 
@@ -492,6 +495,7 @@ impl LockService {
         ttl_sec: u64,
         queue_timeout_sec: u64,
         request_id: Option<&str>,
+        require_delivery_ack: bool,
     ) -> Result<AcquireLockResponse, DomainError> {
         let worker_id_owned = worker_id.to_owned();
         let conn_id_owned = connection_id.to_owned();
@@ -580,14 +584,16 @@ impl LockService {
                                              reason = ?2,
                                              ttl_sec = ?3,
                                              expires_at = ?4,
-                                             updated_at = ?5
-                                         WHERE resource_name = ?6",
+                                             updated_at = ?5,
+                                             delivery_confirmed = CASE WHEN ?6 = 0 THEN 1 ELSE delivery_confirmed END
+                                         WHERE resource_name = ?7",
                                         params![
                                             conn_id_owned,
                                             next_reason,
                                             ttl_i64,
                                             new_expires_str,
                                             now_str,
+                                            i64::from(require_delivery_ack),
                                             resource_owned
                                         ],
                                     )
@@ -619,6 +625,7 @@ impl LockService {
                                     &now_str,
                                     queue_timeout_i64,
                                     request_id_owned.as_deref(),
+                                    require_delivery_ack,
                                 )?;
                                 if queued.inserted {
                                     changed = true;
@@ -669,6 +676,7 @@ impl LockService {
                                         &now_str,
                                         queue_timeout_i64,
                                         request_id_owned.as_deref(),
+                                        require_delivery_ack,
                                     )?;
                                     return Ok(BusinessCheck::Allowed(
                                         AcquireLockResponse::Queued {
@@ -696,6 +704,7 @@ impl LockService {
                                 &now_str,
                                 &expires_str,
                                 request_id_owned.as_deref(),
+                                !require_delivery_ack,
                             )?;
                             changed = true;
                             Ok(BusinessCheck::Allowed(AcquireLockResponse::Acquired {
@@ -966,7 +975,8 @@ impl LockService {
                                  SET owner_connection_id = ?1,
                                      ttl_sec = ?2,
                                      expires_at = ?3,
-                                     updated_at = ?4
+                                     updated_at = ?4,
+                                     delivery_confirmed = 1
                                  WHERE resource_name = ?5
                                    AND owner_worker_id = ?6
                                    AND lease_id = ?7",
@@ -1330,7 +1340,8 @@ impl LockService {
                                          FROM locks
                                          WHERE resource_name = ?1
                                            AND owner_worker_id = ?2
-                                           AND acquired_request_id = ?3",
+                                           AND acquired_request_id = ?3
+                                           AND delivery_confirmed = 0",
                                         params![resource_owned, worker_id_owned, validated_rid],
                                         |row| row.get(0),
                                     )
@@ -1364,6 +1375,100 @@ impl LockService {
 
                             Ok(BusinessCheck::Allowed(CancelLockWaitResponse {
                                 cancelled: deleted_waiters > 0 || released_lock,
+                            }))
+                        })()? {
+                            BusinessCheck::Allowed(resp) => Ok(resp),
+                            BusinessCheck::Rejected(err) => Err(err),
+                        };
+
+                    let snapshot = if changed {
+                        Some(bump_and_query_lock_snapshot_in_tx(tx, &now_str)?)
+                    } else {
+                        None
+                    };
+                    Ok(TxCommitEnvelope {
+                        outcome,
+                        snapshot,
+                        side_effects,
+                    })
+                },
+                move |env| {
+                    commit_post_effects(
+                        &events_post,
+                        &notifiers_post,
+                        env.snapshot.as_ref(),
+                        &env.side_effects,
+                    );
+                },
+            )
+            .await?;
+
+        tx_res.outcome
+    }
+
+    /// Confirms that the active lock `lease_id` has been durably written/delivered to the MCP host
+    /// (`POST /api/v1/locks/{resource}/confirm`, `REQ-058 R1/R3`).
+    ///
+    /// Once confirmed (`delivery_confirmed = 1`), the lease is protected from late origin-request
+    /// cancellation and survives WS disconnect until explicit release or TTL expiry (`ADR-004`).
+    pub async fn confirm_lock_delivery(
+        &self,
+        actor: &ActorContext,
+        resource: &str,
+        req: ConfirmLockDeliveryRequest,
+    ) -> Result<ConfirmLockDeliveryResponse, DomainError> {
+        let (worker_id, connection_id, conn_epoch) = require_worker_actor(actor)?;
+        validate_lock_resource_name(resource)?;
+        if req.lease_id == 0 {
+            return Err(DomainError::validation(
+                "lease_id must be a positive integer (>= 1).",
+            ));
+        }
+
+        let worker_id_owned = worker_id.to_owned();
+        let conn_id_owned = connection_id.to_owned();
+        let resource_owned = resource.to_owned();
+        let lease_i64 = i64::try_from(req.lease_id).unwrap_or(i64::MAX);
+
+        let clock_tx = Arc::clone(&self.clock);
+        let events_post = Arc::clone(&self.events);
+        let notifiers_post = self.notifiers.clone();
+
+        let tx_res = self
+            .store
+            .write_with_post_commit(
+                move |tx| {
+                    let now = clock_tx.now_utc();
+                    let now_str = format_utc_ts(now);
+                    let mut side_effects = TxSideEffects::default();
+                    let sweep = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
+                    let changed = sweep.any_changed();
+
+                    let outcome: Result<ConfirmLockDeliveryResponse, DomainError> =
+                        match (|| -> Result<BusinessCheck<ConfirmLockDeliveryResponse>, DomainError> {
+                            if let BusinessCheck::Rejected(err) = verify_worker_connection_in_tx(
+                                tx,
+                                &worker_id_owned,
+                                &conn_id_owned,
+                                conn_epoch,
+                            )? {
+                                return Ok(BusinessCheck::Rejected(err));
+                            }
+
+                            let updated = tx
+                                .execute(
+                                    "UPDATE locks
+                                     SET delivery_confirmed = 1,
+                                         updated_at = ?1
+                                     WHERE resource_name = ?2
+                                       AND owner_worker_id = ?3
+                                       AND lease_id = ?4",
+                                    params![now_str, resource_owned, worker_id_owned, lease_i64],
+                                )
+                                .map_err(map_sqlite_err)?;
+
+                            Ok(BusinessCheck::Allowed(ConfirmLockDeliveryResponse {
+                                confirmed: updated > 0,
                             }))
                         })()? {
                             BusinessCheck::Allowed(resp) => Ok(resp),
@@ -1906,13 +2011,15 @@ fn insert_active_lock_and_lease_in_tx(
     now_str: &str,
     expires_str: &str,
     acquired_request_id: Option<&str>,
+    delivery_confirmed: bool,
 ) -> Result<(), DomainError> {
     let lease_i64 = i64::try_from(lease_id).unwrap_or(i64::MAX);
     tx.execute(
         "INSERT INTO locks (
             resource_name, lease_id, owner_worker_id, owner_connection_id,
-            reason, ttl_sec, acquired_at, expires_at, updated_at, acquired_request_id
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7, ?9)",
+            reason, ttl_sec, acquired_at, expires_at, updated_at,
+            acquired_request_id, delivery_confirmed
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7, ?9, ?10)",
         params![
             resource_name,
             lease_i64,
@@ -1922,7 +2029,8 @@ fn insert_active_lock_and_lease_in_tx(
             ttl_sec,
             now_str,
             expires_str,
-            acquired_request_id
+            acquired_request_id,
+            i64::from(delivery_confirmed)
         ],
     )
     .map_err(map_sqlite_err)?;
@@ -2191,12 +2299,14 @@ fn promote_head_waiter_counting_in_tx(
         reason: String,
         requested_ttl_sec: i64,
         origin_request_id: Option<String>,
+        require_delivery_ack: bool,
     }
 
     let candidates: Vec<WaiterCandidate> = {
         let mut stmt = tx
             .prepare(
-                "SELECT seq, worker_id, connection_id, reason, requested_ttl_sec, origin_request_id
+                "SELECT seq, worker_id, connection_id, reason, requested_ttl_sec,
+                        origin_request_id, require_delivery_ack
                  FROM lock_waiters
                  WHERE resource_name = ?1
                  ORDER BY seq ASC",
@@ -2211,6 +2321,7 @@ fn promote_head_waiter_counting_in_tx(
                     reason: r.get(3)?,
                     requested_ttl_sec: r.get(4)?,
                     origin_request_id: r.get(5)?,
+                    require_delivery_ack: r.get::<_, i64>(6)? != 0,
                 })
             })
             .map_err(map_sqlite_err)?;
@@ -2289,6 +2400,7 @@ fn promote_head_waiter_counting_in_tx(
             now_str,
             &expires_str,
             candidate.origin_request_id.as_deref(),
+            !candidate.require_delivery_ack,
         )?;
 
         let lock_dto = ResourceLockDto {
@@ -2346,6 +2458,7 @@ fn enqueue_or_preserve_waiter_in_tx(
     now_str: &str,
     queue_timeout_sec: i64,
     origin_request_id: Option<&str>,
+    require_delivery_ack: bool,
 ) -> Result<EnqueuedWaiter, DomainError> {
     let existing: Option<(i64, String)> = tx
         .query_row(
@@ -2375,8 +2488,9 @@ fn enqueue_or_preserve_waiter_in_tx(
             tx.execute(
                 "INSERT INTO lock_waiters (
                     resource_name, worker_id, connection_id, reason,
-                    requested_ttl_sec, enqueued_at, expires_at, origin_request_id
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    requested_ttl_sec, enqueued_at, expires_at,
+                    origin_request_id, require_delivery_ack
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     resource_name,
                     worker_id,
@@ -2385,7 +2499,8 @@ fn enqueue_or_preserve_waiter_in_tx(
                     requested_ttl_sec,
                     now_str,
                     expires_str,
-                    origin_request_id
+                    origin_request_id,
+                    i64::from(require_delivery_ack)
                 ],
             )
             .map_err(map_sqlite_err)?;
@@ -2610,6 +2725,155 @@ pub(crate) fn collect_waiter_resources_by_worker_in_tx(
         out.push(row.map_err(map_sqlite_err)?);
     }
     Ok(out)
+}
+
+/// Selector specifying which unconfirmed (`delivery_confirmed = 0`) locks belong to a closing or
+/// superseded worker session (`REQ-058 R3`).
+pub(crate) enum UnconfirmedLockSelector<'a> {
+    /// All unconfirmed locks bound to a specific closing `connection_id`.
+    Connection(&'a str),
+    /// All unconfirmed locks owned by a kicked/revoked worker.
+    Worker(&'a str),
+    /// All unconfirmed locks owned by `worker_id` on connections other than `active_connection_id`.
+    WorkerExceptConnection {
+        worker_id: &'a str,
+        active_connection_id: &'a str,
+    },
+}
+
+/// Post-commit side effects returned by [`release_unconfirmed_locks_in_tx`].
+#[derive(Debug, Default)]
+pub(crate) struct UnconfirmedLockCleanupEffects {
+    /// Number of unconfirmed locks released.
+    pub(crate) released_count: usize,
+    /// Resources whose lock/waiter state changed and require bounded-wait notification.
+    pub(crate) affected_resources: Vec<String>,
+    /// FIFO waiters atomically promoted upon releasing unconfirmed locks (`worker_id`, `connection_id`, `lock`).
+    pub(crate) promoted: Vec<(String, String, ResourceLockDto)>,
+}
+
+/// Atomically releases all `delivery_confirmed = 0` locks matching `selector` inside the caller's
+/// `BEGIN IMMEDIATE` transaction and promotes the next eligible FIFO waiter for each released
+/// resource (`REQ-058 R3`). Confirmed locks (`delivery_confirmed = 1`) are NEVER touched.
+pub(crate) fn release_unconfirmed_locks_in_tx(
+    tx: &Transaction<'_>,
+    selector: UnconfirmedLockSelector<'_>,
+    now: DateTime<Utc>,
+    now_str: &str,
+) -> Result<UnconfirmedLockCleanupEffects, DomainError> {
+    let targets: Vec<(String, u64)> = match selector {
+        UnconfirmedLockSelector::Connection(conn_id) => {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT resource_name, lease_id
+                     FROM locks
+                     WHERE owner_connection_id = ?1
+                       AND delivery_confirmed = 0
+                     ORDER BY resource_name ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(params![conn_id], |r| {
+                    let lease_i64: i64 = r.get(1)?;
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        u64::try_from(lease_i64).unwrap_or(1),
+                    ))
+                })
+                .map_err(map_sqlite_err)?;
+            let mut list = Vec::new();
+            for row in rows {
+                list.push(row.map_err(map_sqlite_err)?);
+            }
+            list
+        }
+        UnconfirmedLockSelector::Worker(worker_id) => {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT resource_name, lease_id
+                     FROM locks
+                     WHERE owner_worker_id = ?1
+                       AND delivery_confirmed = 0
+                     ORDER BY resource_name ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(params![worker_id], |r| {
+                    let lease_i64: i64 = r.get(1)?;
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        u64::try_from(lease_i64).unwrap_or(1),
+                    ))
+                })
+                .map_err(map_sqlite_err)?;
+            let mut list = Vec::new();
+            for row in rows {
+                list.push(row.map_err(map_sqlite_err)?);
+            }
+            list
+        }
+        UnconfirmedLockSelector::WorkerExceptConnection {
+            worker_id,
+            active_connection_id,
+        } => {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT resource_name, lease_id
+                     FROM locks
+                     WHERE owner_worker_id = ?1
+                       AND (owner_connection_id IS NULL OR owner_connection_id != ?2)
+                       AND delivery_confirmed = 0
+                     ORDER BY resource_name ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(params![worker_id, active_connection_id], |r| {
+                    let lease_i64: i64 = r.get(1)?;
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        u64::try_from(lease_i64).unwrap_or(1),
+                    ))
+                })
+                .map_err(map_sqlite_err)?;
+            let mut list = Vec::new();
+            for row in rows {
+                list.push(row.map_err(map_sqlite_err)?);
+            }
+            list
+        }
+    };
+
+    let mut effects = UnconfirmedLockCleanupEffects::default();
+    if targets.is_empty() {
+        return Ok(effects);
+    }
+
+    let mut side_effects = TxSideEffects::default();
+    for (resource_name, lease_id) in targets {
+        tx.execute(
+            "DELETE FROM locks WHERE resource_name = ?1",
+            params![resource_name],
+        )
+        .map_err(map_sqlite_err)?;
+        mark_lease_ended_in_tx(tx, lease_id, "released", now_str)?;
+        effects.released_count += 1;
+        side_effects.notify_resources.insert(resource_name.clone());
+        let _promo = promote_head_waiter_counting_in_tx(
+            tx,
+            &resource_name,
+            now,
+            now_str,
+            &mut side_effects,
+        )?;
+    }
+
+    effects.affected_resources = side_effects.notify_resources.into_iter().collect();
+    effects.promoted = side_effects
+        .promoted
+        .into_iter()
+        .map(|p| (p.worker_id, p.connection_id, p.lock))
+        .collect();
+    Ok(effects)
 }
 
 fn map_lock_row(row: &rusqlite::Row<'_>) -> Result<ResourceLockDto, rusqlite::Error> {

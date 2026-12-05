@@ -618,6 +618,10 @@ pub struct LockListResponse {
     pub revision: u64,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Request body for `POST /api/v1/locks/{resource}/acquire` (`interface_contract.md` §2.4).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AcquireLockRequest {
@@ -638,6 +642,12 @@ pub struct AcquireLockRequest {
     /// so per-call cancellation never disturbs earlier queued turns or prior lock ownership.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// When `true`, newly acquired or promoted leases remain marked `delivery_confirmed = false`
+    /// until the caller confirms delivery via `POST /api/v1/locks/{resource}/confirm` (or renews
+    /// the lease), allowing hub WS disconnect cleanup to release undelivered leases even if an
+    /// explicit rollback REST call fails or times out (`REQ-058 R1/R3`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub require_delivery_ack: bool,
 }
 
 /// Response body for `POST /api/v1/locks/{resource}/acquire` (`interface_contract.md` §2.4).
@@ -695,6 +705,20 @@ pub struct ReleaseLockResponse {
 pub struct CancelLockWaitResponse {
     /// `true` if a waiting FIFO queue entry was removed, `false` if none was queued.
     pub cancelled: bool,
+}
+
+/// Request body for `POST /api/v1/locks/{resource}/confirm` (`REQ-058 R1/R3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmLockDeliveryRequest {
+    /// Fencing Token (`lease_id`) whose response was confirmed delivered to the host.
+    pub lease_id: u64,
+}
+
+/// Response body for `POST /api/v1/locks/{resource}/confirm` (`REQ-058 R1/R3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmLockDeliveryResponse {
+    /// `true` if the active owner lease matched `lease_id` and is now confirmed delivered.
+    pub confirmed: bool,
 }
 
 /// Pinned skill metadata DTO (`FR-017`).

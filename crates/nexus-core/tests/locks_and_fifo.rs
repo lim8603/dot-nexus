@@ -138,6 +138,7 @@ async fn concurrent_acquire_contention_grants_single_owner_and_preserves_fifo_an
                         wait_timeout_sec: Some(0),
                         queue_timeout_sec: Some(600),
                         request_id: None,
+                        require_delivery_ack: false,
                     },
                 )
                 .await
@@ -184,6 +185,7 @@ async fn concurrent_acquire_contention_grants_single_owner_and_preserves_fifo_an
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: None,
                 request_id: None,
+                require_delivery_ack: false,
             },
         )
         .await
@@ -219,6 +221,7 @@ async fn concurrent_acquire_contention_grants_single_owner_and_preserves_fifo_an
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: Some(600),
                 request_id: None,
+                require_delivery_ack: false,
             },
         )
         .await
@@ -300,6 +303,7 @@ async fn fencing_token_rejects_stale_same_worker_reacquire_and_preserves_lazy_sw
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: None,
                 request_id: None,
+                require_delivery_ack: false,
             },
         )
         .await
@@ -349,6 +353,7 @@ async fn fencing_token_rejects_stale_same_worker_reacquire_and_preserves_lazy_sw
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: None,
                 request_id: None,
+                require_delivery_ack: false,
             },
         )
         .await
@@ -406,6 +411,7 @@ async fn fencing_token_rejects_stale_same_worker_reacquire_and_preserves_lazy_sw
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: Some(600),
                 request_id: None,
+                require_delivery_ack: false,
             },
         )
         .await
@@ -492,6 +498,7 @@ async fn no_queue_jumping_on_release_ttl_expiry_and_admin_force_release() {
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: None,
                 request_id: None,
+                require_delivery_ack: false,
             },
         )
         .await
@@ -507,6 +514,7 @@ async fn no_queue_jumping_on_release_ttl_expiry_and_admin_force_release() {
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: Some(600),
                 request_id: None,
+                require_delivery_ack: false,
             },
         )
         .await
@@ -525,6 +533,7 @@ async fn no_queue_jumping_on_release_ttl_expiry_and_admin_force_release() {
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: Some(600),
                 request_id: None,
+                require_delivery_ack: false,
             },
         )
         .await
@@ -561,6 +570,7 @@ async fn no_queue_jumping_on_release_ttl_expiry_and_admin_force_release() {
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: Some(600),
                 request_id: None,
+                require_delivery_ack: false,
             },
         )
     );
@@ -596,6 +606,7 @@ async fn no_queue_jumping_on_release_ttl_expiry_and_admin_force_release() {
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: Some(600),
                 request_id: None,
+                require_delivery_ack: false,
             },
         )
     );
@@ -645,6 +656,7 @@ async fn disconnect_purges_orphan_waiter_while_preserving_owner_lock_and_wakes_b
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: None,
                 request_id: None,
+                require_delivery_ack: false,
             },
         )
         .await
@@ -665,6 +677,7 @@ async fn disconnect_purges_orphan_waiter_while_preserving_owner_lock_and_wakes_b
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: Some(600),
                 request_id: None,
+                require_delivery_ack: false,
             },
         )
         .await
@@ -688,6 +701,7 @@ async fn disconnect_purges_orphan_waiter_while_preserving_owner_lock_and_wakes_b
                     wait_timeout_sec: Some(10),
                     queue_timeout_sec: Some(600),
                     request_id: None,
+                    require_delivery_ack: false,
                 },
                 Some(c_cancel),
             )
@@ -765,6 +779,7 @@ async fn disconnect_purges_orphan_waiter_while_preserving_owner_lock_and_wakes_b
                     wait_timeout_sec: Some(15),
                     queue_timeout_sec: Some(600),
                     request_id: None,
+                    require_delivery_ack: false,
                 },
                 Some(a_cancel),
             )
@@ -866,6 +881,7 @@ async fn gated_mission_planning_and_awaiting_approval_block_lock_acquire() {
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: None,
                 request_id: None,
+                require_delivery_ack: false,
             },
         )
         .await
@@ -903,6 +919,7 @@ async fn gated_mission_planning_and_awaiting_approval_block_lock_acquire() {
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: None,
                 request_id: None,
+                require_delivery_ack: false,
             },
         )
         .await
@@ -995,6 +1012,7 @@ async fn http_rest_rbac_no_auth_isolation_and_ws_lock_updated_end_to_end() {
             wait_timeout_sec: Some(0),
             queue_timeout_sec: Some(600),
             request_id: None,
+            require_delivery_ack: false,
         })
         .send()
         .await
@@ -1061,6 +1079,7 @@ async fn http_rest_rbac_no_auth_isolation_and_ws_lock_updated_end_to_end() {
             wait_timeout_sec: Some(0),
             queue_timeout_sec: Some(600),
             request_id: None,
+            require_delivery_ack: false,
         })
         .send()
         .await
@@ -1320,6 +1339,7 @@ async fn restart_boot_recovery_sweeps_expired_locks_and_orphan_waiters_preservin
                     wait_timeout_sec: Some(0),
                     queue_timeout_sec: None,
                     request_id: None,
+                    require_delivery_ack: false,
                 },
             )
             .await
@@ -1337,6 +1357,7 @@ async fn restart_boot_recovery_sweeps_expired_locks_and_orphan_waiters_preservin
                     wait_timeout_sec: Some(0),
                     queue_timeout_sec: None,
                     request_id: None,
+                    require_delivery_ack: false,
                 },
             )
             .await
@@ -1503,6 +1524,7 @@ async fn bounded_wait_timeout_preserves_queue_position_and_background_sweeper_pr
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: None,
                 request_id: None,
+                require_delivery_ack: false,
             },
         )
         .await
@@ -1520,6 +1542,7 @@ async fn bounded_wait_timeout_preserves_queue_position_and_background_sweeper_pr
                 wait_timeout_sec: Some(1),
                 queue_timeout_sec: Some(600),
                 request_id: None,
+                require_delivery_ack: false,
             },
         )
         .await
@@ -1612,6 +1635,7 @@ async fn writer_queue_delay_past_ttl_expires_lock_and_waiter_inside_tx() {
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: None,
                 request_id: None,
+                require_delivery_ack: false,
             },
         )
         .await
@@ -3330,8 +3354,8 @@ async fn request_scoped_lock_cancel_preserves_prior_waiter_and_ownership_and_blo
         "pre-cancelled acquire must not mutate DB locks"
     );
 
-    // 7. Undelivered new acquisition (`req-b-deploy`) cancelled with `release_if_acquired=true`
-    //    atomically releases the lock AND promotes queued Worker C!
+    // 7. Undelivered new acquisition (`req-b-deploy`, `require_delivery_ack = true`) cancelled
+    //    with `release_if_acquired=true` atomically releases the lock AND promotes queued Worker C!
     let deploy_b = state
         .lock
         .acquire_lock(
@@ -3341,6 +3365,7 @@ async fn request_scoped_lock_cancel_preserves_prior_waiter_and_ownership_and_blo
                 ttl_sec: Some(60),
                 wait_timeout_sec: Some(0),
                 request_id: Some("req-b-deploy".to_owned()),
+                require_delivery_ack: true,
                 ..AcquireLockRequest::default()
             },
         )
@@ -3383,5 +3408,138 @@ async fn request_scoped_lock_cancel_preserves_prior_waiter_and_ownership_and_blo
             .iter()
             .any(|l| l.resource_name == "deploy" && l.owner_worker_id == "w-c"),
         "queued worker w-c must be promoted atomically when req-b-deploy is rolled back"
+    );
+}
+
+#[tokio::test]
+async fn unconfirmed_lock_purged_on_disconnect_and_confirmed_lock_protected_from_origin_cancel() {
+    let start = Utc.with_ymd_and_hms(2026, 12, 5, 14, 30, 0).unwrap();
+    let clock = Arc::new(FixedClock::new(start));
+    let recorder = Arc::new(RecordingEventPublisher::new());
+    let store = Arc::new(HubStore::in_memory().expect("in-memory store"));
+    let state = Arc::new(AppState::new(
+        HubConfig::default(),
+        Arc::clone(&store),
+        clock,
+        recorder,
+    ));
+    let boot = state.auth.bootstrap().await.expect("bootstrap");
+    let worker_tok = boot.initial_worker_token.expect("worker token");
+    seed_workers(&store, &format_utc_ts(start), &["w-a", "w-b", "w-c"]).await;
+    let (actor_a, grant_a) = connect_worker(&state, "w-a", "inst-a", &worker_tok).await;
+    let (actor_b, _grant_b) = connect_worker(&state, "w-b", "inst-b", &worker_tok).await;
+    let (actor_c, grant_c) = connect_worker(&state, "w-c", "inst-c", &worker_tok).await;
+
+    // 1. Worker A acquires `res-unconfirmed` with `require_delivery_ack = true` and NEVER confirms.
+    let acq_a = state
+        .lock
+        .acquire_lock(
+            &actor_a,
+            "res-unconfirmed",
+            AcquireLockRequest {
+                ttl_sec: Some(120),
+                wait_timeout_sec: Some(0),
+                request_id: Some("req-a-unconfirmed".to_owned()),
+                require_delivery_ack: true,
+                ..AcquireLockRequest::default()
+            },
+        )
+        .await
+        .expect("a acquires unconfirmed");
+    assert!(matches!(acq_a, AcquireLockResponse::Acquired { .. }));
+
+    // Worker B queues behind A on `res-unconfirmed`.
+    let q_b = state
+        .lock
+        .acquire_lock(
+            &actor_b,
+            "res-unconfirmed",
+            AcquireLockRequest {
+                ttl_sec: Some(120),
+                wait_timeout_sec: Some(0),
+                request_id: Some("req-b-wait".to_owned()),
+                require_delivery_ack: false,
+                ..AcquireLockRequest::default()
+            },
+        )
+        .await
+        .expect("b queues");
+    assert!(matches!(
+        q_b,
+        AcquireLockResponse::Queued { position: 1, .. }
+    ));
+
+    // Worker A disconnects without confirming delivery -> hub MUST release the unconfirmed lock
+    // and atomically promote queued Worker B (`REQ-058 R3`)!
+    state
+        .auth
+        .disconnect_worker_session(&grant_a.connection_id)
+        .await
+        .expect("disconnect w-a");
+    let snap_after_a = state.lock.list_locks(&admin_actor()).await.expect("list");
+    assert!(
+        snap_after_a
+            .locks
+            .iter()
+            .any(|l| l.resource_name == "res-unconfirmed" && l.owner_worker_id == "w-b"),
+        "disconnecting an unconfirmed owner must release its lock and promote queued w-b: {snap_after_a:?}"
+    );
+
+    // 2. Worker C acquires `res-confirmed` with `require_delivery_ack = true` and confirms delivery.
+    let lease_c = match state
+        .lock
+        .acquire_lock(
+            &actor_c,
+            "res-confirmed",
+            AcquireLockRequest {
+                ttl_sec: Some(120),
+                wait_timeout_sec: Some(0),
+                request_id: Some("req-c-origin".to_owned()),
+                require_delivery_ack: true,
+                ..AcquireLockRequest::default()
+            },
+        )
+        .await
+        .expect("c acquires")
+    {
+        AcquireLockResponse::Acquired { lock } => lock.lease_id,
+        AcquireLockResponse::Queued { .. } => panic!("expected immediate acquire for c"),
+    };
+    let confirm = state
+        .lock
+        .confirm_lock_delivery(
+            &actor_c,
+            "res-confirmed",
+            nexus_protocol::ConfirmLockDeliveryRequest { lease_id: lease_c },
+        )
+        .await
+        .expect("confirm delivery");
+    assert!(confirm.confirmed);
+
+    // Late origin cancellation (`req-c-origin`) MUST NOT release an already confirmed lease (`REQ-058 R1`).
+    let late_cancel = state
+        .lock
+        .cancel_lock_wait_for_request(&actor_c, "res-confirmed", "req-c-origin", true)
+        .await
+        .expect("late origin cancel");
+    assert!(
+        !late_cancel.cancelled,
+        "confirmed lease must be protected from late origin cancellation"
+    );
+
+    // And WS disconnect MUST preserve confirmed leases until TTL/release per `ADR-004`.
+    state
+        .auth
+        .disconnect_worker_session(&grant_c.connection_id)
+        .await
+        .expect("disconnect w-c");
+    let snap_after_c = state.lock.list_locks(&admin_actor()).await.expect("list");
+    assert!(
+        snap_after_c.locks.iter().any(|l| {
+            l.resource_name == "res-confirmed"
+                && l.owner_worker_id == "w-c"
+                && l.lease_id == lease_c
+        }),
+        "confirmed lock must survive late origin cancel and WS disconnect: {snap_after_c:?}"
     );
 }

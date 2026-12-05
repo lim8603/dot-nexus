@@ -1952,3 +1952,863 @@ async fn mcp_lock_reason_schema_and_utf8_byte_trim_boundaries_match_runtime() {
     client.close_stdin_and_join().await;
     hub.shutdown().await;
 }
+
+#[tokio::test]
+async fn mcp_r1_overlapping_reacquire_delivered_first_survives_origin_cancellation() {
+    let hub = TestHub::start(false).await;
+
+    let mut cfg_h = McpServerConfig::with_defaults(hub.base_url(), "mcp-r1o-holder");
+    cfg_h.worker_token = Some(hub.worker_token.clone());
+    let mut holder = McpClientHarness::spawn(cfg_h).await;
+    holder.wait_connected().await;
+
+    let mut cfg_w = McpServerConfig::with_defaults(hub.base_url(), "mcp-r1o-worker");
+    cfg_w.worker_token = Some(hub.worker_token.clone());
+    let mut worker = McpClientHarness::spawn(cfg_w).await;
+    worker.wait_connected().await;
+
+    // Holder locks `r1o-gate` to hold Batch A's emission open while `r1o-overlap` is acquired.
+    let acq_gate = holder
+        .call_tool(
+            json!(1),
+            "acquire_lock",
+            json!({ "resource": "r1o-gate", "ttl_sec": 120 }),
+        )
+        .await;
+    assert_eq!(
+        acq_gate["result"]["structuredContent"]["status"],
+        "acquired"
+    );
+
+    // 1. Call A (inside a pending batch) originates `r1o-overlap`, while `a-gate` keeps A undelivered.
+    worker
+        .send_json(&json!([
+            {
+                "jsonrpc": "2.0",
+                "id": "a-origin",
+                "method": "tools/call",
+                "params": {
+                    "name": "acquire_lock",
+                    "arguments": { "resource": "r1o-overlap", "ttl_sec": 120, "wait_timeout_sec": 0 }
+                }
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": "a-gate",
+                "method": "tools/call",
+                "params": {
+                    "name": "acquire_lock",
+                    "arguments": { "resource": "r1o-gate", "wait_timeout_sec": 30 }
+                }
+            }
+        ]))
+        .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut origin_lease = None;
+    while tokio::time::Instant::now() < deadline {
+        let locks = holder.call_tool(json!(2), "list_locks", json!({})).await;
+        if let Some(lid) = locks["result"]["structuredContent"]["locks"]
+            .as_array()
+            .and_then(|arr| {
+                arr.iter().find(|l| {
+                    l["resource_name"] == "r1o-overlap" && l["owner_worker_id"] == "mcp-r1o-worker"
+                })
+            })
+            .and_then(|l| l["lease_id"].as_u64())
+        {
+            origin_lease = Some(lid);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let origin_lease = origin_lease.expect("Batch A must have originated r1o-overlap on hub");
+
+    // 2. Concurrent single Call B re-acquires `r1o-overlap` and delivers the SAME `origin_lease`
+    //    to the host BEFORE Batch A emits!
+    let b_resp = worker
+        .call_tool(
+            json!("b-reacq"),
+            "acquire_lock",
+            json!({ "resource": "r1o-overlap", "ttl_sec": 180, "wait_timeout_sec": 0 }),
+        )
+        .await;
+    assert_eq!(b_resp["result"]["structuredContent"]["status"], "acquired");
+    assert_eq!(
+        b_resp["result"]["structuredContent"]["lock"]["lease_id"].as_u64(),
+        Some(origin_lease),
+        "Call B must receive the same lease_id originated by Batch A"
+    );
+
+    // 3. Now cancel original Call A (`a-origin` and `a-gate`): Call B's already-delivered
+    //    `origin_lease` MUST stay active on the hub (`REQ-058 R1`)!
+    worker
+        .send_json(&json!([
+            {
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": "a-origin" }
+            },
+            {
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": "a-gate" }
+            }
+        ]))
+        .await;
+    worker
+        .send_json(&json!({ "jsonrpc": "2.0", "id": "p-after", "method": "ping" }))
+        .await;
+    let ping_reply = worker.recv_json().await;
+    assert_eq!(ping_reply["id"], "p-after");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let locks_after = holder.call_tool(json!(3), "list_locks", json!({})).await;
+    assert!(
+        locks_after["result"]["structuredContent"]["locks"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|l| {
+                l["resource_name"] == "r1o-overlap"
+                    && l["owner_worker_id"] == "mcp-r1o-worker"
+                    && l["lease_id"].as_u64() == Some(origin_lease)
+            })),
+        "cancelling origin Call A MUST NOT release lease_id already delivered via Call B: {locks_after}"
+    );
+
+    worker.close_stdin_and_join().await;
+    holder.close_stdin_and_join().await;
+    hub.shutdown().await;
+}
+
+/// Async writer that can pause mid-stream (`Poll::Pending`) and resume on command so tests can
+/// deterministically trigger cancellation or ACK timeout BEFORE releasing stdout (`REQ-058 R2`).
+struct PauseableWriter {
+    state: Arc<std::sync::Mutex<PauseableWriterState>>,
+}
+
+struct PauseableWriterState {
+    paused: bool,
+    buf: Vec<u8>,
+    waker: Option<std::task::Waker>,
+}
+
+impl PauseableWriter {
+    fn new(paused: bool) -> (Self, Arc<std::sync::Mutex<PauseableWriterState>>) {
+        let state = Arc::new(std::sync::Mutex::new(PauseableWriterState {
+            paused,
+            buf: Vec::new(),
+            waker: None,
+        }));
+        (
+            Self {
+                state: Arc::clone(&state),
+            },
+            state,
+        )
+    }
+
+    fn resume(state: &Arc<std::sync::Mutex<PauseableWriterState>>) {
+        let waker = {
+            let mut st = state.lock().expect("lock");
+            st.paused = false;
+            st.waker.take()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    fn pause(state: &Arc<std::sync::Mutex<PauseableWriterState>>) {
+        let mut st = state.lock().expect("lock");
+        st.paused = true;
+    }
+
+    fn output_text(state: &Arc<std::sync::Mutex<PauseableWriterState>>) -> String {
+        let st = state.lock().expect("lock");
+        String::from_utf8_lossy(&st.buf).into_owned()
+    }
+}
+
+impl tokio::io::AsyncWrite for PauseableWriter {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let mut st = self.state.lock().expect("lock");
+        if st.paused {
+            st.waker = Some(cx.waker().clone());
+            return std::task::Poll::Pending;
+        }
+        st.buf.extend_from_slice(buf);
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let mut st = self.state.lock().expect("lock");
+        if st.paused {
+            st.waker = Some(cx.waker().clone());
+            return std::task::Poll::Pending;
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn mcp_r2_paused_stdout_cancellation_and_timeout_never_emit_rolled_back_leases() {
+    let hub = TestHub::start(false).await;
+
+    let mut cfg_obs = McpServerConfig::with_defaults(hub.base_url(), "mcp-r2p-observer");
+    cfg_obs.worker_token = Some(hub.worker_token.clone());
+    let mut observer = McpClientHarness::spawn(cfg_obs).await;
+    observer.wait_connected().await;
+
+    // --- Part A: Queued single & batch acquire_lock cancelled while writer is paused on an
+    //     earlier control frame -> after resuming stdout, rolled-back leases MUST NOT be emitted!
+    {
+        let mut cfg = McpServerConfig::with_defaults(hub.base_url(), "mcp-r2p-cancel");
+        cfg.worker_token = Some(hub.worker_token.clone());
+        let server = McpServer::try_new(cfg).expect("cfg");
+        let (mut stdin_w, stdin_r) = tokio::io::duplex(16 * 1024);
+        let (writer, writer_state) = PauseableWriter::new(true);
+        let (obs_tx, obs_rx) = oneshot::channel();
+        let shutdown = CancellationToken::new();
+        let s_shutdown = shutdown.clone();
+        let server_task = tokio::spawn(async move {
+            server
+                .serve_io(stdin_r, writer, s_shutdown, Some(obs_tx))
+                .await
+        });
+        let mut session_rx = obs_rx.await.expect("obs");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if session_rx.borrow().is_connected() {
+                    break;
+                }
+                session_rx.changed().await.expect("watch");
+            }
+        })
+        .await
+        .expect("connected");
+
+        // Block `writer_task` on a leading `ping` frame so subsequent responses sit in `out_tx` as `Queued`.
+        for line in [
+            json!({ "jsonrpc": "2.0", "id": "lead-ping", "method": "ping" }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": "cancel-single",
+                "method": "tools/call",
+                "params": {
+                    "name": "acquire_lock",
+                    "arguments": { "resource": "r2p-cancel-single", "wait_timeout_sec": 0 }
+                }
+            }),
+            json!([
+                {
+                    "jsonrpc": "2.0",
+                    "id": "cancel-batch",
+                    "method": "tools/call",
+                    "params": {
+                        "name": "acquire_lock",
+                        "arguments": { "resource": "r2p-cancel-batch", "wait_timeout_sec": 0 }
+                    }
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": "keep-batch-ping",
+                    "method": "ping"
+                }
+            ]),
+        ] {
+            let s = serde_json::to_string(&line).expect("json");
+            stdin_w.write_all(s.as_bytes()).await.expect("w");
+            stdin_w.write_all(b"\n").await.expect("nl");
+        }
+        stdin_w.flush().await.expect("fl");
+
+        // Wait until both locks are acquired on the hub (meaning their responses are queued in `out_tx`).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut both_acquired = false;
+        while tokio::time::Instant::now() < deadline {
+            let locks = observer.call_tool(json!(1), "list_locks", json!({})).await;
+            let arr = locks["result"]["structuredContent"]["locks"]
+                .as_array()
+                .expect("locks");
+            if arr
+                .iter()
+                .any(|l| l["resource_name"] == "r2p-cancel-single")
+                && arr.iter().any(|l| l["resource_name"] == "r2p-cancel-batch")
+            {
+                both_acquired = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            both_acquired,
+            "both locks should be queued for stdout write"
+        );
+
+        // Cancel BOTH while stdout is still paused BEFORE ACK timeout fires!
+        let cancels = serde_json::to_string(&json!([
+            {
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": "cancel-single" }
+            },
+            {
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": "cancel-batch" }
+            }
+        ]))
+        .expect("json");
+        stdin_w.write_all(cancels.as_bytes()).await.expect("w");
+        stdin_w.write_all(b"\n").await.expect("nl");
+        stdin_w.flush().await.expect("fl");
+
+        // Wait until both locks are rolled back on the hub while stdout is STILL paused.
+        let rb_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut both_rolled_back = false;
+        while tokio::time::Instant::now() < rb_deadline {
+            let locks = observer.call_tool(json!(2), "list_locks", json!({})).await;
+            let arr = locks["result"]["structuredContent"]["locks"]
+                .as_array()
+                .expect("locks");
+            if !arr.iter().any(|l| {
+                l["resource_name"] == "r2p-cancel-single"
+                    || l["resource_name"] == "r2p-cancel-batch"
+            }) {
+                both_rolled_back = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            both_rolled_back,
+            "both cancelled queued acquires must roll back on hub before stdout resumes"
+        );
+
+        // Now RESUME stdout and close stdin cleanly: neither rolled-back lease response may appear!
+        PauseableWriter::resume(&writer_state);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        drop(stdin_w);
+        let res = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("clean exit")
+            .expect("join");
+        assert!(res.is_ok());
+
+        let emitted = PauseableWriter::output_text(&writer_state);
+        assert!(
+            !emitted.contains("r2p-cancel-single") && !emitted.contains("cancel-single"),
+            "rolled-back single acquire_lock MUST NOT be emitted after stdout resumes: {emitted}"
+        );
+        assert!(
+            !emitted.contains("r2p-cancel-batch") && !emitted.contains("cancel-batch"),
+            "rolled-back batch acquire_lock MUST NOT be emitted after stdout resumes: {emitted}"
+        );
+        assert!(
+            emitted.contains("keep-batch-ping"),
+            "non-cancelled batch element should still be emitted cleanly: {emitted}"
+        );
+    }
+
+    // --- Part B: ACK timeout expires while stdout is paused -> single & batch MUST roll back,
+    //     terminate session, and emit ZERO rolled-back leases or trailing responses even after
+    //     stdout resumes (`REQ-058 R2`)!
+    for (idx, (wid, resource, payload)) in [
+        (
+            "mcp-r2p-to-single",
+            "r2p-timeout-single",
+            json!({
+                "jsonrpc": "2.0",
+                "id": "to-single",
+                "method": "tools/call",
+                "params": {
+                    "name": "acquire_lock",
+                    "arguments": { "resource": "r2p-timeout-single", "wait_timeout_sec": 0 }
+                }
+            }),
+        ),
+        (
+            "mcp-r2p-to-batch",
+            "r2p-timeout-batch",
+            json!([
+                {
+                    "jsonrpc": "2.0",
+                    "id": "to-batch",
+                    "method": "tools/call",
+                    "params": {
+                        "name": "acquire_lock",
+                        "arguments": { "resource": "r2p-timeout-batch", "wait_timeout_sec": 0 }
+                    }
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": "to-batch-ping",
+                    "method": "ping"
+                }
+            ]),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut cfg = McpServerConfig::with_defaults(hub.base_url(), wid);
+        cfg.worker_token = Some(hub.worker_token.clone());
+        let server = McpServer::try_new(cfg).expect("cfg");
+        let (mut stdin_w, stdin_r) = tokio::io::duplex(16 * 1024);
+        let (writer, writer_state) = PauseableWriter::new(true);
+        let (obs_tx, obs_rx) = oneshot::channel();
+        let shutdown = CancellationToken::new();
+        let s_shutdown = shutdown.clone();
+        let server_task = tokio::spawn(async move {
+            server
+                .serve_io(stdin_r, writer, s_shutdown, Some(obs_tx))
+                .await
+        });
+        let mut session_rx = obs_rx.await.expect("obs");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if session_rx.borrow().is_connected() {
+                    break;
+                }
+                session_rx.changed().await.expect("watch");
+            }
+        })
+        .await
+        .expect("connected");
+
+        // Block writer on a leading ping, then enqueue the lock call and a trailing ping.
+        for line in [
+            json!({ "jsonrpc": "2.0", "id": "lead-block", "method": "ping" }),
+            payload,
+            json!({ "jsonrpc": "2.0", "id": "trailing-after-fail", "method": "ping" }),
+        ] {
+            let s = serde_json::to_string(&line).expect("json");
+            stdin_w.write_all(s.as_bytes()).await.expect("w");
+            stdin_w.write_all(b"\n").await.expect("nl");
+        }
+        stdin_w.flush().await.expect("fl");
+
+        // Server MUST self-terminate upon ACK timeout while stdin stays open.
+        let res = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server must terminate on ACK timeout")
+            .expect("join");
+        assert!(res.is_ok());
+
+        // Resume stdout AFTER termination: neither the rolled-back lock nor trailing ping may appear.
+        PauseableWriter::resume(&writer_state);
+        drop(stdin_w);
+
+        let emitted = PauseableWriter::output_text(&writer_state);
+        assert!(
+            !emitted.contains(resource),
+            "timed-out/rolled-back lease '{resource}' MUST NEVER be emitted after resume: {emitted}"
+        );
+        assert!(
+            !emitted.contains("trailing-after-fail"),
+            "trailing queued response MUST NOT be drained after stdout failure: {emitted}"
+        );
+
+        let locks = observer
+            .call_tool(json!(20 + idx), "list_locks", json!({}))
+            .await;
+        assert!(
+            locks["result"]["structuredContent"]["locks"]
+                .as_array()
+                .is_some_and(|arr| !arr.iter().any(|l| l["resource_name"] == resource)),
+            "timed-out undelivered lock '{resource}' must be rolled back on hub: {locks}"
+        );
+        PauseableWriter::pause(&writer_state);
+    }
+
+    observer.close_stdin_and_join().await;
+    hub.shutdown().await;
+}
+
+/// Fault-injecting HTTP/WS reverse proxy in front of `TestHub` for `REQ-058 R3`:
+/// - `r3-retry`: fails first 2 `DELETE /wait` calls with HTTP 503, then succeeds on 3rd attempt.
+/// - `r3-lost-resp`: forwards `POST /acquire` to hub so the lock commits in SQLite, then drops the
+///   client TCP connection before returning the HTTP response (lost response).
+/// - `r3-perm-fail`: always returns HTTP 503 for `DELETE /wait` so MCP must terminate the session
+///   and rely on hub WS disconnect cleanup (`delivery_confirmed = 0`) to release and promote!
+#[tokio::test]
+async fn mcp_r3_lost_acquire_response_and_rollback_faults_recover_on_hub() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hub = TestHub::start(false).await;
+    let hub_addr = hub.addr;
+
+    let retry_delete_hits = Arc::new(AtomicUsize::new(0));
+    let lost_resp_hits = Arc::new(AtomicUsize::new(0));
+    let perm_fail_delete_hits = Arc::new(AtomicUsize::new(0));
+
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind proxy");
+    let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+    let retry_hits_c = Arc::clone(&retry_delete_hits);
+    let lost_hits_c = Arc::clone(&lost_resp_hits);
+    let perm_hits_c = Arc::clone(&perm_fail_delete_hits);
+
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut client_stream, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            let retry_hits_i = Arc::clone(&retry_hits_c);
+            let lost_hits_i = Arc::clone(&lost_hits_c);
+            let perm_hits_i = Arc::clone(&perm_hits_c);
+            tokio::spawn(async move {
+                let mut head = Vec::with_capacity(2048);
+                let mut byte = [0u8; 1];
+                while head.len() < 16 * 1024 {
+                    match client_stream.read(&mut byte).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {
+                            head.push(byte[0]);
+                            if head.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let head_str = String::from_utf8_lossy(&head);
+                let first_line = head_str.lines().next().unwrap_or("");
+
+                if first_line.starts_with("DELETE /api/v1/locks/r3-retry/wait") {
+                    let hit = retry_hits_i.fetch_add(1, Ordering::SeqCst);
+                    if hit < 2 {
+                        let _ = client_stream
+                            .write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                }
+
+                if first_line.starts_with("DELETE /api/v1/locks/r3-perm-fail/wait") {
+                    perm_hits_i.fetch_add(1, Ordering::SeqCst);
+                    let _ = client_stream
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    return;
+                }
+
+                let Ok(mut upstream) = tokio::net::TcpStream::connect(hub_addr).await else {
+                    return;
+                };
+                let is_ws = head_str
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("upgrade: websocket"));
+                let forwarded_head: Vec<u8> = if is_ws {
+                    head.clone()
+                } else {
+                    let mut out = String::new();
+                    for line in head_str.split("\r\n") {
+                        if line.is_empty() {
+                            continue;
+                        }
+                        if line.to_ascii_lowercase().starts_with("connection:") {
+                            continue;
+                        }
+                        out.push_str(line);
+                        out.push_str("\r\n");
+                    }
+                    out.push_str("Connection: close\r\n\r\n");
+                    out.into_bytes()
+                };
+                if upstream.write_all(&forwarded_head).await.is_err() {
+                    return;
+                }
+
+                if first_line.starts_with("POST /api/v1/locks/r3-lost-resp/acquire")
+                    && lost_hits_i.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    let content_len: usize = head_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.eq_ignore_ascii_case("content-length") {
+                                v.trim().parse().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    if content_len > 0 {
+                        let mut body = vec![0u8; content_len];
+                        if client_stream.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        if upstream.write_all(&body).await.is_err() {
+                            return;
+                        }
+                    }
+                    let mut resp_sink = [0u8; 2048];
+                    let _ = upstream.read(&mut resp_sink).await;
+                    return;
+                }
+
+                let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream).await;
+            });
+        }
+    });
+
+    let proxy_url = format!("http://{proxy_addr}");
+
+    let mut cfg_h = McpServerConfig::with_defaults(hub.base_url(), "mcp-r3-holder");
+    cfg_h.worker_token = Some(hub.worker_token.clone());
+    let mut holder = McpClientHarness::spawn(cfg_h).await;
+    holder.wait_connected().await;
+
+    let mut cfg_waiter = McpServerConfig::with_defaults(hub.base_url(), "mcp-r3-waiter");
+    cfg_waiter.worker_token = Some(hub.worker_token.clone());
+    let mut waiter = McpClientHarness::spawn(cfg_waiter).await;
+    waiter.wait_connected().await;
+
+    for (id, res) in [(1, "r3-retry"), (2, "r3-gate")] {
+        let r = holder
+            .call_tool(
+                json!(id),
+                "acquire_lock",
+                json!({ "resource": res, "ttl_sec": 120 }),
+            )
+            .await;
+        assert_eq!(r["result"]["structuredContent"]["status"], "acquired");
+    }
+
+    // 1. Transient rollback 503s (2 failures, 3rd succeeds) + lost `POST /acquire` response!
+    let mut cfg_w1 = McpServerConfig::with_defaults(proxy_url.clone(), "mcp-r3-worker1");
+    cfg_w1.worker_token = Some(hub.worker_token.clone());
+    let mut w1 = McpClientHarness::spawn(cfg_w1).await;
+    w1.wait_connected().await;
+
+    w1.send_json(&json!({
+        "jsonrpc": "2.0",
+        "id": "r3-c1",
+        "method": "tools/call",
+        "params": {
+            "name": "acquire_lock",
+            "arguments": { "resource": "r3-retry", "wait_timeout_sec": 30 }
+        }
+    }))
+    .await;
+    let d1 = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < d1 {
+        let locks = holder.call_tool(json!(10), "list_locks", json!({})).await;
+        if locks["result"]["structuredContent"]["waiters"]
+            .as_array()
+            .is_some_and(|ws| ws.iter().any(|w| w["worker_id"] == "mcp-r3-worker1"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    w1.send_json(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": "r3-c1" }
+    }))
+    .await;
+    let d2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut retry_cleared = false;
+    while tokio::time::Instant::now() < d2 {
+        let locks = holder.call_tool(json!(11), "list_locks", json!({})).await;
+        if locks["result"]["structuredContent"]["waiters"]
+            .as_array()
+            .is_some_and(|ws| !ws.iter().any(|w| w["worker_id"] == "mcp-r3-worker1"))
+        {
+            retry_cleared = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        retry_cleared && retry_delete_hits.load(Ordering::SeqCst) >= 3,
+        "rollback must retry past 2 transient 503s and clear waiter on hub (hits={})",
+        retry_delete_hits.load(Ordering::SeqCst)
+    );
+    w1.send_json(&json!({ "jsonrpc": "2.0", "id": "p-ok", "method": "ping" }))
+        .await;
+    assert_eq!(w1.recv_json().await["id"], "p-ok");
+
+    // 1b. Lost `POST /acquire` response after hub SQLite commit -> MCP MUST still roll back `r3-lost-resp`!
+    let lost_resp = w1
+        .call_tool(
+            json!("r3-lost"),
+            "acquire_lock",
+            json!({ "resource": "r3-lost-resp", "wait_timeout_sec": 0 }),
+        )
+        .await;
+    assert_eq!(lost_resp["result"]["isError"], true);
+    assert_eq!(lost_resp_hits.load(Ordering::SeqCst), 1);
+    let locks_after_lost = holder.call_tool(json!(12), "list_locks", json!({})).await;
+    assert!(
+        locks_after_lost["result"]["structuredContent"]["locks"]
+            .as_array()
+            .is_some_and(|arr| !arr.iter().any(|l| l["resource_name"] == "r3-lost-resp")),
+        "lock committed before lost HTTP response MUST be rolled back via request_id: {locks_after_lost}"
+    );
+    w1.close_stdin_and_join().await;
+
+    // 2. Permanent rollback failure (all DELETEs return 503) -> MCP detects unconfirmed rollback,
+    //    terminates session, and hub WS disconnect releases the `delivery_confirmed = 0` lock AND
+    //    promotes queued `mcp-r3-waiter` (`REQ-058 R3`)!
+    let mut cfg_w2 = McpServerConfig::with_defaults(proxy_url, "mcp-r3-worker2");
+    cfg_w2.worker_token = Some(hub.worker_token.clone());
+    let server2 = McpServer::try_new(cfg_w2).expect("cfg");
+    let (mut stdin2_w, stdin2_r) = tokio::io::duplex(16 * 1024);
+    let (stdout2_w, mut stdout2_r) = tokio::io::duplex(16 * 1024);
+    let (obs2_tx, obs2_rx) = oneshot::channel();
+    let shutdown2 = CancellationToken::new();
+    let s2_shutdown = shutdown2.clone();
+    let server2_task = tokio::spawn(async move {
+        server2
+            .serve_io(stdin2_r, stdout2_w, s2_shutdown, Some(obs2_tx))
+            .await
+    });
+    let _drain2 = tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        while let Ok(n) = stdout2_r.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+        }
+    });
+    let mut session2_rx = obs2_rx.await.expect("obs2");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if session2_rx.borrow().is_connected() {
+                break;
+            }
+            session2_rx.changed().await.expect("watch");
+        }
+    })
+    .await
+    .expect("w2 connected");
+
+    let batch2 = serde_json::to_string(&json!([
+        {
+            "jsonrpc": "2.0",
+            "id": "pf-1",
+            "method": "tools/call",
+            "params": {
+                "name": "acquire_lock",
+                "arguments": { "resource": "r3-perm-fail", "wait_timeout_sec": 0 }
+            }
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": "pf-gate",
+            "method": "tools/call",
+            "params": {
+                "name": "acquire_lock",
+                "arguments": { "resource": "r3-gate", "wait_timeout_sec": 30 }
+            }
+        }
+    ]))
+    .expect("json");
+    stdin2_w.write_all(batch2.as_bytes()).await.expect("w");
+    stdin2_w.write_all(b"\n").await.expect("nl");
+    stdin2_w.flush().await.expect("fl");
+
+    let d3 = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut pf_acquired = false;
+    while tokio::time::Instant::now() < d3 {
+        let locks = holder.call_tool(json!(20), "list_locks", json!({})).await;
+        if locks["result"]["structuredContent"]["locks"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter().any(|l| {
+                    l["resource_name"] == "r3-perm-fail" && l["owner_worker_id"] == "mcp-r3-worker2"
+                })
+            })
+        {
+            pf_acquired = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(pf_acquired, "w2 must acquire unconfirmed r3-perm-fail");
+
+    let waiter_q = waiter
+        .call_tool(
+            json!(21),
+            "acquire_lock",
+            json!({ "resource": "r3-perm-fail", "wait_timeout_sec": 0 }),
+        )
+        .await;
+    assert_eq!(waiter_q["result"]["structuredContent"]["status"], "queued");
+
+    let cancel2 = serde_json::to_string(&json!([
+        {
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": "pf-1" }
+        },
+        {
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": "pf-gate" }
+        }
+    ]))
+    .expect("json");
+    stdin2_w.write_all(cancel2.as_bytes()).await.expect("w");
+    stdin2_w.write_all(b"\n").await.expect("nl");
+    stdin2_w.flush().await.expect("fl");
+
+    let exit2 = tokio::time::timeout(Duration::from_secs(8), server2_task)
+        .await
+        .expect("server2 must self-terminate when rollback fails permanently")
+        .expect("join2");
+    assert!(exit2.is_ok());
+    drop(stdin2_w);
+    assert!(
+        perm_fail_delete_hits.load(Ordering::SeqCst) >= 3,
+        "rollback must have attempted retries before escalating to WS teardown"
+    );
+
+    let d4 = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut promoted = false;
+    while tokio::time::Instant::now() < d4 {
+        let locks = holder.call_tool(json!(22), "list_locks", json!({})).await;
+        if locks["result"]["structuredContent"]["locks"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter().any(|l| {
+                    l["resource_name"] == "r3-perm-fail" && l["owner_worker_id"] == "mcp-r3-waiter"
+                })
+            })
+        {
+            promoted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        promoted,
+        "hub WS disconnect MUST release unconfirmed r3-perm-fail and promote queued mcp-r3-waiter"
+    );
+
+    waiter.close_stdin_and_join().await;
+    holder.close_stdin_and_join().await;
+    proxy_task.abort();
+    hub.shutdown().await;
+}

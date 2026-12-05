@@ -1672,6 +1672,20 @@ impl HubStore {
                 .execute("DELETE FROM locks WHERE expires_at <= ?1", params![now_str])
                 .map_err(map_sqlite_error)?;
 
+            // Release any pre-restart locks that were never confirmed delivered to their caller
+            // (`REQ-058 R3`) while preserving confirmed unexpired locks across restarts (`ADR-004`).
+            tx.execute(
+                "UPDATE lock_leases
+                 SET status = 'released',
+                     ended_at = ?1
+                 WHERE status = 'active'
+                   AND lease_id IN (SELECT lease_id FROM locks WHERE delivery_confirmed = 0)",
+                params![now_str],
+            )
+            .map_err(map_sqlite_error)?;
+            tx.execute("DELETE FROM locks WHERE delivery_confirmed = 0", [])
+                .map_err(map_sqlite_error)?;
+
             // Surviving unexpired locks keep ownership until TTL expiry or explicit release,
             // but their pre-restart socket `owner_connection_id` is no longer live (`ADR-004`).
             tx.execute(
@@ -3053,6 +3067,37 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), DomainError> {
             .map_err(map_sqlite_error)?;
         }
 
+        // v9: two-phase lock delivery confirmation (`locks.delivery_confirmed`,
+        // `lock_waiters.require_delivery_ack`) so already-delivered leases are protected from late
+        // origin cancellation and undelivered leases are deterministically released on WS disconnect
+        // (`REQ-058 R1/R3`).
+        if !applied.contains(&9) {
+            if !table_has_column(tx, "locks", "delivery_confirmed")? {
+                tx.execute(
+                    "ALTER TABLE locks
+                     ADD COLUMN delivery_confirmed INTEGER NOT NULL DEFAULT 1
+                     CHECK (delivery_confirmed IN (0, 1))",
+                    [],
+                )
+                .map_err(map_sqlite_error)?;
+            }
+            if !table_has_column(tx, "lock_waiters", "require_delivery_ack")? {
+                tx.execute(
+                    "ALTER TABLE lock_waiters
+                     ADD COLUMN require_delivery_ack INTEGER NOT NULL DEFAULT 0
+                     CHECK (require_delivery_ack IN (0, 1))",
+                    [],
+                )
+                .map_err(map_sqlite_error)?;
+            }
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at)
+                 VALUES (9, '0009_lock_delivery_confirmation', ?1)",
+                params![now_str],
+            )
+            .map_err(map_sqlite_error)?;
+        }
+
         let fk_violations: usize = tx
             .prepare("PRAGMA foreign_key_check")
             .map_err(map_sqlite_error)?
@@ -3643,7 +3688,7 @@ mod tests {
 
             assert!(journal_mode.eq_ignore_ascii_case("wal"));
             assert_eq!(foreign_keys, 1);
-            assert_eq!(mig_count, 8);
+            assert_eq!(mig_count, 9);
 
             let writer_sync: i64 = store
                 .write(|tx| {
@@ -3664,7 +3709,7 @@ mod tests {
                 })
                 .await
                 .expect("read migration count after reopen");
-            assert_eq!(mig_count, 8);
+            assert_eq!(mig_count, 9);
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -3933,7 +3978,7 @@ mod tests {
                 })
                 .await
                 .expect("migration count");
-            assert_eq!(mig_count, 8);
+            assert_eq!(mig_count, 9);
 
             // Existing quarantined row metadata (attempts=3, last_error) must be preserved.
             let (q_attempts, q_err): (i64, String) = store
@@ -3995,7 +4040,7 @@ mod tests {
                 })
                 .await
                 .expect("verify idempotent reopen");
-            assert_eq!(mig_count, 8);
+            assert_eq!(mig_count, 9);
             assert_eq!(row_count, 1, "only preserved quarantined row remains");
         }
 
@@ -5500,7 +5545,7 @@ mod tests {
             })
             .await
             .expect("read migration count");
-        assert_eq!(mig_count, 8);
+        assert_eq!(mig_count, 9);
 
         seed_base_fixtures(&store).await;
         let t0 = Utc.with_ymd_and_hms(2026, 11, 27, 14, 30, 0).unwrap();
