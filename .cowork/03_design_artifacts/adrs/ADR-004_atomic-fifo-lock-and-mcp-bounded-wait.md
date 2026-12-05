@@ -54,6 +54,10 @@ Accepted *(2026-11-25 Human 확정 `D3`, `D5`, `OQ-003`, `BR-004`)*
    - FIFO 큐 기본 대기 만료 `default_queue_timeout_sec = 600` (허용 `10`..=`3600`초).
    - 허브 만료 스윕 타이머: `1`초 주기 + 모든 락 변경/조회 트랜잭션 진입 시 지연 스윕 병행.
    - 연결 단절 감지: WS Ping/Pong 하트비트 `5`초 주기, `15`초 무응답 시 단절 판정 → 해당 `connection_id`의 모든 대기 큐 항목 즉시 삭제.
+   - 2단계 전달 확인(`require_delivery_ack = true`, MCP `stdout` 공개 경계, `REQ-058`~`061`): 허브는 락의 전달 상태를 **`Pending(0)` → `Publishing(1)` → `Published(2)`** 3단계로 관리한다.
+     - `Pending(0)`: 획득/승격 직후 선확정 전 상태. WS 단절·대체·재기동 시 즉시 반납 및 FIFO 선두 대기자 승격.
+     - `Publishing(1)`: `stdout` 쓰기 직전 `POST /confirm(stage="publishing")` 커밋 상태. 기본 유예 `lock_publishing_grace_sec = 5`초(`publish_grace_until`)와 `lock_request_refs`를 유지하며, 공개 전 실패·취소는 `DELETE /wait?rollback_confirmed=true`로 즉시 회수한다(남은 참조가 0일 때만 반납). 명시적 롤백이 도달하지 못하거나 프로세스가 강제 종료(`SIGKILL`)되어 `Published(2)`로 전이하지 못한 `Publishing(1)` 락은 `publish_grace_until` 만료 시 1초 만료 스윕·부팅 복구·락 진입점에서 자동 회수하고 선두 대기자를 원자 승격한다.
+     - `Published(2)`: `stdout` 개행(`\n`) 공개 직후 `POST /confirm(stage="published")`·`renew_lock`·일반 REST(`require_delivery_ack = false`)로 확정된 영구 상태. `lock_request_refs`를 비우며 지연 롤백·WS 단절·허브 재기동과 무관하게 전체 TTL 만료 또는 명시적 `release_lock`까지 보존한다. 모호 구간(개행 출력 직후~`Published` 확정 직전 강제 종료)에서 재개한 호스트는 `renew_lock(lease_id)` Fencing Token으로 소유권을 확인·확정한다.
 2. **원자적 승격 불변식 및 Fencing Token (`lease_id`, `R3`):**
    - `hub_state.next_lease_id` 단조 증가 카운터로 **모든 즉시 획득 및 FIFO 자동 승격마다 고유한 `lease_id`(Fencing Token)**를 발급해 반환한다.
    - `acquire_lock`: ① 만료 락/대기자 정리 → ② 요청자(서버 인증 `authenticated_worker_id`)가 이미 소유자면 기존 `lease_id` 유지 + TTL 멱등 갱신(`acquired`) → ③ 요청자가 이미 큐에 있으면 기존 순번 유지(`queued`) → ④ 활성 소유자가 없고 활성 큐도 비어 있을 때만 새 `lease_id` 발급 후 즉시 `acquired` → ⑤ 그 외에는 큐 말미 등록(`queued`).
