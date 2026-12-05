@@ -18,8 +18,8 @@
 | 협업 실행 모드 | solo |
 | 현재 Phase | Build |
 | 활성 Intent | `INT-001` |
-| 활성 Milestone | `MS-3` (`v0.1` 에이전트 진행 중 — `TASK-009` `Done`, `TASK-010` `Review` `REQ-053`) |
-| 활성 Task | `TASK-010` (`Review` — `REQ-052` R1~R8 전수 해소 `42a8497`, 양 feature Rust 183/183 통과 · `REQ-053` 재검증 발행) |
+| 활성 Milestone | `MS-3` (`v0.1` 에이전트 진행 중 — `TASK-009` `Done`, `TASK-010` `Review` `REQ-054`) |
+| 활성 Task | `TASK-010` (`Review` — `REQ-053` R1~R7 전수 해소 `56161ca`, 양 feature Rust 188/188 통과 · `REQ-054` 재검증 발행) |
 | 상태 | Green |
 | 대화 언어 | 한국어 |
 | 작업 문서 언어 | 한국어 |
@@ -29,7 +29,7 @@
 | 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-12-05_002.md` |
 
 ### 한 줄 상태
-- **`MS-3` `TASK-010` (`AgentAdapter` 5종 어댑터) `REQ-052` R1~R8(Major 6 · Minor 2) 전수 해소(`42a8497`, 양 feature `fmt`/`clippy --locked` 경고 0건 · Rust 183/183 통과) → `REQ-053` 재검증 요청 진행 중.**
+- **`MS-3` `TASK-010` (`AgentAdapter` 5종 어댑터) `REQ-053` R1~R7(Major 5 · Minor 2) 전수 해소(`56161ca`, 양 feature `fmt`/`clippy --locked` 경고 0건 · Rust 188/188 통과) → `REQ-054` 재검증 요청 진행 중.**
 
 ### 현재 작업 스트림
 - **`MS-2` (`v0.1` 조율) 완료:** `TASK-006`(공유 자원 락 · Fencing Token · FIFO 원자 승격 · 복구 엔진) `Done` → `TASK-007`(동적 지휘자 · 마크다운 멘션 파서 · 방 턴 예산 · Kill Switch/Resume · `DispatchFence`/`WorkerOutboundGate` · `dot-nexus admin` CLI) `Done` → `TASK-008`(Web UI 좌측 락/FIFO 패널 · 상단 지휘자/턴예산/Kill Switch 바 · 우측 워커 기본 패널 연동 · WAL 단일 스냅샷 · `v6`/`v7` 리비전 순서 보장) `Done` (`REQ-046`). 다음 스트림: **`MS-3` (`v0.1` 에이전트 — `TASK-009`~`TASK-012`)**.
@@ -41,13 +41,13 @@
 
 | Task ID | 제목 | 담당 | 상태 | 마지막 갱신일 | 다음 액션 |
 |---|---|---|---|---|---|
-| `TASK-010` | `AgentAdapter` 트레이트(`supports_enforced_readonly_plan` + `model_id` 포함) 및 5종 어댑터 구현 | AI | Review | 2026-12-05 | `REQ-053` 재검증 결과(`Sage`) 수신·반입(`review.py pull`) 및 사인오프 확정 → 다음 `TASK-011`(`dot-nexus mcp`) |
+| `TASK-010` | `AgentAdapter` 트레이트(`supports_enforced_readonly_plan` + `model_id` 포함) 및 5종 어댑터 구현 | AI | Review | 2026-12-05 | `REQ-054` 재검증 결과(`Sage`) 수신·반입(`review.py pull`) 및 사인오프 확정 → 다음 `TASK-011`(`dot-nexus mcp`) |
 
 ---
 
 ## 다음 시작점
 
-1. **`MS-3` `TASK-010` (`AgentAdapter` 5종 어댑터) `REQ-053` 재검증 수렴:** `1f5ee22` 초기 구현에 대한 `REQ-052` 지적 R1~R8(Major 6 · Minor 2)을 `42a8497`에서 전수 해소하고 `interface_contract.md` §5를 동기화했다(양 feature Rust **183/183**, `fmt`/`clippy --locked` 경고 0건). `Sage` 재검증 보고서 수신 후 `review.py pull`로 반입·처리해 `TASK-010`을 `Done` 확정하고 `TASK-011`(`dot-nexus mcp` stdio 서버)로 이어간다.
+1. **`MS-3` `TASK-010` (`AgentAdapter` 5종 어댑터) `REQ-054` 재검증 수렴:** `REQ-053` 보류 지적 R1~R7(Major 5 · Minor 2)을 `56161ca`에서 전수 해소하고 `interface_contract.md` §5를 동기화했다(양 feature Rust **188/188**, `fmt`/`clippy --locked` 경고 0건). `Sage` 재검증 보고서 수신 후 `review.py pull`로 반입·처리해 `TASK-010`을 `Done` 확정하고 `TASK-011`(`dot-nexus mcp` stdio 서버)로 이어간다.
 2. **리뷰 왕복 자동화(Orca):** `REQ-NNN` 커밋·푸시 후 `orca.exe agent list --json`으로 `dot-nexus-review`(`sage/reviews`) 세션을 찾아 `orca.exe orchestration send --to "orca_session_id:<id>" --type question --body-file <파일>`로 직접 리뷰를 요청하고 응답 수신 후 `review.py pull`로 반입한다. (현재 활성 리뷰어 세션: `cd2f9305-0c09-4c9e-bef5-e5df0649926b`)
 
 ### 이번 작업에서 다음에 읽을 문서
