@@ -98,6 +98,10 @@ pub const DEFAULT_DELTA_QUEUE_CAPACITY: usize = 128;
 /// hub `MAX_MESSAGE_BYTES`, `REQ-050 R1`).
 const MAX_FINAL_TEXT_BYTES: usize = 256 * 1024;
 
+/// Maximum UTF-8 byte length permitted for an adapter's separated reasoning trace (`256 KiB`,
+/// `REQ-052 R4`).
+const MAX_REASONING_TEXT_BYTES: usize = 256 * 1024;
+
 /// Maximum aggregate compiled skill prompt size (`64 KiB`, `FR-017`).
 const MAX_WORKER_SKILLS_BYTES: usize = 64 * 1024;
 
@@ -377,7 +381,7 @@ impl AgentDaemon {
             return Err(err.clone());
         }
         validate_worker_id(&self.config.worker_id)?;
-        validate_worktree_path(&self.config.worktree_path)?;
+        let canonical_worktree = validate_and_canonicalize_worktree(&self.config.worktree_path)?;
         validate_disconnect_grace(self.config.disconnect_grace)?;
 
         let (ws_url, is_tls) =
@@ -417,13 +421,14 @@ impl AgentDaemon {
         let (finished_tx, mut finished_rx) = mpsc::unbounded_channel::<LocalRunFinished>();
         let mut runtime = DaemonRuntime {
             worker_id: self.config.worker_id.clone(),
+            adapter: Arc::clone(&self.adapter),
             display_name,
             adapter_kind: self.adapter.kind(),
             model_id,
             supports_readonly_plan: self.adapter.supports_enforced_readonly_plan(),
             host_name,
             os_arch,
-            worktree_path: self.config.worktree_path.clone(),
+            worktree_path: canonical_worktree,
             instance_id,
             pending_takeover_ticket: self.config.takeover_ticket.clone(),
             tombstones: CancelledRunTombstones::new(
@@ -450,7 +455,7 @@ impl AgentDaemon {
 
         loop {
             if shutdown.is_cancelled() {
-                runtime.cancel_all_active_runs("daemon_shutdown");
+                runtime.cancel_all_active_runs("daemon_shutdown").await;
                 self.publish_disconnected(&runtime);
                 return Ok(());
             }
@@ -471,12 +476,12 @@ impl AgentDaemon {
 
             match connect_res {
                 ConnectAttempt::Shutdown => {
-                    runtime.cancel_all_active_runs("daemon_shutdown");
+                    runtime.cancel_all_active_runs("daemon_shutdown").await;
                     self.publish_disconnected(&runtime);
                     return Ok(());
                 }
                 ConnectAttempt::Fatal(err) => {
-                    runtime.cancel_all_active_runs("fatal_hub_rejection");
+                    runtime.cancel_all_active_runs("fatal_hub_rejection").await;
                     self.publish_disconnected(&runtime);
                     return Err(err);
                 }
@@ -507,7 +512,7 @@ impl AgentDaemon {
                     )
                     .await
                     {
-                        runtime.cancel_all_active_runs("daemon_shutdown");
+                        runtime.cancel_all_active_runs("daemon_shutdown").await;
                         self.publish_disconnected(&runtime);
                         return Ok(());
                     }
@@ -549,12 +554,14 @@ impl AgentDaemon {
                                 }))),
                             )
                             .await;
-                            runtime.cancel_all_active_runs("daemon_shutdown");
+                            runtime.cancel_all_active_runs("daemon_shutdown").await;
                             self.publish_disconnected(&runtime);
                             return Ok(());
                         }
                         SessionOutcome::Fatal(err) => {
-                            runtime.cancel_all_active_runs("fatal_session_termination");
+                            runtime
+                                .cancel_all_active_runs("fatal_session_termination")
+                                .await;
                             self.publish_disconnected(&runtime);
                             return Err(err);
                         }
@@ -582,7 +589,7 @@ impl AgentDaemon {
                             )
                             .await
                             {
-                                runtime.cancel_all_active_runs("daemon_shutdown");
+                                runtime.cancel_all_active_runs("daemon_shutdown").await;
                                 self.publish_disconnected(&runtime);
                                 return Ok(());
                             }
@@ -650,6 +657,7 @@ struct LocalActiveRun {
 
 struct DaemonRuntime {
     worker_id: String,
+    adapter: Arc<dyn AgentAdapter>,
     display_name: String,
     adapter_kind: AdapterKind,
     model_id: String,
@@ -726,7 +734,7 @@ impl DaemonRuntime {
             .min_by_key(|(_, at)| *at)
     }
 
-    fn cancel_all_active_runs(&mut self, reason: &str) {
+    async fn cancel_all_active_runs(&mut self, reason: &str) {
         self.pending_dispatches.clear();
         if self.active_runs.is_empty() {
             return;
@@ -739,21 +747,28 @@ impl DaemonRuntime {
         );
         // NOTE: Do NOT clear `in_flight_adapter_runs` here (`REQ-048 R1`); each local adapter
         // slot stays occupied until its background task actually exits and emits `Finished`.
-        for (_, entry) in self.active_runs.drain() {
+        let drained: Vec<(String, LocalActiveRun)> = self.active_runs.drain().collect();
+        for (rid, entry) in drained {
             entry.cancelled_by_control.store(true, Ordering::SeqCst);
             entry.cancel.cancel();
+            self.adapter.discard_run_session(&rid).await;
         }
         self.deadman_deadline = None;
     }
 
-    fn record_disconnected_run_finished(&mut self, finished: LocalRunFinished) {
+    async fn record_disconnected_run_finished(&mut self, finished: LocalRunFinished) {
         let LocalRunFinished { run_id, outcome } = finished;
         // Local adapter task has actually terminated; release its execution slot (`REQ-048 R1`, `REQ-049 R2`).
         self.in_flight_adapter_runs.remove(&run_id);
+        let mut retained = false;
         if let Some(entry) = self.active_runs.get_mut(&run_id) {
             if !entry.cancelled_by_control.load(Ordering::SeqCst) {
                 entry.pending_outcome = Some(outcome);
+                retained = true;
             }
+        }
+        if !retained {
+            self.adapter.discard_run_session(&run_id).await;
         }
     }
 
@@ -822,12 +837,14 @@ async fn connect_and_register(
             biased;
             () = shutdown.cancelled() => return ConnectAttempt::Shutdown,
             () = wait_for_deadman(runtime.deadman_deadline) => {
-                runtime.cancel_all_active_runs("disconnect_grace_deadman_expired");
+                runtime
+                    .cancel_all_active_runs("disconnect_grace_deadman_expired")
+                    .await;
                 publish_disconnected_state(state_tx, runtime);
                 return ConnectAttempt::DeadmanTriggered;
             }
             Some(fin) = finished_rx.recv() => {
-                runtime.record_disconnected_run_finished(fin);
+                runtime.record_disconnected_run_finished(fin).await;
             }
             Some(_delta) = delta_rx.recv() => {
                 // Drop ephemeral deltas while disconnected.
@@ -884,7 +901,9 @@ async fn connect_and_register(
             biased;
             () = shutdown.cancelled() => return ConnectAttempt::Shutdown,
             () = wait_for_deadman(runtime.deadman_deadline) => {
-                runtime.cancel_all_active_runs("disconnect_grace_deadman_expired");
+                runtime
+                    .cancel_all_active_runs("disconnect_grace_deadman_expired")
+                    .await;
                 publish_disconnected_state(state_tx, runtime);
                 return ConnectAttempt::DeadmanTriggered;
             }
@@ -892,7 +911,7 @@ async fn connect_and_register(
                 return ConnectAttempt::Transient("timed out waiting for worker.registered".to_owned());
             }
             Some(fin) = finished_rx.recv() => {
-                runtime.record_disconnected_run_finished(fin);
+                runtime.record_disconnected_run_finished(fin).await;
             }
             Some(_delta) = delta_rx.recv() => {
                 // Drop ephemeral deltas while disconnected.
@@ -999,11 +1018,11 @@ async fn run_connected_session(
 
     // Reconcile `acknowledged_runs` (with hub-committed status), `acknowledged_run_ids`,
     // `cancelled_run_ids`, `unknown_run_ids`, and `rebound_runs` (`REQ-003 R6`, `REQ-009 R2`,
-    // `REQ-047 R2`, `REQ-050 R2`, `REQ-051 R1`).
+    // `REQ-047 R2`, `REQ-050 R2`, `REQ-051 R1`, `REQ-052 R5`).
     let mut acked_with_status = HashSet::with_capacity(registered.acknowledged_runs.len());
     for ack in &registered.acknowledged_runs {
         acked_with_status.insert(ack.run_id.as_str());
-        apply_acknowledged_run(runtime, &ack.run_id, ack.status);
+        apply_acknowledged_run(runtime, adapter, &ack.run_id, ack.status).await;
     }
     let mut cleared_legacy_statusless_completed = false;
     for ack_id in &registered.acknowledged_run_ids {
@@ -1016,7 +1035,7 @@ async fn run_connected_session(
                 }
             }
             // Without an explicit `Succeeded` status from hub, drop without speculating success.
-            apply_acknowledged_run(runtime, ack_id, WorkerRunStatus::Failed);
+            apply_acknowledged_run(runtime, adapter, ack_id, WorkerRunStatus::Failed).await;
         }
     }
     if cleared_legacy_statusless_completed {
@@ -1029,12 +1048,14 @@ async fn run_connected_session(
     let now = Instant::now();
     for cancelled_id in &registered.cancelled_run_ids {
         runtime.tombstones.insert(cancelled_id.clone(), now);
+        adapter.discard_run_session(cancelled_id).await;
         if let Some(entry) = runtime.active_runs.remove(cancelled_id) {
             entry.cancelled_by_control.store(true, Ordering::SeqCst);
             entry.cancel.cancel();
         }
     }
     for unknown_id in &registered.unknown_run_ids {
+        adapter.discard_run_session(unknown_id).await;
         if let Some(entry) = runtime.active_runs.remove(unknown_id) {
             entry.cancelled_by_control.store(true, Ordering::SeqCst);
             entry.cancel.cancel();
@@ -1053,6 +1074,7 @@ async fn run_connected_session(
         .cloned()
         .collect();
     for rid in non_rebound_ids {
+        adapter.discard_run_session(&rid).await;
         if let Some(entry) = runtime.active_runs.remove(&rid) {
             entry.cancelled_by_control.store(true, Ordering::SeqCst);
             entry.cancel.cancel();
@@ -1213,6 +1235,7 @@ async fn run_connected_session(
                 if let Some(entry) = runtime.active_runs.get_mut(&run_id) {
                     if entry.cancelled_by_control.load(Ordering::SeqCst) {
                         runtime.active_runs.remove(&run_id);
+                        adapter.discard_run_session(&run_id).await;
                     } else {
                         entry.pending_outcome = Some(outcome);
                         if !flush_active_run_outcome(
@@ -1274,7 +1297,9 @@ async fn run_connected_session(
                                 publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
                             }
                             Ok(WorkerServerFrame::DispatchCancel(cancel_payload)) => {
+                                let cancelled_id = cancel_payload.run_id.clone();
                                 handle_dispatch_cancel(cancel_payload, runtime);
+                                adapter.discard_run_session(&cancelled_id).await;
                                 if !start_next_pending_dispatch(
                                     ws_stream,
                                     conn_epoch,
@@ -1291,7 +1316,7 @@ async fn run_connected_session(
                                 publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
                             }
                             Ok(WorkerServerFrame::RunAcked(ack)) => {
-                                apply_acknowledged_run(runtime, &ack.run_id, ack.status);
+                                apply_acknowledged_run(runtime, adapter, &ack.run_id, ack.status).await;
                                 publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
                             }
                             Ok(WorkerServerFrame::SkillsSynced { skills }) => {
@@ -1394,6 +1419,7 @@ async fn run_connected_session(
                                                 .tombstones
                                                 .insert(run_id.to_owned(), Instant::now());
                                         }
+                                        adapter.discard_run_session(run_id).await;
                                         if let Some(entry) = runtime.active_runs.remove(run_id) {
                                             entry
                                                 .cancelled_by_control
@@ -1680,19 +1706,30 @@ async fn start_dispatch_request(
 
         // Supervise the inner adapter `JoinHandle` so normal completion, timeouts, AND panics
         // deterministically deliver exactly one `LocalRunFinished` over the unbounded channel
-        // (`REQ-049 R2`).
+        // (`REQ-049 R2`). On timeout, signal `run_cancel` FIRST and await adapter cleanup so the
+        // entire OS process tree terminates BEFORE the local execution slot is released
+        // (`REQ-052 R1`).
+        let adapter_for_discard = Arc::clone(&adapter_clone);
         let invoke_handle = tokio::spawn(async move {
-            match tokio::time::timeout(
-                run_timeout,
-                adapter_clone.invoke(invoke_req, run_cancel.clone(), adapter_tx),
-            )
-            .await
-            {
-                Ok(res) => res,
-                Err(_) => {
-                    run_cancel.cancel();
+            let timed_out = Arc::new(AtomicBool::new(false));
+            let timer_cancel = run_cancel.clone();
+            let timer_flag = Arc::clone(&timed_out);
+            let timer = tokio::spawn(async move {
+                tokio::time::sleep(run_timeout).await;
+                timer_flag.store(true, Ordering::SeqCst);
+                timer_cancel.cancel();
+            });
+
+            let res = adapter_clone
+                .invoke(invoke_req, run_cancel.clone(), adapter_tx)
+                .await;
+            timer.abort();
+
+            match res {
+                Err(AdapterError::Cancelled(_)) if timed_out.load(Ordering::SeqCst) => {
                     Err(AdapterError::TimedOut(run_timeout))
                 }
+                other => other,
             }
         });
 
@@ -1700,21 +1737,26 @@ async fn start_dispatch_request(
             Ok(Ok(result)) => {
                 let _ = forwarder.await;
                 // Pre-validate adapter output before buffering as `Completed` so non-finite
-                // `context_pct` (`NaN`/`±Inf`, which `clamp`/`serde_json` would otherwise coerce)
-                // and oversized `final_text` (> 256 KiB) route through `run.failed` without
-                // polluting local session state (`REQ-050 R1`, `REQ-050 R2`).
+                // `context_pct` (`NaN`/`±Inf`) and oversized `final_text` / `reasoning_text`
+                // (> 256 KiB) route through `run.failed` and discard staged session history
+                // (`REQ-050 R1`, `REQ-052 R4/R5`).
                 match validate_adapter_result(&result) {
                     Ok(()) => LocalRunOutcome::Completed(result),
-                    Err(reason) => LocalRunOutcome::Failed(reason),
+                    Err(reason) => {
+                        adapter_for_discard.discard_run_session(&run_id).await;
+                        LocalRunOutcome::Failed(reason)
+                    }
                 }
             }
             Ok(Err(err)) => {
                 let _ = forwarder.await;
+                adapter_for_discard.discard_run_session(&run_id).await;
                 LocalRunOutcome::Failed(err.to_string())
             }
             Err(join_err) => {
                 forwarder.abort();
                 let _ = forwarder.await;
+                adapter_for_discard.discard_run_session(&run_id).await;
                 LocalRunOutcome::Failed(format!("adapter task panicked: {join_err}"))
             }
         };
@@ -1745,7 +1787,7 @@ fn handle_dispatch_cancel(cancel: DispatchCancelPayload, runtime: &mut DaemonRun
     }
 }
 
-/// Validates adapter result constraints before buffering as `Completed` (`REQ-050 R1`).
+/// Validates adapter result constraints before buffering as `Completed` (`REQ-050 R1`, `REQ-052 R4`).
 fn validate_adapter_result(res: &AdapterInvokeResult) -> Result<(), String> {
     let pct = match res.context_metric {
         ContextMetric::Exact { pct } | ContextMetric::Estimated { pct, .. } => pct,
@@ -1761,16 +1803,25 @@ fn validate_adapter_result(res: &AdapterInvokeResult) -> Result<(), String> {
             res.final_text.len()
         ));
     }
+    if let Some(reasoning) = res.reasoning_text.as_deref() {
+        if reasoning.len() > MAX_REASONING_TEXT_BYTES {
+            return Err(format!(
+                "ERR_VALIDATION: reasoning_text exceeds maximum size of {MAX_REASONING_TEXT_BYTES} bytes (got {} bytes).",
+                reasoning.len()
+            ));
+        }
+    }
     Ok(())
 }
 
 /// Drops a locally buffered run ONLY AFTER the hub durably acknowledges commit via `run.acked`
-/// or `worker.registered.acknowledged_runs` (`REQ-047 R2`, `REQ-050 R2`).
+/// or `worker.registered.acknowledged_runs` (`REQ-047 R2`, `REQ-050 R2`, `REQ-052 R5`).
 ///
-/// Applies `session_handle`, `turn_count_in_gen`, and `context_metric` ONLY when the hub
-/// confirmed `committed_status == WorkerRunStatus::Succeeded`.
-fn apply_acknowledged_run(
+/// Applies `session_handle`, `turn_count_in_gen`, `context_metric`, and commits staged adapter
+/// session history ONLY when the hub confirmed `committed_status == WorkerRunStatus::Succeeded`.
+async fn apply_acknowledged_run(
     runtime: &mut DaemonRuntime,
+    adapter: &Arc<dyn AgentAdapter>,
     run_id: &str,
     committed_status: WorkerRunStatus,
 ) {
@@ -1781,6 +1832,14 @@ fn apply_acknowledged_run(
         completed_entry.cancel.cancel();
         if committed_status == WorkerRunStatus::Succeeded {
             if let Some(LocalRunOutcome::Completed(res)) = completed_entry.pending_outcome.take() {
+                if let Err(err) = adapter.commit_run_session(run_id).await {
+                    tracing::warn!(
+                        worker_id = %runtime.worker_id,
+                        run_id = %run_id,
+                        error = %err,
+                        "failed to commit staged adapter session history after hub Succeeded ack"
+                    );
+                }
                 if completed_entry.generation == runtime.active_generation {
                     if res.session_handle.is_some() {
                         runtime.active_session_handle = res.session_handle;
@@ -1788,8 +1847,14 @@ fn apply_acknowledged_run(
                     runtime.turn_count_in_gen = runtime.turn_count_in_gen.saturating_add(1);
                     runtime.apply_context_metric(res.context_metric);
                 }
+            } else {
+                adapter.discard_run_session(run_id).await;
             }
+        } else {
+            adapter.discard_run_session(run_id).await;
         }
+    } else if committed_status != WorkerRunStatus::Succeeded {
+        adapter.discard_run_session(run_id).await;
     }
 }
 
@@ -1899,11 +1964,13 @@ async fn sleep_backoff_watching_deadman(
             biased;
             () = shutdown.cancelled() => return false,
             () = wait_for_deadman(runtime.deadman_deadline) => {
-                runtime.cancel_all_active_runs("disconnect_grace_deadman_expired");
+                runtime
+                    .cancel_all_active_runs("disconnect_grace_deadman_expired")
+                    .await;
                 publish_disconnected_state(state_tx, runtime);
             }
             Some(fin) = finished_rx.recv() => {
-                runtime.record_disconnected_run_finished(fin);
+                runtime.record_disconnected_run_finished(fin).await;
             }
             Some(_delta) = delta_rx.recv() => {
                 // Drop ephemeral deltas while disconnected.
@@ -2019,8 +2086,11 @@ pub fn validate_worker_id(id: &str) -> Result<(), DomainError> {
     Ok(())
 }
 
-/// Validates that `--worktree` exists, is a directory, and is isolated outside `.nexus/` (`R1`).
-pub fn validate_worktree_path(path: &Path) -> Result<(), DomainError> {
+/// Validates that `--worktree` exists, is a directory, and that BOTH its input path and its
+/// OS-canonicalized physical path (resolving symlinks and Windows junctions) plus every ancestor
+/// directory are isolated outside `.nexus/` and any directory containing `nexus.db`
+/// (`R1`, `REQ-052 R3`). Returns the verified canonical path for direct use as `current_dir`.
+pub fn validate_and_canonicalize_worktree(path: &Path) -> Result<PathBuf, DomainError> {
     if path.as_os_str().is_empty() {
         return Err(DomainError::validation(
             "--worktree path must not be empty.",
@@ -2035,23 +2105,86 @@ pub fn validate_worktree_path(path: &Path) -> Result<(), DomainError> {
             }
         }
     }
-    let meta = std::fs::metadata(path).map_err(|err| {
-        DomainError::validation(format!(
-            "--worktree directory '{}' is not accessible: {err}",
+
+    let canonical = std::fs::canonicalize(path).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => DomainError::validation(format!(
+            "--worktree directory '{}' does not exist.",
             path.display()
-        ))
+        )),
+        std::io::ErrorKind::PermissionDenied => DomainError::validation(format!(
+            "--worktree directory '{}' permission denied: {err}",
+            path.display()
+        )),
+        _ => DomainError::validation(format!(
+            "--worktree directory '{}' could not be resolved: {err}",
+            path.display()
+        )),
+    })?;
+
+    let meta = std::fs::metadata(&canonical).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => DomainError::validation(format!(
+            "--worktree directory '{}' disappeared during validation.",
+            canonical.display()
+        )),
+        std::io::ErrorKind::PermissionDenied => DomainError::validation(format!(
+            "--worktree directory '{}' permission denied: {err}",
+            canonical.display()
+        )),
+        _ => DomainError::validation(format!(
+            "--worktree directory '{}' metadata check failed: {err}",
+            canonical.display()
+        )),
     })?;
     if !meta.is_dir() {
         return Err(DomainError::validation(format!(
             "--worktree '{}' must be a directory.",
-            path.display()
+            canonical.display()
         )));
     }
-    if path.join("nexus.db").exists() {
-        return Err(DomainError::validation(
-            "--worktree must not point to a hub data directory containing 'nexus.db'.",
-        ));
+
+    // Check EVERY component of the resolved physical path (catches symlinks / Windows junctions
+    // aliasing into `.nexus`).
+    for comp in canonical.components() {
+        if let Component::Normal(seg) = comp {
+            if seg.to_string_lossy().eq_ignore_ascii_case(".nexus") {
+                return Err(DomainError::validation(
+                    "--worktree resolved physical path lies inside a '.nexus' hub state directory.",
+                ));
+            }
+        }
     }
+
+    // Check the resolved directory AND all of its ancestors for `nexus.db` (catches nested
+    // subdirectories or junctions inside a renamed hub data directory).
+    for (depth, ancestor) in canonical.ancestors().enumerate() {
+        let candidate = ancestor.join("nexus.db");
+        match std::fs::metadata(&candidate) {
+            Ok(_) => {
+                return Err(DomainError::validation(
+                    "--worktree must not point to or reside inside a hub data directory containing 'nexus.db'.",
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && depth > 0 => {
+                // Restricted parent directory above user's worktree; cannot contain the user's
+                // hub DB, so stop walking further up safely.
+                break;
+            }
+            Err(err) => {
+                return Err(DomainError::validation(format!(
+                    "--worktree hub boundary check failed at '{}': {err}",
+                    candidate.display()
+                )));
+            }
+        }
+    }
+
+    Ok(canonical)
+}
+
+/// Validates that `--worktree` exists, is a directory, and is isolated outside `.nexus/` (`R1`).
+pub fn validate_worktree_path(path: &Path) -> Result<(), DomainError> {
+    let _ = validate_and_canonicalize_worktree(path)?;
     Ok(())
 }
 
@@ -2242,5 +2375,30 @@ mod tests {
             assert_eq!(err.code, ErrorCode::ErrValidation);
         }
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn validate_adapter_result_rejects_oversized_reasoning_text() {
+        use nexus_protocol::ContextMetric;
+
+        use super::{MAX_REASONING_TEXT_BYTES, validate_adapter_result};
+        use crate::adapter::AdapterInvokeResult;
+
+        let ok_res = AdapterInvokeResult {
+            final_text: "ok".to_owned(),
+            reasoning_text: Some("r".repeat(MAX_REASONING_TEXT_BYTES)),
+            session_handle: None,
+            usage: None,
+            context_metric: ContextMetric::Exact { pct: 10.0 },
+        };
+        assert!(validate_adapter_result(&ok_res).is_ok());
+
+        let over_res = AdapterInvokeResult {
+            reasoning_text: Some("r".repeat(MAX_REASONING_TEXT_BYTES + 1)),
+            ..ok_res
+        };
+        let err = validate_adapter_result(&over_res)
+            .expect_err("reasoning_text > 256 KiB must be rejected");
+        assert!(err.contains("reasoning_text"));
     }
 }

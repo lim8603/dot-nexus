@@ -10,7 +10,7 @@ use nexus_agent::{
     AdapterError, AdapterEvent, AdapterInvokeRequest, AgentAdapter, AgentDaemon, AgentDaemonConfig,
     ClaudeCodeAdapter, ClaudeCodeConfig, CodexAdapter, CodexConfig, GeminiAdapter, GeminiConfig,
     GenericCommandAdapter, GenericCommandConfig, GenericStdinMode, OpenAiCompatibleAdapter,
-    OpenAiCompatibleConfig, build_adapter,
+    OpenAiCompatibleConfig, build_adapter, validate_and_canonicalize_worktree,
 };
 use nexus_core::domain::model::HubConfig;
 use nexus_core::infra::store::HubStore;
@@ -41,7 +41,7 @@ fn write_mock_cli_script(dir: &Path, name: &str, ps_body: &str, sh_body: &str) -
         let cmd_path = dir.join(format!("{name}.cmd"));
         std::fs::write(&ps1_path, ps_body).expect("write ps1 script");
         let cmd_body = format!(
-            "@echo off\r\nset \"MOCK_RAW_ARGS=%*\"\r\npowershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\"\r\n",
+            "@echo off\r\nset \"MOCK_RAW_ARGS=%*\"\r\npowershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\"\r\nexit /b %ERRORLEVEL%\r\n",
             ps1_path.display()
         );
         std::fs::write(&cmd_path, cmd_body).expect("write cmd wrapper");
@@ -111,6 +111,7 @@ async fn openai_compatible_streams_sse_separates_reasoning_and_tracks_exact_cont
         context_window_tokens: 16_384,
         tls_ca: None,
         session_store_dir: Some(session_dir.clone()),
+        ..OpenAiCompatibleConfig::new("", "")
     })
     .expect("valid openai adapter");
 
@@ -119,6 +120,7 @@ async fn openai_compatible_streams_sse_separates_reasoning_and_tracks_exact_cont
     assert!(adapter.supports_enforced_readonly_plan());
 
     let mut req = base_request(&worktree);
+    let run1_id = req.run_id.clone();
     req.execution_mode = ExecutionMode::ReadOnlyPlan;
     let (tx, mut rx) = mpsc::channel(32);
 
@@ -155,6 +157,17 @@ async fn openai_compatible_streams_sse_separates_reasoning_and_tracks_exact_cont
     // 4096 / 16384 = 25.0%
     assert_eq!(res.context_metric, ContextMetric::Exact { pct: 25.0 });
     let handle = res.session_handle.expect("session handle issued");
+    // Before hub `Succeeded` commit, history MUST remain staged (not written to disk, `REQ-052 R5`).
+    assert!(!session_dir.join(format!("{handle}.json")).exists());
+    adapter
+        .commit_run_session(&run1_id)
+        .await
+        .expect("commit staged turn");
+    // Duplicate commit MUST be idempotent.
+    adapter
+        .commit_run_session(&run1_id)
+        .await
+        .expect("idempotent duplicate commit");
     assert!(session_dir.join(format!("{handle}.json")).exists());
 
     // Turn 2: verify persisted multi-turn history is replayed and `tools` is never sent.
@@ -327,6 +340,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id
         pass_model_flag: true,
         context_window_override: None,
         extra_args: Vec::new(),
+        ..ClaudeCodeConfig::default()
     });
     assert!(claude.supports_enforced_readonly_plan());
 
@@ -582,7 +596,7 @@ async fn process_tree_cancellation_terminates_child_and_grandchild_and_honors_ti
         "mock_sleeper",
         &format!(
             r#"
-$p = Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile","-Command","Start-Sleep -Seconds 60" -PassThru -WindowStyle Hidden
+$p = Start-Process -FilePath "ping.exe" -ArgumentList "-n","61","127.0.0.1" -PassThru -WindowStyle Hidden
 Set-Content -Path "{pid_file_str}" -Value $p.Id
 Write-Output "READY"
 [Console]::Out.Flush()
@@ -893,17 +907,59 @@ printf 'LINE1:%s\nLINE2:OK\n' "${#stdin}"
 "#,
     );
 
-    // Mock OS sandbox wrapper that records invocation and emits a marker line.
-    let sandbox_wrapper = write_mock_cli_script(
+    // Mock OS sandbox wrapper that genuinely enforces read-allow + write-deny for probes AND
+    // wraps the worker command during `ReadOnlyPlan` (`REQ-052 R2`).
+    let enforcing_sandbox = write_mock_cli_script(
         &bin_dir,
-        "mock_sandbox",
+        "enforcing_sandbox",
         r#"
+$rawArgs = $env:MOCK_RAW_ARGS
 $stdin = [Console]::In.ReadToEnd()
-Write-Output "SANDBOXED:$($env:MOCK_RAW_ARGS)|LEN:$($stdin.Length)"
+if ($rawArgs -like '*probe_write.txt*') {
+    [Console]::Error.WriteLine("EROFS: read-only sandbox blocked write")
+    exit 1
+}
+if ($rawArgs -like '*probe_read.txt*') {
+    if (Test-Path ".\probe_read.txt") {
+        Get-Content -Raw -Path ".\probe_read.txt"
+        exit 0
+    }
+    exit 2
+}
+Write-Output "SANDBOXED:$rawArgs|LEN:$($stdin.Length)"
 "#,
         r#"
+case "$*" in
+  *probe_write.txt*)
+    echo "EROFS: read-only sandbox blocked write" >&2
+    exit 1
+    ;;
+  *probe_read.txt*)
+    for arg in "$@"; do
+      case "$arg" in
+        *probe_read.txt) cat "$arg"; exit 0 ;;
+      esac
+    done
+    exit 2
+    ;;
+esac
 stdin=$(cat)
 printf 'SANDBOXED:%s|LEN:%s\n' "$*" "${#stdin}"
+"#,
+    );
+
+    // Permissive (non-enforcing) wrapper that executes inner command directly -> MUST BE REJECTED
+    // during `try_new` because it allows writes in the external probe directory (`REQ-052 R2`).
+    let permissive_sandbox = write_mock_cli_script(
+        &bin_dir,
+        "permissive_sandbox",
+        r#"
+$rawArgs = $env:MOCK_RAW_ARGS
+cmd.exe /C $rawArgs
+exit $LASTEXITCODE
+"#,
+        r#"
+exec "$@"
 "#,
     );
 
@@ -959,14 +1015,21 @@ printf 'SANDBOXED:%s|LEN:%s\n' "$*" "${#stdin}"
         ContextMetric::Estimated { turns: 1, .. }
     ));
 
-    // 2. Sandboxed GenericCommandAdapter reports `supports_enforced_readonly_plan() == true`
-    //    and routes `ExecutionMode::ReadOnlyPlan` through the sandbox wrapper.
+    // 2a. Permissive wrapper allowing mutations MUST fail construction (`REQ-052 R2`).
+    let mut bad_sbx_cfg = GenericCommandConfig::new(responder.clone(), Vec::new());
+    bad_sbx_cfg.readonly_sandbox_command =
+        Some(vec![permissive_sandbox.to_string_lossy().into_owned()]);
+    let bad_err = GenericCommandAdapter::try_new(bad_sbx_cfg)
+        .expect_err("permissive wrapper that permits writes must be rejected");
+    assert_eq!(bad_err.code, ErrorCode::ErrValidation);
+
+    // 2b. Verified enforcing sandbox wrapper passes read+write-deny probe and reports `true`.
     let mut sbx_cfg = GenericCommandConfig::new(responder, vec!["--worker-flag".to_owned()]);
     sbx_cfg.readonly_sandbox_command = Some(vec![
-        sandbox_wrapper.to_string_lossy().into_owned(),
+        enforcing_sandbox.to_string_lossy().into_owned(),
         "--ro-guard".to_owned(),
     ]);
-    let sbx_adapter = GenericCommandAdapter::try_new(sbx_cfg).expect("sandboxed generic adapter");
+    let sbx_adapter = GenericCommandAdapter::try_new(sbx_cfg).expect("verified sandboxed adapter");
     assert!(sbx_adapter.supports_enforced_readonly_plan());
 
     let mut ro_req = base_request(&worktree);
@@ -984,4 +1047,484 @@ printf 'SANDBOXED:%s|LEN:%s\n' "$*" "${#stdin}"
 
     let _ = std::fs::remove_dir_all(&worktree);
     let _ = std::fs::remove_dir_all(&bin_dir);
+}
+
+// ---------------------------------------------------------------------------
+// 5. REQ-052 R1/R2/R3/R4/R5/R6/R8 Targeted Regression Suite
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn daemon_timeout_terminates_grandchild_tree_before_advancing_to_next_run() {
+    let data_dir = make_temp_dir("dot-nexus-r1-hub");
+    let worktree = make_temp_dir("dot-nexus-r1-wt");
+    let bin_dir = make_temp_dir("dot-nexus-r1-bin");
+    let pid_file = worktree.join("daemon_grandchild.pid");
+    let pid_file_str = pid_file.to_string_lossy().into_owned();
+
+    // Branch deterministically on stdin prompt text (`run two` only appears in Run 2's prompt,
+    // whereas Run 1's text is also replayed inside Run 2's `Recent Context`).
+    let script = write_mock_cli_script(
+        &bin_dir,
+        "timeout_then_ok",
+        &format!(
+            r#"
+$stdin = [Console]::In.ReadToEnd()
+if ($stdin -like '*run two*') {{
+    Write-Output "SECOND_OK"
+}} else {{
+    $p = Start-Process -FilePath "ping.exe" -ArgumentList "-n","61","127.0.0.1" -PassThru -WindowStyle Hidden
+    Set-Content -Path "{pid_file_str}" -Value $p.Id
+    Write-Output "HANGING_RUN1"
+    [Console]::Out.Flush()
+    Start-Sleep -Seconds 60
+}}
+"#
+        ),
+        &format!(
+            r#"
+stdin=$(cat)
+case "$stdin" in
+  *"run two"*)
+    echo "SECOND_OK"
+    ;;
+  *)
+    sleep 60 &
+    echo $! > "{pid_file_str}"
+    echo "HANGING_RUN1"
+    wait
+    ;;
+esac
+"#
+        ),
+    );
+
+    let store = HubStore::in_memory().expect("in-memory store");
+    let hub_cfg = HubConfig {
+        data_dir: data_dir.clone(),
+        bind_host: "127.0.0.1".to_owned(),
+        auth_enabled: true,
+        tls_enabled: false,
+        is_up_mode: true,
+        save_tokens: false,
+        allow_insecure_http: false,
+        ..HubConfig::default()
+    };
+    let (state, _pub) = AppState::with_defaults(hub_cfg, store);
+    let boot = state.auth.bootstrap().await.expect("bootstrap");
+    let admin_token = boot
+        .initial_admin_token
+        .expect("admin token")
+        .expose()
+        .to_owned();
+    let worker_token = boot.initial_worker_token.expect("worker token");
+    let state = Arc::new(state);
+    let router = build_router(Arc::clone(&state));
+    let server = BoundHubServer::bind("127.0.0.1", 0, router, None)
+        .await
+        .expect("bind");
+    let hub_addr = server.local_addr();
+    let hub_shutdown = CancellationToken::new();
+    let hub_task = {
+        let s = hub_shutdown.clone();
+        tokio::spawn(async move {
+            let _ = server.serve_until(s).await;
+        })
+    };
+
+    let mut cfg = AgentDaemonConfig::with_defaults(
+        format!("http://{hub_addr}"),
+        "r1-worker",
+        AdapterKind::GenericCommand,
+        &worktree,
+    );
+    cfg.worker_token = Some(worker_token);
+    cfg.adapter_binary = Some(script);
+    cfg.run_timeout = Duration::from_secs(5);
+
+    let daemon = AgentDaemon::try_new(cfg).expect("try_new generic daemon");
+    let mut state_rx = daemon.subscribe_state();
+    let daemon_shutdown = CancellationToken::new();
+    let daemon_task = {
+        let d = daemon.clone();
+        let s = daemon_shutdown.clone();
+        tokio::spawn(async move { d.run_until(s).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if state_rx.borrow().connected {
+                break;
+            }
+            state_rx.changed().await.expect("state");
+        }
+    })
+    .await
+    .expect("connected");
+
+    let http = reqwest::Client::builder().no_proxy().build().expect("http");
+
+    let r1 = http
+        .post(format!("http://{hub_addr}/api/v1/rooms/general/messages"))
+        .header("authorization", format!("Bearer {admin_token}"))
+        .json(&json!({ "body_md": "@r1-worker run one" }))
+        .send()
+        .await
+        .expect("post 1");
+    assert_eq!(r1.status(), reqwest::StatusCode::CREATED);
+
+    let pid_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < pid_deadline {
+        if pid_file.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert!(
+        pid_file.exists(),
+        "Run 1 must have started and written grandchild PID before Run 2 is enqueued"
+    );
+
+    let r2 = http
+        .post(format!("http://{hub_addr}/api/v1/rooms/general/messages"))
+        .header("authorization", format!("Bearer {admin_token}"))
+        .json(&json!({ "body_md": "@r1-worker run two" }))
+        .send()
+        .await
+        .expect("post 2");
+    assert_eq!(r2.status(), reqwest::StatusCode::CREATED);
+
+    let mut second_ok = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while tokio::time::Instant::now() < deadline {
+        let msgs: Value = http
+            .get(format!("http://{hub_addr}/api/v1/rooms/general/messages"))
+            .header("authorization", format!("Bearer {admin_token}"))
+            .send()
+            .await
+            .expect("get msgs")
+            .json()
+            .await
+            .expect("json");
+        if msgs["messages"].as_array().is_some_and(|arr| {
+            arr.iter()
+                .any(|m| m["sender_id"] == "r1-worker" && m["body_md"] == "SECOND_OK")
+        }) {
+            second_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(
+        second_ok,
+        "queued second run did not complete after Run 1 timed out"
+    );
+
+    if let Ok(pid_raw) = std::fs::read_to_string(&pid_file) {
+        if let Ok(pid) = pid_raw.trim().parse::<u32>() {
+            assert!(
+                !is_pid_alive(pid),
+                "Run 1 grandchild PID {pid} survived daemon supervisor timeout!"
+            );
+        }
+    }
+
+    daemon_shutdown.cancel();
+    daemon_task.await.expect("join").expect("clean exit");
+    hub_shutdown.cancel();
+    let _ = hub_task.await;
+    let _ = std::fs::remove_dir_all(&worktree);
+    let _ = std::fs::remove_dir_all(&bin_dir);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn worktree_validation_rejects_nested_hub_db_and_os_directory_aliases() {
+    let root = make_temp_dir("dot-nexus-r3-wt");
+    let hub_dir = root.join("custom_hub_state");
+    let nested_in_hub = hub_dir.join("deep").join("child");
+    let dot_nexus_dir = root.join(".nexus").join("nested");
+    let safe_dir = root.join("safe_repo");
+    std::fs::create_dir_all(&nested_in_hub).expect("mkdir nested_in_hub");
+    std::fs::create_dir_all(&dot_nexus_dir).expect("mkdir .nexus");
+    std::fs::create_dir_all(&safe_dir).expect("mkdir safe_repo");
+    std::fs::write(hub_dir.join("nexus.db"), b"").expect("touch nexus.db");
+
+    assert!(
+        validate_and_canonicalize_worktree(&nested_in_hub).is_err(),
+        "nested subdir under directory containing nexus.db must be rejected"
+    );
+
+    let canonical_safe =
+        validate_and_canonicalize_worktree(&safe_dir).expect("safe worktree passes");
+    assert_eq!(
+        canonical_safe,
+        std::fs::canonicalize(&safe_dir).expect("canonicalize safe_dir")
+    );
+
+    let alias_to_nexus = root.join("innocent_alias_nexus");
+    let alias_to_hub = root.join("innocent_alias_hub");
+    let alias_to_safe = root.join("innocent_alias_safe");
+
+    if create_dir_alias(&alias_to_nexus, &dot_nexus_dir) {
+        assert!(
+            validate_and_canonicalize_worktree(&alias_to_nexus).is_err(),
+            "OS directory alias into .nexus must be rejected"
+        );
+    }
+    if create_dir_alias(&alias_to_hub, &nested_in_hub) {
+        assert!(
+            validate_and_canonicalize_worktree(&alias_to_hub).is_err(),
+            "OS directory alias into hub nexus.db hierarchy must be rejected"
+        );
+    }
+    if create_dir_alias(&alias_to_safe, &safe_dir) {
+        let resolved = validate_and_canonicalize_worktree(&alias_to_safe)
+            .expect("OS directory alias to safe directory must resolve to canonical safe path");
+        assert_eq!(resolved, canonical_safe);
+    }
+
+    let _ = remove_dir_alias(&alias_to_nexus);
+    let _ = remove_dir_alias(&alias_to_hub);
+    let _ = remove_dir_alias(&alias_to_safe);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn create_dir_alias(link: &Path, target: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("cmd.exe")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+}
+
+fn remove_dir_alias(link: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        std::fs::remove_dir(link)
+    }
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(link)
+    }
+}
+
+#[tokio::test]
+async fn cli_and_sse_enforce_cumulative_text_and_reasoning_caps_and_incomplete_sse_fails() {
+    let worktree = make_temp_dir("dot-nexus-r4568-wt");
+    let bin_dir = make_temp_dir("dot-nexus-r4568-bin");
+    let session_dir = make_temp_dir("dot-nexus-r4568-sess");
+
+    let spam_cli = write_mock_cli_script(
+        &bin_dir,
+        "spam_lines",
+        r#"
+$null = [Console]::In.ReadToEnd()
+for ($i = 0; $i -lt 20; $i++) {
+    Write-Output "0123456789abcdef"
+}
+"#,
+        r#"
+cat >/dev/null
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  echo "0123456789abcdef"
+done
+"#,
+    );
+    let mut spam_cfg = GenericCommandConfig::new(spam_cli, Vec::new());
+    spam_cfg.max_final_text_bytes = 64;
+    let spam_adapter = GenericCommandAdapter::try_new(spam_cfg).expect("spam adapter");
+    let (tx, _rx) = mpsc::channel(32);
+    let err = spam_adapter
+        .invoke(base_request(&worktree), CancellationToken::new(), tx)
+        .await
+        .expect_err("multi-line CLI output exceeding cumulative cap must fail");
+    assert!(matches!(err, AdapterError::ParseError(_)));
+
+    let cap_server = MockServer::start().await;
+    let over_text_sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"1234567890\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"1234567890\"}}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(over_text_sse, "text/event-stream; charset=utf-8"),
+        )
+        .up_to_n_times(1)
+        .mount(&cap_server)
+        .await;
+
+    let mut oai_cap_cfg = OpenAiCompatibleConfig::new(cap_server.uri(), "qwen3");
+    oai_cap_cfg.max_final_text_bytes = 15;
+    oai_cap_cfg.max_reasoning_bytes = 15;
+    let oai_cap = OpenAiCompatibleAdapter::try_new(oai_cap_cfg).expect("oai cap adapter");
+    let (tx_t, _rx_t) = mpsc::channel(16);
+    let err_t = oai_cap
+        .invoke(base_request(&worktree), CancellationToken::new(), tx_t)
+        .await
+        .expect_err("SSE final_text cap exceeded must fail");
+    assert!(matches!(err_t, AdapterError::ParseError(_)));
+
+    let over_reason_sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"1234567890\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"1234567890\"}}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(over_reason_sse, "text/event-stream; charset=utf-8"),
+        )
+        .up_to_n_times(1)
+        .mount(&cap_server)
+        .await;
+    let (tx_r, _rx_r) = mpsc::channel(16);
+    let err_r = oai_cap
+        .invoke(base_request(&worktree), CancellationToken::new(), tx_r)
+        .await
+        .expect_err("SSE reasoning_text cap exceeded must fail");
+    assert!(matches!(err_r, AdapterError::ParseError(_)));
+
+    let sse_server = MockServer::start().await;
+    let truncated_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Partial\"}}]}\n\n";
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(truncated_sse, "text/event-stream; charset=utf-8"),
+        )
+        .up_to_n_times(1)
+        .mount(&sse_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(truncated_sse, "text/plain"))
+        .up_to_n_times(1)
+        .mount(&sse_server)
+        .await;
+    let complete_fallback =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Full\"}}]}\n\ndata: [DONE]\n\n";
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(complete_fallback, "text/plain"))
+        .up_to_n_times(1)
+        .mount(&sse_server)
+        .await;
+    let long_line_fallback = format!(
+        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}}}}]}}\n\ndata: [DONE]\n\n",
+        "A".repeat(120)
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(long_line_fallback, "text/plain"))
+        .up_to_n_times(1)
+        .mount(&sse_server)
+        .await;
+
+    let mut sse_cfg = OpenAiCompatibleConfig::new(sse_server.uri(), "qwen3");
+    sse_cfg.max_sse_line_bytes = 80;
+    sse_cfg.session_store_dir = Some(session_dir.clone());
+    let sse_adapter = OpenAiCompatibleAdapter::try_new(sse_cfg).expect("sse adapter");
+
+    let (tx1, _rx1) = mpsc::channel(8);
+    let e1 = sse_adapter
+        .invoke(base_request(&worktree), CancellationToken::new(), tx1)
+        .await
+        .expect_err("standard SSE missing [DONE] must fail");
+    assert!(matches!(e1, AdapterError::BackendFailure(_)));
+
+    let (tx2, _rx2) = mpsc::channel(8);
+    let e2 = sse_adapter
+        .invoke(base_request(&worktree), CancellationToken::new(), tx2)
+        .await
+        .expect_err("header-stripped SSE missing [DONE] must fail");
+    assert!(matches!(e2, AdapterError::BackendFailure(_)));
+
+    let (tx3, _rx3) = mpsc::channel(8);
+    let req3 = base_request(&worktree);
+    let run3_id = req3.run_id.clone();
+    let ok3 = sse_adapter
+        .invoke(req3, CancellationToken::new(), tx3)
+        .await
+        .expect("header-stripped SSE with [DONE] must succeed");
+    assert_eq!(ok3.final_text, "Full");
+
+    let handle3 = ok3.session_handle.expect("handle");
+    let blocker_dir = session_dir.join(format!("{handle3}.json"));
+    std::fs::create_dir_all(&blocker_dir).expect("create blocker dir");
+    assert!(
+        sse_adapter.commit_run_session(&run3_id).await.is_err(),
+        "disk commit failure must return error"
+    );
+    let _ = std::fs::remove_dir_all(&blocker_dir);
+    sse_adapter.discard_run_session(&run3_id).await;
+
+    let (tx4, _rx4) = mpsc::channel(8);
+    let mut req4 = base_request(&worktree);
+    req4.session_handle = Some(handle3);
+    let e4 = sse_adapter
+        .invoke(req4, CancellationToken::new(), tx4)
+        .await
+        .expect_err("header-stripped SSE exceeding max_sse_line_bytes must fail");
+    assert!(matches!(e4, AdapterError::ParseError(_)));
+
+    let reqs = sse_server.received_requests().await.expect("reqs");
+    let body4: Value = serde_json::from_slice(&reqs[3].body).expect("body4");
+    let body4_str = body4.to_string();
+    assert!(
+        !body4_str.contains("\"Full\""),
+        "failed/discarded turn MUST NOT pollute subsequent session messages: {body4_str}"
+    );
+
+    let _ = std::fs::remove_dir_all(&worktree);
+    let _ = std::fs::remove_dir_all(&bin_dir);
+    let _ = std::fs::remove_dir_all(&session_dir);
+}
+
+#[test]
+fn build_adapter_rejects_conflicting_vendor_extra_args() {
+    let worktree = std::env::temp_dir();
+
+    for (kind, bad_arg) in [
+        (
+            AdapterKind::ClaudeCode,
+            "--permission-mode=bypassPermissions",
+        ),
+        (AdapterKind::ClaudeCode, "--dangerously-skip-permissions"),
+        (AdapterKind::Codex, "--sandbox=danger-full-access"),
+        (AdapterKind::Codex, "--full-auto"),
+        (AdapterKind::Gemini, "--yolo"),
+        (AdapterKind::Gemini, "--approval-mode=auto_edit"),
+    ] {
+        let mut cfg = AgentDaemonConfig::with_defaults(
+            "http://127.0.0.1:7700",
+            "policy-check",
+            kind,
+            &worktree,
+        );
+        cfg.adapter_args = vec![bad_arg.to_owned()];
+        let err = build_adapter(&cfg)
+            .err()
+            .expect("conflicting vendor extra arg must be rejected");
+        assert_eq!(
+            err.code,
+            ErrorCode::ErrValidation,
+            "unexpected error for {kind:?} {bad_arg}: {err:?}"
+        );
+    }
 }

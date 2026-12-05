@@ -1,4 +1,4 @@
-//! Google Gemini CLI adapter (`ADR-003`, `interface_contract.md` §5, `B1`).
+//! Google Gemini CLI adapter (`ADR-003`, `interface_contract.md` §5, `B1`, `REQ-052 R2/R4`).
 //!
 //! Invokes `gemini -p "" --output-format stream-json [--approval-mode plan] [--resume <id>]`
 //! with prompt piped via stdin (immediately closed for EOF). Live device verification is
@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use nexus_protocol::{AdapterKind, ExecutionMode, TokenUsage};
+use nexus_protocol::{AdapterKind, DomainError, ExecutionMode, TokenUsage};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -19,9 +19,11 @@ use crate::adapter::{
     AdapterError, AdapterEvent, AdapterInvokeRequest, AdapterInvokeResult, AgentAdapter,
 };
 use crate::adapters::{
-    EstimatedContextTracker, compose_cli_prompt, exact_context_metric, non_zero_exit_error,
+    EstimatedContextTracker, MAX_ADAPTER_FINAL_TEXT_BYTES, MAX_ADAPTER_REASONING_BYTES,
+    append_bounded, compose_cli_prompt, exact_context_metric, non_zero_exit_error,
+    validate_vendor_extra_args,
 };
-use crate::process::{ManagedProcessSpec, run_managed_process};
+use crate::process::{DEFAULT_MAX_STDOUT_TOTAL_BYTES, ManagedProcessSpec, run_managed_process};
 
 /// Default placeholder model identifier reported when no `--model` override is configured.
 pub const DEFAULT_GEMINI_MODEL_ID: &str = "gemini-default";
@@ -33,6 +35,19 @@ const GEMINI_ALLOWED_ENV_KEYS: &[&str] = &[
     "GOOGLE_CLOUD_PROJECT",
     "GOOGLE_APPLICATION_CREDENTIALS",
     "GEMINI_CLI_HOME",
+];
+
+/// CLI flags managed by [`GeminiAdapter`] that must not be overridden via `--adapter-arg`
+/// (`REQ-052 R2`).
+const GEMINI_FORBIDDEN_EXTRA_ARGS: &[&str] = &[
+    "--approval-mode",
+    "--yolo",
+    "-y",
+    "--output-format",
+    "--resume",
+    "-r",
+    "--model",
+    "-m",
 ];
 
 /// Configuration for [`GeminiAdapter`].
@@ -48,6 +63,12 @@ pub struct GeminiConfig {
     pub context_window_tokens: Option<u64>,
     /// Additional fixed CLI arguments.
     pub extra_args: Vec<String>,
+    /// Maximum accumulated `final_text` bytes per run (defaults to `256 KiB`).
+    pub max_final_text_bytes: usize,
+    /// Maximum accumulated `reasoning_text` bytes per run (defaults to `256 KiB`).
+    pub max_reasoning_bytes: usize,
+    /// Maximum cumulative stdout bytes per run (defaults to `8 MiB`).
+    pub max_stdout_total_bytes: usize,
 }
 
 impl Default for GeminiConfig {
@@ -58,6 +79,9 @@ impl Default for GeminiConfig {
             pass_model_flag: false,
             context_window_tokens: None,
             extra_args: Vec::new(),
+            max_final_text_bytes: MAX_ADAPTER_FINAL_TEXT_BYTES,
+            max_reasoning_bytes: MAX_ADAPTER_REASONING_BYTES,
+            max_stdout_total_bytes: DEFAULT_MAX_STDOUT_TOTAL_BYTES,
         }
     }
 }
@@ -70,6 +94,16 @@ pub struct GeminiAdapter {
 }
 
 impl GeminiAdapter {
+    /// Validates `extra_args` against conflicting policy flags and constructs a [`GeminiAdapter`]
+    /// (`REQ-052 R2`).
+    pub fn try_new(config: GeminiConfig) -> Result<Self, DomainError> {
+        validate_vendor_extra_args("gemini", &config.extra_args, GEMINI_FORBIDDEN_EXTRA_ARGS)?;
+        Ok(Self {
+            config,
+            estimator: Arc::new(EstimatedContextTracker::new_default()),
+        })
+    }
+
     /// Creates a new [`GeminiAdapter`] with the given configuration.
     #[must_use]
     pub fn new(config: GeminiConfig) -> Self {
@@ -117,8 +151,10 @@ impl GeminiAdapter {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct GeminiStreamAccumulator {
+    max_final_text_bytes: usize,
+    max_reasoning_bytes: usize,
     session_id: Option<String>,
     streamed_text: String,
     final_message_text: String,
@@ -130,16 +166,42 @@ struct GeminiStreamAccumulator {
     parsed_json_events: usize,
 }
 
+impl Default for GeminiStreamAccumulator {
+    fn default() -> Self {
+        Self {
+            max_final_text_bytes: MAX_ADAPTER_FINAL_TEXT_BYTES,
+            max_reasoning_bytes: MAX_ADAPTER_REASONING_BYTES,
+            session_id: None,
+            streamed_text: String::new(),
+            final_message_text: String::new(),
+            reasoning_text: String::new(),
+            saw_text_delta: false,
+            usage: None,
+            context_window: None,
+            error_message: None,
+            parsed_json_events: 0,
+        }
+    }
+}
+
 impl GeminiStreamAccumulator {
-    fn handle_line(&mut self, line: &str) -> Vec<AdapterEvent> {
+    fn with_limits(max_final_text_bytes: usize, max_reasoning_bytes: usize) -> Self {
+        Self {
+            max_final_text_bytes: max_final_text_bytes.max(1),
+            max_reasoning_bytes: max_reasoning_bytes.max(1),
+            ..Self::default()
+        }
+    }
+
+    fn handle_line(&mut self, line: &str) -> Result<Vec<AdapterEvent>, AdapterError> {
         let mut emitted = Vec::new();
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            return emitted;
+            return Ok(emitted);
         }
         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
             tracing::debug!("ignoring non-JSON line from gemini stdout");
-            return emitted;
+            return Ok(emitted);
         };
         self.parsed_json_events += 1;
 
@@ -153,7 +215,7 @@ impl GeminiStreamAccumulator {
         }
 
         let Some(event_type) = val.get("type").and_then(Value::as_str) else {
-            return emitted;
+            return Ok(emitted);
         };
 
         match event_type {
@@ -163,11 +225,21 @@ impl GeminiStreamAccumulator {
                     if let Some(content) = val.get("content").and_then(Value::as_str) {
                         if !content.is_empty() {
                             if val.get("delta").and_then(Value::as_bool).unwrap_or(false) {
+                                append_bounded(
+                                    &mut self.streamed_text,
+                                    content,
+                                    self.max_final_text_bytes,
+                                    "final_text",
+                                )?;
                                 self.saw_text_delta = true;
-                                self.streamed_text.push_str(content);
                                 emitted.push(AdapterEvent::OutputDelta(content.to_owned()));
                             } else {
-                                self.final_message_text.push_str(content);
+                                append_bounded(
+                                    &mut self.final_message_text,
+                                    content,
+                                    self.max_final_text_bytes,
+                                    "final_text",
+                                )?;
                                 if !self.saw_text_delta {
                                     emitted.push(AdapterEvent::OutputDelta(content.to_owned()));
                                 }
@@ -183,7 +255,12 @@ impl GeminiStreamAccumulator {
                     .and_then(Value::as_str)
                 {
                     if !content.is_empty() {
-                        self.reasoning_text.push_str(content);
+                        append_bounded(
+                            &mut self.reasoning_text,
+                            content,
+                            self.max_reasoning_bytes,
+                            "reasoning_text",
+                        )?;
                         emitted.push(AdapterEvent::ReasoningDelta(content.to_owned()));
                     }
                 }
@@ -223,7 +300,7 @@ impl GeminiStreamAccumulator {
             }
             _ => {}
         }
-        emitted
+        Ok(emitted)
     }
 }
 
@@ -291,11 +368,16 @@ impl AgentAdapter for GeminiAdapter {
             extra_allowed_env_keys: GEMINI_ALLOWED_ENV_KEYS.to_vec(),
             extra_env: Vec::new(),
             timeout: req.timeout,
+            max_stdout_line_bytes: None,
+            max_stdout_total_bytes: Some(self.config.max_stdout_total_bytes),
         };
 
-        let mut acc = GeminiStreamAccumulator::default();
+        let mut acc = GeminiStreamAccumulator::with_limits(
+            self.config.max_final_text_bytes,
+            self.config.max_reasoning_bytes,
+        );
         let outcome =
-            run_managed_process(spec, cancel, &events, |line| Ok(acc.handle_line(&line))).await?;
+            run_managed_process(spec, cancel, &events, |line| acc.handle_line(&line)).await?;
 
         if let Some(err_msg) = acc.error_message {
             return Err(AdapterError::BackendFailure(err_msg));
@@ -409,7 +491,7 @@ mod tests {
         ];
 
         for line in fixture {
-            events.extend(acc.handle_line(line));
+            events.extend(acc.handle_line(line).expect("line ok"));
         }
 
         assert_eq!(acc.session_id.as_deref(), Some("gem-01"));
@@ -436,5 +518,20 @@ mod tests {
             exact_context_metric(50000, acc.context_window.expect("window")),
             Some(ContextMetric::Exact { pct: 5.0 })
         );
+    }
+
+    #[test]
+    fn gemini_rejects_conflicting_policy_extra_args() {
+        let bad = GeminiConfig {
+            extra_args: vec!["--yolo".to_owned()],
+            ..GeminiConfig::default()
+        };
+        assert!(GeminiAdapter::try_new(bad).is_err());
+
+        let bad2 = GeminiConfig {
+            extra_args: vec!["--approval-mode=auto_edit".to_owned()],
+            ..GeminiConfig::default()
+        };
+        assert!(GeminiAdapter::try_new(bad2).is_err());
     }
 }

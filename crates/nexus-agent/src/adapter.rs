@@ -94,6 +94,16 @@ pub trait AgentAdapter: Send + Sync {
         cancel: CancellationToken,
         events: mpsc::Sender<AdapterEvent>,
     ) -> Result<AdapterInvokeResult, AdapterError>;
+
+    /// Commits any staged adapter-local session history bound to `run_id` ONLY after the hub
+    /// durably acknowledges `Succeeded` status (`REQ-052 R5`).
+    async fn commit_run_session(&self, _run_id: &str) -> Result<(), AdapterError> {
+        Ok(())
+    }
+
+    /// Discards any staged adapter-local session history bound to `run_id` when local validation
+    /// fails, the run is cancelled, or the hub fails/rejects the run (`REQ-052 R5`).
+    async fn discard_run_session(&self, _run_id: &str) {}
 }
 
 #[cfg(test)]

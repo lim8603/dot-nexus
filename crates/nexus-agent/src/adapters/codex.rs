@@ -1,4 +1,4 @@
-//! OpenAI Codex CLI adapter (`ADR-003`, `interface_contract.md` §5, `B1`).
+//! OpenAI Codex CLI adapter (`ADR-003`, `interface_contract.md` §5, `B1`, `REQ-052 R2/R4`).
 //!
 //! Invokes `codex exec --json -` (or `codex exec resume --json <id> -`) with stdin piped
 //! and immediately closed for EOF, and `--sandbox read-only` under `ExecutionMode::ReadOnlyPlan`.
@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use nexus_protocol::{AdapterKind, ExecutionMode, TokenUsage};
+use nexus_protocol::{AdapterKind, DomainError, ExecutionMode, TokenUsage};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -19,9 +19,11 @@ use crate::adapter::{
     AdapterError, AdapterEvent, AdapterInvokeRequest, AdapterInvokeResult, AgentAdapter,
 };
 use crate::adapters::{
-    EstimatedContextTracker, compose_cli_prompt, exact_context_metric, non_zero_exit_error,
+    EstimatedContextTracker, MAX_ADAPTER_FINAL_TEXT_BYTES, MAX_ADAPTER_REASONING_BYTES,
+    append_bounded, compose_cli_prompt, exact_context_metric, non_zero_exit_error,
+    validate_vendor_extra_args,
 };
-use crate::process::{ManagedProcessSpec, run_managed_process};
+use crate::process::{DEFAULT_MAX_STDOUT_TOTAL_BYTES, ManagedProcessSpec, run_managed_process};
 
 /// Default placeholder model identifier reported when no `--model` override is configured.
 pub const DEFAULT_CODEX_MODEL_ID: &str = "codex-default";
@@ -32,6 +34,20 @@ const CODEX_ALLOWED_ENV_KEYS: &[&str] = &[
     "OPENAI_BASE_URL",
     "CODEX_HOME",
     "CODEX_API_KEY",
+];
+
+/// CLI flags managed by [`CodexAdapter`] that must not be overridden via `--adapter-arg`
+/// (`REQ-052 R2`).
+const CODEX_FORBIDDEN_EXTRA_ARGS: &[&str] = &[
+    "--sandbox",
+    "-s",
+    "--ask-for-approval",
+    "-a",
+    "--full-auto",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--json",
+    "--model",
+    "-m",
 ];
 
 /// Configuration for [`CodexAdapter`].
@@ -47,6 +63,12 @@ pub struct CodexConfig {
     pub context_window_tokens: Option<u64>,
     /// Additional fixed CLI arguments.
     pub extra_args: Vec<String>,
+    /// Maximum accumulated `final_text` bytes per run (defaults to `256 KiB`).
+    pub max_final_text_bytes: usize,
+    /// Maximum accumulated `reasoning_text` bytes per run (defaults to `256 KiB`).
+    pub max_reasoning_bytes: usize,
+    /// Maximum cumulative stdout bytes per run (defaults to `8 MiB`).
+    pub max_stdout_total_bytes: usize,
 }
 
 impl Default for CodexConfig {
@@ -57,6 +79,9 @@ impl Default for CodexConfig {
             pass_model_flag: false,
             context_window_tokens: None,
             extra_args: Vec::new(),
+            max_final_text_bytes: MAX_ADAPTER_FINAL_TEXT_BYTES,
+            max_reasoning_bytes: MAX_ADAPTER_REASONING_BYTES,
+            max_stdout_total_bytes: DEFAULT_MAX_STDOUT_TOTAL_BYTES,
         }
     }
 }
@@ -69,6 +94,16 @@ pub struct CodexAdapter {
 }
 
 impl CodexAdapter {
+    /// Validates `extra_args` against conflicting policy flags and constructs a [`CodexAdapter`]
+    /// (`REQ-052 R2`).
+    pub fn try_new(config: CodexConfig) -> Result<Self, DomainError> {
+        validate_vendor_extra_args("codex", &config.extra_args, CODEX_FORBIDDEN_EXTRA_ARGS)?;
+        Ok(Self {
+            config,
+            estimator: Arc::new(EstimatedContextTracker::new_default()),
+        })
+    }
+
     /// Creates a new [`CodexAdapter`] with the given configuration.
     #[must_use]
     pub fn new(config: CodexConfig) -> Self {
@@ -116,8 +151,10 @@ impl CodexAdapter {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct CodexStreamAccumulator {
+    max_final_text_bytes: usize,
+    max_reasoning_bytes: usize,
     thread_id: Option<String>,
     streamed_text: String,
     streamed_reasoning: String,
@@ -131,16 +168,44 @@ struct CodexStreamAccumulator {
     parsed_json_events: usize,
 }
 
+impl Default for CodexStreamAccumulator {
+    fn default() -> Self {
+        Self {
+            max_final_text_bytes: MAX_ADAPTER_FINAL_TEXT_BYTES,
+            max_reasoning_bytes: MAX_ADAPTER_REASONING_BYTES,
+            thread_id: None,
+            streamed_text: String::new(),
+            streamed_reasoning: String::new(),
+            completed_text: String::new(),
+            completed_reasoning: String::new(),
+            saw_text_delta: false,
+            saw_reasoning_delta: false,
+            usage: None,
+            context_window: None,
+            error_message: None,
+            parsed_json_events: 0,
+        }
+    }
+}
+
 impl CodexStreamAccumulator {
-    fn handle_line(&mut self, line: &str) -> Vec<AdapterEvent> {
+    fn with_limits(max_final_text_bytes: usize, max_reasoning_bytes: usize) -> Self {
+        Self {
+            max_final_text_bytes: max_final_text_bytes.max(1),
+            max_reasoning_bytes: max_reasoning_bytes.max(1),
+            ..Self::default()
+        }
+    }
+
+    fn handle_line(&mut self, line: &str) -> Result<Vec<AdapterEvent>, AdapterError> {
         let mut emitted = Vec::new();
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            return emitted;
+            return Ok(emitted);
         }
         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
             tracing::debug!("ignoring non-JSON line from codex stdout");
-            return emitted;
+            return Ok(emitted);
         };
         self.parsed_json_events += 1;
 
@@ -155,7 +220,7 @@ impl CodexStreamAccumulator {
         }
 
         let Some(event_type) = val.get("type").and_then(Value::as_str) else {
-            return emitted;
+            return Ok(emitted);
         };
 
         match event_type {
@@ -166,8 +231,13 @@ impl CodexStreamAccumulator {
                     .and_then(Value::as_str)
                 {
                     if !delta.is_empty() {
+                        append_bounded(
+                            &mut self.streamed_text,
+                            delta,
+                            self.max_final_text_bytes,
+                            "final_text",
+                        )?;
                         self.saw_text_delta = true;
-                        self.streamed_text.push_str(delta);
                         emitted.push(AdapterEvent::OutputDelta(delta.to_owned()));
                     }
                 }
@@ -179,8 +249,13 @@ impl CodexStreamAccumulator {
                     .and_then(Value::as_str)
                 {
                     if !delta.is_empty() {
+                        append_bounded(
+                            &mut self.streamed_reasoning,
+                            delta,
+                            self.max_reasoning_bytes,
+                            "reasoning_text",
+                        )?;
                         self.saw_reasoning_delta = true;
-                        self.streamed_reasoning.push_str(delta);
                         emitted.push(AdapterEvent::ReasoningDelta(delta.to_owned()));
                     }
                 }
@@ -192,9 +267,19 @@ impl CodexStreamAccumulator {
                             if let Some(text) = extract_codex_item_text(item) {
                                 if !text.is_empty() {
                                     if !self.completed_text.is_empty() {
-                                        self.completed_text.push('\n');
+                                        append_bounded(
+                                            &mut self.completed_text,
+                                            "\n",
+                                            self.max_final_text_bytes,
+                                            "final_text",
+                                        )?;
                                     }
-                                    self.completed_text.push_str(&text);
+                                    append_bounded(
+                                        &mut self.completed_text,
+                                        &text,
+                                        self.max_final_text_bytes,
+                                        "final_text",
+                                    )?;
                                     if !self.saw_text_delta {
                                         emitted.push(AdapterEvent::OutputDelta(text));
                                     }
@@ -205,9 +290,19 @@ impl CodexStreamAccumulator {
                             if let Some(text) = extract_codex_item_text(item) {
                                 if !text.is_empty() {
                                     if !self.completed_reasoning.is_empty() {
-                                        self.completed_reasoning.push('\n');
+                                        append_bounded(
+                                            &mut self.completed_reasoning,
+                                            "\n",
+                                            self.max_reasoning_bytes,
+                                            "reasoning_text",
+                                        )?;
                                     }
-                                    self.completed_reasoning.push_str(&text);
+                                    append_bounded(
+                                        &mut self.completed_reasoning,
+                                        &text,
+                                        self.max_reasoning_bytes,
+                                        "reasoning_text",
+                                    )?;
                                     if !self.saw_reasoning_delta {
                                         emitted.push(AdapterEvent::ReasoningDelta(text));
                                     }
@@ -253,7 +348,7 @@ impl CodexStreamAccumulator {
             }
             _ => {}
         }
-        emitted
+        Ok(emitted)
     }
 }
 
@@ -337,11 +432,16 @@ impl AgentAdapter for CodexAdapter {
             extra_allowed_env_keys: CODEX_ALLOWED_ENV_KEYS.to_vec(),
             extra_env: Vec::new(),
             timeout: req.timeout,
+            max_stdout_line_bytes: None,
+            max_stdout_total_bytes: Some(self.config.max_stdout_total_bytes),
         };
 
-        let mut acc = CodexStreamAccumulator::default();
+        let mut acc = CodexStreamAccumulator::with_limits(
+            self.config.max_final_text_bytes,
+            self.config.max_reasoning_bytes,
+        );
         let outcome =
-            run_managed_process(spec, cancel, &events, |line| Ok(acc.handle_line(&line))).await?;
+            run_managed_process(spec, cancel, &events, |line| acc.handle_line(&line)).await?;
 
         if let Some(err_msg) = acc.error_message {
             return Err(AdapterError::BackendFailure(err_msg));
@@ -462,7 +562,7 @@ mod tests {
         ];
 
         for line in fixture {
-            events.extend(acc.handle_line(line));
+            events.extend(acc.handle_line(line).expect("line ok"));
         }
 
         assert_eq!(acc.thread_id.as_deref(), Some("thr_0195a"));
@@ -488,5 +588,20 @@ mod tests {
             exact_context_metric(12000, acc.context_window.expect("window")),
             Some(ContextMetric::Exact { pct: 10.0 })
         );
+    }
+
+    #[test]
+    fn codex_rejects_conflicting_policy_extra_args() {
+        let bad = CodexConfig {
+            extra_args: vec!["--dangerously-bypass-approvals-and-sandbox".to_owned()],
+            ..CodexConfig::default()
+        };
+        assert!(CodexAdapter::try_new(bad).is_err());
+
+        let bad2 = CodexConfig {
+            extra_args: vec!["--sandbox=danger-full-access".to_owned()],
+            ..CodexConfig::default()
+        };
+        assert!(CodexAdapter::try_new(bad2).is_err());
     }
 }

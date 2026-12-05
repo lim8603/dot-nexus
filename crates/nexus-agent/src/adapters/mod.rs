@@ -24,15 +24,65 @@ pub use generic_command::{
 };
 pub use openai_compatible::{
     DEFAULT_OPENAI_COMPAT_MODEL_ID, DEFAULT_OPENAI_CONTEXT_WINDOW_TOKENS, OpenAiCompatibleAdapter,
-    OpenAiCompatibleConfig, ThinkChunk, ThinkTagSplitter, build_chat_completions_url,
+    OpenAiCompatibleConfig, SseLineParser, ThinkChunk, ThinkTagSplitter,
+    build_chat_completions_url,
 };
 
 /// Default heuristic context window byte budget (~128k tokens at 4 bytes/token) used when an
 /// adapter does not report exact token accounting (`ASM-003`).
 pub const DEFAULT_ESTIMATED_CONTEXT_WINDOW_BYTES: usize = 512 * 1024;
 
+/// Maximum UTF-8 byte length permitted for an adapter's accumulated final reply (`256 KiB`,
+/// matching hub `MAX_MESSAGE_BYTES`, `REQ-052 R4`).
+pub const MAX_ADAPTER_FINAL_TEXT_BYTES: usize = 256 * 1024;
+
+/// Maximum UTF-8 byte length permitted for an adapter's accumulated reasoning trace (`256 KiB`,
+/// `REQ-052 R4`).
+pub const MAX_ADAPTER_REASONING_BYTES: usize = 256 * 1024;
+
 /// Maximum stderr diagnostic excerpt length included in `AdapterError::BackendFailure`.
 const MAX_STDERR_ERROR_CHARS: usize = 1024;
+
+/// Appends `chunk` into `buf` ONLY if the resulting byte length stays within `limit`
+/// (`REQ-052 R4`). Returns `AdapterError::ParseError` BEFORE mutating `buf` when exceeded.
+pub fn append_bounded(
+    buf: &mut String,
+    chunk: &str,
+    limit: usize,
+    field_name: &str,
+) -> Result<(), AdapterError> {
+    if buf.len().saturating_add(chunk.len()) > limit {
+        return Err(AdapterError::ParseError(format!(
+            "adapter {field_name} exceeded maximum limit of {limit} bytes"
+        )));
+    }
+    buf.push_str(chunk);
+    Ok(())
+}
+
+/// Validates vendor CLI `extra_args` against flags that conflict with enforced read-only planning,
+/// output wire framing, or session resume control (`REQ-052 R2`).
+pub fn validate_vendor_extra_args(
+    vendor: &str,
+    extra_args: &[String],
+    forbidden_flags: &[&str],
+) -> Result<(), DomainError> {
+    for arg in extra_args {
+        let trimmed = arg.trim();
+        for &flag in forbidden_flags {
+            let exact = trimmed == flag;
+            let assigned = trimmed
+                .strip_prefix(flag)
+                .is_some_and(|rest| rest.starts_with('='));
+            if exact || assigned {
+                return Err(DomainError::validation(format!(
+                    "--adapter-arg '{trimmed}' conflicts with managed {vendor} policy flag '{flag}'."
+                )));
+            }
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug)]
 struct EstimatedState {
@@ -179,13 +229,15 @@ pub fn build_adapter(config: &AgentDaemonConfig) -> Result<Arc<dyn AgentAdapter>
                 .adapter_binary
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("claude"));
-            Ok(Arc::new(ClaudeCodeAdapter::new(ClaudeCodeConfig {
+            let adapter = ClaudeCodeAdapter::try_new(ClaudeCodeConfig {
                 binary,
                 model_id,
                 pass_model_flag,
                 context_window_override: config.context_window_tokens,
                 extra_args: config.adapter_args.clone(),
-            })))
+                ..ClaudeCodeConfig::default()
+            })?;
+            Ok(Arc::new(adapter))
         }
         AdapterKind::Codex => {
             let pass_model_flag = explicit_model.is_some();
@@ -194,13 +246,15 @@ pub fn build_adapter(config: &AgentDaemonConfig) -> Result<Arc<dyn AgentAdapter>
                 .adapter_binary
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("codex"));
-            Ok(Arc::new(CodexAdapter::new(CodexConfig {
+            let adapter = CodexAdapter::try_new(CodexConfig {
                 binary,
                 model_id,
                 pass_model_flag,
                 context_window_tokens: config.context_window_tokens,
                 extra_args: config.adapter_args.clone(),
-            })))
+                ..CodexConfig::default()
+            })?;
+            Ok(Arc::new(adapter))
         }
         AdapterKind::Gemini => {
             let pass_model_flag = explicit_model.is_some();
@@ -209,13 +263,15 @@ pub fn build_adapter(config: &AgentDaemonConfig) -> Result<Arc<dyn AgentAdapter>
                 .adapter_binary
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("gemini"));
-            Ok(Arc::new(GeminiAdapter::new(GeminiConfig {
+            let adapter = GeminiAdapter::try_new(GeminiConfig {
                 binary,
                 model_id,
                 pass_model_flag,
                 context_window_tokens: config.context_window_tokens,
                 extra_args: config.adapter_args.clone(),
-            })))
+                ..GeminiConfig::default()
+            })?;
+            Ok(Arc::new(adapter))
         }
         AdapterKind::OpenAiCompatible => {
             let base_url = config.base_url.clone().ok_or_else(|| {
@@ -234,6 +290,7 @@ pub fn build_adapter(config: &AgentDaemonConfig) -> Result<Arc<dyn AgentAdapter>
                     .unwrap_or(DEFAULT_OPENAI_CONTEXT_WINDOW_TOKENS),
                 tls_ca: config.tls_ca.clone(),
                 session_store_dir: config.session_store_dir.clone(),
+                ..OpenAiCompatibleConfig::new("", "")
             })?;
             Ok(Arc::new(adapter))
         }
@@ -258,6 +315,7 @@ pub fn build_adapter(config: &AgentDaemonConfig) -> Result<Arc<dyn AgentAdapter>
                 stdin_mode,
                 readonly_sandbox_command,
                 extra_env: Vec::new(),
+                ..GenericCommandConfig::new("", Vec::new())
             })?;
             Ok(Arc::new(adapter))
         }
@@ -268,7 +326,9 @@ pub fn build_adapter(config: &AgentDaemonConfig) -> Result<Arc<dyn AgentAdapter>
 mod tests {
     use nexus_protocol::ContextMetric;
 
-    use super::{EstimatedContextTracker, exact_context_metric};
+    use super::{
+        EstimatedContextTracker, append_bounded, exact_context_metric, validate_vendor_extra_args,
+    };
 
     #[test]
     fn estimated_tracker_accumulates_and_resets_on_new_generation() {
@@ -291,7 +351,6 @@ mod tests {
             }
         );
 
-        // Advancing to generation 2 resets accumulated byte count and turn counter.
         let m3 = tracker.record_turn(2, 100, 0);
         assert_eq!(
             m3,
@@ -312,6 +371,47 @@ mod tests {
         assert_eq!(
             exact_context_metric(2000, 1000),
             Some(ContextMetric::Exact { pct: 100.0 })
+        );
+    }
+
+    #[test]
+    fn append_bounded_enforces_limit_before_mutation() {
+        let mut buf = "hello".to_owned();
+        append_bounded(&mut buf, "!", 6, "final_text").expect("fits");
+        assert_eq!(buf, "hello!");
+        let err = append_bounded(&mut buf, "x", 6, "final_text").expect_err("exceeds");
+        assert!(err.to_string().contains("final_text"));
+        assert_eq!(buf, "hello!");
+    }
+
+    #[test]
+    fn validate_vendor_extra_args_blocks_exact_and_equals_flags() {
+        assert!(
+            validate_vendor_extra_args(
+                "claude",
+                &["--max-turns".to_owned()],
+                &["--permission-mode"]
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_vendor_extra_args(
+                "claude",
+                &[
+                    "--permission-mode".to_owned(),
+                    "bypassPermissions".to_owned()
+                ],
+                &["--permission-mode"],
+            )
+            .is_err()
+        );
+        assert!(
+            validate_vendor_extra_args(
+                "claude",
+                &["--permission-mode=bypassPermissions".to_owned()],
+                &["--permission-mode"],
+            )
+            .is_err()
         );
     }
 }

@@ -1,12 +1,18 @@
-//! OpenAI-Compatible HTTP SSE adapter (`ADR-003`, `interface_contract.md` §5, `B1`).
+//! OpenAI-Compatible HTTP SSE adapter (`ADR-003`, `interface_contract.md` §5, `B1`,
+//! `REQ-052 R3/R4/R5/R6/R8`).
 //!
 //! Enables first-class air-gapped integration with Ollama, vLLM, llama-server, and LM Studio
 //! via `POST <base_url>/v1/chat/completions` with:
-//! - SSE streaming (`stream: true`, `stream_options.include_usage: true`) and non-streaming JSON fallback,
+//! - SSE streaming (`stream: true`, `stream_options.include_usage: true`) requiring explicit
+//!   `data: [DONE]` completion before succeeding (`REQ-052 R6`), plus non-streaming JSON fallback,
+//! - Shared chunk-boundary-independent [`SseLineParser`] enforcing identical per-line and total
+//!   byte limits across both standard SSE and header-stripped SSE fallback (`REQ-052 R4/R8`),
 //! - Incremental `DeepSeek-R1` / `Qwen3` reasoning separation (`reasoning_content` / `reasoning`
-//!   fields AND chunk-boundary-safe `<think>...</think>` tag splitting),
+//!   fields AND chunk-boundary-safe `<think>...</think>` tag splitting) with bounded accumulation,
 //! - Exact context percentage (`usage.prompt_tokens / context_window_tokens`) with estimated fallback,
-//! - Local multi-turn session history keyed by `session_handle` (in-memory + optional atomic JSON file),
+//! - Two-phase staged multi-turn session history (`invoke` stages per `run_id`; `commit_run_session`
+//!   persists disk-first then memory-second ONLY after hub `Succeeded` ack; `discard_run_session`
+//!   drops failed/rejected/cancelled turns without polluting history, `REQ-052 R5`),
 //! - Enforced `ExecutionMode::ReadOnlyPlan` support (no tool/shell execution capability exposed).
 
 use std::collections::HashMap;
@@ -27,8 +33,11 @@ use tokio_util::sync::CancellationToken;
 use crate::adapter::{
     AdapterError, AdapterEvent, AdapterInvokeRequest, AdapterInvokeResult, AgentAdapter,
 };
-use crate::adapters::{EstimatedContextTracker, emit_event, exact_context_metric};
-use crate::daemon::validate_worktree_path;
+use crate::adapters::{
+    EstimatedContextTracker, MAX_ADAPTER_FINAL_TEXT_BYTES, MAX_ADAPTER_REASONING_BYTES,
+    append_bounded, emit_event, exact_context_metric,
+};
+use crate::daemon::validate_and_canonicalize_worktree;
 
 /// Default model identifier when none is explicitly configured.
 pub const DEFAULT_OPENAI_COMPAT_MODEL_ID: &str = "local-openai-default";
@@ -39,8 +48,11 @@ pub const DEFAULT_OPENAI_CONTEXT_WINDOW_TOKENS: u64 = 32_768;
 /// Maximum retained historical chat messages per session (100 user/assistant pairs).
 const MAX_HISTORY_MESSAGES: usize = 200;
 
-/// Maximum SSE line buffer size before aborting with `ParseError` (`2 MiB`).
-const MAX_SSE_LINE_BYTES: usize = 2 * 1024 * 1024;
+/// Default maximum single SSE line size (`2 MiB`, `REQ-052 R8`).
+pub const DEFAULT_MAX_SSE_LINE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Default maximum cumulative SSE stream bytes accepted per run (`4 MiB`, `REQ-052 R4`).
+pub const DEFAULT_MAX_SSE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum error response body bytes read for diagnostics (`4 KiB`).
 const MAX_HTTP_ERROR_BODY_BYTES: usize = 4 * 1024;
@@ -63,6 +75,14 @@ pub struct OpenAiCompatibleConfig {
     pub tls_ca: Option<PathBuf>,
     /// Optional directory for persisting multi-turn session history JSON files.
     pub session_store_dir: Option<PathBuf>,
+    /// Maximum accumulated `final_text` bytes per run (defaults to `256 KiB`).
+    pub max_final_text_bytes: usize,
+    /// Maximum accumulated `reasoning_text` bytes per run (defaults to `256 KiB`).
+    pub max_reasoning_bytes: usize,
+    /// Maximum single SSE line length in bytes (defaults to `2 MiB`).
+    pub max_sse_line_bytes: usize,
+    /// Maximum cumulative SSE response bytes per run (defaults to `4 MiB`).
+    pub max_sse_total_bytes: usize,
 }
 
 impl OpenAiCompatibleConfig {
@@ -76,6 +96,10 @@ impl OpenAiCompatibleConfig {
             context_window_tokens: DEFAULT_OPENAI_CONTEXT_WINDOW_TOKENS,
             tls_ca: None,
             session_store_dir: None,
+            max_final_text_bytes: MAX_ADAPTER_FINAL_TEXT_BYTES,
+            max_reasoning_bytes: MAX_ADAPTER_REASONING_BYTES,
+            max_sse_line_bytes: DEFAULT_MAX_SSE_LINE_BYTES,
+            max_sse_total_bytes: DEFAULT_MAX_SSE_TOTAL_BYTES,
         }
     }
 }
@@ -86,6 +110,13 @@ struct ChatMessage {
     content: String,
 }
 
+#[derive(Debug, Clone)]
+struct StagedSessionTurn {
+    session_handle: String,
+    user_prompt: String,
+    assistant_reply: String,
+}
+
 /// Concrete [`AgentAdapter`] for local/LAN OpenAI-compatible HTTP LLM servers.
 #[derive(Debug)]
 pub struct OpenAiCompatibleAdapter {
@@ -93,9 +124,14 @@ pub struct OpenAiCompatibleAdapter {
     model_id: String,
     api_key: Option<SecretToken>,
     context_window_tokens: u64,
+    max_final_text_bytes: usize,
+    max_reasoning_bytes: usize,
+    max_sse_line_bytes: usize,
+    max_sse_total_bytes: usize,
     client: reqwest::Client,
     session_store_dir: Option<PathBuf>,
     sessions: Arc<Mutex<HashMap<String, Vec<ChatMessage>>>>,
+    staged_turns: Arc<Mutex<HashMap<String, StagedSessionTurn>>>,
     estimator: Arc<EstimatedContextTracker>,
 }
 
@@ -155,9 +191,14 @@ impl OpenAiCompatibleAdapter {
             model_id,
             api_key: config.api_key,
             context_window_tokens: config.context_window_tokens,
+            max_final_text_bytes: config.max_final_text_bytes.max(1),
+            max_reasoning_bytes: config.max_reasoning_bytes.max(1),
+            max_sse_line_bytes: config.max_sse_line_bytes.max(1),
+            max_sse_total_bytes: config.max_sse_total_bytes.max(1),
             client,
             session_store_dir: config.session_store_dir,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            staged_turns: Arc::new(Mutex::new(HashMap::new())),
             estimator: Arc::new(EstimatedContextTracker::new_default()),
         })
     }
@@ -202,37 +243,80 @@ impl OpenAiCompatibleAdapter {
         Ok(Vec::new())
     }
 
-    async fn save_session_turn(
+    fn stage_session_turn(
         &self,
+        run_id: &str,
         session_handle: &str,
         user_prompt: &str,
         assistant_reply: &str,
     ) -> Result<(), AdapterError> {
         validate_session_handle_slug(session_handle)?;
-        let updated = {
-            let mut guard = self.sessions.lock().map_err(|_| {
-                AdapterError::BackendFailure("session history lock poisoned".to_owned())
+        let mut guard = self.staged_turns.lock().map_err(|_| {
+            AdapterError::BackendFailure("staged session history lock poisoned".to_owned())
+        })?;
+        guard.insert(
+            run_id.to_owned(),
+            StagedSessionTurn {
+                session_handle: session_handle.to_owned(),
+                user_prompt: user_prompt.to_owned(),
+                assistant_reply: assistant_reply.to_owned(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Commits a previously staged turn (`run_id`) disk-first and memory-second (`REQ-052 R5`).
+    /// Idempotent: duplicate calls for an already-committed or unknown `run_id` succeed cleanly.
+    async fn commit_staged_turn(&self, run_id: &str) -> Result<(), AdapterError> {
+        let staged = {
+            let guard = self.staged_turns.lock().map_err(|_| {
+                AdapterError::BackendFailure("staged session history lock poisoned".to_owned())
             })?;
-            let entry = guard.entry(session_handle.to_owned()).or_default();
-            entry.push(ChatMessage {
-                role: "user".to_owned(),
-                content: user_prompt.to_owned(),
-            });
-            entry.push(ChatMessage {
-                role: "assistant".to_owned(),
-                content: assistant_reply.to_owned(),
-            });
-            if entry.len() > MAX_HISTORY_MESSAGES {
-                let drain_count = entry.len() - MAX_HISTORY_MESSAGES;
-                entry.drain(..drain_count);
+            match guard.get(run_id) {
+                Some(turn) => turn.clone(),
+                None => return Ok(()),
             }
-            entry.clone()
         };
 
+        validate_session_handle_slug(&staged.session_handle)?;
+
+        // Build candidate history on a clone BEFORE mutating either disk or memory.
+        let mut candidate = self.load_session_history(&staged.session_handle).await?;
+        candidate.push(ChatMessage {
+            role: "user".to_owned(),
+            content: staged.user_prompt,
+        });
+        candidate.push(ChatMessage {
+            role: "assistant".to_owned(),
+            content: staged.assistant_reply,
+        });
+        if candidate.len() > MAX_HISTORY_MESSAGES {
+            let drain_count = candidate.len() - MAX_HISTORY_MESSAGES;
+            candidate.drain(..drain_count);
+        }
+
+        // Disk-first persistence: if writing fails, in-memory `sessions` remains untouched!
         if let Some(dir) = self.session_store_dir.as_deref() {
-            persist_history_atomic(dir, session_handle, &updated).await?;
+            persist_history_atomic(dir, &staged.session_handle, &candidate).await?;
+        }
+
+        // Memory-second visibility + remove staged entry atomically.
+        {
+            let mut sessions_guard = self.sessions.lock().map_err(|_| {
+                AdapterError::BackendFailure("session history lock poisoned".to_owned())
+            })?;
+            sessions_guard.insert(staged.session_handle, candidate);
+        }
+        if let Ok(mut staged_guard) = self.staged_turns.lock() {
+            staged_guard.remove(run_id);
         }
         Ok(())
+    }
+
+    fn discard_staged_turn(&self, run_id: &str) {
+        if let Ok(mut guard) = self.staged_turns.lock() {
+            guard.remove(run_id);
+        }
     }
 }
 
@@ -322,6 +406,94 @@ async fn persist_history_atomic(
         )));
     }
     Ok(())
+}
+
+/// Chunk-boundary-independent SSE line decoder enforcing identical per-line and cumulative
+/// byte limits across streaming SSE and header-stripped SSE fallback (`REQ-052 R4/R8`).
+#[derive(Debug)]
+pub struct SseLineParser {
+    max_line_bytes: usize,
+    max_total_bytes: usize,
+    total_bytes: usize,
+    pending_line: Vec<u8>,
+}
+
+impl SseLineParser {
+    /// Creates a new [`SseLineParser`] with explicit per-line and cumulative total byte ceilings.
+    #[must_use]
+    pub fn new(max_line_bytes: usize, max_total_bytes: usize) -> Self {
+        Self {
+            max_line_bytes: max_line_bytes.max(1),
+            max_total_bytes: max_total_bytes.max(1),
+            total_bytes: 0,
+            pending_line: Vec::new(),
+        }
+    }
+
+    /// Pushes raw HTTP chunk bytes and returns every complete line terminated by `\n`.
+    /// Per-line length is evaluated ONLY up to each `\n` boundary so chunk fragmentation never
+    /// changes validation outcomes (`REQ-052 R8`).
+    pub fn push_bytes(&mut self, chunk: &[u8]) -> Result<Vec<String>, AdapterError> {
+        self.total_bytes = self.total_bytes.saturating_add(chunk.len());
+        if self.total_bytes > self.max_total_bytes {
+            return Err(AdapterError::ParseError(format!(
+                "SSE stream exceeded maximum cumulative limit of {} bytes",
+                self.max_total_bytes
+            )));
+        }
+
+        let mut lines = Vec::new();
+        let mut cursor = 0usize;
+        while cursor < chunk.len() {
+            let rest = &chunk[cursor..];
+            match rest.iter().position(|&b| b == b'\n') {
+                Some(nl_offset) => {
+                    let segment = &rest[..nl_offset];
+                    let trimmed_seg = segment.strip_suffix(b"\r").unwrap_or(segment);
+                    if self.pending_line.len().saturating_add(trimmed_seg.len())
+                        > self.max_line_bytes
+                    {
+                        return Err(AdapterError::ParseError(format!(
+                            "SSE line exceeded maximum limit of {} bytes",
+                            self.max_line_bytes
+                        )));
+                    }
+                    self.pending_line.extend_from_slice(trimmed_seg);
+                    while self.pending_line.last() == Some(&b'\r') {
+                        self.pending_line.pop();
+                    }
+                    let line = String::from_utf8_lossy(&self.pending_line).into_owned();
+                    self.pending_line.clear();
+                    lines.push(line);
+                    cursor += nl_offset + 1;
+                }
+                None => {
+                    if self.pending_line.len().saturating_add(rest.len()) > self.max_line_bytes {
+                        return Err(AdapterError::ParseError(format!(
+                            "SSE line exceeded maximum limit of {} bytes",
+                            self.max_line_bytes
+                        )));
+                    }
+                    self.pending_line.extend_from_slice(rest);
+                    break;
+                }
+            }
+        }
+        Ok(lines)
+    }
+
+    /// Flushes any trailing line that lacked a final `\n` at EOF.
+    pub fn finish(&mut self) -> Option<String> {
+        if self.pending_line.is_empty() {
+            return None;
+        }
+        while self.pending_line.last() == Some(&b'\r') {
+            self.pending_line.pop();
+        }
+        let line = String::from_utf8_lossy(&self.pending_line).into_owned();
+        self.pending_line.clear();
+        Some(line)
+    }
 }
 
 async fn read_bounded_response_bytes(
@@ -465,8 +637,10 @@ fn longest_tag_prefix_suffix(haystack: &str, tag: &str) -> usize {
     0
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct OpenAiStreamAccumulator {
+    max_final_text_bytes: usize,
+    max_reasoning_bytes: usize,
     final_text: String,
     reasoning_text: String,
     usage: Option<TokenUsage>,
@@ -475,6 +649,29 @@ struct OpenAiStreamAccumulator {
 }
 
 impl OpenAiStreamAccumulator {
+    fn new(max_final_text_bytes: usize, max_reasoning_bytes: usize) -> Self {
+        Self {
+            max_final_text_bytes: max_final_text_bytes.max(1),
+            max_reasoning_bytes: max_reasoning_bytes.max(1),
+            final_text: String::new(),
+            reasoning_text: String::new(),
+            usage: None,
+            splitter: ThinkTagSplitter::default(),
+            saw_done: false,
+        }
+    }
+
+    async fn handle_sse_line(
+        &mut self,
+        line: &str,
+        events: &mpsc::Sender<AdapterEvent>,
+    ) -> Result<(), AdapterError> {
+        if let Some(data) = line.strip_prefix("data:") {
+            self.handle_sse_data(data, events).await?;
+        }
+        Ok(())
+    }
+
     async fn handle_sse_data(
         &mut self,
         data: &str,
@@ -507,22 +704,25 @@ impl OpenAiStreamAccumulator {
         if let Some(choices) = val.get("choices").and_then(Value::as_array) {
             if let Some(choice0) = choices.first() {
                 if let Some(delta) = choice0.get("delta") {
-                    // Explicit reasoning field (`reasoning_content` or `reasoning`).
                     if let Some(reasoning) = delta
                         .get("reasoning_content")
                         .or_else(|| delta.get("reasoning"))
                         .and_then(Value::as_str)
                     {
                         if !reasoning.is_empty() {
-                            self.reasoning_text.push_str(reasoning);
+                            append_bounded(
+                                &mut self.reasoning_text,
+                                reasoning,
+                                self.max_reasoning_bytes,
+                                "reasoning_text",
+                            )?;
                             emit_event(events, AdapterEvent::ReasoningDelta(reasoning.to_owned()))
                                 .await;
                         }
                     }
 
-                    // Content field may also contain inline `<think>...</think>` tags.
                     if let Some(content) = delta.get("content").and_then(Value::as_str) {
-                        self.push_content_chunk(content, events).await;
+                        self.push_content_chunk(content, events).await?;
                     }
                 }
             }
@@ -530,34 +730,60 @@ impl OpenAiStreamAccumulator {
         Ok(())
     }
 
-    async fn push_content_chunk(&mut self, content: &str, events: &mpsc::Sender<AdapterEvent>) {
+    async fn push_content_chunk(
+        &mut self,
+        content: &str,
+        events: &mpsc::Sender<AdapterEvent>,
+    ) -> Result<(), AdapterError> {
         for piece in self.splitter.push(content) {
             match piece {
                 ThinkChunk::Output(t) => {
-                    self.final_text.push_str(&t);
+                    append_bounded(
+                        &mut self.final_text,
+                        &t,
+                        self.max_final_text_bytes,
+                        "final_text",
+                    )?;
                     emit_event(events, AdapterEvent::OutputDelta(t)).await;
                 }
                 ThinkChunk::Reasoning(r) => {
-                    self.reasoning_text.push_str(&r);
+                    append_bounded(
+                        &mut self.reasoning_text,
+                        &r,
+                        self.max_reasoning_bytes,
+                        "reasoning_text",
+                    )?;
                     emit_event(events, AdapterEvent::ReasoningDelta(r)).await;
                 }
             }
         }
+        Ok(())
     }
 
-    async fn finish(&mut self, events: &mpsc::Sender<AdapterEvent>) {
+    async fn finish(&mut self, events: &mpsc::Sender<AdapterEvent>) -> Result<(), AdapterError> {
         if let Some(piece) = self.splitter.finish() {
             match piece {
                 ThinkChunk::Output(t) => {
-                    self.final_text.push_str(&t);
+                    append_bounded(
+                        &mut self.final_text,
+                        &t,
+                        self.max_final_text_bytes,
+                        "final_text",
+                    )?;
                     emit_event(events, AdapterEvent::OutputDelta(t)).await;
                 }
                 ThinkChunk::Reasoning(r) => {
-                    self.reasoning_text.push_str(&r);
+                    append_bounded(
+                        &mut self.reasoning_text,
+                        &r,
+                        self.max_reasoning_bytes,
+                        "reasoning_text",
+                    )?;
                     emit_event(events, AdapterEvent::ReasoningDelta(r)).await;
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -631,7 +857,8 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
             ));
         }
 
-        validate_worktree_path(&req.worktree_path).map_err(|err| {
+        // Canonical worktree boundary check (`REQ-052 R3`).
+        let _ = validate_and_canonicalize_worktree(&req.worktree_path).map_err(|err| {
             AdapterError::BackendFailure(format!("invalid adapter worktree: {}", err.message))
         })?;
 
@@ -727,11 +954,13 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
             )));
         }
 
-        let mut acc = OpenAiStreamAccumulator::default();
+        let mut acc =
+            OpenAiStreamAccumulator::new(self.max_final_text_bytes, self.max_reasoning_bytes);
 
         if content_type.contains("text/event-stream") {
             let mut stream = response.bytes_stream();
-            let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
+            let mut line_parser =
+                SseLineParser::new(self.max_sse_line_bytes, self.max_sse_total_bytes);
 
             loop {
                 let next_chunk = tokio::select! {
@@ -747,24 +976,10 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
 
                 match next_chunk {
                     Some(Ok(bytes)) => {
-                        if raw_buf.len().saturating_add(bytes.len()) > MAX_SSE_LINE_BYTES {
-                            return Err(AdapterError::ParseError(format!(
-                                "SSE line buffer exceeded {MAX_SSE_LINE_BYTES} bytes"
-                            )));
-                        }
-                        raw_buf.extend_from_slice(&bytes);
-
-                        while let Some(nl_pos) = raw_buf.iter().position(|&b| b == b'\n') {
-                            let mut line_bytes: Vec<u8> = raw_buf.drain(..=nl_pos).collect();
-                            while matches!(line_bytes.last(), Some(b'\n' | b'\r')) {
-                                line_bytes.pop();
-                            }
-                            let line = String::from_utf8_lossy(&line_bytes);
-                            if let Some(data) = line.strip_prefix("data:") {
-                                acc.handle_sse_data(data, &events).await?;
-                                if acc.saw_done {
-                                    break;
-                                }
+                        for line in line_parser.push_bytes(&bytes)? {
+                            acc.handle_sse_line(&line, &events).await?;
+                            if acc.saw_done {
+                                break;
                             }
                         }
                         if acc.saw_done {
@@ -777,40 +992,61 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
                         )));
                     }
                     None => {
-                        if !raw_buf.is_empty() {
-                            let line = String::from_utf8_lossy(&raw_buf);
-                            if let Some(data) = line.strip_prefix("data:") {
-                                acc.handle_sse_data(data, &events).await?;
-                            }
+                        if let Some(trailing) = line_parser.finish() {
+                            acc.handle_sse_line(&trailing, &events).await?;
                         }
                         break;
                     }
                 }
             }
-            acc.finish(&events).await;
+
+            // CRITICAL (`REQ-052 R6`): Incomplete SSE stream reaching EOF without `[DONE]` MUST
+            // fail rather than committing truncated/empty output.
+            if !acc.saw_done {
+                return Err(AdapterError::BackendFailure(
+                    "incomplete OpenAI SSE stream: reached EOF before [DONE] marker".to_owned(),
+                ));
+            }
+            acc.finish(&events).await?;
         } else {
-            // Non-streaming JSON fallback (`application/json`), with lenient SSE fallback if a
+            // Non-streaming JSON fallback (`application/json`), with unified SSE fallback if a
             // proxy stripped `Content-Type: text/event-stream`.
+            let fallback_limit = MAX_NON_STREAMING_BODY_BYTES.min(self.max_sse_total_bytes);
             let body_bytes = read_bounded_response_bytes(
                 response,
-                MAX_NON_STREAMING_BODY_BYTES,
+                fallback_limit,
                 false,
                 &cancel,
                 deadline,
                 req.timeout,
             )
             .await?;
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            if body_text.trim_start().starts_with("data:") {
-                for line in body_text.lines() {
-                    if let Some(data) = line.strip_prefix("data:") {
-                        acc.handle_sse_data(data, &events).await?;
-                        if acc.saw_done {
-                            break;
-                        }
+            let is_sse_body = body_bytes
+                .iter()
+                .position(|b| !b.is_ascii_whitespace())
+                .is_some_and(|idx| body_bytes[idx..].starts_with(b"data:"));
+
+            if is_sse_body {
+                // Apply the EXACT SAME line length, total byte, and `[DONE]` rules (`REQ-052 R6/R8`).
+                let mut line_parser =
+                    SseLineParser::new(self.max_sse_line_bytes, self.max_sse_total_bytes);
+                for line in line_parser.push_bytes(&body_bytes)? {
+                    acc.handle_sse_line(&line, &events).await?;
+                    if acc.saw_done {
+                        break;
                     }
                 }
-                acc.finish(&events).await;
+                if !acc.saw_done {
+                    if let Some(trailing) = line_parser.finish() {
+                        acc.handle_sse_line(&trailing, &events).await?;
+                    }
+                }
+                if !acc.saw_done {
+                    return Err(AdapterError::BackendFailure(
+                        "incomplete OpenAI SSE fallback body: missing [DONE] marker".to_owned(),
+                    ));
+                }
+                acc.finish(&events).await?;
             } else {
                 let val: Value = serde_json::from_slice(&body_bytes).map_err(|err| {
                     AdapterError::ParseError(format!(
@@ -837,14 +1073,19 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
                     .and_then(Value::as_str)
                 {
                     if !reasoning.is_empty() {
-                        acc.reasoning_text.push_str(reasoning);
+                        append_bounded(
+                            &mut acc.reasoning_text,
+                            reasoning,
+                            self.max_reasoning_bytes,
+                            "reasoning_text",
+                        )?;
                         emit_event(&events, AdapterEvent::ReasoningDelta(reasoning.to_owned()))
                             .await;
                     }
                 }
                 if let Some(content) = message.get("content").and_then(Value::as_str) {
-                    acc.push_content_chunk(content, &events).await;
-                    acc.finish(&events).await;
+                    acc.push_content_chunk(content, &events).await?;
+                    acc.finish(&events).await?;
                 }
             }
         }
@@ -859,9 +1100,9 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
                     .record_turn(req.generation, prompt_bytes, final_text.len())
             });
 
-        // Commit turn to session history ONLY after the invocation succeeded cleanly.
-        self.save_session_turn(&session_handle, &req.prompt, &final_text)
-            .await?;
+        // Stage turn under `run_id` WITHOUT making it visible yet; `commit_run_session` persists
+        // disk-first then memory-second ONLY after durable `Succeeded` confirmation (`REQ-052 R5`).
+        self.stage_session_turn(&req.run_id, &session_handle, &req.prompt, &final_text)?;
 
         Ok(AdapterInvokeResult {
             final_text,
@@ -871,11 +1112,19 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
             context_metric,
         })
     }
+
+    async fn commit_run_session(&self, run_id: &str) -> Result<(), AdapterError> {
+        self.commit_staged_turn(run_id).await
+    }
+
+    async fn discard_run_session(&self, run_id: &str) {
+        self.discard_staged_turn(run_id);
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ThinkChunk, ThinkTagSplitter, build_chat_completions_url};
+    use super::{SseLineParser, ThinkChunk, ThinkTagSplitter, build_chat_completions_url};
 
     #[test]
     fn url_normalization_handles_v1_and_trailing_slashes() {
@@ -901,7 +1150,6 @@ mod tests {
         let mut outputs = String::new();
         let mut reasonings = String::new();
 
-        // Feed byte-by-byte / tiny slices across `<think>` and `</think>`.
         let full = "Pre <thi";
         let full2 = "nk>step 1\nstep 2</thi";
         let full3 = "nk>Final answer.";
@@ -923,5 +1171,34 @@ mod tests {
 
         assert_eq!(outputs, "Pre Final answer.");
         assert_eq!(reasonings, "step 1\nstep 2");
+    }
+
+    #[test]
+    fn sse_line_parser_limit_is_independent_of_http_chunk_boundaries() {
+        // Each line is 10 bytes (`data: 1234`), max_line_bytes = 10, max_total_bytes = 64.
+        // Deliver all 3 lines inside ONE 33-byte chunk (larger than max_line_bytes=10!):
+        // MUST SUCCEED because each individual line is <= 10 bytes (`REQ-052 R8`).
+        let payload = b"data: 1234\ndata: 5678\ndata: 9012\n";
+        let mut single_chunk = SseLineParser::new(10, 64);
+        let lines_single = single_chunk
+            .push_bytes(payload)
+            .expect("multiple short lines in one large chunk must succeed");
+        assert_eq!(lines_single, vec!["data: 1234", "data: 5678", "data: 9012"]);
+
+        // Deliver the exact same payload 3 bytes at a time -> identical output!
+        let mut split_chunks = SseLineParser::new(10, 64);
+        let mut lines_split = Vec::new();
+        for piece in payload.chunks(3) {
+            lines_split.extend(split_chunks.push_bytes(piece).expect("split chunk ok"));
+        }
+        assert_eq!(lines_split, lines_single);
+
+        // An 11-byte line MUST fail regardless of chunking.
+        let mut over_line = SseLineParser::new(10, 64);
+        assert!(over_line.push_bytes(b"data: 12345\n").is_err());
+
+        // Cumulative total > 25 bytes MUST fail even when every line is <= 10 bytes (`REQ-052 R4`).
+        let mut over_total = SseLineParser::new(10, 25);
+        assert!(over_total.push_bytes(payload).is_err());
     }
 }

@@ -1,20 +1,24 @@
-//! Claude Code CLI adapter (`ADR-003`, `interface_contract.md` §5, `B1`).
+//! Claude Code CLI adapter (`ADR-003`, `interface_contract.md` §5, `B1`, `REQ-052 R2/R4/R7`).
 //!
 //! Invokes `claude -p --output-format stream-json --verbose --include-partial-messages`
 //! with prompt piped via stdin (immediately closed for EOF), `--permission-mode plan`
 //! in `ExecutionMode::ReadOnlyPlan`, and `--resume <session_id>` for session continuity.
 //!
-//! Context percentage strictly uses the last LLM call's token usage (`usage.iterations[-1]`,
-//! falling back to the last per-turn `assistant.message.usage` or single-turn `usage`)
-//! divided by `modelUsage.<model>.contextWindow` — NEVER the cumulative session `modelUsage`
-//! sum (`knowledge_base.md` anti-pattern #2).
+//! Context percentage (`REQ-052 R7`):
+//! - Uses `ContextMetric::Exact` ONLY when BOTH:
+//!   1. Last-call token usage is proved by `usage.iterations[-1]` or the last `assistant.message.usage`
+//!      (NEVER falling back to top-level cumulative `result.usage` or `modelUsage` totals), AND
+//!   2. The matching model's `contextWindow` is unambiguously resolved (via `last_assistant_model`,
+//!      explicit `--model`, a uniform/single `modelUsage` window, or `context_window_override`).
+//! - Otherwise falls back cleanly to `ContextMetric::Estimated`.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use nexus_protocol::{AdapterKind, ExecutionMode, TokenUsage};
+use nexus_protocol::{AdapterKind, DomainError, ExecutionMode, TokenUsage};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -23,10 +27,11 @@ use crate::adapter::{
     AdapterError, AdapterEvent, AdapterInvokeRequest, AdapterInvokeResult, AgentAdapter,
 };
 use crate::adapters::{
-    EstimatedContextTracker, compose_cli_prompt, emit_event, exact_context_metric,
-    non_zero_exit_error,
+    EstimatedContextTracker, MAX_ADAPTER_FINAL_TEXT_BYTES, MAX_ADAPTER_REASONING_BYTES,
+    append_bounded, compose_cli_prompt, emit_event, exact_context_metric, non_zero_exit_error,
+    validate_vendor_extra_args,
 };
-use crate::process::{ManagedProcessSpec, run_managed_process};
+use crate::process::{DEFAULT_MAX_STDOUT_TOTAL_BYTES, ManagedProcessSpec, run_managed_process};
 
 /// Default placeholder model identifier reported when no `--model` override is configured.
 pub const DEFAULT_CLAUDE_MODEL_ID: &str = "claude-default";
@@ -43,6 +48,20 @@ const CLAUDE_ALLOWED_ENV_KEYS: &[&str] = &[
     "CLAUDE_CODE_GIT_BASH_PATH",
 ];
 
+/// CLI flags managed by [`ClaudeCodeAdapter`] that must not be overridden via `--adapter-arg`
+/// (`REQ-052 R2`).
+const CLAUDE_FORBIDDEN_EXTRA_ARGS: &[&str] = &[
+    "--permission-mode",
+    "--dangerously-skip-permissions",
+    "--allow-dangerously-skip-permissions",
+    "--output-format",
+    "--resume",
+    "-r",
+    "--continue",
+    "-c",
+    "--model",
+];
+
 /// Configuration for [`ClaudeCodeAdapter`].
 #[derive(Debug, Clone)]
 pub struct ClaudeCodeConfig {
@@ -56,6 +75,12 @@ pub struct ClaudeCodeConfig {
     pub context_window_override: Option<u64>,
     /// Additional fixed CLI arguments appended after standard flags.
     pub extra_args: Vec<String>,
+    /// Maximum accumulated `final_text` bytes per run (defaults to `256 KiB`).
+    pub max_final_text_bytes: usize,
+    /// Maximum accumulated `reasoning_text` bytes per run (defaults to `256 KiB`).
+    pub max_reasoning_bytes: usize,
+    /// Maximum cumulative stdout bytes per run (defaults to `8 MiB`).
+    pub max_stdout_total_bytes: usize,
 }
 
 impl Default for ClaudeCodeConfig {
@@ -66,6 +91,9 @@ impl Default for ClaudeCodeConfig {
             pass_model_flag: false,
             context_window_override: None,
             extra_args: Vec::new(),
+            max_final_text_bytes: MAX_ADAPTER_FINAL_TEXT_BYTES,
+            max_reasoning_bytes: MAX_ADAPTER_REASONING_BYTES,
+            max_stdout_total_bytes: DEFAULT_MAX_STDOUT_TOTAL_BYTES,
         }
     }
 }
@@ -78,7 +106,17 @@ pub struct ClaudeCodeAdapter {
 }
 
 impl ClaudeCodeAdapter {
-    /// Creates a new [`ClaudeCodeAdapter`] with the given configuration.
+    /// Validates `extra_args` against conflicting policy flags and constructs a
+    /// [`ClaudeCodeAdapter`] (`REQ-052 R2`).
+    pub fn try_new(config: ClaudeCodeConfig) -> Result<Self, DomainError> {
+        validate_vendor_extra_args("claude", &config.extra_args, CLAUDE_FORBIDDEN_EXTRA_ARGS)?;
+        Ok(Self {
+            config,
+            estimator: Arc::new(EstimatedContextTracker::new_default()),
+        })
+    }
+
+    /// Creates a new [`ClaudeCodeAdapter`] assuming default/trusted configuration.
     #[must_use]
     pub fn new(config: ClaudeCodeConfig) -> Self {
         Self {
@@ -126,8 +164,10 @@ impl ClaudeCodeAdapter {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ClaudeStreamAccumulator {
+    max_final_text_bytes: usize,
+    max_reasoning_bytes: usize,
     session_id: Option<String>,
     streamed_text: String,
     streamed_reasoning: String,
@@ -138,22 +178,59 @@ struct ClaudeStreamAccumulator {
     result_error_message: Option<String>,
     saw_stream_text_delta: bool,
     saw_stream_reasoning_delta: bool,
+    last_assistant_model: Option<String>,
     last_turn_usage: Option<TokenUsage>,
     final_iteration_usage: Option<TokenUsage>,
     context_window: Option<u64>,
     parsed_json_events: usize,
 }
 
+impl Default for ClaudeStreamAccumulator {
+    fn default() -> Self {
+        Self {
+            max_final_text_bytes: MAX_ADAPTER_FINAL_TEXT_BYTES,
+            max_reasoning_bytes: MAX_ADAPTER_REASONING_BYTES,
+            session_id: None,
+            streamed_text: String::new(),
+            streamed_reasoning: String::new(),
+            assistant_text: String::new(),
+            assistant_reasoning: String::new(),
+            result_text: None,
+            result_is_error: false,
+            result_error_message: None,
+            saw_stream_text_delta: false,
+            saw_stream_reasoning_delta: false,
+            last_assistant_model: None,
+            last_turn_usage: None,
+            final_iteration_usage: None,
+            context_window: None,
+            parsed_json_events: 0,
+        }
+    }
+}
+
 impl ClaudeStreamAccumulator {
-    fn handle_line(&mut self, line: &str, model_hint: &str) -> Vec<AdapterEvent> {
+    fn with_limits(max_final_text_bytes: usize, max_reasoning_bytes: usize) -> Self {
+        Self {
+            max_final_text_bytes: max_final_text_bytes.max(1),
+            max_reasoning_bytes: max_reasoning_bytes.max(1),
+            ..Self::default()
+        }
+    }
+
+    fn handle_line(
+        &mut self,
+        line: &str,
+        model_hint: &str,
+    ) -> Result<Vec<AdapterEvent>, AdapterError> {
         let mut emitted = Vec::new();
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            return emitted;
+            return Ok(emitted);
         }
         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
             tracing::debug!("ignoring non-JSON line from claude stdout");
-            return emitted;
+            return Ok(emitted);
         };
         self.parsed_json_events += 1;
 
@@ -167,18 +244,18 @@ impl ClaudeStreamAccumulator {
         }
 
         let Some(event_type) = val.get("type").and_then(Value::as_str) else {
-            return emitted;
+            return Ok(emitted);
         };
 
         match event_type {
             "stream_event" => {
-                self.handle_stream_event(&val, &mut emitted);
+                self.handle_stream_event(&val, &mut emitted)?;
             }
             "assistant" => {
-                self.handle_assistant_event(&val, &mut emitted);
+                self.handle_assistant_event(&val, &mut emitted)?;
             }
             "result" => {
-                self.handle_result_event(&val, model_hint);
+                self.handle_result_event(&val, model_hint)?;
             }
             "error" => {
                 self.result_is_error = true;
@@ -188,24 +265,33 @@ impl ClaudeStreamAccumulator {
             }
             _ => {}
         }
-        emitted
+        Ok(emitted)
     }
 
-    fn handle_stream_event(&mut self, val: &Value, emitted: &mut Vec<AdapterEvent>) {
+    fn handle_stream_event(
+        &mut self,
+        val: &Value,
+        emitted: &mut Vec<AdapterEvent>,
+    ) -> Result<(), AdapterError> {
         let Some(inner) = val.get("event") else {
-            return;
+            return Ok(());
         };
         match inner.get("type").and_then(Value::as_str) {
             Some("content_block_delta") => {
                 let Some(delta) = inner.get("delta") else {
-                    return;
+                    return Ok(());
                 };
                 match delta.get("type").and_then(Value::as_str) {
                     Some("text_delta") => {
                         if let Some(text) = delta.get("text").and_then(Value::as_str) {
                             if !text.is_empty() {
+                                append_bounded(
+                                    &mut self.streamed_text,
+                                    text,
+                                    self.max_final_text_bytes,
+                                    "final_text",
+                                )?;
                                 self.saw_stream_text_delta = true;
-                                self.streamed_text.push_str(text);
                                 emitted.push(AdapterEvent::OutputDelta(text.to_owned()));
                             }
                         }
@@ -213,8 +299,13 @@ impl ClaudeStreamAccumulator {
                     Some("thinking_delta") => {
                         if let Some(thinking) = delta.get("thinking").and_then(Value::as_str) {
                             if !thinking.is_empty() {
+                                append_bounded(
+                                    &mut self.streamed_reasoning,
+                                    thinking,
+                                    self.max_reasoning_bytes,
+                                    "reasoning_text",
+                                )?;
                                 self.saw_stream_reasoning_delta = true;
-                                self.streamed_reasoning.push_str(thinking);
                                 emitted.push(AdapterEvent::ReasoningDelta(thinking.to_owned()));
                             }
                         }
@@ -223,22 +314,41 @@ impl ClaudeStreamAccumulator {
                 }
             }
             Some("message_start") => {
-                if let Some(usage) = inner
-                    .get("message")
-                    .and_then(|m| m.get("usage"))
-                    .and_then(parse_claude_usage)
-                {
-                    self.last_turn_usage = Some(usage);
+                if let Some(msg) = inner.get("message") {
+                    if let Some(m) = msg
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.last_assistant_model = Some(m.to_owned());
+                    }
+                    if let Some(usage) = msg.get("usage").and_then(parse_claude_usage) {
+                        self.last_turn_usage = Some(usage);
+                    }
                 }
             }
             _ => {}
         }
+        Ok(())
     }
 
-    fn handle_assistant_event(&mut self, val: &Value, emitted: &mut Vec<AdapterEvent>) {
+    fn handle_assistant_event(
+        &mut self,
+        val: &Value,
+        emitted: &mut Vec<AdapterEvent>,
+    ) -> Result<(), AdapterError> {
         let Some(msg) = val.get("message") else {
-            return;
+            return Ok(());
         };
+        if let Some(m) = msg
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.last_assistant_model = Some(m.to_owned());
+        }
         if let Some(usage) = msg.get("usage").and_then(parse_claude_usage) {
             self.last_turn_usage = Some(usage);
         }
@@ -248,7 +358,12 @@ impl ClaudeStreamAccumulator {
                     Some("text") => {
                         if let Some(text) = block.get("text").and_then(Value::as_str) {
                             if !text.is_empty() {
-                                self.assistant_text.push_str(text);
+                                append_bounded(
+                                    &mut self.assistant_text,
+                                    text,
+                                    self.max_final_text_bytes,
+                                    "final_text",
+                                )?;
                                 if !self.saw_stream_text_delta {
                                     emitted.push(AdapterEvent::OutputDelta(text.to_owned()));
                                 }
@@ -258,7 +373,12 @@ impl ClaudeStreamAccumulator {
                     Some("thinking") => {
                         if let Some(thinking) = block.get("thinking").and_then(Value::as_str) {
                             if !thinking.is_empty() {
-                                self.assistant_reasoning.push_str(thinking);
+                                append_bounded(
+                                    &mut self.assistant_reasoning,
+                                    thinking,
+                                    self.max_reasoning_bytes,
+                                    "reasoning_text",
+                                )?;
                                 if !self.saw_stream_reasoning_delta {
                                     emitted.push(AdapterEvent::ReasoningDelta(thinking.to_owned()));
                                 }
@@ -269,9 +389,10 @@ impl ClaudeStreamAccumulator {
                 }
             }
         }
+        Ok(())
     }
 
-    fn handle_result_event(&mut self, val: &Value, model_hint: &str) {
+    fn handle_result_event(&mut self, val: &Value, model_hint: &str) -> Result<(), AdapterError> {
         if val
             .get("is_error")
             .and_then(Value::as_bool)
@@ -288,30 +409,32 @@ impl ClaudeStreamAccumulator {
         }
 
         if let Some(res_text) = val.get("result").and_then(Value::as_str) {
+            if res_text.len() > self.max_final_text_bytes {
+                return Err(AdapterError::ParseError(format!(
+                    "adapter final_text exceeded maximum limit of {} bytes",
+                    self.max_final_text_bytes
+                )));
+            }
             self.result_text = Some(res_text.to_owned());
         }
 
-        // CRITICAL (`B1`, `ADR-003`): Extract the LAST LLM iteration's usage (`usage.iterations[-1]`),
-        // never summing across iterations or reading cumulative `modelUsage` totals as numerator.
-        if let Some(usage_obj) = val.get("usage") {
-            if let Some(last_iter) = usage_obj
-                .get("iterations")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.last())
-                .and_then(parse_claude_usage)
-            {
-                self.final_iteration_usage = Some(last_iter);
-            } else if self.last_turn_usage.is_none() {
-                // Only fall back to top-level `usage` when no per-turn assistant usage was seen.
-                if let Some(top_usage) = parse_claude_usage(usage_obj) {
-                    self.final_iteration_usage = Some(top_usage);
-                }
-            }
+        // CRITICAL (`B1`, `ADR-003`, `REQ-052 R7`): Extract ONLY the LAST LLM iteration's usage
+        // (`usage.iterations[-1]`). Top-level `result.usage` without `iterations` is NOT proved to
+        // be single-turn scoped, so we NEVER promote it as an `Exact` numerator (falling back to
+        // `last_turn_usage` from the final `assistant` event or `ContextMetric::Estimated`).
+        if let Some(last_iter) = val
+            .get("usage")
+            .and_then(|u| u.get("iterations"))
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.last())
+            .and_then(parse_claude_usage)
+        {
+            self.final_iteration_usage = Some(last_iter);
         }
 
-        if let Some(window) = extract_claude_context_window(val, model_hint) {
-            self.context_window = Some(window);
-        }
+        self.context_window =
+            extract_claude_context_window(val, self.last_assistant_model.as_deref(), model_hint);
+        Ok(())
     }
 }
 
@@ -345,7 +468,14 @@ fn parse_claude_usage(val: &Value) -> Option<TokenUsage> {
     })
 }
 
-fn extract_claude_context_window(val: &Value, model_hint: &str) -> Option<u64> {
+/// Resolves an unambiguous `contextWindow` for the last LLM call (`REQ-052 R7`).
+/// Returns `None` (triggering `Estimated` fallback) if multiple models with distinct context
+/// windows are present and the active call's model cannot be uniquely identified.
+fn extract_claude_context_window(
+    val: &Value,
+    last_assistant_model: Option<&str>,
+    model_hint: &str,
+) -> Option<u64> {
     if let Some(direct) = val
         .get("contextWindow")
         .or_else(|| val.get("context_window"))
@@ -360,26 +490,60 @@ fn extract_claude_context_window(val: &Value, model_hint: &str) -> Option<u64> {
         .or_else(|| val.get("model_usage"))
         .and_then(Value::as_object)?;
 
-    // Prefer exact or substring match against `model_hint`, otherwise pick the first positive entry.
-    let mut fallback: Option<u64> = None;
-    for (model_key, entry) in model_usage {
-        let Some(window) = entry
-            .get("contextWindow")
-            .or_else(|| entry.get("context_window"))
-            .and_then(Value::as_u64)
-            .filter(|&w| w > 0)
-        else {
-            continue;
-        };
-        if !model_hint.is_empty()
-            && model_hint != DEFAULT_CLAUDE_MODEL_ID
-            && (model_key == model_hint || model_key.contains(model_hint))
-        {
-            return Some(window);
-        }
-        fallback = Some(fallback.map_or(window, |prev| prev.max(window)));
+    let entries: Vec<(&str, u64)> = model_usage
+        .iter()
+        .filter_map(|(k, entry)| {
+            entry
+                .get("contextWindow")
+                .or_else(|| entry.get("context_window"))
+                .and_then(Value::as_u64)
+                .filter(|&w| w > 0)
+                .map(|w| (k.as_str(), w))
+        })
+        .collect();
+
+    if entries.is_empty() {
+        return None;
     }
-    fallback
+
+    // 1. Exact or unambiguous match against the last observed `assistant.message.model`.
+    if let Some(model) = last_assistant_model.filter(|s| !s.is_empty()) {
+        if let Some(win) = match_unique_model_window(&entries, model) {
+            return Some(win);
+        }
+    }
+
+    // 2. Exact or unambiguous match against explicit `--model` override.
+    if !model_hint.is_empty() && model_hint != DEFAULT_CLAUDE_MODEL_ID {
+        if let Some(win) = match_unique_model_window(&entries, model_hint) {
+            return Some(win);
+        }
+    }
+
+    // 3. Unambiguous when all reported models share the exact same positive `contextWindow`.
+    let distinct: HashSet<u64> = entries.iter().map(|&(_, w)| w).collect();
+    if distinct.len() == 1 {
+        return distinct.into_iter().next();
+    }
+
+    // Multiple models with differing context windows and no proven active model -> fall back to
+    // `Estimated` instead of guessing the max window (`REQ-052 R7`).
+    None
+}
+
+fn match_unique_model_window(entries: &[(&str, u64)], needle: &str) -> Option<u64> {
+    if let Some(&(_, w)) = entries.iter().find(|&&(k, _)| k == needle) {
+        return Some(w);
+    }
+    let partial: HashSet<u64> = entries
+        .iter()
+        .filter(|&&(k, _)| k.contains(needle) || needle.contains(k))
+        .map(|&(_, w)| w)
+        .collect();
+    if partial.len() == 1 {
+        return partial.into_iter().next();
+    }
+    None
 }
 
 fn extract_error_string(val: &Value) -> Option<String> {
@@ -445,13 +609,18 @@ impl AgentAdapter for ClaudeCodeAdapter {
             extra_allowed_env_keys: CLAUDE_ALLOWED_ENV_KEYS.to_vec(),
             extra_env: Vec::new(),
             timeout: req.timeout,
+            max_stdout_line_bytes: None,
+            max_stdout_total_bytes: Some(self.config.max_stdout_total_bytes),
         };
 
-        let mut acc = ClaudeStreamAccumulator::default();
+        let mut acc = ClaudeStreamAccumulator::with_limits(
+            self.config.max_final_text_bytes,
+            self.config.max_reasoning_bytes,
+        );
         let model_hint = self.config.model_id.clone();
 
         let outcome = run_managed_process(spec, cancel, &events, |line| {
-            Ok(acc.handle_line(&line, &model_hint))
+            acc.handle_line(&line, &model_hint)
         })
         .await?;
 
@@ -526,7 +695,9 @@ impl AgentAdapter for ClaudeCodeAdapter {
 mod tests {
     use nexus_protocol::{ContextMetric, TokenUsage};
 
-    use super::{ClaudeStreamAccumulator, DEFAULT_CLAUDE_MODEL_ID};
+    use super::{
+        ClaudeCodeAdapter, ClaudeCodeConfig, ClaudeStreamAccumulator, DEFAULT_CLAUDE_MODEL_ID,
+    };
     use crate::adapter::AdapterEvent;
     use crate::adapters::exact_context_metric;
 
@@ -544,7 +715,10 @@ mod tests {
         ];
 
         for line in lines {
-            deltas.extend(acc.handle_line(line, DEFAULT_CLAUDE_MODEL_ID));
+            deltas.extend(
+                acc.handle_line(line, DEFAULT_CLAUDE_MODEL_ID)
+                    .expect("line ok"),
+            );
         }
 
         assert_eq!(acc.session_id.as_deref(), Some("sess-claude-42"));
@@ -559,8 +733,6 @@ mod tests {
             ]
         );
 
-        // Last iteration = 2000 + 3000 + 15000 = 20,000 / 200,000 = 10.0%
-        // (NOT cumulative 350,000 or modelUsage 999,999!)
         let usage = acc.final_iteration_usage.expect("last iteration usage");
         assert_eq!(
             usage,
@@ -577,5 +749,60 @@ mod tests {
         )
         .expect("exact metric");
         assert_eq!(metric, ContextMetric::Exact { pct: 10.0 });
+    }
+
+    #[test]
+    fn claude_falls_back_to_estimated_when_top_level_usage_or_multi_model_window_ambiguous() {
+        // 1. Top-level `result.usage` without `iterations` or `assistant.message.usage` must NOT
+        //    produce an exact numerator (`REQ-052 R7`).
+        let mut acc1 = ClaudeStreamAccumulator::default();
+        acc1.handle_line(
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"Done","usage":{"input_tokens":90000,"output_tokens":200},"modelUsage":{"claude-sonnet":{"contextWindow":200000}}}"#,
+            DEFAULT_CLAUDE_MODEL_ID,
+        )
+        .expect("line ok");
+        assert!(acc1.final_iteration_usage.is_none());
+        assert!(acc1.last_turn_usage.is_none());
+
+        // 2. Multiple models with different contextWindow sizes and no proven active model must
+        //    yield `context_window == None` (`REQ-052 R7`).
+        let mut acc2 = ClaudeStreamAccumulator::default();
+        acc2.handle_line(
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"Done","usage":{"iterations":[{"input_tokens":20000,"output_tokens":100}]},"modelUsage":{"claude-haiku":{"contextWindow":200000},"claude-opus-1m":{"contextWindow":1000000}}}"#,
+            DEFAULT_CLAUDE_MODEL_ID,
+        )
+        .expect("line ok");
+        assert!(acc2.final_iteration_usage.is_some());
+        assert!(acc2.context_window.is_none());
+
+        // 3. When `assistant.message.model` identifies the last call's model, that model's exact
+        //    contextWindow is selected even when multiple models exist.
+        let mut acc3 = ClaudeStreamAccumulator::default();
+        acc3.handle_line(
+            r#"{"type":"assistant","message":{"model":"claude-haiku","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":20000,"output_tokens":10}}}"#,
+            DEFAULT_CLAUDE_MODEL_ID,
+        )
+        .expect("assistant ok");
+        acc3.handle_line(
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","modelUsage":{"claude-haiku":{"contextWindow":200000},"claude-opus-1m":{"contextWindow":1000000}}}"#,
+            DEFAULT_CLAUDE_MODEL_ID,
+        )
+        .expect("result ok");
+        assert_eq!(acc3.context_window, Some(200_000));
+    }
+
+    #[test]
+    fn claude_rejects_conflicting_policy_extra_args() {
+        let bad = ClaudeCodeConfig {
+            extra_args: vec!["--dangerously-skip-permissions".to_owned()],
+            ..ClaudeCodeConfig::default()
+        };
+        assert!(ClaudeCodeAdapter::try_new(bad).is_err());
+
+        let bad2 = ClaudeCodeConfig {
+            extra_args: vec!["--permission-mode=bypassPermissions".to_owned()],
+            ..ClaudeCodeConfig::default()
+        };
+        assert!(ClaudeCodeAdapter::try_new(bad2).is_err());
     }
 }

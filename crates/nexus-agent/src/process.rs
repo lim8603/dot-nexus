@@ -1,5 +1,6 @@
-//! Safe child-process execution, Clean Env isolation, stdin EOF closing, and
-//! process-tree cancellation (`ADR-003`, `interface_contract.md` §5, `R1`, `R7`).
+//! Safe child-process execution, Clean Env isolation, canonical worktree validation,
+//! stdin EOF closing, bounded streaming output, and process-tree cancellation
+//! (`ADR-003`, `interface_contract.md` §5, `R1`, `R7`, `REQ-052 R1/R3/R4`).
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -17,13 +18,16 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::adapter::{AdapterError, AdapterEvent};
-use crate::daemon::validate_worktree_path;
+use crate::daemon::validate_and_canonicalize_worktree;
 
 /// Maximum stderr bytes retained for diagnostic failure messages (`64 KiB`).
 const MAX_CAPTURED_STDERR_BYTES: usize = 64 * 1024;
 
-/// Maximum single stdout line length accepted during streaming reads (`2 MiB`).
-const MAX_STDOUT_LINE_BYTES: usize = 2 * 1024 * 1024;
+/// Default maximum single stdout line length accepted during streaming reads (`2 MiB`).
+pub const DEFAULT_MAX_STDOUT_LINE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Default maximum cumulative stdout bytes accepted per single process run (`8 MiB`, `REQ-052 R4`).
+pub const DEFAULT_MAX_STDOUT_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum time to wait for graceful `SIGTERM` exit on Unix before escalating to `SIGKILL`.
 #[cfg(unix)]
@@ -104,7 +108,7 @@ pub struct ManagedProcessSpec {
     pub program: OsString,
     /// Explicit argv entries (no shell interpolation).
     pub args: Vec<OsString>,
-    /// Isolated working directory outside `.nexus/`.
+    /// Isolated working directory outside `.nexus/` (canonicalized before spawn).
     pub worktree_path: PathBuf,
     /// Optional bytes written to stdin, immediately followed by EOF drop.
     pub stdin_bytes: Option<Vec<u8>>,
@@ -114,6 +118,10 @@ pub struct ManagedProcessSpec {
     pub extra_env: Vec<(String, String)>,
     /// Hard wall-clock timeout for the entire invocation.
     pub timeout: Duration,
+    /// Optional override for maximum single stdout line bytes (defaults to `2 MiB`).
+    pub max_stdout_line_bytes: Option<usize>,
+    /// Optional override for maximum cumulative stdout bytes across the run (defaults to `8 MiB`).
+    pub max_stdout_total_bytes: Option<usize>,
 }
 
 /// Exit summary returned by [`run_managed_process`].
@@ -212,9 +220,59 @@ fn canonical_env_key(key: &str) -> String {
     }
 }
 
+/// Drop guard ensuring the ENTIRE OS process tree (Unix process group via `killpg(SIGKILL)` /
+/// Windows Job Object via `TerminateJobObject`) is synchronously signalled if the owning future
+/// is ever dropped before explicit cleanup completes (`REQ-052 R1`).
+struct ManagedChildGuard {
+    child: Box<dyn TokioChildWrapper>,
+    stdin_task: Option<tokio::task::JoinHandle<()>>,
+    stderr_task: Option<tokio::task::JoinHandle<(String, bool)>>,
+    cleaned_up: bool,
+}
+
+impl ManagedChildGuard {
+    fn new(child: Box<dyn TokioChildWrapper>) -> Self {
+        Self {
+            child,
+            stdin_task: None,
+            stderr_task: None,
+            cleaned_up: false,
+        }
+    }
+
+    async fn cleanup(&mut self) {
+        if let Some(task) = self.stdin_task.take() {
+            task.abort();
+        }
+        terminate_child_tree(&mut self.child).await;
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+        self.cleaned_up = true;
+    }
+}
+
+impl Drop for ManagedChildGuard {
+    fn drop(&mut self) {
+        if !self.cleaned_up {
+            if let Some(task) = self.stdin_task.take() {
+                task.abort();
+            }
+            // Calls `ProcessGroupChild::start_kill()` (`killpg(-pgid, SIGKILL)`) on Unix
+            // and `JobObjectChild::start_kill()` (`TerminateJobObject`) on Windows.
+            let _ = self.child.start_kill();
+            if let Some(task) = self.stderr_task.take() {
+                task.abort();
+            }
+            self.cleaned_up = true;
+        }
+    }
+}
+
 /// Spawns a child process inside an OS process-tree containment boundary (Windows Job Object /
-/// Unix process group), writes stdin and immediately closes EOF, streams stdout line-by-line,
-/// and terminates the entire process tree on cancellation or timeout.
+/// Unix process group), writes stdin and immediately closes EOF, streams bounded stdout
+/// line-by-line, and terminates the entire process tree on cancellation, timeout, limit
+/// violation, or drop (`REQ-052 R1/R3/R4`).
 pub async fn run_managed_process<F>(
     spec: ManagedProcessSpec,
     cancel: CancellationToken,
@@ -230,16 +288,27 @@ where
         ));
     }
 
-    validate_worktree_path(&spec.worktree_path).map_err(|err| {
-        AdapterError::BackendFailure(format!("invalid adapter worktree: {}", err.message))
-    })?;
+    // Validate and canonicalize the worktree path, using the verified physical directory as `cwd`
+    // (`REQ-052 R3`).
+    let canonical_worktree =
+        validate_and_canonicalize_worktree(&spec.worktree_path).map_err(|err| {
+            AdapterError::BackendFailure(format!("invalid adapter worktree: {}", err.message))
+        })?;
 
     let clean_env = build_clean_env(&spec.extra_allowed_env_keys, &spec.extra_env)?;
     let has_stdin = spec.stdin_bytes.is_some();
+    let max_line_bytes = spec
+        .max_stdout_line_bytes
+        .unwrap_or(DEFAULT_MAX_STDOUT_LINE_BYTES)
+        .max(1);
+    let max_total_bytes = spec
+        .max_stdout_total_bytes
+        .unwrap_or(DEFAULT_MAX_STDOUT_TOTAL_BYTES)
+        .max(1);
 
     let mut wrapped = TokioCommandWrap::with_new(&spec.program, |cmd| {
         cmd.args(&spec.args)
-            .current_dir(&spec.worktree_path)
+            .current_dir(&canonical_worktree)
             .env_clear()
             .envs(clean_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .stdin(if has_stdin {
@@ -261,29 +330,28 @@ where
     }
     wrapped.wrap(KillOnDrop);
 
-    let mut child = wrapped.spawn().map_err(|err| {
+    let child = wrapped.spawn().map_err(|err| {
         AdapterError::BackendFailure(format!(
             "failed to spawn '{}': {err}",
             spec.program.to_string_lossy()
         ))
     })?;
+    let mut guard = ManagedChildGuard::new(child);
 
     // Write prompt to stdin and drop immediately to close EOF (prevents Claude 3s stdin stall).
-    let stdin_task = if let Some(bytes) = spec.stdin_bytes {
-        child.stdin().take().map(|mut stdin| {
+    if let Some(bytes) = spec.stdin_bytes {
+        guard.stdin_task = guard.child.stdin().take().map(|mut stdin| {
             tokio::spawn(async move {
                 let _ = stdin.write_all(&bytes).await;
                 let _ = stdin.flush().await;
                 let _ = stdin.shutdown().await;
                 drop(stdin);
             })
-        })
-    } else {
-        None
-    };
+        });
+    }
 
     // Drain stderr continuously while retaining up to `MAX_CAPTURED_STDERR_BYTES`.
-    let stderr_task = child.stderr().take().map(|mut stderr| {
+    guard.stderr_task = guard.child.stderr().take().map(|mut stderr| {
         tokio::spawn(async move {
             let mut captured = Vec::new();
             let mut truncated = false;
@@ -309,33 +377,42 @@ where
         })
     });
 
-    let stdout = child.stdout().take().ok_or_else(|| {
-        AdapterError::BackendFailure("spawned child process missing piped stdout".to_owned())
-    })?;
+    let stdout = match guard.child.stdout().take() {
+        Some(stdout) => stdout,
+        None => {
+            guard.cleanup().await;
+            return Err(AdapterError::BackendFailure(
+                "spawned child process missing piped stdout".to_owned(),
+            ));
+        }
+    };
     let mut reader = BufReader::new(stdout);
     let mut line_buf = Vec::with_capacity(4096);
+    let mut total_stdout_bytes = 0usize;
     let deadline = tokio::time::Instant::now() + spec.timeout;
 
-    // Stream stdout lines while racing against cancellation and hard timeout.
+    // Stream stdout lines while enforcing per-line and cumulative per-run byte limits,
+    // cancellation, and hard timeout (`REQ-052 R1/R4`).
     loop {
         line_buf.clear();
+        let remaining_total = max_total_bytes.saturating_sub(total_stdout_bytes);
         let read_result = tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                cleanup_child_and_tasks(&mut child, stdin_task, stderr_task).await;
+                guard.cleanup().await;
                 return Err(AdapterError::Cancelled("cancelled while reading adapter stdout".to_owned()));
             }
             () = tokio::time::sleep_until(deadline) => {
-                cleanup_child_and_tasks(&mut child, stdin_task, stderr_task).await;
+                guard.cleanup().await;
                 return Err(AdapterError::TimedOut(spec.timeout));
             }
-            res = read_bounded_line(&mut reader, &mut line_buf, MAX_STDOUT_LINE_BYTES) => res,
+            res = read_bounded_line(&mut reader, &mut line_buf, max_line_bytes, remaining_total, max_total_bytes) => res,
         };
 
         match read_result {
             Ok(0) => break,
-            Ok(_) => {
-                // Trim trailing `\n` and `\r`.
+            Ok(n) => {
+                total_stdout_bytes = total_stdout_bytes.saturating_add(n);
                 while matches!(line_buf.last(), Some(b'\n' | b'\r')) {
                     line_buf.pop();
                 }
@@ -346,11 +423,11 @@ where
                             tokio::select! {
                                 biased;
                                 () = cancel.cancelled() => {
-                                    cleanup_child_and_tasks(&mut child, stdin_task, stderr_task).await;
+                                    guard.cleanup().await;
                                     return Err(AdapterError::Cancelled("cancelled while forwarding adapter event".to_owned()));
                                 }
                                 () = tokio::time::sleep_until(deadline) => {
-                                    cleanup_child_and_tasks(&mut child, stdin_task, stderr_task).await;
+                                    guard.cleanup().await;
                                     return Err(AdapterError::TimedOut(spec.timeout));
                                 }
                                 _ = events.send(ev) => {}
@@ -358,13 +435,13 @@ where
                         }
                     }
                     Err(err) => {
-                        cleanup_child_and_tasks(&mut child, stdin_task, stderr_task).await;
+                        guard.cleanup().await;
                         return Err(err);
                     }
                 }
             }
             Err(err) => {
-                cleanup_child_and_tasks(&mut child, stdin_task, stderr_task).await;
+                guard.cleanup().await;
                 return Err(err);
             }
         }
@@ -374,25 +451,72 @@ where
     let status = tokio::select! {
         biased;
         () = cancel.cancelled() => {
-            cleanup_child_and_tasks(&mut child, stdin_task, stderr_task).await;
+            guard.cleanup().await;
             return Err(AdapterError::Cancelled("cancelled while waiting for adapter exit".to_owned()));
         }
         () = tokio::time::sleep_until(deadline) => {
-            cleanup_child_and_tasks(&mut child, stdin_task, stderr_task).await;
+            guard.cleanup().await;
             return Err(AdapterError::TimedOut(spec.timeout));
         }
-        wait_res = Box::into_pin(child.wait()) => {
-            wait_res.map_err(|err| AdapterError::BackendFailure(format!("failed waiting for child process: {err}")))?
+        wait_res = Box::into_pin(guard.child.wait()) => {
+            match wait_res {
+                Ok(status) => status,
+                Err(err) => {
+                    guard.cleanup().await;
+                    return Err(AdapterError::BackendFailure(format!(
+                        "failed waiting for child process: {err}"
+                    )));
+                }
+            }
         }
     };
 
-    if let Some(task) = stdin_task {
-        let _ = task.await;
+    // Wait for stdin and stderr drain tasks under the SAME cancellation and deadline guard
+    // (`REQ-052 R1`) so an orphaned descendant holding stderr open cannot hang indefinitely.
+    if let Some(mut stdin_task) = guard.stdin_task.take() {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                stdin_task.abort();
+                guard.cleanup().await;
+                return Err(AdapterError::Cancelled("cancelled while flushing adapter stdin".to_owned()));
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                stdin_task.abort();
+                guard.cleanup().await;
+                return Err(AdapterError::TimedOut(spec.timeout));
+            }
+            _ = &mut stdin_task => {}
+        }
     }
-    let (stderr_excerpt, stderr_truncated) = match stderr_task {
-        Some(task) => task.await.unwrap_or_default(),
-        None => (String::new(), false),
+
+    let (stderr_excerpt, stderr_truncated) = if let Some(mut stderr_task) = guard.stderr_task.take()
+    {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                stderr_task.abort();
+                guard.cleanup().await;
+                return Err(AdapterError::Cancelled("cancelled while draining adapter stderr".to_owned()));
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                stderr_task.abort();
+                guard.cleanup().await;
+                return Err(AdapterError::TimedOut(spec.timeout));
+            }
+            res = &mut stderr_task => res.unwrap_or_default(),
+        }
+    } else {
+        (String::new(), false)
     };
+
+    // On Unix, send one final `SIGKILL` to the process group even after leader wait returns so
+    // any reparented/detached descendants sharing the pgid are guaranteed terminated (`REQ-052 R1`).
+    #[cfg(unix)]
+    {
+        let _ = guard.child.start_kill();
+    }
+    guard.cleaned_up = true;
 
     Ok(ManagedProcessOutcome {
         status,
@@ -404,7 +528,9 @@ where
 async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
     buf: &mut Vec<u8>,
-    max_bytes: usize,
+    max_line_bytes: usize,
+    remaining_total_bytes: usize,
+    max_total_bytes: usize,
 ) -> Result<usize, AdapterError> {
     let mut total = 0usize;
     loop {
@@ -420,9 +546,14 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
             Some(pos) => pos + 1,
             None => available.len(),
         };
-        if total.saturating_add(consume_len) > max_bytes {
+        if total.saturating_add(consume_len) > max_line_bytes {
             return Err(AdapterError::ParseError(format!(
-                "adapter stdout line exceeded maximum limit of {max_bytes} bytes"
+                "adapter stdout line exceeded maximum limit of {max_line_bytes} bytes"
+            )));
+        }
+        if total.saturating_add(consume_len) > remaining_total_bytes {
+            return Err(AdapterError::ParseError(format!(
+                "adapter stdout exceeded maximum cumulative limit of {max_total_bytes} bytes"
             )));
         }
         buf.extend_from_slice(&available[..consume_len]);
@@ -434,34 +565,31 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
     }
 }
 
-async fn cleanup_child_and_tasks(
-    child: &mut Box<dyn TokioChildWrapper>,
-    stdin_task: Option<tokio::task::JoinHandle<()>>,
-    stderr_task: Option<tokio::task::JoinHandle<(String, bool)>>,
-) {
-    if let Some(task) = stdin_task {
-        task.abort();
-    }
-    terminate_child_tree(child).await;
-    if let Some(task) = stderr_task {
-        task.abort();
-    }
-}
-
 /// Terminates the entire child process tree (Windows Job Object / Unix process group).
 async fn terminate_child_tree(child: &mut Box<dyn TokioChildWrapper>) {
     #[cfg(unix)]
     {
-        // Send SIGTERM to the entire process group first, then escalate to SIGKILL.
+        // Send SIGTERM to the entire process group first (`killpg(-pgid, SIGTERM)`).
         let _ = child.signal(15);
-        if tokio::time::timeout(UNIX_SIGTERM_GRACE, Box::into_pin(child.wait()))
-            .await
-            .is_ok()
-        {
+        let graceful_ok = matches!(
+            tokio::time::timeout(UNIX_SIGTERM_GRACE, Box::into_pin(child.wait())).await,
+            Ok(Ok(_))
+        );
+        if graceful_ok {
+            // Even if the leader exited cleanly, force-kill any surviving reparented descendants
+            // still belonging to the process group (`REQ-052 R1`).
+            let _ = child.start_kill();
             return;
         }
+        // Grace period expired or `wait()` failed: escalate to `killpg(-pgid, SIGKILL)` + reap.
+        let _ = Box::into_pin(child.kill()).await;
+        let _ = child.start_kill();
+        return;
     }
-    let _ = Box::into_pin(child.kill()).await;
+    #[cfg(not(unix))]
+    {
+        let _ = Box::into_pin(child.kill()).await;
+    }
 }
 
 #[cfg(test)]
