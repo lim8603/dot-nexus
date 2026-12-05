@@ -3383,3 +3383,711 @@ async fn mcp_r1_and_r3_lost_origin_with_overlapping_reacquire_and_confirm_faults
     proxy_task.abort();
     hub.shutdown().await;
 }
+
+/// Async writer that fails with `BrokenPipe` BEFORE a complete NDJSON line (`\n`) is ever
+/// written, proving pre-newline visibility boundaries (`REQ-060 R2`).
+struct PreNewlineFaultWriter {
+    buf: Arc<std::sync::Mutex<Vec<u8>>>,
+    max_bytes: usize,
+}
+
+impl tokio::io::AsyncWrite for PreNewlineFaultWriter {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let mut guard = self.buf.lock().expect("lock");
+        if guard.len() >= self.max_bytes {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "injected pre-newline stdout failure",
+            )));
+        }
+        let remaining = self.max_bytes - guard.len();
+        let take = buf.len().min(remaining);
+        guard.extend_from_slice(&buf[..take]);
+        std::task::Poll::Ready(Ok(take))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn mcp_req060_r1_confirm_lost_response_and_batch_partial_confirm_release_unpublished_locks() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hub = TestHub::start(false).await;
+    let hub_addr = hub.addr;
+
+    let lost_confirm_hits = Arc::new(AtomicUsize::new(0));
+    let batch_b_503_hits = Arc::new(AtomicUsize::new(0));
+    let lost_confirm_committed = Arc::new(tokio::sync::Notify::new());
+    let lost_confirm_release_drop = Arc::new(tokio::sync::Notify::new());
+    let batch_a_confirmed = Arc::new(tokio::sync::Notify::new());
+    let batch_b_allow_503 = Arc::new(tokio::sync::Notify::new());
+
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind proxy");
+    let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+
+    let lost_hits_c = Arc::clone(&lost_confirm_hits);
+    let b503_hits_c = Arc::clone(&batch_b_503_hits);
+    let lost_committed_c = Arc::clone(&lost_confirm_committed);
+    let lost_drop_c = Arc::clone(&lost_confirm_release_drop);
+    let ba_conf_c = Arc::clone(&batch_a_confirmed);
+    let bb_allow_c = Arc::clone(&batch_b_allow_503);
+
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut client_stream, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            let lost_hits_i = Arc::clone(&lost_hits_c);
+            let b503_hits_i = Arc::clone(&b503_hits_c);
+            let lost_committed_i = Arc::clone(&lost_committed_c);
+            let lost_drop_i = Arc::clone(&lost_drop_c);
+            let ba_conf_i = Arc::clone(&ba_conf_c);
+            let bb_allow_i = Arc::clone(&bb_allow_c);
+            tokio::spawn(async move {
+                let mut head = Vec::with_capacity(2048);
+                let mut byte = [0u8; 1];
+                while head.len() < 16 * 1024 {
+                    match client_stream.read(&mut byte).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {
+                            head.push(byte[0]);
+                            if head.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let head_str = String::from_utf8_lossy(&head);
+                let first_line = head_str.lines().next().unwrap_or("");
+                let content_len: usize = head_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.eq_ignore_ascii_case("content-length") {
+                            v.trim().parse().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+
+                // Batch item B confirm: hold first 503 until test queues waiter behind A, then
+                // permanently return HTTP 503 on all attempts.
+                if first_line.starts_with("POST /api/v1/locks/r60-batch-b/confirm") {
+                    if content_len > 0 {
+                        let mut drain = vec![0u8; content_len];
+                        let _ = client_stream.read_exact(&mut drain).await;
+                    }
+                    let hit = b503_hits_i.fetch_add(1, Ordering::SeqCst);
+                    if hit == 0 {
+                        bb_allow_i.notified().await;
+                    }
+                    let _ = client_stream
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = client_stream.shutdown().await;
+                    return;
+                }
+
+                let Ok(mut upstream) = tokio::net::TcpStream::connect(hub_addr).await else {
+                    return;
+                };
+                let is_ws = head_str
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("upgrade: websocket"));
+                let forwarded_head: Vec<u8> = if is_ws {
+                    head.clone()
+                } else {
+                    let mut out = String::new();
+                    for line in head_str.split("\r\n") {
+                        if line.is_empty() || line.to_ascii_lowercase().starts_with("connection:") {
+                            continue;
+                        }
+                        out.push_str(line);
+                        out.push_str("\r\n");
+                    }
+                    out.push_str("Connection: close\r\n\r\n");
+                    out.into_bytes()
+                };
+                if upstream.write_all(&forwarded_head).await.is_err() {
+                    return;
+                }
+
+                // Single-call Case: forward `POST /confirm` to real hub so SQLite commits
+                // `delivery_confirmed = 1, confirmed_by_request_id = rid`, drain hub's HTTP 200,
+                // then drop the client socket without forwarding the response (all 3 attempts!).
+                if first_line.starts_with("POST /api/v1/locks/r60-lost-confirm/confirm") {
+                    if content_len > 0 {
+                        let mut body = vec![0u8; content_len];
+                        if client_stream.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        if upstream.write_all(&body).await.is_err() {
+                            return;
+                        }
+                    }
+                    let mut hub_resp = Vec::new();
+                    let _ = upstream.read_to_end(&mut hub_resp).await;
+                    let hit = lost_hits_i.fetch_add(1, Ordering::SeqCst);
+                    if hit == 0 {
+                        lost_committed_i.notify_one();
+                        lost_drop_i.notified().await;
+                    }
+                    let _ = client_stream.shutdown().await;
+                    return;
+                }
+
+                // Batch item A confirm: forward to hub normally, notify test once hub committed.
+                if first_line.starts_with("POST /api/v1/locks/r60-batch-a/confirm") {
+                    if content_len > 0 {
+                        let mut body = vec![0u8; content_len];
+                        if client_stream.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        if upstream.write_all(&body).await.is_err() {
+                            return;
+                        }
+                    }
+                    let mut hub_resp = Vec::new();
+                    if upstream.read_to_end(&mut hub_resp).await.is_ok() {
+                        let _ = client_stream.write_all(&hub_resp).await;
+                        let _ = client_stream.shutdown().await;
+                        ba_conf_i.notify_one();
+                    }
+                    return;
+                }
+
+                let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream).await;
+            });
+        }
+    });
+
+    let proxy_url = format!("http://{proxy_addr}");
+
+    let mut cfg_obs = McpServerConfig::with_defaults(hub.base_url(), "mcp-r60-r1-obs");
+    cfg_obs.worker_token = Some(hub.worker_token.clone());
+    let mut observer = McpClientHarness::spawn(cfg_obs).await;
+    observer.wait_connected().await;
+
+    let mut cfg_waiter = McpServerConfig::with_defaults(hub.base_url(), "mcp-r60-r1-waiter");
+    cfg_waiter.worker_token = Some(hub.worker_token.clone());
+    let mut waiter = McpClientHarness::spawn(cfg_waiter).await;
+    waiter.wait_connected().await;
+
+    // --- Case 1: Single call `/confirm` commits on hub, then response is lost on all 3 attempts.
+    {
+        let mut cfg_w1 = McpServerConfig::with_defaults(&proxy_url, "mcp-r60-r1-single");
+        cfg_w1.worker_token = Some(hub.worker_token.clone());
+        let server1 = McpServer::try_new(cfg_w1).expect("cfg");
+        let (mut stdin_w, stdin_r) = tokio::io::duplex(16 * 1024);
+        let (stdout_w, mut stdout_r) = tokio::io::duplex(16 * 1024);
+        let (obs_tx, obs_rx) = oneshot::channel();
+        let shutdown = CancellationToken::new();
+        let s_shutdown = shutdown.clone();
+        let server_task = tokio::spawn(async move {
+            server1
+                .serve_io(stdin_r, stdout_w, s_shutdown, Some(obs_tx))
+                .await
+        });
+        let captured = tokio::spawn(async move {
+            let mut out = Vec::new();
+            let _ = stdout_r.read_to_end(&mut out).await;
+            out
+        });
+        let mut session_rx = obs_rx.await.expect("obs");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if session_rx.borrow().is_connected() {
+                    break;
+                }
+                session_rx.changed().await.expect("watch");
+            }
+        })
+        .await
+        .expect("w1 connected");
+
+        let req = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": "r60-lost-1",
+            "method": "tools/call",
+            "params": {
+                "name": "acquire_lock",
+                "arguments": { "resource": "r60-lost-confirm", "ttl_sec": 300, "wait_timeout_sec": 0 }
+            }
+        }))
+        .expect("json");
+        stdin_w.write_all(req.as_bytes()).await.expect("w");
+        stdin_w.write_all(b"\n").await.expect("nl");
+        stdin_w.flush().await.expect("fl");
+
+        tokio::time::timeout(Duration::from_secs(5), lost_confirm_committed.notified())
+            .await
+            .expect("hub committed confirm before drop");
+
+        // Queue waiter behind the now-confirmed-on-hub-but-unpublished lock.
+        let q = waiter
+            .call_tool(
+                json!("w-q1"),
+                "acquire_lock",
+                json!({ "resource": "r60-lost-confirm", "wait_timeout_sec": 0 }),
+            )
+            .await;
+        assert_eq!(q["result"]["structuredContent"]["status"], "queued");
+
+        lost_confirm_release_drop.notify_one();
+
+        let exit = tokio::time::timeout(Duration::from_secs(8), server_task)
+            .await
+            .expect("w1 must terminate on lost confirm response")
+            .expect("join1");
+        assert!(exit.is_ok());
+        drop(stdin_w);
+
+        let bytes = captured.await.expect("cap1");
+        assert!(
+            bytes.is_empty(),
+            "0 bytes of success may be emitted on lost confirm response: {:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert!(lost_confirm_hits.load(Ordering::SeqCst) >= 3);
+
+        // Waiter MUST be atomically promoted by `rollback_confirmed = true`!
+        let locks = observer
+            .call_tool(json!(101), "list_locks", json!({}))
+            .await;
+        assert!(
+            locks["result"]["structuredContent"]["locks"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|l| {
+                    l["resource_name"] == "r60-lost-confirm"
+                        && l["owner_worker_id"] == "mcp-r60-r1-waiter"
+                })),
+            "unpublished confirmed lock after lost confirm response MUST be released and promote waiter: {locks}"
+        );
+    }
+
+    // --- Case 2: Batch `[A, B]` where A confirms `200 confirmed:true` on hub while B fails 503.
+    {
+        let mut cfg_w2 = McpServerConfig::with_defaults(&proxy_url, "mcp-r60-r1-batch");
+        cfg_w2.worker_token = Some(hub.worker_token.clone());
+        let server2 = McpServer::try_new(cfg_w2).expect("cfg");
+        let (mut stdin_w, stdin_r) = tokio::io::duplex(16 * 1024);
+        let (stdout_w, mut stdout_r) = tokio::io::duplex(16 * 1024);
+        let (obs_tx, obs_rx) = oneshot::channel();
+        let shutdown = CancellationToken::new();
+        let s_shutdown = shutdown.clone();
+        let server_task = tokio::spawn(async move {
+            server2
+                .serve_io(stdin_r, stdout_w, s_shutdown, Some(obs_tx))
+                .await
+        });
+        let captured = tokio::spawn(async move {
+            let mut out = Vec::new();
+            let _ = stdout_r.read_to_end(&mut out).await;
+            out
+        });
+        let mut session_rx = obs_rx.await.expect("obs");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if session_rx.borrow().is_connected() {
+                    break;
+                }
+                session_rx.changed().await.expect("watch");
+            }
+        })
+        .await
+        .expect("w2 connected");
+
+        let batch = serde_json::to_string(&json!([
+            {
+                "jsonrpc": "2.0",
+                "id": "r60-ba",
+                "method": "tools/call",
+                "params": {
+                    "name": "acquire_lock",
+                    "arguments": { "resource": "r60-batch-a", "ttl_sec": 300, "wait_timeout_sec": 0 }
+                }
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": "r60-bb",
+                "method": "tools/call",
+                "params": {
+                    "name": "acquire_lock",
+                    "arguments": { "resource": "r60-batch-b", "ttl_sec": 300, "wait_timeout_sec": 0 }
+                }
+            }
+        ]))
+        .expect("json");
+        stdin_w.write_all(batch.as_bytes()).await.expect("w");
+        stdin_w.write_all(b"\n").await.expect("nl");
+        stdin_w.flush().await.expect("fl");
+
+        tokio::time::timeout(Duration::from_secs(5), batch_a_confirmed.notified())
+            .await
+            .expect("batch A confirmed on hub");
+
+        let q_a = waiter
+            .call_tool(
+                json!("w-qa"),
+                "acquire_lock",
+                json!({ "resource": "r60-batch-a", "wait_timeout_sec": 0 }),
+            )
+            .await;
+        assert_eq!(q_a["result"]["structuredContent"]["status"], "queued");
+
+        batch_b_allow_503.notify_one();
+
+        let exit = tokio::time::timeout(Duration::from_secs(8), server_task)
+            .await
+            .expect("w2 must terminate on partial batch confirm transport error")
+            .expect("join2");
+        assert!(exit.is_ok());
+        drop(stdin_w);
+
+        let bytes = captured.await.expect("cap2");
+        assert!(
+            bytes.is_empty(),
+            "0 bytes may be emitted when batch confirm partially fails: {:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert!(batch_b_503_hits.load(Ordering::SeqCst) >= 3);
+
+        // Both `r60-batch-a` (promoted to waiter!) and `r60-batch-b` (removed) MUST be cleaned up!
+        let locks = observer
+            .call_tool(json!(102), "list_locks", json!({}))
+            .await;
+        let arr = locks["result"]["structuredContent"]["locks"]
+            .as_array()
+            .expect("locks arr");
+        assert!(
+            arr.iter().any(|l| {
+                l["resource_name"] == "r60-batch-a" && l["owner_worker_id"] == "mcp-r60-r1-waiter"
+            }),
+            "already-confirmed batch item A MUST be rolled back and promote waiter: {locks}"
+        );
+        assert!(
+            !arr.iter().any(|l| l["resource_name"] == "r60-batch-b"),
+            "unconfirmed batch item B MUST be cleaned up: {locks}"
+        );
+    }
+
+    waiter.close_stdin_and_join().await;
+    observer.close_stdin_and_join().await;
+    proxy_task.abort();
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_req060_r2_reconnected_session_pre_newline_failure_preserves_prior_confirmed_lease() {
+    let hub = TestHub::start(false).await;
+
+    let mut cfg_obs = McpServerConfig::with_defaults(hub.base_url(), "mcp-r60-r2-obs");
+    cfg_obs.worker_token = Some(hub.worker_token.clone());
+    let mut observer = McpClientHarness::spawn(cfg_obs).await;
+    observer.wait_connected().await;
+
+    let mut cfg_waiter = McpServerConfig::with_defaults(hub.base_url(), "mcp-r60-r2-waiter");
+    cfg_waiter.worker_token = Some(hub.worker_token.clone());
+    let mut waiter = McpClientHarness::spawn(cfg_waiter).await;
+    waiter.wait_connected().await;
+
+    // 1. Session 1 of `mcp-r60-r2-worker` acquires and receives `r60-reconnect-lock` normally,
+    //    then cleanly disconnects (confirmed lease remains alive on hub per ADR-004).
+    let original_lease_id = {
+        let mut cfg1 = McpServerConfig::with_defaults(hub.base_url(), "mcp-r60-r2-worker");
+        cfg1.worker_token = Some(hub.worker_token.clone());
+        let mut s1 = McpClientHarness::spawn(cfg1).await;
+        s1.wait_connected().await;
+        let acq = s1
+            .call_tool(
+                json!("s1-acq"),
+                "acquire_lock",
+                json!({ "resource": "r60-reconnect-lock", "ttl_sec": 300, "wait_timeout_sec": 0 }),
+            )
+            .await;
+        assert_eq!(acq["result"]["structuredContent"]["status"], "acquired");
+        let lid = acq["result"]["structuredContent"]["lock"]["lease_id"]
+            .as_u64()
+            .expect("lease_id");
+        s1.close_stdin_and_join().await;
+        lid
+    };
+
+    // Queue another worker behind the confirmed lease to verify no spurious promotion occurs.
+    let q = waiter
+        .call_tool(
+            json!("w-q"),
+            "acquire_lock",
+            json!({ "resource": "r60-reconnect-lock", "wait_timeout_sec": 0 }),
+        )
+        .await;
+    assert_eq!(q["result"]["structuredContent"]["status"], "queued");
+
+    // 2. Fresh reconnected Session 2 of the SAME worker (empty local LockDeliveryLedger!)
+    //    re-acquires `r60-reconnect-lock`, confirms on hub, then fails stdout BEFORE `\n`!
+    let mut cfg2 = McpServerConfig::with_defaults(hub.base_url(), "mcp-r60-r2-worker");
+    cfg2.worker_token = Some(hub.worker_token.clone());
+    let server2 = McpServer::try_new(cfg2).expect("cfg2");
+    let (mut stdin_w, stdin_r) = tokio::io::duplex(16 * 1024);
+    let written_buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = PreNewlineFaultWriter {
+        buf: Arc::clone(&written_buf),
+        max_bytes: 12,
+    };
+    let (obs_tx, obs_rx) = oneshot::channel();
+    let shutdown = CancellationToken::new();
+    let s_shutdown = shutdown.clone();
+    let server2_task = tokio::spawn(async move {
+        server2
+            .serve_io(stdin_r, writer, s_shutdown, Some(obs_tx))
+            .await
+    });
+    let mut session_rx = obs_rx.await.expect("obs2");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if session_rx.borrow().is_connected() {
+                break;
+            }
+            session_rx.changed().await.expect("watch");
+        }
+    })
+    .await
+    .expect("s2 connected");
+
+    let req = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": "s2-reacq",
+        "method": "tools/call",
+        "params": {
+            "name": "acquire_lock",
+            "arguments": { "resource": "r60-reconnect-lock", "ttl_sec": 300, "wait_timeout_sec": 0 }
+        }
+    }))
+    .expect("json");
+    stdin_w.write_all(req.as_bytes()).await.expect("w");
+    stdin_w.write_all(b"\n").await.expect("nl");
+    stdin_w.flush().await.expect("fl");
+
+    let exit = tokio::time::timeout(Duration::from_secs(5), server2_task)
+        .await
+        .expect("s2 exits after pre-newline stdout fault")
+        .expect("join2");
+    assert!(exit.is_ok());
+    drop(stdin_w);
+
+    let emitted = written_buf.lock().expect("lock").clone();
+    assert!(
+        !emitted.contains(&b'\n'),
+        "failure must have happened strictly before newline: {:?}",
+        String::from_utf8_lossy(&emitted)
+    );
+
+    // 3. Original confirmed lease from Session 1 MUST STILL BE INTACT (NOT released, waiter NOT promoted)!
+    let locks = observer
+        .call_tool(json!(201), "list_locks", json!({}))
+        .await;
+    assert!(
+        locks["result"]["structuredContent"]["locks"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|l| {
+                l["resource_name"] == "r60-reconnect-lock"
+                    && l["owner_worker_id"] == "mcp-r60-r2-worker"
+                    && l["lease_id"].as_u64() == Some(original_lease_id)
+            })),
+        "prior confirmed lease #{original_lease_id} MUST be preserved after reconnected pre-newline failure: {locks}"
+    );
+
+    waiter.close_stdin_and_join().await;
+    observer.close_stdin_and_join().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_req060_r3_slow_confirm_does_not_stall_or_terminate_healthy_stdout_for_other_calls() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hub = TestHub::start(false).await;
+    let hub_addr = hub.addr;
+
+    let slow_confirm_hits = Arc::new(AtomicUsize::new(0));
+    let slow_confirm_entered = Arc::new(tokio::sync::Notify::new());
+
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind proxy");
+    let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+
+    let hits_c = Arc::clone(&slow_confirm_hits);
+    let entered_c = Arc::clone(&slow_confirm_entered);
+
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut client_stream, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            let hits_i = Arc::clone(&hits_c);
+            let entered_i = Arc::clone(&entered_c);
+            tokio::spawn(async move {
+                let mut head = Vec::with_capacity(2048);
+                let mut byte = [0u8; 1];
+                while head.len() < 16 * 1024 {
+                    match client_stream.read(&mut byte).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {
+                            head.push(byte[0]);
+                            if head.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let head_str = String::from_utf8_lossy(&head);
+                let first_line = head_str.lines().next().unwrap_or("");
+                let content_len: usize = head_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.eq_ignore_ascii_case("content-length") {
+                            v.trim().parse().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+
+                // First `/confirm` on `r60-slow-confirm` stalls for 700ms (> 500ms STDOUT_DELIVER_TIMEOUT)
+                // then returns transient 503; second attempt forwards cleanly to the hub.
+                if first_line.starts_with("POST /api/v1/locks/r60-slow-confirm/confirm")
+                    && hits_i.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    if content_len > 0 {
+                        let mut drain = vec![0u8; content_len];
+                        let _ = client_stream.read_exact(&mut drain).await;
+                    }
+                    entered_i.notify_one();
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                    let _ = client_stream
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = client_stream.shutdown().await;
+                    return;
+                }
+
+                let Ok(mut upstream) = tokio::net::TcpStream::connect(hub_addr).await else {
+                    return;
+                };
+                let is_ws = head_str
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("upgrade: websocket"));
+                let forwarded_head: Vec<u8> = if is_ws {
+                    head.clone()
+                } else {
+                    let mut out = String::new();
+                    for line in head_str.split("\r\n") {
+                        if line.is_empty() || line.to_ascii_lowercase().starts_with("connection:") {
+                            continue;
+                        }
+                        out.push_str(line);
+                        out.push_str("\r\n");
+                    }
+                    out.push_str("Connection: close\r\n\r\n");
+                    out.into_bytes()
+                };
+                if upstream.write_all(&forwarded_head).await.is_err() {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream).await;
+            });
+        }
+    });
+
+    let proxy_url = format!("http://{proxy_addr}");
+    let mut cfg = McpServerConfig::with_defaults(proxy_url, "mcp-r60-r3-worker");
+    cfg.worker_token = Some(hub.worker_token.clone());
+    let mut client = McpClientHarness::spawn(cfg).await;
+    client.wait_connected().await;
+
+    // Send Call A (`acquire_lock` whose `/confirm` will block for 700ms + retry).
+    client
+        .send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": "r60-slow-a",
+            "method": "tools/call",
+            "params": {
+                "name": "acquire_lock",
+                "arguments": { "resource": "r60-slow-confirm", "wait_timeout_sec": 0 }
+            }
+        }))
+        .await;
+
+    tokio::time::timeout(Duration::from_secs(5), slow_confirm_entered.notified())
+        .await
+        .expect("call A entered slow /confirm");
+
+    // While A's `/confirm` is blocked for 700ms, send independent tool call B (`list_locks`).
+    // Because `/confirm` now runs outside `writer_task`, B MUST complete immediately (< 450ms)
+    // without tripping the 500ms `STDOUT_DELIVER_TIMEOUT` or terminating the session (`REQ-060 R3`)!
+    let t0 = tokio::time::Instant::now();
+    client
+        .send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": "r60-fast-b",
+            "method": "tools/call",
+            "params": { "name": "list_locks", "arguments": {} }
+        }))
+        .await;
+
+    let resp_b = tokio::time::timeout(Duration::from_millis(450), client.recv_json())
+        .await
+        .expect("independent list_locks MUST bypass slow /confirm of call A on stdout");
+    assert_eq!(resp_b["id"], "r60-fast-b");
+    assert_eq!(resp_b["result"]["isError"], false);
+    assert!(
+        t0.elapsed() < Duration::from_millis(450),
+        "call B should not be head-of-line blocked by call A's 700ms confirm"
+    );
+
+    // Next, A's retry succeeds and delivers cleanly on the same healthy session.
+    let resp_a = tokio::time::timeout(Duration::from_secs(5), client.recv_json())
+        .await
+        .expect("call A must complete after transient 503 retry");
+    assert_eq!(resp_a["id"], "r60-slow-a");
+    assert_eq!(resp_a["result"]["isError"], false);
+    assert_eq!(resp_a["result"]["structuredContent"]["status"], "acquired");
+    assert!(slow_confirm_hits.load(Ordering::SeqCst) >= 2);
+
+    // Session stays completely healthy afterwards.
+    client
+        .send_json(&json!({ "jsonrpc": "2.0", "id": "r60-ping-after", "method": "ping" }))
+        .await;
+    let pong = client.recv_json().await;
+    assert_eq!(pong["id"], "r60-ping-after");
+
+    client.close_stdin_and_join().await;
+    proxy_task.abort();
+    hub.shutdown().await;
+}

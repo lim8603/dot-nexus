@@ -3128,6 +3128,26 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), DomainError> {
             .map_err(map_sqlite_error)?;
         }
 
+        // v11: attribute the request ID that first transitioned `delivery_confirmed` from `0 -> 1`
+        // (`locks.confirmed_by_request_id`) so pre-publish confirmation response loss or partial
+        // batch/stdout failures can roll back ONLY newly confirmed invisible leases while NEVER
+        // releasing pre-existing confirmed locks from prior sessions or REST (`REQ-060 R1/R2`).
+        if !applied.contains(&11) {
+            if !table_has_column(tx, "locks", "confirmed_by_request_id")? {
+                tx.execute(
+                    "ALTER TABLE locks ADD COLUMN confirmed_by_request_id TEXT NULL",
+                    [],
+                )
+                .map_err(map_sqlite_error)?;
+            }
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at)
+                 VALUES (11, '0011_lock_confirm_attribution', ?1)",
+                params![now_str],
+            )
+            .map_err(map_sqlite_error)?;
+        }
+
         let fk_violations: usize = tx
             .prepare("PRAGMA foreign_key_check")
             .map_err(map_sqlite_error)?
@@ -3719,7 +3739,7 @@ mod tests {
 
             assert!(journal_mode.eq_ignore_ascii_case("wal"));
             assert_eq!(foreign_keys, 1);
-            assert_eq!(mig_count, 10);
+            assert_eq!(mig_count, 11);
 
             let writer_sync: i64 = store
                 .write(|tx| {
@@ -3740,7 +3760,7 @@ mod tests {
                 })
                 .await
                 .expect("read migration count after reopen");
-            assert_eq!(mig_count, 10);
+            assert_eq!(mig_count, 11);
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -4009,7 +4029,7 @@ mod tests {
                 })
                 .await
                 .expect("migration count");
-            assert_eq!(mig_count, 10);
+            assert_eq!(mig_count, 11);
 
             // Existing quarantined row metadata (attempts=3, last_error) must be preserved.
             let (q_attempts, q_err): (i64, String) = store
@@ -4071,7 +4091,7 @@ mod tests {
                 })
                 .await
                 .expect("verify idempotent reopen");
-            assert_eq!(mig_count, 10);
+            assert_eq!(mig_count, 11);
             assert_eq!(row_count, 1, "only preserved quarantined row remains");
         }
 
@@ -5576,7 +5596,7 @@ mod tests {
             })
             .await
             .expect("read migration count");
-        assert_eq!(mig_count, 10);
+        assert_eq!(mig_count, 11);
 
         seed_base_fixtures(&store).await;
         let t0 = Utc.with_ymd_and_hms(2026, 11, 27, 14, 30, 0).unwrap();

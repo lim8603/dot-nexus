@@ -1,7 +1,7 @@
 //! MCP `2025-03-26` JSON-RPC 2.0 over stdio server runtime (`interface_contract.md` §4,
 //! `ADR-004`, `BR-007`, `REQ-013 R1`, `REQ-056 R1~R6`, `TASK-011`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,10 +27,10 @@ use crate::session::{
     DEFAULT_WS_PONG_TIMEOUT, McpSessionConfig, McpSessionHandle, McpSessionState,
 };
 use crate::tools::{
-    BatchConfirmOutcome, LockDeliveryLedger, PendingLockAcquisition, ToolExecError,
-    build_v0_1_base_registry, confirm_many_locks_strict, execute_validated_tool_call,
-    parse_and_validate_tool_call, release_many_confirmed_invisible_locks,
-    rollback_many_pending_locks, rollback_pending_lock_acquisition,
+    BatchConfirmOutcome, ConfirmOutcome, LockDeliveryLedger, PendingLockAcquisition, ToolExecError,
+    build_v0_1_base_registry, confirm_delivered_lock_acquisition, confirm_many_locks_strict,
+    execute_validated_tool_call, parse_and_validate_tool_call, rollback_many_pending_locks,
+    rollback_pending_lock_acquisition,
 };
 
 /// Default maximum accepted single NDJSON request line over stdio (`2 MiB`).
@@ -44,10 +44,8 @@ pub const JSONRPC_ERR_SERVER_OVERLOADED: i32 = -32000;
 /// Bounded queue capacity for serialized stdout JSON-RPC response lines.
 const STDOUT_QUEUE_CAPACITY: usize = 256;
 /// Maximum time tool-call tasks wait to enqueue and flush a response line before treating stdout
-/// as stalled/broken (`REQ-057 R2`, `REQ-058 R2`).
+/// as stalled/broken (`REQ-057 R2`, `REQ-058 R2`, `REQ-060 R3`).
 const STDOUT_DELIVER_TIMEOUT: Duration = Duration::from_millis(500);
-/// Upper bound waiting for pre-publish hub confirmation retries inside `writer_task` (`REQ-059 R3`).
-const CONFIRM_STAGE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum time shutdown waits for the stdout writer to drain already-queued lines on clean EOF
 /// (`REQ-056 R4`). On error/stall shutdowns remaining frames are aborted without draining (`REQ-058 R2`).
 const STDOUT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
@@ -57,33 +55,27 @@ const IN_FLIGHT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FrameState {
-    /// Queued in `out_tx`, not yet claimed for publishing by `writer_task`.
+    /// Queued in `out_tx`, not yet claimed for writing by `writer_task`.
     Queued,
-    /// Atomically claimed by `writer_task`; running pre-publish `POST /confirm` on the hub.
-    Confirming,
-    /// Pre-publish confirm succeeded; writing frame bytes + `\n` + `flush` to stdout.
+    /// Atomically claimed by `writer_task`; writing frame bytes + `\n` + `flush` to stdout.
     Writing,
     /// Authoritatively finished (outcome delivered via `done_tx`).
     Finished,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FrameFinish {
-    /// Confirmed on hub, written (including `\n`), AND flushed cleanly to stdout.
+    /// Written (including `\n`) AND flushed cleanly to stdout.
     Written,
-    /// Confirmed on hub and written INCLUDING `\n` (visible to host!), then `flush()` failed or
-    /// timed out -> MUST NOT release/roll back locks; terminate session (`REQ-059 R2`).
+    /// Written INCLUDING `\n` (visible to host!), then `flush()` failed or timed out ->
+    /// MUST NOT release/roll back locks; terminate session (`REQ-059 R2`).
     VisibleFlushFailed,
-    /// Cancelled/failed BEFORE hub confirmation (0 bytes written to stdout).
-    NotVisibleBeforeConfirm,
-    /// Hub returned HTTP 200 `confirmed: false` BEFORE writing any bytes to stdout (`REQ-059 R3`).
-    ConfirmRejected(HashSet<String>),
-    /// Hub confirmation succeeded, then `write_all` failed/stopped BEFORE `\n` reached stdout.
-    NotVisibleAfterConfirm,
+    /// Cancelled/failed BEFORE `\n` reached stdout (never visible to host).
+    NotVisible,
 }
 
 /// Shared single-authority delivery state between a request task and `writer_task`
-/// (`REQ-058 R2`, `REQ-059 R2/R3`).
+/// (`REQ-058 R2`, `REQ-059 R2`, `REQ-060 R3`).
 struct FrameDeliverySlot {
     state: Mutex<FrameState>,
     finish_outcome: Mutex<Option<FrameFinish>>,
@@ -103,8 +95,8 @@ impl FrameDeliverySlot {
         )
     }
 
-    /// Atomically transitions `Queued -> Finished(NotVisibleBeforeConfirm)` if `writer_task` has
-    /// not yet claimed the frame.
+    /// Atomically transitions `Queued -> Finished(NotVisible)` if `writer_task` has not yet
+    /// claimed the frame.
     fn try_abort_if_queued(&self) -> (FrameState, Option<FrameFinish>) {
         let mut guard = self
             .state
@@ -115,8 +107,7 @@ impl FrameDeliverySlot {
             *self
                 .finish_outcome
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                Some(FrameFinish::NotVisibleBeforeConfirm);
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(FrameFinish::NotVisible);
             drop(guard);
             if let Some(tx) = self
                 .done_tx
@@ -124,29 +115,15 @@ impl FrameDeliverySlot {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take()
             {
-                let _ = tx.send(FrameFinish::NotVisibleBeforeConfirm);
+                let _ = tx.send(FrameFinish::NotVisible);
             }
-            (
-                FrameState::Finished,
-                Some(FrameFinish::NotVisibleBeforeConfirm),
-            )
+            (FrameState::Finished, Some(FrameFinish::NotVisible))
         } else {
-            let existing = self
+            let existing = *self
                 .finish_outcome
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             (*guard, existing)
-        }
-    }
-
-    fn set_writing(&self) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *guard == FrameState::Confirming {
-            *guard = FrameState::Writing;
         }
     }
 
@@ -159,7 +136,7 @@ impl FrameDeliverySlot {
         *self
             .finish_outcome
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome.clone());
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome);
         drop(guard);
         if let Some(tx) = self
             .done_tx
@@ -176,7 +153,7 @@ struct OutMessage {
     line: String,
     slot: Option<Arc<FrameDeliverySlot>>,
     in_flight_entries: Vec<(JsonRpcId, CancellationToken)>,
-    pending_locks: Vec<PendingLockAcquisition>,
+    acquired_locks: Vec<(String, u64)>,
 }
 
 impl OutMessage {
@@ -185,27 +162,17 @@ impl OutMessage {
             line,
             slot: None,
             in_flight_entries: Vec::new(),
-            pending_locks: Vec::new(),
+            acquired_locks: Vec::new(),
         }
     }
 
     /// Atomically checks cancellation of all associated `in_flight_entries`, unregisters them,
-    /// and transitions `slot` from `Queued -> Confirming`/`Writing`. Returns `false` if already
-    /// aborted or any element was cancelled prior to write start (`REQ-058 R2`, `REQ-059 R2/R3`).
+    /// and transitions `slot` from `Queued -> Writing`. Returns `false` if already aborted or
+    /// any element was cancelled prior to write start (`REQ-058 R2`, `REQ-060 R3`).
     fn claim_for_writing(
         &self,
         in_flight: &Arc<Mutex<HashMap<JsonRpcId, CancellationToken>>>,
     ) -> bool {
-        let has_confirm_work = self
-            .pending_locks
-            .iter()
-            .any(|p| p.acquired_lease_id.is_some());
-        let next_state = if has_confirm_work {
-            FrameState::Confirming
-        } else {
-            FrameState::Writing
-        };
-
         if !self.in_flight_entries.is_empty() {
             let mut map = in_flight
                 .lock()
@@ -221,7 +188,7 @@ impl OutMessage {
                     }
                 }
                 if let Some(slot) = &self.slot {
-                    slot.finish(FrameFinish::NotVisibleBeforeConfirm);
+                    slot.finish(FrameFinish::NotVisible);
                 }
                 return false;
             }
@@ -233,7 +200,7 @@ impl OutMessage {
                 if *state != FrameState::Queued {
                     return false;
                 }
-                *state = next_state;
+                *state = FrameState::Writing;
             }
             for (id, _) in &self.in_flight_entries {
                 map.remove(id);
@@ -249,34 +216,30 @@ impl OutMessage {
             if *state != FrameState::Queued {
                 return false;
             }
-            *state = next_state;
+            *state = FrameState::Writing;
         }
         true
     }
 
     fn abort_from_writer(&self) {
         if let Some(slot) = &self.slot {
-            slot.finish(FrameFinish::NotVisibleBeforeConfirm);
+            slot.finish(FrameFinish::NotVisible);
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeliveryDecision {
-    /// Confirmed on hub, written (including `\n`), AND flushed cleanly to stdout.
+    /// Written (including `\n`) AND flushed cleanly to stdout.
     Written,
-    /// Confirmed on hub and written INCLUDING `\n` (visible to host!), then `flush()` failed or
-    /// timed out -> preserve locks (do NOT roll back) and terminate session (`REQ-059 R2`).
+    /// Written INCLUDING `\n` (visible to host!), then `flush()` failed or timed out ->
+    /// preserve locks (do NOT roll back) and terminate session (`REQ-059 R2`).
     VisibleFlushFailed,
     /// Cancelled before `writer_task` claimed the frame; 0 bytes written; session stays alive.
     CancelledBeforeWrite,
-    /// Hub returned `confirmed: false` before writing any bytes (`REQ-059 R3`).
-    ConfirmRejected(HashSet<String>),
-    /// Failed/timed out BEFORE hub confirmation; roll back via `request_id` and terminate session.
-    AbortedBeforeConfirm,
-    /// Failed/timed out AFTER hub confirmation but BEFORE `\n` reached stdout; release via
-    /// `release_lock` and terminate session (`REQ-059 R2`).
-    AbortedAfterConfirm,
+    /// Failed/timed out BEFORE `\n` reached stdout; roll back unpublished leases via `request_id`
+    /// (`rollback_confirmed = true`) and terminate session (`REQ-060 R1/R2`).
+    Aborted,
 }
 
 /// Parsed top-level JSON-RPC 2.0 NDJSON line (either a single object or an MCP `2025-03-26` batch).
@@ -459,7 +422,8 @@ impl McpServer {
         let writer_shutdown = internal_shutdown.clone();
         let writer_in_flight = Arc::clone(&in_flight);
         let writer_ledger = Arc::clone(&ledger);
-        let writer_rest = Arc::clone(&self.rest);
+        // Pure stdout writer: performs ZERO hub network I/O so slow/retrying `/confirm` RPCs in
+        // one tool task never block stdout publication for unrelated calls (`REQ-060 R3`).
         let writer_task = tokio::spawn(async move {
             let mut failed_or_stopped = false;
             while let Some(msg) = out_rx.recv().await {
@@ -472,42 +436,9 @@ impl McpServer {
                     continue;
                 }
 
-                // Pre-publish hub confirmation (`REQ-059 R3`): confirm `delivery_confirmed = 1`
-                // on the hub BEFORE exposing a single byte of any acquired lease on stdout!
-                let acquired_locks: Vec<(String, u64)> = msg
-                    .pending_locks
-                    .iter()
-                    .filter_map(|p| p.acquired_lease_id.map(|lid| (p.resource.clone(), lid)))
-                    .collect();
-                let had_confirmed_locks = !acquired_locks.is_empty();
-                if had_confirmed_locks {
-                    match confirm_many_locks_strict(&writer_rest, &msg.pending_locks).await {
-                        BatchConfirmOutcome::AllConfirmed => {
-                            if let Some(slot) = &msg.slot {
-                                slot.set_writing();
-                            }
-                        }
-                        BatchConfirmOutcome::Rejected(rejected_rids) => {
-                            if let Some(slot) = &msg.slot {
-                                slot.finish(FrameFinish::ConfirmRejected(rejected_rids));
-                            }
-                            continue;
-                        }
-                        BatchConfirmOutcome::TransportError => {
-                            if let Some(slot) = &msg.slot {
-                                slot.finish(FrameFinish::NotVisibleBeforeConfirm);
-                            }
-                            writer_stop_clone.cancel();
-                            writer_shutdown.cancel();
-                            failed_or_stopped = true;
-                            break;
-                        }
-                    }
-                }
-
                 match write_ndjson_line_staged(&mut writer, &msg.line, &writer_stop_clone).await {
                     StagedWriteOutcome::Flushed => {
-                        for (resource, lease_id) in &acquired_locks {
+                        for (resource, lease_id) in &msg.acquired_locks {
                             writer_ledger.mark_delivered(resource, *lease_id);
                         }
                         if let Some(slot) = &msg.slot {
@@ -516,10 +447,10 @@ impl McpServer {
                     }
                     StagedWriteOutcome::VisibleButFlushFailed => {
                         // Complete NDJSON line (including `\n`) was already handed to `writer` and
-                        // confirmed on the hub (`delivery_confirmed = 1`): mark delivered so the
-                        // lease is NEVER rolled back, then terminate the broken stdout session
+                        // pre-confirmed on the hub (`delivery_confirmed = 1`): mark delivered so
+                        // the lease is NEVER rolled back, then terminate the broken stdout session
                         // (`REQ-059 R2`).
-                        for (resource, lease_id) in &acquired_locks {
+                        for (resource, lease_id) in &msg.acquired_locks {
                             writer_ledger.mark_delivered(resource, *lease_id);
                         }
                         if let Some(slot) = &msg.slot {
@@ -531,13 +462,8 @@ impl McpServer {
                         break;
                     }
                     StagedWriteOutcome::NotVisible => {
-                        let finish = if had_confirmed_locks {
-                            FrameFinish::NotVisibleAfterConfirm
-                        } else {
-                            FrameFinish::NotVisibleBeforeConfirm
-                        };
                         if let Some(slot) = &msg.slot {
-                            slot.finish(finish);
+                            slot.finish(FrameFinish::NotVisible);
                         }
                         writer_stop_clone.cancel();
                         writer_shutdown.cancel();
@@ -547,7 +473,7 @@ impl McpServer {
                 }
             }
             if failed_or_stopped {
-                // Never drain subsequent queued frames after a write/confirm failure or forced stop (`REQ-058 R2`).
+                // Never drain subsequent queued frames after a write failure or forced stop (`REQ-058 R2`).
                 while let Ok(rem) = out_rx.try_recv() {
                     rem.abort_from_writer();
                 }
@@ -690,6 +616,7 @@ impl McpServer {
                                             &ctx.rest,
                                             &ctx.ledger,
                                             &pending,
+                                            false,
                                         )
                                         .await;
                                         if !confirmed {
@@ -699,6 +626,104 @@ impl McpServer {
                                     return;
                                 }
 
+                                // Pre-publish hub confirmation OUTSIDE `writer_task` (`REQ-059 R3`,
+                                // `REQ-060 R1/R2/R3`): confirms `delivery_confirmed = 1` with
+                                // `request_id` attribution without stalling stdout for other calls.
+                                let mut confirm_attempted = false;
+                                if let Some(pending) = pending_lock.as_ref() {
+                                    if pending.acquired_lease_id.is_some() {
+                                        confirm_attempted = true;
+                                        match confirm_delivered_lock_acquisition(
+                                            &ctx.rest,
+                                            pending,
+                                            &req_cancel,
+                                        )
+                                        .await
+                                        {
+                                            ConfirmOutcome::Confirmed => {
+                                                if req_cancel.is_cancelled() {
+                                                    unregister_in_flight(&in_flight_clone, &req_id);
+                                                    let confirmed =
+                                                        rollback_pending_lock_acquisition(
+                                                            &ctx.rest,
+                                                            &ctx.ledger,
+                                                            pending,
+                                                            true,
+                                                        )
+                                                        .await;
+                                                    if !confirmed {
+                                                        ctx.server_shutdown.cancel();
+                                                    }
+                                                    return;
+                                                }
+                                            }
+                                            ConfirmOutcome::Cancelled => {
+                                                unregister_in_flight(&in_flight_clone, &req_id);
+                                                let confirmed = rollback_pending_lock_acquisition(
+                                                    &ctx.rest,
+                                                    &ctx.ledger,
+                                                    pending,
+                                                    true,
+                                                )
+                                                .await;
+                                                if !confirmed {
+                                                    ctx.server_shutdown.cancel();
+                                                }
+                                                return;
+                                            }
+                                            ConfirmOutcome::Rejected => {
+                                                unregister_in_flight(&in_flight_clone, &req_id);
+                                                let _ = rollback_pending_lock_acquisition(
+                                                    &ctx.rest,
+                                                    &ctx.ledger,
+                                                    pending,
+                                                    false,
+                                                )
+                                                .await;
+                                                let err_resp = JsonRpcResponse::ok(
+                                                    Some(req_id.clone()),
+                                                    format_tool_error_result(&DomainError::new(
+                                                        ErrorCode::ErrStaleLease,
+                                                        "Lock lease could not be confirmed before stdout publication.",
+                                                    )),
+                                                );
+                                                if let Ok(err_encoded) =
+                                                    serde_json::to_string(&err_resp)
+                                                {
+                                                    let _ = deliver_frame_authoritative(
+                                                        &out_tx_clone,
+                                                        err_encoded,
+                                                        Vec::new(),
+                                                        Vec::new(),
+                                                        &[],
+                                                        &ctx.writer_force_stop,
+                                                        &ctx.server_shutdown,
+                                                    )
+                                                    .await;
+                                                }
+                                                return;
+                                            }
+                                            ConfirmOutcome::TransportError => {
+                                                // Hub may have committed `delivery_confirmed = 1`
+                                                // before the HTTP response was lost (`REQ-060 R1`):
+                                                // roll back with `rollback_confirmed = true` and
+                                                // emit 0 bytes of success.
+                                                unregister_in_flight(&in_flight_clone, &req_id);
+                                                let _ = rollback_pending_lock_acquisition(
+                                                    &ctx.rest,
+                                                    &ctx.ledger,
+                                                    pending,
+                                                    true,
+                                                )
+                                                .await;
+                                                ctx.writer_force_stop.cancel();
+                                                ctx.server_shutdown.cancel();
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+
                                 let Ok(encoded) = serde_json::to_string(&resp) else {
                                     unregister_in_flight(&in_flight_clone, &req_id);
                                     if let Some(pending) = pending_lock {
@@ -706,6 +731,7 @@ impl McpServer {
                                             &ctx.rest,
                                             &ctx.ledger,
                                             &pending,
+                                            confirm_attempted,
                                         )
                                         .await;
                                     }
@@ -714,14 +740,19 @@ impl McpServer {
                                     return;
                                 };
 
-                                let pending_locks: Vec<PendingLockAcquisition> =
-                                    pending_lock.iter().cloned().collect();
+                                let acquired_locks: Vec<(String, u64)> = pending_lock
+                                    .as_ref()
+                                    .and_then(|p| {
+                                        p.acquired_lease_id.map(|lid| (p.resource.clone(), lid))
+                                    })
+                                    .into_iter()
+                                    .collect();
 
                                 let decision = deliver_frame_authoritative(
                                     &out_tx_clone,
                                     encoded,
                                     vec![(req_id.clone(), req_cancel.clone())],
-                                    pending_locks,
+                                    acquired_locks,
                                     std::slice::from_ref(&req_cancel),
                                     &ctx.writer_force_stop,
                                     &ctx.server_shutdown,
@@ -743,6 +774,7 @@ impl McpServer {
                                                 &ctx.rest,
                                                 &ctx.ledger,
                                                 &pending,
+                                                confirm_attempted,
                                             )
                                             .await;
                                             if !confirmed {
@@ -750,59 +782,18 @@ impl McpServer {
                                             }
                                         }
                                     }
-                                    DeliveryDecision::ConfirmRejected(_) => {
-                                        // Hub rejected pre-publish confirm (`confirmed: false`);
-                                        // 0 bytes of success were published. Emit a structured
-                                        // tool error instead so host never sees a stale lease (`REQ-059 R3`).
+                                    DeliveryDecision::Aborted => {
+                                        // Frame never became visible (`\n` not written): roll back
+                                        // ONLY leases attributed to this request via
+                                        // `rollback_confirmed = true` (`REQ-060 R1/R2`), preserving
+                                        // any prior confirmed lease owned by an earlier session.
                                         unregister_in_flight(&in_flight_clone, &req_id);
                                         if let Some(pending) = pending_lock {
                                             let _ = rollback_pending_lock_acquisition(
                                                 &ctx.rest,
                                                 &ctx.ledger,
                                                 &pending,
-                                            )
-                                            .await;
-                                        }
-                                        let err_resp = JsonRpcResponse::ok(
-                                            Some(req_id.clone()),
-                                            format_tool_error_result(&DomainError::new(
-                                                ErrorCode::ErrStaleLease,
-                                                "Lock lease could not be confirmed before stdout publication.",
-                                            )),
-                                        );
-                                        if let Ok(err_encoded) = serde_json::to_string(&err_resp) {
-                                            let _ = deliver_frame_authoritative(
-                                                &out_tx_clone,
-                                                err_encoded,
-                                                Vec::new(),
-                                                Vec::new(),
-                                                &[],
-                                                &ctx.writer_force_stop,
-                                                &ctx.server_shutdown,
-                                            )
-                                            .await;
-                                        }
-                                    }
-                                    DeliveryDecision::AbortedBeforeConfirm => {
-                                        unregister_in_flight(&in_flight_clone, &req_id);
-                                        if let Some(pending) = pending_lock {
-                                            let _ = rollback_pending_lock_acquisition(
-                                                &ctx.rest,
-                                                &ctx.ledger,
-                                                &pending,
-                                            )
-                                            .await;
-                                        }
-                                        ctx.writer_force_stop.cancel();
-                                        ctx.server_shutdown.cancel();
-                                    }
-                                    DeliveryDecision::AbortedAfterConfirm => {
-                                        unregister_in_flight(&in_flight_clone, &req_id);
-                                        if let Some(pending) = pending_lock {
-                                            release_many_confirmed_invisible_locks(
-                                                &ctx.rest,
-                                                &ctx.ledger,
-                                                vec![pending],
+                                                confirm_attempted,
                                             )
                                             .await;
                                         }
@@ -897,6 +888,7 @@ impl McpServer {
                                     req_cancel: CancellationToken,
                                     resp: JsonRpcResponse,
                                     pending_lock: Option<PendingLockAcquisition>,
+                                    confirmed_on_hub: bool,
                                 }
 
                                 let mut sub_tasks: JoinSet<BatchToolOutcome> = JoinSet::new();
@@ -930,6 +922,7 @@ impl McpServer {
                                                     req_cancel,
                                                     resp,
                                                     pending_lock,
+                                                    confirmed_on_hub: false,
                                                 }
                                             });
                                         }
@@ -942,10 +935,10 @@ impl McpServer {
                                     }
                                 }
 
-                                // Loop so if an individual batch item is cancelled while this batch
-                                // frame sits in `out_tx`, `writer_task` skips the stale frame and
-                                // we roll back the cancelled item then re-emit the remaining items
-                                // (`REQ-058 R2`).
+                                // Loop so pre-publish hub confirmation runs OUTSIDE `writer_task`
+                                // (`REQ-060 R3`), rejected items downgrade to `ERR_STALE_LEASE`,
+                                // and cancelled items roll back cleanly before re-emitting the
+                                // remaining batch (`REQ-058 R2`, `REQ-060 R1/R2`).
                                 loop {
                                     let mut still_active = Vec::with_capacity(active_tools.len());
                                     let mut cancelled_locks: Vec<PendingLockAcquisition> =
@@ -972,6 +965,7 @@ impl McpServer {
                                             &ctx.rest,
                                             &ctx.ledger,
                                             cancelled_locks,
+                                            true,
                                         )
                                         .await;
                                         if !confirmed {
@@ -1006,9 +1000,123 @@ impl McpServer {
                                             &ctx.rest,
                                             &ctx.ledger,
                                             remaining_locks,
+                                            true,
                                         )
                                         .await;
                                         break;
+                                    }
+
+                                    // Confirm any not-yet-confirmed acquired leases concurrently
+                                    // inside this batch task (never inside `writer_task`, `REQ-060 R3`).
+                                    let to_confirm: Vec<(PendingLockAcquisition, CancellationToken)> =
+                                        active_tools
+                                            .iter()
+                                            .filter(|t| !t.confirmed_on_hub)
+                                            .filter_map(|t| {
+                                                let p = t.pending_lock.as_ref()?;
+                                                p.acquired_lease_id?;
+                                                Some((p.clone(), t.req_cancel.clone()))
+                                            })
+                                            .collect();
+
+                                    if !to_confirm.is_empty() {
+                                        match confirm_many_locks_strict(&ctx.rest, &to_confirm)
+                                            .await
+                                        {
+                                            BatchConfirmOutcome::AllConfirmed => {
+                                                for item in &mut active_tools {
+                                                    if item
+                                                        .pending_lock
+                                                        .as_ref()
+                                                        .is_some_and(|p| p.acquired_lease_id.is_some())
+                                                    {
+                                                        item.confirmed_on_hub = true;
+                                                    }
+                                                }
+                                                if active_tools
+                                                    .iter()
+                                                    .any(|t| t.req_cancel.is_cancelled())
+                                                {
+                                                    continue;
+                                                }
+                                            }
+                                            BatchConfirmOutcome::SomeCancelled { confirmed } => {
+                                                for item in &mut active_tools {
+                                                    if item.pending_lock.as_ref().is_some_and(|p| {
+                                                        confirmed.contains(&p.request_id)
+                                                    }) {
+                                                        item.confirmed_on_hub = true;
+                                                    }
+                                                }
+                                                continue;
+                                            }
+                                            BatchConfirmOutcome::Rejected {
+                                                confirmed,
+                                                rejected,
+                                            } => {
+                                                let mut rejected_locks = Vec::new();
+                                                for item in &mut active_tools {
+                                                    if item.pending_lock.as_ref().is_some_and(|p| {
+                                                        confirmed.contains(&p.request_id)
+                                                    }) {
+                                                        item.confirmed_on_hub = true;
+                                                    }
+                                                    if item.pending_lock.as_ref().is_some_and(|p| {
+                                                        rejected.contains(&p.request_id)
+                                                    }) {
+                                                        if let Some(p) = item.pending_lock.take() {
+                                                            rejected_locks.push(p);
+                                                        }
+                                                        item.resp = JsonRpcResponse::ok(
+                                                            Some(item.req_id.clone()),
+                                                            format_tool_error_result(
+                                                                &DomainError::new(
+                                                                    ErrorCode::ErrStaleLease,
+                                                                    "Lock lease could not be confirmed before stdout publication.",
+                                                                ),
+                                                            ),
+                                                        );
+                                                    }
+                                                }
+                                                if !rejected_locks.is_empty() {
+                                                    let _ = rollback_many_pending_locks(
+                                                        &ctx.rest,
+                                                        &ctx.ledger,
+                                                        rejected_locks,
+                                                        false,
+                                                    )
+                                                    .await;
+                                                }
+                                                continue;
+                                            }
+                                            BatchConfirmOutcome::TransportError => {
+                                                // Partial confirm success or lost confirm response
+                                                // (`REQ-060 R1`): publish 0 bytes and atomically
+                                                // roll back every unpublished lease in this batch
+                                                // with `rollback_confirmed = true`.
+                                                let remaining_locks: Vec<PendingLockAcquisition> =
+                                                    active_tools
+                                                        .into_iter()
+                                                        .filter_map(|t| {
+                                                            unregister_in_flight(
+                                                                &in_flight_clone,
+                                                                &t.req_id,
+                                                            );
+                                                            t.pending_lock
+                                                        })
+                                                        .collect();
+                                                let _ = rollback_many_pending_locks(
+                                                    &ctx.rest,
+                                                    &ctx.ledger,
+                                                    remaining_locks,
+                                                    true,
+                                                )
+                                                .await;
+                                                ctx.writer_force_stop.cancel();
+                                                ctx.server_shutdown.cancel();
+                                                break;
+                                            }
+                                        }
                                     }
 
                                     let Ok(encoded) = serde_json::to_string(&responses) else {
@@ -1027,6 +1135,7 @@ impl McpServer {
                                             &ctx.rest,
                                             &ctx.ledger,
                                             remaining_locks,
+                                            true,
                                         )
                                         .await;
                                         ctx.writer_force_stop.cancel();
@@ -1041,16 +1150,19 @@ impl McpServer {
                                             .collect();
                                     let cancel_tokens: Vec<CancellationToken> =
                                         active_tools.iter().map(|t| t.req_cancel.clone()).collect();
-                                    let pending_locks: Vec<PendingLockAcquisition> = active_tools
+                                    let acquired_locks: Vec<(String, u64)> = active_tools
                                         .iter()
-                                        .filter_map(|t| t.pending_lock.clone())
+                                        .filter_map(|t| {
+                                            let p = t.pending_lock.as_ref()?;
+                                            p.acquired_lease_id.map(|lid| (p.resource.clone(), lid))
+                                        })
                                         .collect();
 
                                     let decision = deliver_frame_authoritative(
                                         &out_tx_clone,
                                         encoded,
                                         in_flight_entries,
-                                        pending_locks,
+                                        acquired_locks,
                                         &cancel_tokens,
                                         &ctx.writer_force_stop,
                                         &ctx.server_shutdown,
@@ -1068,43 +1180,11 @@ impl McpServer {
                                         }
                                         DeliveryDecision::CancelledBeforeWrite => {
                                             // Re-run loop to filter/rollback the newly cancelled
-                                            // batch element(s) and re-emit remaining active items.
+                                            // batch element(s) with `rollback_confirmed = true`
+                                            // and re-emit remaining active items.
                                             continue;
                                         }
-                                        DeliveryDecision::ConfirmRejected(rejected_rids) => {
-                                            // Replace rejected items with structured `ERR_STALE_LEASE`
-                                            // tool errors and re-emit without any unconfirmed lease
-                                            // (`REQ-059 R3`).
-                                            let mut rejected_locks = Vec::new();
-                                            for item in &mut active_tools {
-                                                if item.pending_lock.as_ref().is_some_and(|p| {
-                                                    rejected_rids.contains(&p.request_id)
-                                                }) {
-                                                    if let Some(p) = item.pending_lock.take() {
-                                                        rejected_locks.push(p);
-                                                    }
-                                                    item.resp = JsonRpcResponse::ok(
-                                                        Some(item.req_id.clone()),
-                                                        format_tool_error_result(
-                                                            &DomainError::new(
-                                                                ErrorCode::ErrStaleLease,
-                                                                "Lock lease could not be confirmed before stdout publication.",
-                                                            ),
-                                                        ),
-                                                    );
-                                                }
-                                            }
-                                            if !rejected_locks.is_empty() {
-                                                let _ = rollback_many_pending_locks(
-                                                    &ctx.rest,
-                                                    &ctx.ledger,
-                                                    rejected_locks,
-                                                )
-                                                .await;
-                                            }
-                                            continue;
-                                        }
-                                        DeliveryDecision::AbortedBeforeConfirm => {
+                                        DeliveryDecision::Aborted => {
                                             let remaining_locks: Vec<PendingLockAcquisition> =
                                                 active_tools
                                                     .into_iter()
@@ -1120,28 +1200,7 @@ impl McpServer {
                                                 &ctx.rest,
                                                 &ctx.ledger,
                                                 remaining_locks,
-                                            )
-                                            .await;
-                                            ctx.writer_force_stop.cancel();
-                                            ctx.server_shutdown.cancel();
-                                            break;
-                                        }
-                                        DeliveryDecision::AbortedAfterConfirm => {
-                                            let remaining_locks: Vec<PendingLockAcquisition> =
-                                                active_tools
-                                                    .into_iter()
-                                                    .filter_map(|t| {
-                                                        unregister_in_flight(
-                                                            &in_flight_clone,
-                                                            &t.req_id,
-                                                        );
-                                                        t.pending_lock
-                                                    })
-                                                    .collect();
-                                            release_many_confirmed_invisible_locks(
-                                                &ctx.rest,
-                                                &ctx.ledger,
-                                                remaining_locks,
+                                                true,
                                             )
                                             .await;
                                             ctx.writer_force_stop.cancel();
@@ -1778,27 +1837,26 @@ fn map_finish_to_decision(
     match finish {
         FrameFinish::Written => DeliveryDecision::Written,
         FrameFinish::VisibleFlushFailed => DeliveryDecision::VisibleFlushFailed,
-        FrameFinish::ConfirmRejected(rids) => DeliveryDecision::ConfirmRejected(rids),
-        FrameFinish::NotVisibleAfterConfirm => DeliveryDecision::AbortedAfterConfirm,
-        FrameFinish::NotVisibleBeforeConfirm => {
+        FrameFinish::NotVisible => {
             if !shutdown.is_cancelled() && cancel_tokens.iter().any(CancellationToken::is_cancelled)
             {
                 DeliveryDecision::CancelledBeforeWrite
             } else {
-                DeliveryDecision::AbortedBeforeConfirm
+                DeliveryDecision::Aborted
             }
         }
     }
 }
 
-/// Enqueues a response frame with a shared [`FrameDeliverySlot`] so `writer_task` and the caller
-/// always reach the exact same single decision (`REQ-058 R2`, `REQ-059 R2/R3`).
+/// Enqueues a response frame with a shared [`FrameDeliverySlot`] so the pure-stdout `writer_task`
+/// and the caller always reach the exact same single decision (`REQ-058 R2`, `REQ-059 R2`,
+/// `REQ-060 R3`).
 #[allow(clippy::too_many_arguments)]
 async fn deliver_frame_authoritative(
     tx: &mpsc::Sender<OutMessage>,
     encoded: String,
     in_flight_entries: Vec<(JsonRpcId, CancellationToken)>,
-    pending_locks: Vec<PendingLockAcquisition>,
+    acquired_locks: Vec<(String, u64)>,
     cancel_tokens: &[CancellationToken],
     writer_force_stop: &CancellationToken,
     shutdown: &CancellationToken,
@@ -1808,7 +1866,7 @@ async fn deliver_frame_authoritative(
         line: encoded,
         slot: Some(Arc::clone(&slot)),
         in_flight_entries,
-        pending_locks,
+        acquired_locks,
     };
 
     let enqueued = match tx.try_send(msg) {
@@ -1818,10 +1876,10 @@ async fn deliver_frame_authoritative(
             let send_fut = tx.send(msg);
             tokio::select! {
                 biased;
-                () = shutdown.cancelled() => return DeliveryDecision::AbortedBeforeConfirm,
+                () = shutdown.cancelled() => return DeliveryDecision::Aborted,
                 () = wait_any_cancelled(cancel_tokens) => {
                     return if shutdown.is_cancelled() {
-                        DeliveryDecision::AbortedBeforeConfirm
+                        DeliveryDecision::Aborted
                     } else {
                         DeliveryDecision::CancelledBeforeWrite
                     };
@@ -1839,7 +1897,7 @@ async fn deliver_frame_authoritative(
         );
         writer_force_stop.cancel();
         shutdown.cancel();
-        return DeliveryDecision::AbortedBeforeConfirm;
+        return DeliveryDecision::Aborted;
     }
 
     tokio::select! {
@@ -1847,7 +1905,7 @@ async fn deliver_frame_authoritative(
         res = &mut done_rx => {
             match res {
                 Ok(finish) => map_finish_to_decision(finish, cancel_tokens, shutdown),
-                Err(_) => DeliveryDecision::AbortedBeforeConfirm,
+                Err(_) => DeliveryDecision::Aborted,
             }
         }
         () = shutdown.cancelled() => {
@@ -1856,20 +1914,11 @@ async fn deliver_frame_authoritative(
                     writer_force_stop.cancel();
                     map_finish_to_decision(finish, cancel_tokens, shutdown)
                 }
-                (FrameState::Confirming, _) => {
-                    // Let the in-flight hub confirm RPC resolve before force-stopping the write
-                    // so our rollback vs release_lock classification stays exact (`REQ-059 R3`).
-                    writer_force_stop.cancel();
-                    match tokio::time::timeout(CONFIRM_STAGE_TIMEOUT, &mut done_rx).await {
-                        Ok(Ok(finish)) => map_finish_to_decision(finish, cancel_tokens, shutdown),
-                        _ => DeliveryDecision::AbortedBeforeConfirm,
-                    }
-                }
                 _ => {
                     writer_force_stop.cancel();
                     match tokio::time::timeout(Duration::from_millis(200), &mut done_rx).await {
                         Ok(Ok(finish)) => map_finish_to_decision(finish, cancel_tokens, shutdown),
-                        _ => DeliveryDecision::AbortedBeforeConfirm,
+                        _ => DeliveryDecision::Aborted,
                     }
                 }
             }
@@ -1879,32 +1928,17 @@ async fn deliver_frame_authoritative(
                 (FrameState::Finished, Some(finish)) => {
                     map_finish_to_decision(finish, cancel_tokens, shutdown)
                 }
-                (FrameState::Confirming, _) => {
-                    // Writer already claimed this frame and is running pre-publish confirm; await
-                    // its single authoritative outcome.
-                    match tokio::time::timeout(CONFIRM_STAGE_TIMEOUT, &mut done_rx).await {
-                        Ok(Ok(finish)) => map_finish_to_decision(finish, cancel_tokens, shutdown),
-                        _ => {
-                            writer_force_stop.cancel();
-                            shutdown.cancel();
-                            match tokio::time::timeout(Duration::from_millis(200), &mut done_rx).await {
-                                Ok(Ok(finish)) => map_finish_to_decision(finish, cancel_tokens, shutdown),
-                                _ => DeliveryDecision::AbortedBeforeConfirm,
-                            }
-                        }
-                    }
-                }
                 _ => {
                     // Writer already began writing this frame; wait for its single authoritative decision.
                     match tokio::time::timeout(STDOUT_DELIVER_TIMEOUT, &mut done_rx).await {
                         Ok(Ok(finish)) => map_finish_to_decision(finish, cancel_tokens, shutdown),
-                        Ok(Err(_)) => DeliveryDecision::AbortedBeforeConfirm,
+                        Ok(Err(_)) => DeliveryDecision::Aborted,
                         Err(_) => {
                             writer_force_stop.cancel();
                             shutdown.cancel();
                             match tokio::time::timeout(Duration::from_millis(200), &mut done_rx).await {
                                 Ok(Ok(finish)) => map_finish_to_decision(finish, cancel_tokens, shutdown),
-                                _ => DeliveryDecision::AbortedBeforeConfirm,
+                                _ => DeliveryDecision::Aborted,
                             }
                         }
                     }
@@ -1920,24 +1954,6 @@ async fn deliver_frame_authoritative(
                     }
                     map_finish_to_decision(finish, cancel_tokens, shutdown)
                 }
-                (FrameState::Confirming, _) => {
-                    // Still waiting on pre-publish hub confirm retries (e.g., transient 503);
-                    // allow confirm retries to finish before enforcing the stdout write deadline.
-                    match tokio::time::timeout(CONFIRM_STAGE_TIMEOUT, &mut done_rx).await {
-                        Ok(Ok(finish)) => map_finish_to_decision(finish, cancel_tokens, shutdown),
-                        _ => {
-                            tracing::warn!(
-                                "MCP pre-publish confirm/stdout timed out; terminating session"
-                            );
-                            writer_force_stop.cancel();
-                            shutdown.cancel();
-                            match tokio::time::timeout(Duration::from_millis(200), &mut done_rx).await {
-                                Ok(Ok(finish)) => map_finish_to_decision(finish, cancel_tokens, shutdown),
-                                _ => DeliveryDecision::AbortedBeforeConfirm,
-                            }
-                        }
-                    }
-                }
                 _ => {
                     tracing::warn!(
                         "MCP stdout writer failed to flush response within timeout; terminating session"
@@ -1946,7 +1962,7 @@ async fn deliver_frame_authoritative(
                     shutdown.cancel();
                     match tokio::time::timeout(Duration::from_millis(200), &mut done_rx).await {
                         Ok(Ok(finish)) => map_finish_to_decision(finish, cancel_tokens, shutdown),
-                        _ => DeliveryDecision::AbortedBeforeConfirm,
+                        _ => DeliveryDecision::Aborted,
                     }
                 }
             }

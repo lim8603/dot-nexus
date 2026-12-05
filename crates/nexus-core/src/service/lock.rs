@@ -1317,6 +1317,31 @@ impl LockService {
         request_id: &str,
         release_if_acquired: bool,
     ) -> Result<CancelLockWaitResponse, DomainError> {
+        self.cancel_lock_wait_for_request_with_options(
+            actor,
+            resource,
+            request_id,
+            release_if_acquired,
+            false,
+        )
+        .await
+    }
+
+    /// Extended request-scoped cancellation supporting `rollback_confirmed` (`REQ-060 R1/R2`):
+    ///
+    /// When `release_if_acquired` AND `rollback_confirmed` are both `true`, also releases an
+    /// active `delivery_confirmed = 1` lock ONLY if `confirmed_by_request_id == request_id` (i.e.,
+    /// this exact request transitioned the lease from `0 -> 1` during pre-publish confirm and
+    /// failed before the success line became visible to the host), while ALWAYS preserving locks
+    /// already confirmed by prior sessions, REST callers, or other requests.
+    pub async fn cancel_lock_wait_for_request_with_options(
+        &self,
+        actor: &ActorContext,
+        resource: &str,
+        request_id: &str,
+        release_if_acquired: bool,
+        rollback_confirmed: bool,
+    ) -> Result<CancelLockWaitResponse, DomainError> {
         let (worker_id, connection_id, conn_epoch) = require_worker_actor(actor)?;
         validate_lock_resource_name(resource)?;
         let validated_rid = validate_lock_request_id(request_id)?;
@@ -1378,73 +1403,92 @@ impl LockService {
 
                             let mut released_lock = false;
                             if release_if_acquired {
-                                let unconfirmed_owner: Option<(i64, Option<String>)> = tx
-                                    .query_row(
-                                        "SELECT lease_id, acquired_request_id
+                                let owner_row: Option<(i64, Option<String>, bool, Option<String>)> =
+                                    tx.query_row(
+                                        "SELECT lease_id, acquired_request_id, delivery_confirmed,
+                                                confirmed_by_request_id
                                          FROM locks
                                          WHERE resource_name = ?1
-                                           AND owner_worker_id = ?2
-                                           AND delivery_confirmed = 0",
+                                           AND owner_worker_id = ?2",
                                         params![resource_owned, worker_id_owned],
-                                        |row| Ok((row.get(0)?, row.get(1)?)),
+                                        |row| {
+                                            Ok((
+                                                row.get(0)?,
+                                                row.get(1)?,
+                                                row.get::<_, i64>(2)? != 0,
+                                                row.get(3)?,
+                                            ))
+                                        },
                                     )
                                     .optional()
                                     .map_err(map_sqlite_err)?;
 
-                                if let Some((lease_i64, acquired_rid)) = unconfirmed_owner {
-                                    let removed_ref = tx
-                                        .execute(
-                                            "DELETE FROM lock_request_refs
-                                             WHERE resource_name = ?1
-                                               AND lease_id = ?2
-                                               AND request_id = ?3",
-                                            params![resource_owned, lease_i64, validated_rid],
+                                if let Some((
+                                    lease_i64,
+                                    acquired_rid,
+                                    delivery_confirmed,
+                                    confirmed_by_rid,
+                                )) = owner_row
+                                {
+                                    let should_release = if !delivery_confirmed {
+                                        let removed_ref = tx
+                                            .execute(
+                                                "DELETE FROM lock_request_refs
+                                                 WHERE resource_name = ?1
+                                                   AND lease_id = ?2
+                                                   AND request_id = ?3",
+                                                params![resource_owned, lease_i64, validated_rid],
+                                            )
+                                            .map_err(map_sqlite_err)?;
+                                        let matches_origin =
+                                            acquired_rid.as_deref() == Some(validated_rid.as_str());
+                                        if removed_ref > 0 || matches_origin {
+                                            let remaining_refs: i64 = tx
+                                                .query_row(
+                                                    "SELECT COUNT(*)
+                                                     FROM lock_request_refs
+                                                     WHERE resource_name = ?1
+                                                       AND lease_id = ?2",
+                                                    params![resource_owned, lease_i64],
+                                                    |r| r.get(0),
+                                                )
+                                                .map_err(map_sqlite_err)?;
+                                            remaining_refs == 0
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        // Only release an already-confirmed lease when the caller
+                                        // explicitly requests confirmed-but-invisible rollback AND
+                                        // this exact `request_id` performed the `0 -> 1` transition
+                                        // (`REQ-060 R1/R2`).
+                                        rollback_confirmed
+                                            && confirmed_by_rid.as_deref()
+                                                == Some(validated_rid.as_str())
+                                    };
+
+                                    if should_release {
+                                        let lease_id = u64::try_from(lease_i64).unwrap_or(1);
+                                        tx.execute(
+                                            "DELETE FROM locks WHERE resource_name = ?1",
+                                            params![resource_owned],
                                         )
                                         .map_err(map_sqlite_err)?;
-                                    let matches_origin =
-                                        acquired_rid.as_deref() == Some(validated_rid.as_str());
-                                    if removed_ref > 0 || matches_origin {
-                                        // Only release when NO other overlapping unconfirmed request
-                                        // still holds a reference to this `(resource, lease_id)`
-                                        // (`REQ-059 R1`).
-                                        let remaining_refs: i64 = tx
-                                            .query_row(
-                                                "SELECT COUNT(*)
-                                                 FROM lock_request_refs
-                                                 WHERE resource_name = ?1
-                                                   AND lease_id = ?2",
-                                                params![resource_owned, lease_i64],
-                                                |r| r.get(0),
-                                            )
-                                            .map_err(map_sqlite_err)?;
-                                        if remaining_refs == 0 {
-                                            let lease_id = u64::try_from(lease_i64).unwrap_or(1);
-                                            tx.execute(
-                                                "DELETE FROM locks WHERE resource_name = ?1",
-                                                params![resource_owned],
-                                            )
-                                            .map_err(map_sqlite_err)?;
-                                            tx.execute(
-                                                "DELETE FROM lock_request_refs WHERE resource_name = ?1",
-                                                params![resource_owned],
-                                            )
-                                            .map_err(map_sqlite_err)?;
-                                            mark_lease_ended_in_tx(
-                                                tx,
-                                                lease_id,
-                                                "released",
-                                                &now_str,
-                                            )?;
-                                            let _promo = promote_head_waiter_counting_in_tx(
-                                                tx,
-                                                &resource_owned,
-                                                now,
-                                                &now_str,
-                                                &mut side_effects,
-                                            )?;
-                                            released_lock = true;
-                                            changed = true;
-                                        }
+                                        tx.execute(
+                                            "DELETE FROM lock_request_refs WHERE resource_name = ?1",
+                                            params![resource_owned],
+                                        )
+                                        .map_err(map_sqlite_err)?;
+                                        mark_lease_ended_in_tx(tx, lease_id, "released", &now_str)?;
+                                        let _promo = promote_head_waiter_counting_in_tx(
+                                            tx,
+                                            &resource_owned,
+                                            now,
+                                            &now_str,
+                                            &mut side_effects,
+                                        )?;
+                                        released_lock = true;
+                                        changed = true;
                                     }
                                 }
                             }
@@ -1487,11 +1531,12 @@ impl LockService {
         tx_res.outcome
     }
 
-    /// Confirms that the active lock `lease_id` has been durably written/delivered to the MCP host
-    /// (`POST /api/v1/locks/{resource}/confirm`, `REQ-058 R1/R3`).
+    /// Confirms that the active lock `lease_id` is ready for host publication
+    /// (`POST /api/v1/locks/{resource}/confirm`, `REQ-058 R1/R3`, `REQ-060 R1/R2`).
     ///
-    /// Once confirmed (`delivery_confirmed = 1`), the lease is protected from late origin-request
-    /// cancellation and survives WS disconnect until explicit release or TTL expiry (`ADR-004`).
+    /// Records `confirmed_by_request_id` ONLY on the `0 -> 1` transition so pre-existing confirmed
+    /// locks (from prior sessions, REST, or earlier confirmed calls) can NEVER be rolled back by a
+    /// subsequent re-acquiring request's invisible-output cleanup.
     pub async fn confirm_lock_delivery(
         &self,
         actor: &ActorContext,
@@ -1505,6 +1550,10 @@ impl LockService {
                 "lease_id must be a positive integer (>= 1).",
             ));
         }
+        let request_id_opt = match req.request_id.as_deref() {
+            Some(raw) => Some(validate_lock_request_id(raw)?),
+            None => None,
+        };
 
         let worker_id_owned = worker_id.to_owned();
         let conn_id_owned = connection_id.to_owned();
@@ -1539,12 +1588,22 @@ impl LockService {
                             let updated = tx
                                 .execute(
                                     "UPDATE locks
-                                     SET delivery_confirmed = 1,
-                                         updated_at = ?1
-                                     WHERE resource_name = ?2
-                                       AND owner_worker_id = ?3
-                                       AND lease_id = ?4",
-                                    params![now_str, resource_owned, worker_id_owned, lease_i64],
+                                     SET confirmed_by_request_id = CASE
+                                             WHEN delivery_confirmed = 0 THEN ?1
+                                             ELSE confirmed_by_request_id
+                                         END,
+                                         delivery_confirmed = 1,
+                                         updated_at = ?2
+                                     WHERE resource_name = ?3
+                                       AND owner_worker_id = ?4
+                                       AND lease_id = ?5",
+                                    params![
+                                        request_id_opt,
+                                        now_str,
+                                        resource_owned,
+                                        worker_id_owned,
+                                        lease_i64
+                                    ],
                                 )
                                 .map_err(map_sqlite_err)?;
                             if updated > 0 {

@@ -707,11 +707,16 @@ pub struct CancelLockWaitResponse {
     pub cancelled: bool,
 }
 
-/// Request body for `POST /api/v1/locks/{resource}/confirm` (`REQ-058 R1/R3`).
+/// Request body for `POST /api/v1/locks/{resource}/confirm` (`REQ-058 R1/R3`, `REQ-060 R1/R2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfirmLockDeliveryRequest {
-    /// Fencing Token (`lease_id`) whose response was confirmed delivered to the host.
+    /// Fencing Token (`lease_id`) whose response is being confirmed for host publication.
     pub lease_id: u64,
+    /// Optional caller `request_id` attributed as `confirmed_by_request_id` ONLY when this call
+    /// transitions `delivery_confirmed` from `0 -> 1` (preserving pre-existing confirmed leases
+    /// across reconnects/reacquisitions, `REQ-060 R1/R2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 /// Response body for `POST /api/v1/locks/{resource}/confirm` (`REQ-058 R1/R3`).

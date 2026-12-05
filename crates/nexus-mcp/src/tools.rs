@@ -110,32 +110,6 @@ impl LockDeliveryLedger {
         inner.delivered.remove(&(resource.to_owned(), lease_id));
     }
 
-    /// Returns `true` when `(resource, lease_id)` is neither already delivered to the host nor
-    /// still referenced by another active overlapping call, and decrements the pending count.
-    pub(crate) fn should_release_confirmed_invisible(
-        &self,
-        pending: &PendingLockAcquisition,
-    ) -> bool {
-        let Some(lease_id) = pending.acquired_lease_id else {
-            return false;
-        };
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let key = (pending.resource.clone(), lease_id);
-        if let Some(group) = inner.pending.get_mut(&key) {
-            group.active_count = group.active_count.saturating_sub(1);
-        }
-        let already_delivered = inner.delivered.contains(&key);
-        let remaining_active = inner.pending.get(&key).map_or(0, |g| g.active_count);
-        if already_delivered || remaining_active > 0 {
-            return false;
-        }
-        inner.pending.remove(&key);
-        true
-    }
-
     fn resolve_rollback_plan(&self, pending: &PendingLockAcquisition) -> LockRollbackPlan {
         let mut inner = self
             .inner
@@ -186,8 +160,12 @@ pub(crate) struct PendingLockAcquisition {
     pub(crate) acquired_lease_id: Option<u64>,
 }
 
-/// Atomically rolls back any hub lock waiter or unconfirmed lease attributed to `pending`
-/// (`REQ-057 R1/R2`, `REQ-058 R1/R3`).
+/// Atomically rolls back any hub lock waiter or unpublished lease attributed to `pending`
+/// (`REQ-057 R1/R2`, `REQ-058 R1/R3`, `REQ-060 R1/R2`).
+///
+/// When `rollback_confirmed` is `true`, also authorizes the hub to roll back a lease whose
+/// `0 -> 1` confirmation was performed by the same `request_id` (`confirmed_by_request_id`),
+/// while preserving any lease already confirmed by an earlier session, REST caller, or other request.
 ///
 /// Returns `true` when every required hub rollback request was authoritatively confirmed; returns
 /// `false` if any rollback remained unconfirmed after retries (caller MUST terminate the session so
@@ -196,8 +174,10 @@ pub(crate) async fn rollback_pending_lock_acquisition(
     rest: &HubRestClient,
     ledger: &LockDeliveryLedger,
     pending: &PendingLockAcquisition,
+    rollback_confirmed: bool,
 ) -> bool {
     let plan = ledger.resolve_rollback_plan(pending);
+    let allow_confirmed = rollback_confirmed && plan.release_if_acquired;
     let mut set: JoinSet<bool> = JoinSet::new();
     for rid in plan.request_ids {
         let rest_i = rest.clone();
@@ -205,8 +185,15 @@ pub(crate) async fn rollback_pending_lock_acquisition(
         let token = pending.conn_token.clone();
         let release_if_acquired = plan.release_if_acquired;
         set.spawn(async move {
-            delete_lock_wait_with_retries(&rest_i, &resource, &rid, release_if_acquired, &token)
-                .await
+            delete_lock_wait_with_retries(
+                &rest_i,
+                &resource,
+                &rid,
+                release_if_acquired,
+                allow_confirmed,
+                &token,
+            )
+            .await
         });
     }
 
@@ -222,18 +209,20 @@ pub(crate) async fn rollback_pending_lock_acquisition(
             resource = %pending.resource,
             request_id = %pending.request_id,
             release_if_acquired = plan.release_if_acquired,
+            rollback_confirmed = allow_confirmed,
             "hub lock rollback remained unconfirmed after retries"
         );
     }
     all_confirmed
 }
 
-/// Executes multiple pending lock rollbacks concurrently (`REQ-058 R3`) and returns `true` only if
-/// every rollback was confirmed by the hub.
+/// Executes multiple pending lock rollbacks concurrently (`REQ-058 R3`, `REQ-060 R1/R2`) and
+/// returns `true` only if every rollback was confirmed by the hub.
 pub(crate) async fn rollback_many_pending_locks(
     rest: &HubRestClient,
     ledger: &LockDeliveryLedger,
     pendings: Vec<PendingLockAcquisition>,
+    rollback_confirmed: bool,
 ) -> bool {
     if pendings.is_empty() {
         return true;
@@ -248,13 +237,15 @@ pub(crate) async fn rollback_many_pending_locks(
 
     let mut set: JoinSet<bool> = JoinSet::new();
     for (resource, token, plan) in plans {
+        let allow_confirmed = rollback_confirmed && plan.release_if_acquired;
         for rid in plan.request_ids {
             let rest_i = rest.clone();
             let res_i = resource.clone();
             let tok_i = token.clone();
             let rel = plan.release_if_acquired;
             set.spawn(async move {
-                delete_lock_wait_with_retries(&rest_i, &res_i, &rid, rel, &tok_i).await
+                delete_lock_wait_with_retries(&rest_i, &res_i, &rid, rel, allow_confirmed, &tok_i)
+                    .await
             });
         }
     }
@@ -274,18 +265,23 @@ async fn delete_lock_wait_with_retries(
     resource: &str,
     request_id: &str,
     release_if_acquired: bool,
+    rollback_confirmed: bool,
     conn_token: &SecretToken,
 ) -> bool {
     let no_cancel = CancellationToken::new();
     let release_flag = if release_if_acquired { "true" } else { "false" };
+    let mut query: Vec<(&str, String)> = vec![
+        ("request_id", request_id.to_owned()),
+        ("release_if_acquired", release_flag.to_owned()),
+    ];
+    if rollback_confirmed {
+        query.push(("rollback_confirmed", "true".to_owned()));
+    }
     for attempt in 1..=ROLLBACK_MAX_ATTEMPTS {
         let res = rest
             .delete_json_with_query::<CancelLockWaitResponse>(
                 &["api", "v1", "locks", resource, "wait"],
-                &[
-                    ("request_id", request_id.to_owned()),
-                    ("release_if_acquired", release_flag.to_owned()),
-                ],
+                &query,
                 conn_token,
                 ROLLBACK_ATTEMPT_TIMEOUT,
                 &no_cancel,
@@ -319,39 +315,54 @@ async fn delete_lock_wait_with_retries(
     false
 }
 
-/// Authoritative outcome of pre-publish hub delivery confirmation (`REQ-059 R3`).
+/// Authoritative outcome of pre-publish hub delivery confirmation (`REQ-059 R3`, `REQ-060 R1/R3`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConfirmOutcome {
     /// Hub returned HTTP 200 with `confirmed: true` (or no lease needed confirmation).
     Confirmed,
+    /// Caller's cancellation token fired while waiting for confirmation.
+    Cancelled,
     /// Hub returned HTTP 200 with `confirmed: false` (lease no longer active/owned).
     Rejected,
-    /// Confirm REST failed after retries (transport/5xx error; `delivery_confirmed` remains 0).
+    /// Confirm REST failed after retries (transport/5xx/lost response; hub may have committed).
     TransportError,
 }
 
-/// Aggregated outcome of confirming all acquired leases in a single or batch frame (`REQ-059 R3`).
+/// Aggregated outcome of confirming all acquired leases in a batch frame outside `writer_task`
+/// (`REQ-059 R3`, `REQ-060 R1/R3`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BatchConfirmOutcome {
-    /// Every acquired lease in the frame was confirmed (`confirmed: true`) on the hub.
+    /// Every requested lease in the batch was confirmed (`confirmed: true`) on the hub.
     AllConfirmed,
+    /// At least one item was cancelled before/during confirm (no transport error).
+    SomeCancelled { confirmed: HashSet<String> },
     /// One or more leases returned `confirmed: false` (identified by `request_id`).
-    Rejected(HashSet<String>),
+    Rejected {
+        confirmed: HashSet<String>,
+        rejected: HashSet<String>,
+    },
     /// At least one confirm call failed with a transport/5xx error after retries.
     TransportError,
 }
 
-/// Confirms on the hub BEFORE publishing to stdout (`POST /api/v1/locks/{resource}/confirm`,
-/// `REQ-058 R1/R3`, `REQ-059 R3`), verifying `resp.confirmed == true`.
+/// Confirms on the hub BEFORE enqueuing to `writer_task` (`POST /api/v1/locks/{resource}/confirm`,
+/// `REQ-058 R1/R3`, `REQ-059 R3`, `REQ-060 R1/R2/R3`), attaching `request_id` for `0 -> 1`
+/// attribution and verifying `resp.confirmed == true`.
 pub(crate) async fn confirm_delivered_lock_acquisition(
     rest: &HubRestClient,
     pending: &PendingLockAcquisition,
+    req_cancel: &CancellationToken,
 ) -> ConfirmOutcome {
     let Some(lease_id) = pending.acquired_lease_id else {
         return ConfirmOutcome::Confirmed;
     };
-    let no_cancel = CancellationToken::new();
-    let req = ConfirmLockDeliveryRequest { lease_id };
+    if req_cancel.is_cancelled() {
+        return ConfirmOutcome::Cancelled;
+    }
+    let req = ConfirmLockDeliveryRequest {
+        lease_id,
+        request_id: Some(pending.request_id.clone()),
+    };
     for attempt in 1..=CONFIRM_MAX_ATTEMPTS {
         let res = rest
             .post_json::<ConfirmLockDeliveryRequest, ConfirmLockDeliveryResponse>(
@@ -359,9 +370,12 @@ pub(crate) async fn confirm_delivered_lock_acquisition(
                 &req,
                 &pending.conn_token,
                 CONFIRM_ATTEMPT_TIMEOUT,
-                &no_cancel,
+                req_cancel,
             )
             .await;
+        if req_cancel.is_cancelled() {
+            return ConfirmOutcome::Cancelled;
+        }
         match res {
             Ok(resp) if resp.confirmed => return ConfirmOutcome::Confirmed,
             Ok(_) => {
@@ -391,7 +405,12 @@ pub(crate) async fn confirm_delivered_lock_acquisition(
                     return ConfirmOutcome::TransportError;
                 }
                 if attempt < CONFIRM_MAX_ATTEMPTS {
-                    tokio::time::sleep(ROLLBACK_RETRY_BASE_BACKOFF * attempt as u32).await;
+                    let backoff = ROLLBACK_RETRY_BASE_BACKOFF * attempt as u32;
+                    tokio::select! {
+                        biased;
+                        () = req_cancel.cancelled() => return ConfirmOutcome::Cancelled,
+                        () = tokio::time::sleep(backoff) => {}
+                    }
                 }
             }
         }
@@ -399,29 +418,39 @@ pub(crate) async fn confirm_delivered_lock_acquisition(
     ConfirmOutcome::TransportError
 }
 
-/// Confirms all acquired leases in a frame concurrently before writing stdout (`REQ-059 R3`).
+/// Confirms all unconfirmed acquired leases in a batch concurrently inside the batch task
+/// (`REQ-059 R3`, `REQ-060 R1/R3`) so slow hub confirms never stall `writer_task` for other calls.
 pub(crate) async fn confirm_many_locks_strict(
     rest: &HubRestClient,
-    pendings: &[PendingLockAcquisition],
+    items: &[(PendingLockAcquisition, CancellationToken)],
 ) -> BatchConfirmOutcome {
     let mut set: JoinSet<(String, ConfirmOutcome)> = JoinSet::new();
-    for pending in pendings {
+    for (pending, cancel_tok) in items {
         if pending.acquired_lease_id.is_some() {
             let rest_i = rest.clone();
             let pending_i = pending.clone();
+            let cancel_i = cancel_tok.clone();
             set.spawn(async move {
                 let rid = pending_i.request_id.clone();
-                let outcome = confirm_delivered_lock_acquisition(&rest_i, &pending_i).await;
+                let outcome =
+                    confirm_delivered_lock_acquisition(&rest_i, &pending_i, &cancel_i).await;
                 (rid, outcome)
             });
         }
     }
 
+    let mut confirmed = HashSet::new();
     let mut rejected = HashSet::new();
+    let mut had_cancelled = false;
     let mut had_transport_error = false;
     while let Some(joined) = set.join_next().await {
         match joined {
-            Ok((_, ConfirmOutcome::Confirmed)) => {}
+            Ok((rid, ConfirmOutcome::Confirmed)) => {
+                confirmed.insert(rid);
+            }
+            Ok((_, ConfirmOutcome::Cancelled)) => {
+                had_cancelled = true;
+            }
             Ok((rid, ConfirmOutcome::Rejected)) => {
                 rejected.insert(rid);
             }
@@ -434,81 +463,15 @@ pub(crate) async fn confirm_many_locks_strict(
     if had_transport_error {
         BatchConfirmOutcome::TransportError
     } else if !rejected.is_empty() {
-        BatchConfirmOutcome::Rejected(rejected)
+        BatchConfirmOutcome::Rejected {
+            confirmed,
+            rejected,
+        }
+    } else if had_cancelled {
+        BatchConfirmOutcome::SomeCancelled { confirmed }
     } else {
         BatchConfirmOutcome::AllConfirmed
     }
-}
-
-/// Releases confirmed (`delivery_confirmed = 1`) leases whose NDJSON line NEVER became visible
-/// to the host (failed before `\n` was written, `REQ-059 R2`), skipping any lease already
-/// delivered or still held by an overlapping call.
-pub(crate) async fn release_many_confirmed_invisible_locks(
-    rest: &HubRestClient,
-    ledger: &LockDeliveryLedger,
-    pendings: Vec<PendingLockAcquisition>,
-) {
-    let mut set: JoinSet<()> = JoinSet::new();
-    for pending in pendings {
-        let Some(lease_id) = pending.acquired_lease_id else {
-            // `Queued` wait entries still have `origin_request_id` on `lock_waiters`.
-            let rest_i = rest.clone();
-            set.spawn(async move {
-                let _ = delete_lock_wait_with_retries(
-                    &rest_i,
-                    &pending.resource,
-                    &pending.request_id,
-                    false,
-                    &pending.conn_token,
-                )
-                .await;
-            });
-            continue;
-        };
-        if !ledger.should_release_confirmed_invisible(&pending) {
-            continue;
-        }
-        let rest_i = rest.clone();
-        set.spawn(async move {
-            let no_cancel = CancellationToken::new();
-            let req = ReleaseLockRequest { lease_id };
-            for attempt in 1..=ROLLBACK_MAX_ATTEMPTS {
-                let res = rest_i
-                    .post_json::<ReleaseLockRequest, ReleaseLockResponse>(
-                        &["api", "v1", "locks", &pending.resource, "release"],
-                        &req,
-                        &pending.conn_token,
-                        ROLLBACK_ATTEMPT_TIMEOUT,
-                        &no_cancel,
-                    )
-                    .await;
-                match res {
-                    Ok(_) => return,
-                    Err(err)
-                        if matches!(
-                            err.code,
-                            ErrorCode::ErrNotFound | ErrorCode::ErrStaleLease
-                        ) =>
-                    {
-                        return;
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            resource = %pending.resource,
-                            lease_id,
-                            attempt,
-                            error = %err.message,
-                            "release of confirmed-but-invisible lock failed"
-                        );
-                        if attempt < ROLLBACK_MAX_ATTEMPTS {
-                            tokio::time::sleep(ROLLBACK_RETRY_BASE_BACKOFF * attempt as u32).await;
-                        }
-                    }
-                }
-            }
-        });
-    }
-    while set.join_next().await.is_some() {}
 }
 
 /// Outcome classification for executing a registered MCP tool.
@@ -1233,7 +1196,7 @@ async fn execute_acquire_lock_with_request_id(
         // Whether `POST /acquire` reached the hub before or after this cancellation, roll back
         // via `request_id`. If rollback stays unconfirmed, terminate the session so hub WS
         // disconnect cleanup releases any `delivery_confirmed = 0` lease (`REQ-058 R3`).
-        let confirmed = rollback_pending_lock_acquisition(rest, ledger, &pending).await;
+        let confirmed = rollback_pending_lock_acquisition(rest, ledger, &pending, false).await;
         if !confirmed {
             server_shutdown.cancel();
         }
@@ -1253,7 +1216,8 @@ async fn execute_acquire_lock_with_request_id(
                 err.code,
                 ErrorCode::ErrInternal | ErrorCode::ErrStaleConnection
             ) {
-                let confirmed = rollback_pending_lock_acquisition(rest, ledger, &pending).await;
+                let confirmed =
+                    rollback_pending_lock_acquisition(rest, ledger, &pending, false).await;
                 if !confirmed {
                     server_shutdown.cancel();
                 }

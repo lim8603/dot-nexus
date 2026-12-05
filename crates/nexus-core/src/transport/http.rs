@@ -1090,6 +1090,8 @@ struct CancelLockWaitQuery {
     request_id: Option<String>,
     #[serde(default)]
     release_if_acquired: Option<bool>,
+    #[serde(default)]
+    rollback_confirmed: Option<bool>,
 }
 
 async fn cancel_lock_wait_handler(
@@ -1102,18 +1104,19 @@ async fn cancel_lock_wait_handler(
         Some(request_id) => {
             state
                 .lock
-                .cancel_lock_wait_for_request(
+                .cancel_lock_wait_for_request_with_options(
                     &auth.actor,
                     &resource,
                     request_id,
                     query.release_if_acquired.unwrap_or(false),
+                    query.rollback_confirmed.unwrap_or(false),
                 )
                 .await?
         }
         None => {
-            if query.release_if_acquired == Some(true) {
+            if query.release_if_acquired == Some(true) || query.rollback_confirmed == Some(true) {
                 return Err(DomainError::validation(
-                    "Query parameter 'release_if_acquired=true' requires 'request_id'.",
+                    "Query parameters 'release_if_acquired=true' and 'rollback_confirmed=true' require 'request_id'.",
                 )
                 .into());
             }

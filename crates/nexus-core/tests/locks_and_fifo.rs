@@ -3510,7 +3510,10 @@ async fn unconfirmed_lock_purged_on_disconnect_and_confirmed_lock_protected_from
         .confirm_lock_delivery(
             &actor_c,
             "res-confirmed",
-            nexus_protocol::ConfirmLockDeliveryRequest { lease_id: lease_c },
+            nexus_protocol::ConfirmLockDeliveryRequest {
+                lease_id: lease_c,
+                request_id: Some("req-c-origin".to_owned()),
+            },
         )
         .await
         .expect("confirm delivery");
@@ -3745,4 +3748,245 @@ async fn boot_recovery_purging_only_unconfirmed_lock_increments_lock_revision_an
     }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn confirmed_by_request_id_allows_origin_rollback_only_and_protects_prior_confirmed_lease() {
+    let start = Utc.with_ymd_and_hms(2026, 12, 6, 0, 30, 0).unwrap();
+    let clock = Arc::new(FixedClock::new(start));
+    let recorder = Arc::new(RecordingEventPublisher::new());
+    let store = Arc::new(HubStore::in_memory().expect("in-memory store"));
+    let state = Arc::new(AppState::new(
+        HubConfig::default(),
+        Arc::clone(&store),
+        clock,
+        recorder,
+    ));
+    let boot = state.auth.bootstrap().await.expect("bootstrap");
+    let worker_tok = boot.initial_worker_token.expect("worker token");
+    seed_workers(&store, &format_utc_ts(start), &["w-conf-a", "w-conf-b"]).await;
+    let (actor_a, _grant_a) = connect_worker(&state, "w-conf-a", "inst-a", &worker_tok).await;
+    let (actor_b, _grant_b) = connect_worker(&state, "w-conf-b", "inst-b", &worker_tok).await;
+
+    // 1. Worker A acquires `res-conf-rollback` (`delivery_confirmed = 0`) and confirms with `req-a1`.
+    //    Because this is the `0 -> 1` transition, `confirmed_by_request_id` records `req-a1`.
+    let lease_1 = match state
+        .lock
+        .acquire_lock(
+            &actor_a,
+            "res-conf-rollback",
+            AcquireLockRequest {
+                ttl_sec: Some(120),
+                wait_timeout_sec: Some(0),
+                request_id: Some("req-a1".to_owned()),
+                require_delivery_ack: true,
+                ..AcquireLockRequest::default()
+            },
+        )
+        .await
+        .expect("a acquires")
+    {
+        AcquireLockResponse::Acquired { lock } => lock.lease_id,
+        AcquireLockResponse::Queued { .. } => panic!("expected immediate acquire"),
+    };
+    let c1 = state
+        .lock
+        .confirm_lock_delivery(
+            &actor_a,
+            "res-conf-rollback",
+            nexus_protocol::ConfirmLockDeliveryRequest {
+                lease_id: lease_1,
+                request_id: Some("req-a1".to_owned()),
+            },
+        )
+        .await
+        .expect("confirm req-a1");
+    assert!(c1.confirmed);
+
+    // Worker B queues behind A.
+    let q_b = state
+        .lock
+        .acquire_lock(
+            &actor_b,
+            "res-conf-rollback",
+            AcquireLockRequest {
+                ttl_sec: Some(120),
+                wait_timeout_sec: Some(0),
+                request_id: Some("req-b-wait".to_owned()),
+                require_delivery_ack: false,
+                ..AcquireLockRequest::default()
+            },
+        )
+        .await
+        .expect("b queues");
+    assert!(matches!(
+        q_b,
+        AcquireLockResponse::Queued { position: 1, .. }
+    ));
+
+    // A re-acquires the ALREADY confirmed lease (`req-a2`) — e.g., after reconnecting with an empty
+    // local ledger — and calls `/confirm` with `req-a2`. `confirmed_by_request_id` MUST remain
+    // `req-a1` (never overwritten once `delivery_confirmed = 1`, `REQ-060 R2`).
+    let reacq = state
+        .lock
+        .acquire_lock(
+            &actor_a,
+            "res-conf-rollback",
+            AcquireLockRequest {
+                ttl_sec: Some(120),
+                wait_timeout_sec: Some(0),
+                request_id: Some("req-a2".to_owned()),
+                require_delivery_ack: true,
+                ..AcquireLockRequest::default()
+            },
+        )
+        .await
+        .expect("a reacquires");
+    match reacq {
+        AcquireLockResponse::Acquired { lock } => assert_eq!(lock.lease_id, lease_1),
+        AcquireLockResponse::Queued { .. } => panic!("expected idempotent reacquire"),
+    }
+    let c2 = state
+        .lock
+        .confirm_lock_delivery(
+            &actor_a,
+            "res-conf-rollback",
+            nexus_protocol::ConfirmLockDeliveryRequest {
+                lease_id: lease_1,
+                request_id: Some("req-a2".to_owned()),
+            },
+        )
+        .await
+        .expect("confirm req-a2");
+    assert!(c2.confirmed);
+
+    // Rolling back `req-a2` with `rollback_confirmed = true` MUST NOT release the prior confirmed
+    // lease (`confirmed_by_request_id = req-a1 != req-a2`), and MUST NOT promote Worker B!
+    let rb_a2 = state
+        .lock
+        .cancel_lock_wait_for_request_with_options(
+            &actor_a,
+            "res-conf-rollback",
+            "req-a2",
+            true,
+            true,
+        )
+        .await
+        .expect("rollback req-a2");
+    assert!(
+        !rb_a2.cancelled,
+        "reacquire rollback must NOT release a lock confirmed by a prior request"
+    );
+    let snap_preserved = state.lock.list_locks(&admin_actor()).await.expect("list");
+    assert!(
+        snap_preserved.locks.iter().any(|l| {
+            l.resource_name == "res-conf-rollback"
+                && l.owner_worker_id == "w-conf-a"
+                && l.lease_id == lease_1
+        }),
+        "prior confirmed lock must remain owned by w-conf-a: {snap_preserved:?}"
+    );
+
+    // Rolling back `req-a1` with `rollback_confirmed = false` still preserves the confirmed lock.
+    let rb_a1_no_flag = state
+        .lock
+        .cancel_lock_wait_for_request_with_options(
+            &actor_a,
+            "res-conf-rollback",
+            "req-a1",
+            true,
+            false,
+        )
+        .await
+        .expect("rollback req-a1 without rollback_confirmed");
+    assert!(!rb_a1_no_flag.cancelled);
+
+    // Rolling back `req-a1` with `rollback_confirmed = true` MUST atomically release the
+    // unpublished confirmed lock AND promote queued Worker B (`REQ-060 R1`).
+    let rb_a1 = state
+        .lock
+        .cancel_lock_wait_for_request_with_options(
+            &actor_a,
+            "res-conf-rollback",
+            "req-a1",
+            true,
+            true,
+        )
+        .await
+        .expect("rollback req-a1 with rollback_confirmed");
+    assert!(
+        rb_a1.cancelled,
+        "origin request with rollback_confirmed=true must release unpublished confirmed lock"
+    );
+    let snap_promoted = state.lock.list_locks(&admin_actor()).await.expect("list");
+    assert!(
+        snap_promoted
+            .locks
+            .iter()
+            .any(|l| l.resource_name == "res-conf-rollback" && l.owner_worker_id == "w-conf-b"),
+        "queued w-conf-b must be promoted atomically: {snap_promoted:?}"
+    );
+
+    // 2. A lock acquired WITHOUT `require_delivery_ack` (e.g., direct REST, `confirmed_by_request_id = NULL`)
+    //    re-acquired by MCP (`req-mcp-1`) and rolled back with `rollback_confirmed = true` MUST be preserved.
+    let rest_lease = match state
+        .lock
+        .acquire_lock(
+            &actor_a,
+            "res-rest-confirmed",
+            AcquireLockRequest {
+                ttl_sec: Some(120),
+                wait_timeout_sec: Some(0),
+                require_delivery_ack: false,
+                ..AcquireLockRequest::default()
+            },
+        )
+        .await
+        .expect("rest acquire")
+    {
+        AcquireLockResponse::Acquired { lock } => lock.lease_id,
+        AcquireLockResponse::Queued { .. } => panic!("expected acquire"),
+    };
+    let _ = state
+        .lock
+        .acquire_lock(
+            &actor_a,
+            "res-rest-confirmed",
+            AcquireLockRequest {
+                ttl_sec: Some(120),
+                wait_timeout_sec: Some(0),
+                request_id: Some("req-mcp-1".to_owned()),
+                require_delivery_ack: true,
+                ..AcquireLockRequest::default()
+            },
+        )
+        .await
+        .expect("mcp reacquire");
+    let _ = state
+        .lock
+        .confirm_lock_delivery(
+            &actor_a,
+            "res-rest-confirmed",
+            nexus_protocol::ConfirmLockDeliveryRequest {
+                lease_id: rest_lease,
+                request_id: Some("req-mcp-1".to_owned()),
+            },
+        )
+        .await
+        .expect("mcp confirm");
+    let rb_rest = state
+        .lock
+        .cancel_lock_wait_for_request_with_options(
+            &actor_a,
+            "res-rest-confirmed",
+            "req-mcp-1",
+            true,
+            true,
+        )
+        .await
+        .expect("rollback rest lock");
+    assert!(
+        !rb_rest.cancelled,
+        "REST-acquired confirmed lock (confirmed_by_request_id = NULL) must never be rolled back by MCP"
+    );
 }
