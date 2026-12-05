@@ -707,16 +707,33 @@ pub struct CancelLockWaitResponse {
     pub cancelled: bool,
 }
 
-/// Request body for `POST /api/v1/locks/{resource}/confirm` (`REQ-058 R1/R3`, `REQ-060 R1/R2`).
+/// Publication stage for `POST /api/v1/locks/{resource}/confirm` (`REQ-061 R1/R2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfirmLockStage {
+    /// Pre-publish confirmation (`delivery_state = 1`) before writing the response to stdout.
+    /// Bounded by hub `lock_publishing_grace_sec` so abandoned/killed publishers auto-reclaim.
+    Publishing,
+    /// Post-newline publication confirmation (`delivery_state = 2`). Permanently preserved
+    /// across WS disconnects and restarts until TTL expiry or explicit release (`ADR-004`).
+    #[default]
+    Published,
+}
+
+/// Request body for `POST /api/v1/locks/{resource}/confirm` (`REQ-058 R1/R3`, `REQ-060 R1/R2`,
+/// `REQ-061 R1/R2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfirmLockDeliveryRequest {
     /// Fencing Token (`lease_id`) whose response is being confirmed for host publication.
     pub lease_id: u64,
-    /// Optional caller `request_id` attributed as `confirmed_by_request_id` ONLY when this call
-    /// transitions `delivery_confirmed` from `0 -> 1` (preserving pre-existing confirmed leases
-    /// across reconnects/reacquisitions, `REQ-060 R1/R2`).
+    /// Optional caller `request_id` retained in `lock_request_refs` while `delivery_state < 2`
+    /// so concurrent re-acquisitions remain coordinated in hub SQLite (`REQ-061 R1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// Confirmation stage (`publishing` before stdout write; `published` after newline visibility).
+    /// Defaults to `published` for backward compatibility with single-step REST callers.
+    #[serde(default)]
+    pub stage: ConfirmLockStage,
 }
 
 /// Response body for `POST /api/v1/locks/{resource}/confirm` (`REQ-058 R1/R3`).

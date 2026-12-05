@@ -1672,22 +1672,44 @@ impl HubStore {
                 .execute("DELETE FROM locks WHERE expires_at <= ?1", params![now_str])
                 .map_err(map_sqlite_error)?;
 
-            // Release any pre-restart locks that were never confirmed delivered to their caller
-            // (`REQ-058 R3`) while preserving confirmed unexpired locks across restarts (`ADR-004`).
+            // Release any pre-restart locks that were never confirmed published to their caller
+            // (`delivery_state = 0` Pending, or `delivery_state = 1` Publishing past its grace
+            // deadline, `REQ-058 R3`, `REQ-061 R2`) while preserving `Published` (`delivery_state = 2`)
+            // unexpired locks across restarts (`ADR-004`).
             tx.execute(
                 "UPDATE lock_leases
                  SET status = 'released',
                      ended_at = ?1
                  WHERE status = 'active'
-                   AND lease_id IN (SELECT lease_id FROM locks WHERE delivery_confirmed = 0)",
+                   AND lease_id IN (
+                       SELECT lease_id
+                       FROM locks
+                       WHERE delivery_state = 0
+                          OR (
+                              delivery_state = 1
+                              AND (publish_grace_until IS NULL OR publish_grace_until <= ?1)
+                          )
+                   )",
                 params![now_str],
             )
             .map_err(map_sqlite_error)?;
             let released_unconfirmed_locks = tx
-                .execute("DELETE FROM locks WHERE delivery_confirmed = 0", [])
+                .execute(
+                    "DELETE FROM locks
+                     WHERE delivery_state = 0
+                        OR (
+                            delivery_state = 1
+                            AND (publish_grace_until IS NULL OR publish_grace_until <= ?1)
+                        )",
+                    params![now_str],
+                )
                 .map_err(map_sqlite_error)?;
-            tx.execute("DELETE FROM lock_request_refs", [])
-                .map_err(map_sqlite_error)?;
+            tx.execute(
+                "DELETE FROM lock_request_refs
+                 WHERE resource_name NOT IN (SELECT resource_name FROM locks)",
+                [],
+            )
+            .map_err(map_sqlite_error)?;
 
             // Surviving unexpired locks keep ownership until TTL expiry or explicit release,
             // but their pre-restart socket `owner_connection_id` is no longer live (`ADR-004`).
@@ -3148,6 +3170,39 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), DomainError> {
             .map_err(map_sqlite_error)?;
         }
 
+        // v12: three-state lock delivery lifecycle (`0 = Pending`, `1 = Publishing` bounded by
+        // `publish_grace_until`, `2 = Published`) with `lock_request_refs` retained while
+        // `delivery_state < 2` (`REQ-061 R1/R2`).
+        if !applied.contains(&12) {
+            if !table_has_column(tx, "locks", "delivery_state")? {
+                tx.execute(
+                    "ALTER TABLE locks ADD COLUMN delivery_state INTEGER NOT NULL DEFAULT 2",
+                    [],
+                )
+                .map_err(map_sqlite_error)?;
+            }
+            if !table_has_column(tx, "locks", "publish_grace_until")? {
+                tx.execute(
+                    "ALTER TABLE locks ADD COLUMN publish_grace_until TEXT NULL",
+                    [],
+                )
+                .map_err(map_sqlite_error)?;
+            }
+            tx.execute(
+                "UPDATE locks
+                 SET delivery_state = CASE WHEN delivery_confirmed = 1 THEN 2 ELSE 0 END,
+                     publish_grace_until = NULL",
+                [],
+            )
+            .map_err(map_sqlite_error)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at)
+                 VALUES (12, '0012_lock_delivery_states', ?1)",
+                params![now_str],
+            )
+            .map_err(map_sqlite_error)?;
+        }
+
         let fk_violations: usize = tx
             .prepare("PRAGMA foreign_key_check")
             .map_err(map_sqlite_error)?
@@ -3739,7 +3794,7 @@ mod tests {
 
             assert!(journal_mode.eq_ignore_ascii_case("wal"));
             assert_eq!(foreign_keys, 1);
-            assert_eq!(mig_count, 11);
+            assert_eq!(mig_count, 12);
 
             let writer_sync: i64 = store
                 .write(|tx| {
@@ -3760,7 +3815,7 @@ mod tests {
                 })
                 .await
                 .expect("read migration count after reopen");
-            assert_eq!(mig_count, 11);
+            assert_eq!(mig_count, 12);
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -4029,7 +4084,7 @@ mod tests {
                 })
                 .await
                 .expect("migration count");
-            assert_eq!(mig_count, 11);
+            assert_eq!(mig_count, 12);
 
             // Existing quarantined row metadata (attempts=3, last_error) must be preserved.
             let (q_attempts, q_err): (i64, String) = store
@@ -4091,7 +4146,7 @@ mod tests {
                 })
                 .await
                 .expect("verify idempotent reopen");
-            assert_eq!(mig_count, 11);
+            assert_eq!(mig_count, 12);
             assert_eq!(row_count, 1, "only preserved quarantined row remains");
         }
 
@@ -5596,7 +5651,7 @@ mod tests {
             })
             .await
             .expect("read migration count");
-        assert_eq!(mig_count, 11);
+        assert_eq!(mig_count, 12);
 
         seed_base_fixtures(&store).await;
         let t0 = Utc.with_ymd_and_hms(2026, 11, 27, 14, 30, 0).unwrap();

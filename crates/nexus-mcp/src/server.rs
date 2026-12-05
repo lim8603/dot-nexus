@@ -29,7 +29,8 @@ use crate::session::{
 use crate::tools::{
     BatchConfirmOutcome, ConfirmOutcome, LockDeliveryLedger, PendingLockAcquisition, ToolExecError,
     build_v0_1_base_registry, confirm_delivered_lock_acquisition, confirm_many_locks_strict,
-    execute_validated_tool_call, parse_and_validate_tool_call, rollback_many_pending_locks,
+    execute_validated_tool_call, finalize_many_published_locks,
+    finalize_published_lock_acquisition, parse_and_validate_tool_call, rollback_many_pending_locks,
     rollback_pending_lock_acquisition,
 };
 
@@ -616,7 +617,7 @@ impl McpServer {
                                             &ctx.rest,
                                             &ctx.ledger,
                                             &pending,
-                                            false,
+                                            true,
                                         )
                                         .await;
                                         if !confirmed {
@@ -760,10 +761,34 @@ impl McpServer {
                                 .await;
 
                                 match decision {
-                                    DeliveryDecision::Written => {}
+                                    DeliveryDecision::Written => {
+                                        // Promote `Publishing (1) -> Published (2)` outside
+                                        // `writer_task` so the lease survives WS disconnects and
+                                        // restarts until TTL expiry (`REQ-061 R1/R2`).
+                                        if let Some(pending) = pending_lock.as_ref() {
+                                            if pending.acquired_lease_id.is_some() {
+                                                let _ = finalize_published_lock_acquisition(
+                                                    &ctx.rest,
+                                                    pending,
+                                                )
+                                                .await;
+                                            }
+                                        }
+                                    }
                                     DeliveryDecision::VisibleFlushFailed => {
-                                        // Lease is already confirmed on hub and visible to host;
-                                        // NEVER roll back or release it (`REQ-059 R2`).
+                                        // Complete NDJSON line (including `\n`) is already visible
+                                        // to host: promote to `Published (2)` before terminating
+                                        // the broken stdout session and NEVER roll back (`REQ-059 R2`,
+                                        // `REQ-061 R2`).
+                                        if let Some(pending) = pending_lock.as_ref() {
+                                            if pending.acquired_lease_id.is_some() {
+                                                let _ = finalize_published_lock_acquisition(
+                                                    &ctx.rest,
+                                                    pending,
+                                                )
+                                                .await;
+                                            }
+                                        }
                                         ctx.writer_force_stop.cancel();
                                         ctx.server_shutdown.cancel();
                                     }
@@ -1170,10 +1195,39 @@ impl McpServer {
                                     .await;
 
                                     match decision {
-                                        DeliveryDecision::Written => break,
+                                        DeliveryDecision::Written => {
+                                            let published_locks: Vec<PendingLockAcquisition> =
+                                                active_tools
+                                                    .into_iter()
+                                                    .filter_map(|t| t.pending_lock)
+                                                    .filter(|p| p.acquired_lease_id.is_some())
+                                                    .collect();
+                                            if !published_locks.is_empty() {
+                                                let _ = finalize_many_published_locks(
+                                                    &ctx.rest,
+                                                    published_locks,
+                                                )
+                                                .await;
+                                            }
+                                            break;
+                                        }
                                         DeliveryDecision::VisibleFlushFailed => {
-                                            // Leases are already confirmed on hub and visible to
-                                            // host; NEVER release/roll back (`REQ-059 R2`).
+                                            // Complete NDJSON line (including `\n`) is visible to
+                                            // host: promote all acquired leases to `Published (2)`
+                                            // and NEVER release/roll back (`REQ-059 R2`, `REQ-061 R2`).
+                                            let published_locks: Vec<PendingLockAcquisition> =
+                                                active_tools
+                                                    .into_iter()
+                                                    .filter_map(|t| t.pending_lock)
+                                                    .filter(|p| p.acquired_lease_id.is_some())
+                                                    .collect();
+                                            if !published_locks.is_empty() {
+                                                let _ = finalize_many_published_locks(
+                                                    &ctx.rest,
+                                                    published_locks,
+                                                )
+                                                .await;
+                                            }
                                             ctx.writer_force_stop.cancel();
                                             ctx.server_shutdown.cancel();
                                             break;

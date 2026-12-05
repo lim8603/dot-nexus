@@ -55,7 +55,12 @@ impl AppState {
         clock: Arc<dyn Clock>,
         events: Arc<dyn EventPublisher>,
     ) -> Self {
-        let lock = LockService::new(Arc::clone(&store), Arc::clone(&clock), Arc::clone(&events));
+        let lock = LockService::with_publishing_grace_sec(
+            Arc::clone(&store),
+            Arc::clone(&clock),
+            Arc::clone(&events),
+            config.lock_publishing_grace_sec,
+        );
         let dispatch =
             DispatchService::new(Arc::clone(&store), Arc::clone(&clock), Arc::clone(&events));
         let auth = AuthService::with_lock_notifiers(

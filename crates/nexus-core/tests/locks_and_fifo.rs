@@ -3513,6 +3513,7 @@ async fn unconfirmed_lock_purged_on_disconnect_and_confirmed_lock_protected_from
             nexus_protocol::ConfirmLockDeliveryRequest {
                 lease_id: lease_c,
                 request_id: Some("req-c-origin".to_owned()),
+                stage: nexus_protocol::ConfirmLockStage::Published,
             },
         )
         .await
@@ -3797,6 +3798,7 @@ async fn confirmed_by_request_id_allows_origin_rollback_only_and_protects_prior_
             nexus_protocol::ConfirmLockDeliveryRequest {
                 lease_id: lease_1,
                 request_id: Some("req-a1".to_owned()),
+                stage: nexus_protocol::ConfirmLockStage::Publishing,
             },
         )
         .await
@@ -3824,9 +3826,8 @@ async fn confirmed_by_request_id_allows_origin_rollback_only_and_protects_prior_
         AcquireLockResponse::Queued { position: 1, .. }
     ));
 
-    // A re-acquires the ALREADY confirmed lease (`req-a2`) — e.g., after reconnecting with an empty
-    // local ledger — and calls `/confirm` with `req-a2`. `confirmed_by_request_id` MUST remain
-    // `req-a1` (never overwritten once `delivery_confirmed = 1`, `REQ-060 R2`).
+    // A concurrently re-acquires the still-`Publishing` lease (`req-a2`) and calls `/confirm`
+    // (`Publishing`). Both `req-a1` and `req-a2` remain tracked in `lock_request_refs` (`REQ-061 R1`).
     let reacq = state
         .lock
         .acquire_lock(
@@ -3854,14 +3855,14 @@ async fn confirmed_by_request_id_allows_origin_rollback_only_and_protects_prior_
             nexus_protocol::ConfirmLockDeliveryRequest {
                 lease_id: lease_1,
                 request_id: Some("req-a2".to_owned()),
+                stage: nexus_protocol::ConfirmLockStage::Publishing,
             },
         )
         .await
         .expect("confirm req-a2");
     assert!(c2.confirmed);
 
-    // Rolling back `req-a2` with `rollback_confirmed = true` MUST NOT release the prior confirmed
-    // lease (`confirmed_by_request_id = req-a1 != req-a2`), and MUST NOT promote Worker B!
+    // Rolling back `req-a2` removes only its ref; `req-a1` is still active so lease MUST stay!
     let rb_a2 = state
         .lock
         .cancel_lock_wait_for_request_with_options(
@@ -3875,7 +3876,7 @@ async fn confirmed_by_request_id_allows_origin_rollback_only_and_protects_prior_
         .expect("rollback req-a2");
     assert!(
         !rb_a2.cancelled,
-        "reacquire rollback must NOT release a lock confirmed by a prior request"
+        "rolling back one of two overlapping Publishing refs must keep the lock alive"
     );
     let snap_preserved = state.lock.list_locks(&admin_actor()).await.expect("list");
     assert!(
@@ -3884,25 +3885,12 @@ async fn confirmed_by_request_id_allows_origin_rollback_only_and_protects_prior_
                 && l.owner_worker_id == "w-conf-a"
                 && l.lease_id == lease_1
         }),
-        "prior confirmed lock must remain owned by w-conf-a: {snap_preserved:?}"
+        "lock with remaining Publishing ref must remain owned by w-conf-a: {snap_preserved:?}"
     );
 
-    // Rolling back `req-a1` with `rollback_confirmed = false` still preserves the confirmed lock.
-    let rb_a1_no_flag = state
-        .lock
-        .cancel_lock_wait_for_request_with_options(
-            &actor_a,
-            "res-conf-rollback",
-            "req-a1",
-            true,
-            false,
-        )
-        .await
-        .expect("rollback req-a1 without rollback_confirmed");
-    assert!(!rb_a1_no_flag.cancelled);
-
-    // Rolling back `req-a1` with `rollback_confirmed = true` MUST atomically release the
-    // unpublished confirmed lock AND promote queued Worker B (`REQ-060 R1`).
+    // Rolling back `req-a1` with `rollback_confirmed = false` still preserves the `Publishing` lock
+    // (though removing its ref, `rollback_confirmed = false` never releases a `Publishing` lock);
+    // verify `req-a1` with `rollback_confirmed = true` releases the last ref and promotes Worker B!
     let rb_a1 = state
         .lock
         .cancel_lock_wait_for_request_with_options(
@@ -3916,7 +3904,7 @@ async fn confirmed_by_request_id_allows_origin_rollback_only_and_protects_prior_
         .expect("rollback req-a1 with rollback_confirmed");
     assert!(
         rb_a1.cancelled,
-        "origin request with rollback_confirmed=true must release unpublished confirmed lock"
+        "removing the last Publishing ref with rollback_confirmed=true must release and promote"
     );
     let snap_promoted = state.lock.list_locks(&admin_actor()).await.expect("list");
     assert!(
@@ -3927,7 +3915,7 @@ async fn confirmed_by_request_id_allows_origin_rollback_only_and_protects_prior_
         "queued w-conf-b must be promoted atomically: {snap_promoted:?}"
     );
 
-    // 2. A lock acquired WITHOUT `require_delivery_ack` (e.g., direct REST, `confirmed_by_request_id = NULL`)
+    // 2. A lock acquired WITHOUT `require_delivery_ack` (e.g., direct REST -> `Published (2)`)
     //    re-acquired by MCP (`req-mcp-1`) and rolled back with `rollback_confirmed = true` MUST be preserved.
     let rest_lease = match state
         .lock
@@ -3970,6 +3958,7 @@ async fn confirmed_by_request_id_allows_origin_rollback_only_and_protects_prior_
             nexus_protocol::ConfirmLockDeliveryRequest {
                 lease_id: rest_lease,
                 request_id: Some("req-mcp-1".to_owned()),
+                stage: nexus_protocol::ConfirmLockStage::Publishing,
             },
         )
         .await
@@ -3987,6 +3976,217 @@ async fn confirmed_by_request_id_allows_origin_rollback_only_and_protects_prior_
         .expect("rollback rest lock");
     assert!(
         !rb_rest.cancelled,
-        "REST-acquired confirmed lock (confirmed_by_request_id = NULL) must never be rolled back by MCP"
+        "REST-acquired Published lock must never be rolled back by MCP"
+    );
+}
+
+#[tokio::test]
+async fn publishing_grace_reclaims_abandoned_locks_while_published_and_concurrent_reacquires_survive()
+ {
+    let start = Utc.with_ymd_and_hms(2026, 12, 6, 1, 0, 0).unwrap();
+    let clock = Arc::new(FixedClock::new(start));
+    let recorder = Arc::new(RecordingEventPublisher::new());
+    let store = Arc::new(HubStore::in_memory().expect("in-memory store"));
+    let state = Arc::new(AppState::new(
+        HubConfig {
+            lock_publishing_grace_sec: 5,
+            ..HubConfig::default()
+        },
+        Arc::clone(&store),
+        Arc::clone(&clock) as Arc<dyn nexus_core::Clock>,
+        recorder,
+    ));
+    let boot = state.auth.bootstrap().await.expect("bootstrap");
+    let worker_tok = boot.initial_worker_token.expect("worker token");
+    seed_workers(&store, &format_utc_ts(start), &["w-pub-a", "w-pub-b"]).await;
+    let (actor_a, _grant_a) = connect_worker(&state, "w-pub-a", "inst-a", &worker_tok).await;
+    let (actor_b, _grant_b) = connect_worker(&state, "w-pub-b", "inst-b", &worker_tok).await;
+
+    // 1. REQ-061 R1: A acquires & enters `Publishing`, B concurrently re-acquires in hub DB
+    //    (before B's HTTP response even returns!), then A's delayed rollback arrives.
+    let lease_r1 = match state
+        .lock
+        .acquire_lock(
+            &actor_a,
+            "res-r61-r1",
+            AcquireLockRequest {
+                ttl_sec: Some(300),
+                wait_timeout_sec: Some(0),
+                request_id: Some("req-a".to_owned()),
+                require_delivery_ack: true,
+                ..AcquireLockRequest::default()
+            },
+        )
+        .await
+        .expect("a acq")
+    {
+        AcquireLockResponse::Acquired { lock } => lock.lease_id,
+        AcquireLockResponse::Queued { .. } => panic!("expected acquire"),
+    };
+    assert!(
+        state
+            .lock
+            .confirm_lock_delivery(
+                &actor_a,
+                "res-r61-r1",
+                nexus_protocol::ConfirmLockDeliveryRequest {
+                    lease_id: lease_r1,
+                    request_id: Some("req-a".to_owned()),
+                    stage: nexus_protocol::ConfirmLockStage::Publishing,
+                },
+            )
+            .await
+            .expect("a publishing")
+            .confirmed
+    );
+    // Worker B queues as another worker so any bogus release would promote B.
+    assert!(matches!(
+        state
+            .lock
+            .acquire_lock(
+                &actor_b,
+                "res-r61-r1",
+                AcquireLockRequest {
+                    ttl_sec: Some(300),
+                    wait_timeout_sec: Some(0),
+                    ..AcquireLockRequest::default()
+                },
+            )
+            .await
+            .expect("b queues"),
+        AcquireLockResponse::Queued { .. }
+    ));
+    // Same worker A issues concurrent reacquire `req-b` (inserted into `lock_request_refs`).
+    assert!(matches!(
+        state
+            .lock
+            .acquire_lock(
+                &actor_a,
+                "res-r61-r1",
+                AcquireLockRequest {
+                    ttl_sec: Some(300),
+                    wait_timeout_sec: Some(0),
+                    request_id: Some("req-b".to_owned()),
+                    require_delivery_ack: true,
+                    ..AcquireLockRequest::default()
+                },
+            )
+            .await
+            .expect("a reacq b"),
+        AcquireLockResponse::Acquired { .. }
+    ));
+    // Even if `req-a` rollback arrives BEFORE `req-b` finalizes `Published`, `req-b` ref protects it!
+    let rb_early = state
+        .lock
+        .cancel_lock_wait_for_request_with_options(&actor_a, "res-r61-r1", "req-a", true, true)
+        .await
+        .expect("early rollback a");
+    assert!(!rb_early.cancelled);
+    // Now `req-b` finishes `Published`!
+    assert!(
+        state
+            .lock
+            .confirm_lock_delivery(
+                &actor_a,
+                "res-r61-r1",
+                nexus_protocol::ConfirmLockDeliveryRequest {
+                    lease_id: lease_r1,
+                    request_id: Some("req-b".to_owned()),
+                    stage: nexus_protocol::ConfirmLockStage::Published,
+                },
+            )
+            .await
+            .expect("b published")
+            .confirmed
+    );
+    // Delayed `req-a` (or `req-b`) rollback after `Published` MUST NEVER release it!
+    let rb_late = state
+        .lock
+        .cancel_lock_wait_for_request_with_options(&actor_a, "res-r61-r1", "req-a", true, true)
+        .await
+        .expect("late rollback a");
+    assert!(!rb_late.cancelled);
+
+    // 2. REQ-061 R2: `res-r61-abandoned` enters `Publishing` (`grace = 5s`) and NEVER finalizes
+    //    `Published` (simulating SIGKILL or permanent DELETE failure), while `res-r61-r1` is
+    //    already `Published (2)` with 300s TTL.
+    let lease_abandoned = match state
+        .lock
+        .acquire_lock(
+            &actor_a,
+            "res-r61-abandoned",
+            AcquireLockRequest {
+                ttl_sec: Some(300),
+                wait_timeout_sec: Some(0),
+                request_id: Some("req-abandoned".to_owned()),
+                require_delivery_ack: true,
+                ..AcquireLockRequest::default()
+            },
+        )
+        .await
+        .expect("a acq abandoned")
+    {
+        AcquireLockResponse::Acquired { lock } => lock.lease_id,
+        AcquireLockResponse::Queued { .. } => panic!("expected acquire"),
+    };
+    assert!(
+        state
+            .lock
+            .confirm_lock_delivery(
+                &actor_a,
+                "res-r61-abandoned",
+                nexus_protocol::ConfirmLockDeliveryRequest {
+                    lease_id: lease_abandoned,
+                    request_id: Some("req-abandoned".to_owned()),
+                    stage: nexus_protocol::ConfirmLockStage::Publishing,
+                },
+            )
+            .await
+            .expect("abandoned publishing")
+            .confirmed
+    );
+    assert!(matches!(
+        state
+            .lock
+            .acquire_lock(
+                &actor_b,
+                "res-r61-abandoned",
+                AcquireLockRequest {
+                    ttl_sec: Some(300),
+                    wait_timeout_sec: Some(0),
+                    ..AcquireLockRequest::default()
+                },
+            )
+            .await
+            .expect("b queues abandoned"),
+        AcquireLockResponse::Queued { position: 1, .. }
+    ));
+
+    // At +3s (within 5s grace), sweep keeps both locks.
+    clock.advance(Duration::seconds(3));
+    let sweep_3s = state.lock.sweep_expired().await.expect("sweep 3s");
+    assert_eq!(sweep_3s.expired_locks, 0);
+
+    // At +6s (past 5s grace, well before 300s TTL), sweep MUST reclaim `res-r61-abandoned` and
+    // atomically promote `w-pub-b`, while preserving `Published` `res-r61-r1`!
+    clock.advance(Duration::seconds(3));
+    let sweep_6s = state.lock.sweep_expired().await.expect("sweep 6s");
+    assert_eq!(sweep_6s.expired_locks, 1);
+    assert_eq!(sweep_6s.promoted_waiters, 1);
+
+    let snap = state.lock.list_locks(&admin_actor()).await.expect("list");
+    assert!(
+        snap.locks
+            .iter()
+            .any(|l| l.resource_name == "res-r61-abandoned" && l.owner_worker_id == "w-pub-b"),
+        "abandoned Publishing lock must promote head waiter after grace: {snap:?}"
+    );
+    assert!(
+        snap.locks.iter().any(|l| {
+            l.resource_name == "res-r61-r1"
+                && l.owner_worker_id == "w-pub-a"
+                && l.lease_id == lease_r1
+        }),
+        "Published control lock must survive past publishing grace until TTL: {snap:?}"
     );
 }

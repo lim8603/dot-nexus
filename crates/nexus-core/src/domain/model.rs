@@ -68,6 +68,10 @@ pub const MAX_LOCK_WAIT_TIMEOUT_SEC: u64 = 120;
 /// Background lock/waiter expiry sweep interval in seconds (`ADR-004`).
 pub const LOCK_SWEEP_INTERVAL_SEC: u64 = 1;
 
+/// Default grace period in seconds before an unfinalized `Publishing` (`delivery_state = 1`)
+/// lock is automatically reclaimed by the hub expiry sweeper or boot recovery (`REQ-061 R2`).
+pub const DEFAULT_LOCK_PUBLISHING_GRACE_SEC: u64 = 5;
+
 /// Maximum UTF-8 byte length for a lock acquisition reason string.
 pub const MAX_LOCK_REASON_BYTES: usize = 512;
 
@@ -104,6 +108,9 @@ pub struct HubConfig {
     pub allow_insecure_http: bool,
     /// Maximum allowed single attachment upload size in bytes (default `2 GiB`, `interface_contract.md` §7).
     pub max_upload_bytes: u64,
+    /// Grace window in seconds before an unfinalized `Publishing` (`delivery_state = 1`) lock
+    /// expires and promotes the next FIFO waiter (`REQ-061 R2`, default `5s`).
+    pub lock_publishing_grace_sec: u64,
 }
 
 impl HubConfig {
@@ -131,6 +138,7 @@ impl Default for HubConfig {
             save_tokens: false,
             allow_insecure_http: false,
             max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
+            lock_publishing_grace_sec: DEFAULT_LOCK_PUBLISHING_GRACE_SEC,
         }
     }
 }

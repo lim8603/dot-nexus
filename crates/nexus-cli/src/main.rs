@@ -739,6 +739,7 @@ async fn run_hub_server<W: Write>(
         save_tokens: opts.save_tokens,
         allow_insecure_http: opts.allow_insecure_http,
         max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
+        ..HubConfig::default()
     };
 
     let (state, _bus) = AppState::with_defaults(hub_config.clone(), store);
