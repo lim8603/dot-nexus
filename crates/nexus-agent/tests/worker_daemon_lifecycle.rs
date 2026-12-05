@@ -148,15 +148,21 @@ enum ScriptedBehavior {
         cancel_observed_tx: oneshot::Sender<()>,
         allow_exit_rx: oneshot::Receiver<()>,
     },
-    /// Floods streaming deltas beyond the bounded delta queue capacity and then panics (`REQ-049 R2`).
-    BurstDeltasThenPanic {
-        burst_count: usize,
+    /// Floods streaming deltas until `is_saturated` confirms bounded delta queue saturation,
+    /// fires `resume_consumer`, and then panics (`REQ-049 R2`, `REQ-050 R3`).
+    SaturatedDeltaBurstThenPanic {
+        is_saturated: Arc<dyn Fn() -> bool + Send + Sync>,
+        resume_consumer: Arc<Notify>,
     },
+    /// Returns a caller-provided [`AdapterInvokeResult`] verbatim (for testing non-finite
+    /// `context_metric`, oversized text, and custom `session_handle`, `REQ-050 R1/R2`).
+    CustomResult(AdapterInvokeResult),
 }
 
 struct ScriptedAdapter {
     invocations: Arc<AtomicUsize>,
     invoked_run_ids: Arc<Mutex<Vec<String>>>,
+    invoked_session_handles: Arc<Mutex<Vec<Option<String>>>>,
     queue: Mutex<std::collections::VecDeque<ScriptedBehavior>>,
 }
 
@@ -165,6 +171,7 @@ impl ScriptedAdapter {
         Self {
             invocations: Arc::new(AtomicUsize::new(0)),
             invoked_run_ids: Arc::new(Mutex::new(Vec::new())),
+            invoked_session_handles: Arc::new(Mutex::new(Vec::new())),
             queue: Mutex::new(behaviors.into()),
         }
     }
@@ -195,6 +202,10 @@ impl AgentAdapter for ScriptedAdapter {
             .lock()
             .expect("lock")
             .push(req.run_id.clone());
+        self.invoked_session_handles
+            .lock()
+            .expect("lock")
+            .push(req.session_handle.clone());
 
         let behavior = self
             .queue
@@ -266,14 +277,29 @@ impl AgentAdapter for ScriptedAdapter {
                     "cancelled after cleanup completed".to_owned(),
                 ))
             }
-            ScriptedBehavior::BurstDeltasThenPanic { burst_count } => {
-                for i in 0..burst_count {
+            ScriptedBehavior::SaturatedDeltaBurstThenPanic {
+                is_saturated,
+                resume_consumer,
+            } => {
+                let chunk = "d".repeat(4096);
+                let mut saturated = false;
+                for i in 0..2048 {
                     let _ = events
-                        .send(AdapterEvent::OutputDelta(format!("burst-chunk-{i} ")))
+                        .send(AdapterEvent::OutputDelta(format!("{i}:{chunk}")))
                         .await;
+                    if is_saturated() {
+                        saturated = true;
+                        break;
+                    }
                 }
-                panic!("simulated adapter crash under delta burst");
+                resume_consumer.notify_waiters();
+                assert!(
+                    saturated,
+                    "bounded delta queue MUST reach confirmed saturation before panic"
+                );
+                panic!("simulated adapter crash under confirmed delta saturation");
             }
+            ScriptedBehavior::CustomResult(res) => Ok(res),
         }
     }
 }
@@ -804,6 +830,7 @@ async fn daemon_tombstone_discards_late_dispatch_request_without_spawning_adapte
                 pending_handoff: None,
                 rebound_runs: Vec::new(),
                 acknowledged_run_ids: Vec::new(),
+                acknowledged_runs: Vec::new(),
                 cancelled_run_ids: vec!["run-cancel-reg".to_owned()],
                 unknown_run_ids: Vec::new(),
                 kill_switch: KillSwitchStateDto::default(),
@@ -2250,10 +2277,13 @@ async fn daemon_closes_oversized_result_as_failed_on_live_socket_and_advances_qu
 
     let oversized_text = "x".repeat(256 * 1024 + 64);
     let adapter = Arc::new(ScriptedAdapter::new(vec![
-        ScriptedBehavior::ImmediateSuccess {
-            deltas: Vec::new(),
+        ScriptedBehavior::CustomResult(AdapterInvokeResult {
             final_text: oversized_text,
-        },
+            reasoning_text: None,
+            session_handle: Some("rejected-oversize-handle".to_owned()),
+            usage: None,
+            context_metric: ContextMetric::Exact { pct: 77.0 },
+        }),
         ScriptedBehavior::ImmediateSuccess {
             deltas: Vec::new(),
             final_text: "after-oversize-B-succeeded".to_owned(),
@@ -2267,7 +2297,7 @@ async fn daemon_closes_oversized_result_as_failed_on_live_socket_and_advances_qu
         &worktree,
     );
     cfg.worker_token = Some(worker_token);
-    cfg.heartbeat_interval = Duration::from_secs(30);
+    cfg.heartbeat_interval = Duration::from_millis(80);
 
     let daemon = AgentDaemon::with_adapter(cfg, adapter.clone());
     let mut state_rx = daemon.subscribe_state();
@@ -2280,7 +2310,7 @@ async fn daemon_closes_oversized_result_as_failed_on_live_socket_and_advances_qu
     let snap1 = wait_for_daemon_connected(&mut state_rx, 1).await;
     assert_eq!(snap1.conn_epoch, 1);
 
-    // Queue A (oversized >256 KiB output) followed immediately by B.
+    // Queue A (oversized >256 KiB output with unique session handle & 77% metric) followed by B.
     state
         .room
         .post_message(
@@ -2329,8 +2359,41 @@ async fn daemon_closes_oversized_result_as_failed_on_live_socket_and_advances_qu
     .await
     .expect("oversize and follow-up runs acknowledged");
 
+    // Allow at least one heartbeat so any leaked local metric/turn count would hit SQLite.
+    tokio::time::sleep(Duration::from_millis(160)).await;
+
     assert_eq!(state_rx.borrow().conn_epoch, 1);
     assert_eq!(adapter.invocations.load(Ordering::SeqCst), 2);
+    // B MUST NOT inherit A's rejected `session_handle` (`REQ-050 R2`).
+    let handles = adapter
+        .invoked_session_handles
+        .lock()
+        .expect("lock")
+        .clone();
+    assert_eq!(handles, vec![None, None]);
+    let (ctx_pct, turns, active_handle): (i64, i64, Option<String>) = state
+        .store
+        .read(|conn| {
+            conn.query_row(
+                "SELECT context_pct, turn_count_in_gen, active_session_handle
+                 FROM workers WHERE worker_id = 'oversize-worker'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|e| nexus_protocol::DomainError::validation(e.to_string()))
+        })
+        .await
+        .expect("read worker metrics");
+    assert_eq!(
+        turns, 1,
+        "only succeeded run B should increment turn_count_in_gen"
+    );
+    assert_eq!(
+        ctx_pct, 12,
+        "failed run A's 77% metric must never overwrite worker context_pct"
+    );
+    assert_eq!(active_handle.as_deref(), Some("sess-ok"));
+
     let running_count: i64 = state
         .store
         .read(|conn| {
@@ -2362,9 +2425,85 @@ async fn daemon_recovers_from_adapter_panic_under_delta_burst_and_advances_queue
         start_hub_for_daemon().await;
     let worktree = make_temp_dir("dot-nexus-wt-r2-panic-burst");
 
+    // Stand up a pass-through WS proxy that pauses reading client `run.stream_delta` frames until
+    // the adapter confirms bounded `delta_tx` saturation (`dropped_delta_count() > 0`) and panics.
+    let resume_consumer = Arc::new(Notify::new());
+    let proxy_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind delta proxy");
+    let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+    let proxy_stop = CancellationToken::new();
+    let proxy_task = {
+        let stop = proxy_stop.clone();
+        let resume = Arc::clone(&resume_consumer);
+        let tok = worker_token.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => break,
+                    res = proxy_listener.accept() => {
+                        let Ok((inbound, _)) = res else { break };
+                        let stop_c = stop.clone();
+                        let resume_c = Arc::clone(&resume);
+                        let tok_c = tok.clone();
+                        tokio::spawn(async move {
+                            let Ok(mut c_ws) = tokio_tungstenite::accept_async(inbound).await else { return };
+                            use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+                            let Ok(mut req) = format!("ws://{hub_addr}/ws/worker").into_client_request() else { return };
+                            req.headers_mut().insert(
+                                "Authorization",
+                                format!("Bearer {}", tok_c.expose()).parse().unwrap(),
+                            );
+                            let Ok((mut h_ws, _)) = tokio_tungstenite::connect_async(req).await else { return };
+                            let mut paused_once = false;
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    () = stop_c.cancelled() => break,
+                                    cm = c_ws.next() => {
+                                        let Some(Ok(msg)) = cm else { break };
+                                        if !paused_once {
+                                            if let WsMessage::Text(ref txt) = msg {
+                                                if matches!(
+                                                    serde_json::from_str::<WorkerClientFrame>(txt),
+                                                    Ok(WorkerClientFrame::RunStreamDelta { .. })
+                                                ) {
+                                                    paused_once = true;
+                                                    let _ = tokio::time::timeout(
+                                                        Duration::from_secs(3),
+                                                        resume_c.notified(),
+                                                    )
+                                                    .await;
+                                                }
+                                            }
+                                        }
+                                        if h_ws.send(msg).await.is_err() { break }
+                                    }
+                                    hm = h_ws.next() => {
+                                        let Some(Ok(msg)) = hm else { break };
+                                        if c_ws.send(msg).await.is_err() { break }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        })
+    };
+
+    let daemon_slot: Arc<std::sync::OnceLock<AgentDaemon>> = Arc::new(std::sync::OnceLock::new());
+    let daemon_slot_check = Arc::clone(&daemon_slot);
     let adapter = Arc::new(ScriptedAdapter::new(vec![
-        // Emit 256 deltas (>128 bounded delta queue) then panic immediately.
-        ScriptedBehavior::BurstDeltasThenPanic { burst_count: 256 },
+        ScriptedBehavior::SaturatedDeltaBurstThenPanic {
+            is_saturated: Arc::new(move || {
+                daemon_slot_check
+                    .get()
+                    .is_some_and(|d| d.dropped_delta_count() > 0)
+            }),
+            resume_consumer: Arc::clone(&resume_consumer),
+        },
         ScriptedBehavior::ImmediateSuccess {
             deltas: Vec::new(),
             final_text: "after-panic-under-burst-B".to_owned(),
@@ -2372,15 +2511,17 @@ async fn daemon_recovers_from_adapter_panic_under_delta_burst_and_advances_queue
     ]));
 
     let mut cfg = AgentDaemonConfig::with_defaults(
-        format!("http://{hub_addr}"),
+        format!("http://{proxy_addr}"),
         "panic-worker",
         AdapterKind::ClaudeCode,
         &worktree,
     );
     cfg.worker_token = Some(worker_token);
+    cfg.delta_queue_capacity = 1;
     cfg.heartbeat_interval = Duration::from_secs(30);
 
     let daemon = AgentDaemon::with_adapter(cfg, adapter.clone());
+    daemon_slot.set(daemon.clone()).expect("set daemon slot");
     let mut state_rx = daemon.subscribe_state();
     let daemon_shutdown = CancellationToken::new();
     let daemon_handle = {
@@ -2417,8 +2558,8 @@ async fn daemon_recovers_from_adapter_panic_under_delta_burst_and_advances_queue
         .await
         .expect("post B");
 
-    // A MUST fail cleanly with a panic summary (1x) and release the local execution slot so B
-    // runs exactly once even when the delta channel was flooded!
+    // A MUST reach confirmed delta saturation (`dropped_delta_count > 0`) before panicking,
+    // fail cleanly with a panic summary (1x), and release the local execution slot so B runs once!
     let panic_sys =
         wait_for_room_message_containing(&state, "general", "adapter task panicked").await;
     assert_eq!(panic_sys.sender_id, "system");
@@ -2437,6 +2578,10 @@ async fn daemon_recovers_from_adapter_panic_under_delta_burst_and_advances_queue
     .await
     .expect("panic and follow-up runs acknowledged");
 
+    assert!(
+        daemon.dropped_delta_count() > 0,
+        "regression must prove bounded delta queue actually saturated before panic"
+    );
     let msgs = state
         .room
         .list_messages(&admin_actor(), "general", Default::default())
@@ -2456,8 +2601,393 @@ async fn daemon_recovers_from_adapter_panic_under_delta_burst_and_advances_queue
         .await
         .expect("join daemon")
         .expect("clean exit");
+    proxy_stop.cancel();
+    let _ = proxy_task.await;
     hub_shutdown.cancel();
     let _ = hub_handle.await;
     let _ = std::fs::remove_dir_all(&worktree);
     let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn daemon_rejects_non_finite_context_metrics_as_failed_and_advances_queue() {
+    let (state, hub_addr, worker_token, hub_shutdown, hub_handle, data_dir) =
+        start_hub_for_daemon().await;
+    let worktree = make_temp_dir("dot-nexus-wt-r1-nonfinite");
+
+    let adapter = Arc::new(ScriptedAdapter::new(vec![
+        ScriptedBehavior::CustomResult(AdapterInvokeResult {
+            final_text: "short-nan-output".to_owned(),
+            reasoning_text: None,
+            session_handle: Some("bad-nan-handle".to_owned()),
+            usage: None,
+            context_metric: ContextMetric::Exact { pct: f32::NAN },
+        }),
+        ScriptedBehavior::CustomResult(AdapterInvokeResult {
+            final_text: "short-pos-inf-output".to_owned(),
+            reasoning_text: None,
+            session_handle: Some("bad-posinf-handle".to_owned()),
+            usage: None,
+            context_metric: ContextMetric::Exact { pct: f32::INFINITY },
+        }),
+        ScriptedBehavior::CustomResult(AdapterInvokeResult {
+            final_text: "short-neg-inf-output".to_owned(),
+            reasoning_text: None,
+            session_handle: Some("bad-neginf-handle".to_owned()),
+            usage: None,
+            context_metric: ContextMetric::Estimated {
+                pct: f32::NEG_INFINITY,
+                turns: 9,
+            },
+        }),
+        ScriptedBehavior::ImmediateSuccess {
+            deltas: Vec::new(),
+            final_text: "after-nonfinite-B-succeeded".to_owned(),
+        },
+    ]));
+
+    let mut cfg = AgentDaemonConfig::with_defaults(
+        format!("http://{hub_addr}"),
+        "nonfinite-worker",
+        AdapterKind::ClaudeCode,
+        &worktree,
+    );
+    cfg.worker_token = Some(worker_token);
+    cfg.heartbeat_interval = Duration::from_secs(30);
+
+    let daemon = AgentDaemon::with_adapter(cfg, adapter.clone());
+    let mut state_rx = daemon.subscribe_state();
+    let daemon_shutdown = CancellationToken::new();
+    let daemon_handle = {
+        let d = daemon.clone();
+        let s = daemon_shutdown.clone();
+        tokio::spawn(async move { d.run_until(s).await })
+    };
+    let _ = wait_for_daemon_connected(&mut state_rx, 1).await;
+
+    for label in ["nan", "pos-inf", "neg-inf", "final-ok"] {
+        state
+            .room
+            .post_message(
+                &admin_actor(),
+                "general",
+                PostMessageRequest {
+                    body_md: format!("@nonfinite-worker case-{label}"),
+                    thread_id: None,
+                    attachment_ids: Vec::new(),
+                },
+            )
+            .await
+            .expect("post case");
+    }
+
+    let msg_b =
+        wait_for_room_message_containing(&state, "general", "after-nonfinite-B-succeeded").await;
+    assert_eq!(msg_b.sender_id, "nonfinite-worker");
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if state_rx.borrow().active_run_ids.is_empty() {
+                return;
+            }
+            state_rx.changed().await.expect("watch alive");
+        }
+    })
+    .await
+    .expect("all runs acknowledged");
+
+    assert_eq!(state_rx.borrow().conn_epoch, 1);
+    assert_eq!(adapter.invocations.load(Ordering::SeqCst), 4);
+
+    // None of the 3 rejected runs may leak their session handles into subsequent runs!
+    let handles = adapter
+        .invoked_session_handles
+        .lock()
+        .expect("lock")
+        .clone();
+    assert_eq!(handles, vec![None, None, None, None]);
+
+    let msgs = state
+        .room
+        .list_messages(&admin_actor(), "general", Default::default())
+        .await
+        .expect("list messages");
+    assert_eq!(
+        msgs.messages
+            .iter()
+            .filter(|m| m.sender_id == "system"
+                && m.body_md.contains("context_pct must be a finite number"))
+            .count(),
+        3,
+        "NaN, +Inf, and -Inf must each produce exactly one system failure summary"
+    );
+    for forbidden in [
+        "short-nan-output",
+        "short-pos-inf-output",
+        "short-neg-inf-output",
+    ] {
+        assert!(
+            !msgs.messages.iter().any(|m| m.body_md.contains(forbidden)),
+            "rejected non-finite run output '{forbidden}' must never be posted as a reply"
+        );
+    }
+
+    let failed_count: i64 = state
+        .store
+        .read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM worker_runs WHERE worker_id = 'nonfinite-worker' AND status = 'failed'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| nexus_protocol::DomainError::validation(e.to_string()))
+        })
+        .await
+        .expect("count failed");
+    assert_eq!(failed_count, 3);
+
+    daemon_shutdown.cancel();
+    daemon_handle
+        .await
+        .expect("join daemon")
+        .expect("clean exit");
+    hub_shutdown.cancel();
+    let _ = hub_handle.await;
+    let _ = std::fs::remove_dir_all(&worktree);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn daemon_does_not_apply_session_or_metrics_when_hub_acks_failed_live_or_on_reconnect() {
+    let worktree = make_temp_dir("dot-nexus-wt-r2-failed-ack-meta");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock ws");
+    let mock_addr = listener.local_addr().expect("mock addr");
+
+    let (hb_tx, hb_rx) = oneshot::channel::<Vec<(u32, Option<f32>)>>();
+
+    let server_task = tokio::spawn(async move {
+        let send_srv = |frame: WorkerServerFrame| {
+            WsMessage::Text(serde_json::to_string(&frame).unwrap().into())
+        };
+        let make_dispatch = |rid: &str| {
+            WorkerServerFrame::DispatchRequest(DispatchRequestPayload {
+                run_id: rid.to_owned(),
+                generation: 1,
+                execution_mode: ExecutionMode::Normal,
+                room_id: "general".to_owned(),
+                thread_id: None,
+                trigger_kind: RunTriggerKind::Mention,
+                mission_phase: None,
+                mission_task_id: None,
+                mission_task_revision: None,
+                prompt_md: format!("prompt-{rid}"),
+                ambient_policy_md: None,
+                recent_context: Vec::new(),
+                assigned_skills: Vec::new(),
+                session_handle: None,
+                blind_mode: false,
+            })
+        };
+
+        let mut observed_heartbeats = Vec::new();
+
+        // Connection 1:
+        // - Run 1 completes locally (`Completed` with handle & 66% metric) -> hub sends LIVE
+        //   `run.acked(Failed)` -> daemon must NOT apply handle/metrics.
+        // - Run 2 completes locally (`Completed` with handle & 88% metric) -> hub drops socket
+        //   BEFORE sending `run.acked(Failed)`!
+        {
+            let (stream, _) = listener.accept().await.expect("accept 1");
+            let mut ws = tokio_tungstenite::accept_async(stream).await.expect("ws 1");
+            let _ = ws.next().await.expect("reg 1");
+            ws.send(send_srv(WorkerServerFrame::Registered(
+                WorkerRegisteredPayload {
+                    connection_id: "c1".to_owned(),
+                    conn_epoch: 1,
+                    conn_token: SecretToken::new("dnx_c_1"),
+                    active_generation: 1,
+                    active_session_handle: None,
+                    assigned_skills: Vec::new(),
+                    pending_handoff: None,
+                    rebound_runs: Vec::new(),
+                    acknowledged_run_ids: Vec::new(),
+                    acknowledged_runs: Vec::new(),
+                    cancelled_run_ids: Vec::new(),
+                    unknown_run_ids: Vec::new(),
+                    kill_switch: KillSwitchStateDto::default(),
+                },
+            )))
+            .await
+            .expect("send reg 1");
+
+            ws.send(send_srv(make_dispatch("run-live-fail-ack")))
+                .await
+                .expect("dispatch 1");
+
+            // Wait for run 1 completion, reply with `run.acked(Failed)`, capture 1 heartbeat,
+            // then dispatch run 2 and drop socket immediately after receiving run 2 completion!
+            let mut acked_1 = false;
+            let mut dispatched_2 = false;
+            while let Some(Ok(msg)) = ws.next().await {
+                if let WsMessage::Text(t) = msg {
+                    match serde_json::from_str::<WorkerClientFrame>(&t).expect("decode") {
+                        WorkerClientFrame::RunCompleted(p) if p.run_id == "run-live-fail-ack" => {
+                            ws.send(send_srv(WorkerServerFrame::RunAcked(RunAckedPayload {
+                                run_id: p.run_id,
+                                status: WorkerRunStatus::Failed,
+                            })))
+                            .await
+                            .expect("send failed ack 1");
+                            acked_1 = true;
+                        }
+                        WorkerClientFrame::Heartbeat(hb) if acked_1 && !dispatched_2 => {
+                            observed_heartbeats.push((hb.turn_count_in_gen, hb.context_pct));
+                            ws.send(send_srv(make_dispatch("run-reconn-fail-ack")))
+                                .await
+                                .expect("dispatch 2");
+                            dispatched_2 = true;
+                        }
+                        WorkerClientFrame::RunCompleted(p) if p.run_id == "run-reconn-fail-ack" => {
+                            // Drop socket BEFORE sending `run.acked`!
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Connection 2:
+        // - Reconnect reports `active_run_ids: ["run-reconn-fail-ack"]`.
+        // - Hub replies with `acknowledged_runs: [{ run_id: "run-reconn-fail-ack", status: Failed }]`
+        //   and `active_session_handle: None`.
+        // - Capture next heartbeat and dispatch run 3 so we can verify run 3 gets `session_handle: None`.
+        {
+            let (stream, _) = listener.accept().await.expect("accept 2");
+            let mut ws = tokio_tungstenite::accept_async(stream).await.expect("ws 2");
+            let first = ws.next().await.expect("reg 2").expect("ok");
+            if let WsMessage::Text(txt) = first {
+                match serde_json::from_str::<WorkerClientFrame>(&txt).expect("decode reg 2") {
+                    WorkerClientFrame::Register(reg) => {
+                        assert_eq!(reg.active_run_ids, vec!["run-reconn-fail-ack".to_owned()]);
+                    }
+                    other => panic!("expected Register on reconnect, got {other:?}"),
+                }
+            }
+            ws.send(send_srv(WorkerServerFrame::Registered(
+                WorkerRegisteredPayload {
+                    connection_id: "c2".to_owned(),
+                    conn_epoch: 2,
+                    conn_token: SecretToken::new("dnx_c_2"),
+                    active_generation: 1,
+                    active_session_handle: None,
+                    assigned_skills: Vec::new(),
+                    pending_handoff: None,
+                    rebound_runs: Vec::new(),
+                    acknowledged_run_ids: vec!["run-reconn-fail-ack".to_owned()],
+                    acknowledged_runs: vec![RunAckedPayload {
+                        run_id: "run-reconn-fail-ack".to_owned(),
+                        status: WorkerRunStatus::Failed,
+                    }],
+                    cancelled_run_ids: Vec::new(),
+                    unknown_run_ids: Vec::new(),
+                    kill_switch: KillSwitchStateDto::default(),
+                },
+            )))
+            .await
+            .expect("send reg 2");
+
+            let mut dispatched_3 = false;
+            while let Some(Ok(msg)) = ws.next().await {
+                if let WsMessage::Text(t) = msg {
+                    match serde_json::from_str::<WorkerClientFrame>(&t).expect("decode 2") {
+                        WorkerClientFrame::Heartbeat(hb) if !dispatched_3 => {
+                            observed_heartbeats.push((hb.turn_count_in_gen, hb.context_pct));
+                            ws.send(send_srv(make_dispatch("run-after-both-failed-acks")))
+                                .await
+                                .expect("dispatch 3");
+                            dispatched_3 = true;
+                        }
+                        WorkerClientFrame::RunCompleted(p)
+                            if p.run_id == "run-after-both-failed-acks" =>
+                        {
+                            ws.send(send_srv(WorkerServerFrame::RunAcked(RunAckedPayload {
+                                run_id: p.run_id,
+                                status: WorkerRunStatus::Succeeded,
+                            })))
+                            .await
+                            .expect("ack 3");
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let _ = hb_tx.send(observed_heartbeats);
+    });
+
+    let adapter = Arc::new(ScriptedAdapter::new(vec![
+        ScriptedBehavior::CustomResult(AdapterInvokeResult {
+            final_text: "valid-size-rejected-by-hub-live".to_owned(),
+            reasoning_text: None,
+            session_handle: Some("rejected-live-handle".to_owned()),
+            usage: None,
+            context_metric: ContextMetric::Exact { pct: 66.0 },
+        }),
+        ScriptedBehavior::CustomResult(AdapterInvokeResult {
+            final_text: "valid-size-rejected-by-hub-reconn".to_owned(),
+            reasoning_text: None,
+            session_handle: Some("rejected-reconn-handle".to_owned()),
+            usage: None,
+            context_metric: ContextMetric::Exact { pct: 88.0 },
+        }),
+        ScriptedBehavior::ImmediateSuccess {
+            deltas: Vec::new(),
+            final_text: "clean-third-run".to_owned(),
+        },
+    ]));
+
+    let mut cfg = AgentDaemonConfig::with_defaults(
+        format!("http://{mock_addr}"),
+        "failed-ack-worker",
+        AdapterKind::ClaudeCode,
+        &worktree,
+    );
+    cfg.heartbeat_interval = Duration::from_millis(60);
+    cfg.reconnect_initial_backoff = Duration::from_millis(40);
+    cfg.reconnect_max_backoff = Duration::from_millis(80);
+
+    let daemon = AgentDaemon::with_adapter(cfg, adapter.clone());
+    let shutdown = CancellationToken::new();
+    let daemon_handle = {
+        let d = daemon.clone();
+        let s = shutdown.clone();
+        tokio::spawn(async move { d.run_until(s).await })
+    };
+
+    let heartbeats = tokio::time::timeout(Duration::from_secs(5), hb_rx)
+        .await
+        .expect("server completed both failed-ack scenarios")
+        .expect("recv heartbeats");
+
+    // Both heartbeats (after live failed ack AND after reconnect failed ack) MUST show
+    // zero turns and no leaked context percentage!
+    assert_eq!(heartbeats, vec![(0, None), (0, None)]);
+
+    // Neither run 2 nor run 3 may receive the rejected session handles from run 1 or run 2!
+    let handles = adapter
+        .invoked_session_handles
+        .lock()
+        .expect("lock")
+        .clone();
+    assert_eq!(handles, vec![None, None, None]);
+
+    shutdown.cancel();
+    let _ = daemon_handle.await;
+    let _ = server_task.await;
+    let _ = std::fs::remove_dir_all(&worktree);
 }

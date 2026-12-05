@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -27,7 +27,7 @@ use nexus_protocol::ws::{
 };
 use nexus_protocol::{
     AdapterKind, ContextMetric, ContextMetricKind, DomainError, ErrorCode, ResourceLockDto,
-    SecretToken, WorkerMode, WorkerStatus, new_uuid_v7,
+    SecretToken, WorkerMode, WorkerRunStatus, WorkerStatus, new_uuid_v7,
 };
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -90,6 +90,13 @@ pub const DEFAULT_OUTCOME_RETRY_BACKOFF: Duration = Duration::from_millis(200);
 /// before forcing a reconnect + `worker.register` reconciliation (`REQ-048 R2`).
 const MAX_IN_SESSION_OUTCOME_ATTEMPTS: u32 = 4;
 
+/// Default bounded capacity for ephemeral streaming output deltas (`REQ-049 R2`, `REQ-050 R3`).
+pub const DEFAULT_DELTA_QUEUE_CAPACITY: usize = 128;
+
+/// Maximum UTF-8 byte length permitted for an adapter's final reply text (`256 KiB`, matching
+/// hub `MAX_MESSAGE_BYTES`, `REQ-050 R1`).
+const MAX_FINAL_TEXT_BYTES: usize = 256 * 1024;
+
 /// Maximum aggregate compiled skill prompt size (`64 KiB`, `FR-017`).
 const MAX_WORKER_SKILLS_BYTES: usize = 64 * 1024;
 
@@ -146,6 +153,8 @@ pub struct AgentDaemonConfig {
     pub outcome_ack_timeout: Duration,
     /// Initial backoff before retrying a retryable hub commit error on the live socket (`default 200ms`, `REQ-048 R2`).
     pub outcome_retry_backoff: Duration,
+    /// Bounded capacity for ephemeral streaming delta frames (`default 128`, clamped to `>= 1`).
+    pub delta_queue_capacity: usize,
     /// Tombstone cache TTL (`default 10m`, `interface_contract.md` §3.2).
     pub tombstone_ttl: Duration,
     /// Tombstone cache capacity (`default 1024`, `interface_contract.md` §3.2).
@@ -184,6 +193,7 @@ impl AgentDaemonConfig {
             run_timeout: DEFAULT_RUN_TIMEOUT,
             outcome_ack_timeout: DEFAULT_OUTCOME_ACK_TIMEOUT,
             outcome_retry_backoff: DEFAULT_OUTCOME_RETRY_BACKOFF,
+            delta_queue_capacity: DEFAULT_DELTA_QUEUE_CAPACITY,
             tombstone_ttl: DEFAULT_TOMBSTONE_TTL,
             tombstone_capacity: DEFAULT_TOMBSTONE_CAPACITY,
         }
@@ -209,6 +219,9 @@ pub struct DaemonStateSnapshot {
     pub assigned_skill_slugs: Vec<String>,
     /// Most recently received `lock.promoted` notification, if any.
     pub last_promoted_lock: Option<ResourceLockDto>,
+    /// Cumulative number of ephemeral streaming deltas dropped due to bounded delta queue
+    /// saturation (`REQ-049 R2`, `REQ-050 R3`).
+    pub dropped_delta_count: u64,
 }
 
 /// Placeholder adapter used by `AgentDaemon::new` prior to `TASK-010` concrete adapters.
@@ -267,6 +280,7 @@ pub struct AgentDaemon {
     config: AgentDaemonConfig,
     adapter: Arc<dyn AgentAdapter>,
     state_tx: Arc<watch::Sender<DaemonStateSnapshot>>,
+    dropped_deltas: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for AgentDaemon {
@@ -299,7 +313,15 @@ impl AgentDaemon {
             config,
             adapter,
             state_tx: Arc::new(state_tx),
+            dropped_deltas: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Returns the cumulative number of ephemeral streaming deltas dropped due to bounded delta
+    /// queue saturation (`REQ-049 R2`, `REQ-050 R3`).
+    #[must_use]
+    pub fn dropped_delta_count(&self) -> u64 {
+        self.dropped_deltas.load(Ordering::SeqCst)
     }
 
     /// Returns the daemon configuration.
@@ -357,7 +379,8 @@ impl AgentDaemon {
         let host_name = detect_host_name();
         let os_arch = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
 
-        let (delta_tx, mut delta_rx) = mpsc::channel::<LocalRunDelta>(128);
+        let (delta_tx, mut delta_rx) =
+            mpsc::channel::<LocalRunDelta>(self.config.delta_queue_capacity.max(1));
         let (finished_tx, mut finished_rx) = mpsc::unbounded_channel::<LocalRunFinished>();
         let mut runtime = DaemonRuntime {
             worker_id: self.config.worker_id.clone(),
@@ -387,6 +410,7 @@ impl AgentDaemon {
             deadman_deadline: None,
             delta_tx,
             finished_tx,
+            dropped_deltas: Arc::clone(&self.dropped_deltas),
         };
 
         let mut backoff = self.config.reconnect_initial_backoff;
@@ -553,6 +577,7 @@ impl AgentDaemon {
             active_run_ids: active_ids,
             assigned_skill_slugs: skill_slugs,
             last_promoted_lock: runtime.last_promoted_lock.clone(),
+            dropped_delta_count: runtime.dropped_deltas.load(Ordering::SeqCst),
         });
     }
 }
@@ -627,6 +652,8 @@ struct DaemonRuntime {
     /// Unbounded terminal completion/panic channel guaranteeing every spawned adapter releases its
     /// local execution slot (`REQ-049 R2`).
     finished_tx: mpsc::UnboundedSender<LocalRunFinished>,
+    /// Counter of ephemeral deltas dropped when `delta_tx` was full (`REQ-050 R3`).
+    dropped_deltas: Arc<AtomicU64>,
 }
 
 impl DaemonRuntime {
@@ -925,16 +952,25 @@ async fn run_connected_session(
     let conn_token = registered.conn_token.clone();
 
     runtime.active_generation = registered.active_generation.max(1);
-    if registered.active_session_handle.is_some() {
-        runtime.active_session_handle = registered.active_session_handle.clone();
-    }
+    // Hub is authoritative for the committed active session handle; replace unconditionally so a
+    // failed run's local handle can never leak across reconnects (`REQ-050 R2`).
+    runtime.active_session_handle = registered.active_session_handle.clone();
     runtime.assigned_skills = registered.assigned_skills.clone();
     runtime.pending_dispatches.clear();
 
-    // Reconcile `acknowledged_run_ids`, `cancelled_run_ids`, `unknown_run_ids`, and `rebound_runs`
-    // (`REQ-003 R6`, `REQ-009 R2`, `REQ-047 R2`).
+    // Reconcile `acknowledged_runs` (with hub-committed status), `acknowledged_run_ids`,
+    // `cancelled_run_ids`, `unknown_run_ids`, and `rebound_runs` (`REQ-003 R6`, `REQ-009 R2`,
+    // `REQ-047 R2`, `REQ-050 R2`).
+    let mut acked_with_status = HashSet::with_capacity(registered.acknowledged_runs.len());
+    for ack in &registered.acknowledged_runs {
+        acked_with_status.insert(ack.run_id.as_str());
+        apply_acknowledged_run(runtime, &ack.run_id, ack.status);
+    }
     for ack_id in &registered.acknowledged_run_ids {
-        apply_acknowledged_run(runtime, ack_id);
+        if !acked_with_status.contains(ack_id.as_str()) {
+            // Without an explicit `Succeeded` status from hub, drop without mutating metrics.
+            apply_acknowledged_run(runtime, ack_id, WorkerRunStatus::Failed);
+        }
     }
     let now = Instant::now();
     for cancelled_id in &registered.cancelled_run_ids {
@@ -1201,7 +1237,7 @@ async fn run_connected_session(
                                 publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
                             }
                             Ok(WorkerServerFrame::RunAcked(ack)) => {
-                                apply_acknowledged_run(runtime, &ack.run_id);
+                                apply_acknowledged_run(runtime, &ack.run_id, ack.status);
                                 publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
                             }
                             Ok(WorkerServerFrame::SkillsSynced { skills }) => {
@@ -1540,6 +1576,7 @@ async fn start_dispatch_request(
     let adapter_clone = Arc::clone(adapter);
     let delta_tx = runtime.delta_tx.clone();
     let finished_tx = runtime.finished_tx.clone();
+    let dropped_deltas = Arc::clone(&runtime.dropped_deltas);
 
     tokio::spawn(async move {
         struct AdapterSlotGuard {
@@ -1568,16 +1605,21 @@ async fn start_dispatch_request(
         let (adapter_tx, mut adapter_rx) = mpsc::channel::<AdapterEvent>(32);
         let delta_tx_fwd = delta_tx.clone();
         let delta_run_id = run_id.clone();
+        let dropped_deltas_fwd = Arc::clone(&dropped_deltas);
         let forwarder = tokio::spawn(async move {
             while let Some(ev) = adapter_rx.recv().await {
                 if let AdapterEvent::OutputDelta(delta) = ev {
                     // Ephemeral deltas use a separate bounded channel and never block or drop
                     // terminal completion/panic notifications (`REQ-049 R2`).
-                    let _ = delta_tx_fwd.try_send(LocalRunDelta {
-                        run_id: delta_run_id.clone(),
-                        generation,
-                        delta,
-                    });
+                    if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = delta_tx_fwd
+                        .try_send(LocalRunDelta {
+                            run_id: delta_run_id.clone(),
+                            generation,
+                            delta,
+                        })
+                    {
+                        dropped_deltas_fwd.fetch_add(1, Ordering::SeqCst);
+                    }
                 }
             }
         });
@@ -1603,7 +1645,14 @@ async fn start_dispatch_request(
         let outcome = match invoke_handle.await {
             Ok(Ok(result)) => {
                 let _ = forwarder.await;
-                LocalRunOutcome::Completed(result)
+                // Pre-validate adapter output before buffering as `Completed` so non-finite
+                // `context_pct` (`NaN`/`±Inf`, which `clamp`/`serde_json` would otherwise coerce)
+                // and oversized `final_text` (> 256 KiB) route through `run.failed` without
+                // polluting local session state (`REQ-050 R1`, `REQ-050 R2`).
+                match validate_adapter_result(&result) {
+                    Ok(()) => LocalRunOutcome::Completed(result),
+                    Err(reason) => LocalRunOutcome::Failed(reason),
+                }
             }
             Ok(Err(err)) => {
                 let _ = forwarder.await;
@@ -1642,21 +1691,49 @@ fn handle_dispatch_cancel(cancel: DispatchCancelPayload, runtime: &mut DaemonRun
     }
 }
 
+/// Validates adapter result constraints before buffering as `Completed` (`REQ-050 R1`).
+fn validate_adapter_result(res: &AdapterInvokeResult) -> Result<(), String> {
+    let pct = match res.context_metric {
+        ContextMetric::Exact { pct } | ContextMetric::Estimated { pct, .. } => pct,
+    };
+    if !pct.is_finite() {
+        return Err(
+            "ERR_VALIDATION: context_pct must be a finite number between 0 and 100.".to_owned(),
+        );
+    }
+    if res.final_text.len() > MAX_FINAL_TEXT_BYTES {
+        return Err(format!(
+            "ERR_VALIDATION: final_text exceeds maximum size of {MAX_FINAL_TEXT_BYTES} bytes (got {} bytes).",
+            res.final_text.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Drops a locally buffered run ONLY AFTER the hub durably acknowledges commit via `run.acked`
-/// or `worker.registered.acknowledged_run_ids` (`REQ-047 R2`), applying active-generation metrics.
-fn apply_acknowledged_run(runtime: &mut DaemonRuntime, run_id: &str) {
+/// or `worker.registered.acknowledged_runs` (`REQ-047 R2`, `REQ-050 R2`).
+///
+/// Applies `session_handle`, `turn_count_in_gen`, and `context_metric` ONLY when the hub
+/// confirmed `committed_status == WorkerRunStatus::Succeeded`.
+fn apply_acknowledged_run(
+    runtime: &mut DaemonRuntime,
+    run_id: &str,
+    committed_status: WorkerRunStatus,
+) {
     if let Some(mut completed_entry) = runtime.active_runs.remove(run_id) {
         completed_entry
             .cancelled_by_control
             .store(true, Ordering::SeqCst);
         completed_entry.cancel.cancel();
-        if let Some(LocalRunOutcome::Completed(res)) = completed_entry.pending_outcome.take() {
-            if completed_entry.generation == runtime.active_generation {
-                if res.session_handle.is_some() {
-                    runtime.active_session_handle = res.session_handle;
+        if committed_status == WorkerRunStatus::Succeeded {
+            if let Some(LocalRunOutcome::Completed(res)) = completed_entry.pending_outcome.take() {
+                if completed_entry.generation == runtime.active_generation {
+                    if res.session_handle.is_some() {
+                        runtime.active_session_handle = res.session_handle;
+                    }
+                    runtime.turn_count_in_gen = runtime.turn_count_in_gen.saturating_add(1);
+                    runtime.apply_context_metric(res.context_metric);
                 }
-                runtime.turn_count_in_gen = runtime.turn_count_in_gen.saturating_add(1);
-                runtime.apply_context_metric(res.context_metric);
             }
         }
     }
@@ -1825,6 +1902,7 @@ fn publish_connected_state(
         active_run_ids: active_ids,
         assigned_skill_slugs: skill_slugs,
         last_promoted_lock: runtime.last_promoted_lock.clone(),
+        dropped_delta_count: runtime.dropped_deltas.load(Ordering::SeqCst),
     });
 }
 
@@ -1848,6 +1926,7 @@ fn publish_disconnected_state(
         active_run_ids: active_ids,
         assigned_skill_slugs: skill_slugs,
         last_promoted_lock: runtime.last_promoted_lock.clone(),
+        dropped_delta_count: runtime.dropped_deltas.load(Ordering::SeqCst),
     });
 }
 

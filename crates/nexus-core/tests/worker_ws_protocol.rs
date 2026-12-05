@@ -859,10 +859,90 @@ async fn ws_worker_emits_run_acked_and_idempotently_acknowledges_committed_runs_
         WorkerServerFrame::Registered(p) => p,
         other => panic!("expected Registered, got {other:?}"),
     };
-    assert_eq!(reg2.acknowledged_run_ids, vec![dispatched.run_id]);
+    assert_eq!(reg2.acknowledged_run_ids, vec![dispatched.run_id.clone()]);
+    assert_eq!(
+        reg2.acknowledged_runs,
+        vec![nexus_protocol::ws::RunAckedPayload {
+            run_id: dispatched.run_id,
+            status: nexus_protocol::WorkerRunStatus::Succeeded,
+        }]
+    );
     assert!(reg2.rebound_runs.is_empty());
     assert!(reg2.unknown_run_ids.is_empty());
     assert!(reg2.cancelled_run_ids.is_empty());
+
+    // 4. Direct oversized `run.completed` (>256 KiB) closes the authorized run as `failed`,
+    //    emits `run.acked(failed)`, and reports `Failed` in `acknowledged_runs` on reconnect.
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@ack-worker oversized direct".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post oversized mention");
+    let oversized_run = match next_worker_frame(&mut ws2).await {
+        WorkerServerFrame::DispatchRequest(req) => req,
+        other => panic!("expected DispatchRequest, got {other:?}"),
+    };
+    send_worker_frame(
+        &mut ws2,
+        &WorkerClientFrame::RunCompleted(RunCompletedPayload {
+            run_id: oversized_run.run_id.clone(),
+            conn_epoch: reg2.conn_epoch,
+            generation: oversized_run.generation,
+            final_text: "y".repeat(256 * 1024 + 16),
+            reasoning_text: None,
+            session_handle: Some("must-not-stick".to_owned()),
+            usage: None,
+            context_pct: Some(88.0),
+            context_metric_kind: Some(ContextMetricKind::Exact),
+        }),
+    )
+    .await;
+    match next_worker_frame(&mut ws2).await {
+        WorkerServerFrame::RunAcked(ack) => {
+            assert_eq!(ack.run_id, oversized_run.run_id);
+            assert_eq!(ack.status, nexus_protocol::WorkerRunStatus::Failed);
+        }
+        other => panic!("expected RunAcked(Failed) for oversized result, got {other:?}"),
+    }
+
+    ws2.close(None).await.expect("close ws2");
+    drop(ws2);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let (mut ws3, _) = tokio_tungstenite::connect_async(connect_ws())
+        .await
+        .expect("ws3");
+    let mut reg3_req = sample_register("ack-worker", "inst-ack-1");
+    reg3_req.active_run_ids = vec![oversized_run.run_id.clone()];
+    send_worker_frame(&mut ws3, &WorkerClientFrame::Register(reg3_req)).await;
+    let reg3 = match next_worker_frame(&mut ws3).await {
+        WorkerServerFrame::Registered(p) => p,
+        other => panic!("expected Registered, got {other:?}"),
+    };
+    assert_eq!(
+        reg3.acknowledged_run_ids,
+        vec![oversized_run.run_id.clone()]
+    );
+    assert_eq!(
+        reg3.acknowledged_runs,
+        vec![nexus_protocol::ws::RunAckedPayload {
+            run_id: oversized_run.run_id,
+            status: nexus_protocol::WorkerRunStatus::Failed,
+        }]
+    );
+    assert_eq!(
+        reg3.active_session_handle.as_deref(),
+        Some("sess-ack"),
+        "failed oversized completion must not overwrite committed active_session_handle"
+    );
 
     shutdown.cancel();
     let _ = server_handle.await;

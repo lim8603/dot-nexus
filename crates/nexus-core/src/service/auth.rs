@@ -9,7 +9,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
 use nexus_protocol::ws::{
-    PendingHandoffInfo, ReboundRun, SyncedSkillPayload, WorkerRegisterPayload,
+    PendingHandoffInfo, ReboundRun, RunAckedPayload, SyncedSkillPayload, WorkerRegisterPayload,
     WorkerRegisteredPayload,
 };
 use nexus_protocol::{
@@ -2160,6 +2160,7 @@ impl AuthService {
             pending_handoff: Option<PendingHandoffInfo>,
             rebound_runs: Vec<ReboundRun>,
             acknowledged_run_ids: Vec<String>,
+            acknowledged_runs: Vec<RunAckedPayload>,
             cancelled_run_ids: Vec<String>,
             unknown_run_ids: Vec<String>,
             kill_switch: KillSwitchStateDto,
@@ -2276,6 +2277,7 @@ impl AuthService {
                     let mut rebound_runs = Vec::new();
                     let mut rebound_id_set = HashSet::new();
                     let mut acknowledged_run_ids = Vec::new();
+                    let mut acknowledged_runs = Vec::new();
                     let mut cancelled_run_ids = Vec::new();
                     let mut unknown_run_ids = Vec::new();
                     let mut updated_runs = Vec::new();
@@ -2340,8 +2342,19 @@ impl AuthService {
                                     unknown_run_ids.push(rid.clone());
                                 }
                             }
-                            "succeeded" | "failed" if is_same_instance => {
+                            "succeeded" if is_same_instance => {
                                 acknowledged_run_ids.push(rid.clone());
+                                acknowledged_runs.push(RunAckedPayload {
+                                    run_id: rid.clone(),
+                                    status: nexus_protocol::WorkerRunStatus::Succeeded,
+                                });
+                            }
+                            "failed" if is_same_instance => {
+                                acknowledged_run_ids.push(rid.clone());
+                                acknowledged_runs.push(RunAckedPayload {
+                                    run_id: rid.clone(),
+                                    status: nexus_protocol::WorkerRunStatus::Failed,
+                                });
                             }
                             _ => {
                                 unknown_run_ids.push(rid.clone());
@@ -2519,6 +2532,7 @@ impl AuthService {
                         pending_handoff,
                         rebound_runs,
                         acknowledged_run_ids,
+                        acknowledged_runs,
                         cancelled_run_ids,
                         unknown_run_ids,
                         kill_switch,
@@ -2628,6 +2642,7 @@ impl AuthService {
                 pending_handoff: established.pending_handoff,
                 rebound_runs: established.rebound_runs,
                 acknowledged_run_ids: established.acknowledged_run_ids,
+                acknowledged_runs: established.acknowledged_runs,
                 cancelled_run_ids: established.cancelled_run_ids,
                 unknown_run_ids: established.unknown_run_ids,
                 kill_switch: established.kill_switch,

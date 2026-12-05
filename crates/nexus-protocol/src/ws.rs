@@ -401,6 +401,10 @@ pub struct WorkerRegisteredPayload {
     /// daemon can drop its buffered outcome idempotently without re-submitting (`REQ-047 R2`).
     #[serde(default)]
     pub acknowledged_run_ids: Vec<String>,
+    /// Terminal commit status for each run in `acknowledged_run_ids` so the daemon applies
+    /// session handles and context metrics ONLY for `succeeded` runs (`REQ-050 R2`).
+    #[serde(default)]
+    pub acknowledged_runs: Vec<RunAckedPayload>,
     /// Runs cancelled while disconnected (must be killed and tombstoned locally).
     pub cancelled_run_ids: Vec<String>,
     /// Runs unknown to the hub (must be killed locally).
