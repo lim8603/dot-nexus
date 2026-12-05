@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use nexus_agent::{
     AgentDaemon, AgentDaemonConfig, MAX_DISCONNECT_GRACE_SEC, MIN_DISCONNECT_GRACE_SEC,
 };
@@ -111,48 +111,7 @@ enum Command {
         no_mdns: bool,
     },
     /// Start always-on worker daemon connecting to a hub over WebSocket.
-    Agent {
-        /// Hub base URL.
-        #[arg(long)]
-        hub: String,
-        /// Worker token (`dnx_w_...`), parsed directly into a redacted `SecretToken`.
-        #[arg(long)]
-        token: Option<SecretToken>,
-        /// Custom CA PEM path for hub TLS verification.
-        #[arg(long)]
-        tls_ca: Option<PathBuf>,
-        /// SHA-256 certificate pin for hub TLS verification.
-        #[arg(long)]
-        tls_pin: Option<String>,
-        /// Allow plaintext WS/HTTP to non-loopback hub.
-        #[arg(long)]
-        allow_insecure_http: bool,
-        /// Fixed worker identifier (`@worker-id` without leading `@`).
-        #[arg(long)]
-        worker_id: String,
-        /// CLI/LLM adapter backend.
-        #[arg(long, value_enum)]
-        adapter: CliAdapterKind,
-        /// Isolated worktree directory outside `.nexus/`.
-        #[arg(long)]
-        worktree: PathBuf,
-        /// Optional one-time Admin takeover ticket (`dnx_t_...`), redacted in `Debug`.
-        #[arg(long)]
-        takeover_ticket: Option<SecretToken>,
-        /// Local deadman cancellation grace period on WS disconnect (`5..=120` seconds, `ADR-006`).
-        #[arg(
-            long,
-            default_value_t = DEFAULT_DISCONNECT_GRACE_SEC,
-            value_parser = clap::value_parser!(u64).range(MIN_DISCONNECT_GRACE_SEC..=MAX_DISCONNECT_GRACE_SEC)
-        )]
-        disconnect_grace_sec: u64,
-        /// Model identifier override.
-        #[arg(long)]
-        model: Option<String>,
-        /// Base URL for `open-ai-compatible` adapter.
-        #[arg(long)]
-        base_url: Option<String>,
-    },
+    Agent(Box<AgentArgs>),
     /// Start MCP JSON-RPC 2.0 stdio server bridging IDE/CLI AI hosts to the hub.
     Mcp {
         /// Hub base URL.
@@ -195,6 +154,72 @@ enum Command {
         #[arg(long)]
         tls_pin: Option<String>,
     },
+}
+
+/// Arguments for `dot-nexus agent` (`interface_contract.md` §6, `TASK-009`, `TASK-010`).
+#[derive(Debug, Args)]
+struct AgentArgs {
+    /// Hub base URL.
+    #[arg(long)]
+    hub: String,
+    /// Worker token (`dnx_w_...`), parsed directly into a redacted `SecretToken`.
+    #[arg(long)]
+    token: Option<SecretToken>,
+    /// Custom CA PEM path for hub TLS verification.
+    #[arg(long)]
+    tls_ca: Option<PathBuf>,
+    /// SHA-256 certificate pin for hub TLS verification.
+    #[arg(long)]
+    tls_pin: Option<String>,
+    /// Allow plaintext WS/HTTP to non-loopback hub.
+    #[arg(long)]
+    allow_insecure_http: bool,
+    /// Fixed worker identifier (`@worker-id` without leading `@`).
+    #[arg(long)]
+    worker_id: String,
+    /// CLI/LLM adapter backend.
+    #[arg(long, value_enum)]
+    adapter: CliAdapterKind,
+    /// Isolated worktree directory outside `.nexus/`.
+    #[arg(long)]
+    worktree: PathBuf,
+    /// Optional one-time Admin takeover ticket (`dnx_t_...`), redacted in `Debug`.
+    #[arg(long)]
+    takeover_ticket: Option<SecretToken>,
+    /// Local deadman cancellation grace period on WS disconnect (`5..=120` seconds, `ADR-006`).
+    #[arg(
+        long,
+        default_value_t = DEFAULT_DISCONNECT_GRACE_SEC,
+        value_parser = clap::value_parser!(u64).range(MIN_DISCONNECT_GRACE_SEC..=MAX_DISCONNECT_GRACE_SEC)
+    )]
+    disconnect_grace_sec: u64,
+    /// Model identifier override.
+    #[arg(long)]
+    model: Option<String>,
+    /// Base URL for `open-ai-compatible` adapter.
+    #[arg(long)]
+    base_url: Option<String>,
+    /// Executable path override for CLI adapters or required program for `generic-command`.
+    #[arg(long)]
+    adapter_bin: Option<PathBuf>,
+    /// Additional fixed argument passed to CLI / `generic-command` adapters (repeatable).
+    #[arg(long = "adapter-arg", allow_hyphen_values = true)]
+    adapter_args: Vec<String>,
+    /// OS-enforced read-only sandbox wrapper tokens for `generic-command` (repeatable, `REQ-003 R1`).
+    #[arg(long = "readonly-sandbox-cmd", allow_hyphen_values = true)]
+    readonly_sandbox_cmd: Vec<String>,
+    /// Pass structured JSON envelope over stdin to `generic-command` instead of plain text.
+    #[arg(long)]
+    generic_json_stdin: bool,
+    /// Optional API key for `open-ai-compatible` servers (redacted in `Debug`).
+    #[arg(long)]
+    api_key: Option<SecretToken>,
+    /// Context window token budget override for exact context % reporting.
+    #[arg(long)]
+    context_window: Option<u64>,
+    /// Optional directory for persisting `open-ai-compatible` session history JSON files.
+    #[arg(long)]
+    session_store_dir: Option<PathBuf>,
 }
 
 /// Top-level `dot-nexus admin` subcommand groups (`interface_contract.md` §6).
@@ -535,20 +560,28 @@ async fn execute(command: Command) -> Result<(), DomainError> {
             )
             .await
         }
-        Command::Agent {
-            hub,
-            token,
-            tls_ca,
-            tls_pin,
-            allow_insecure_http,
-            worker_id,
-            adapter,
-            worktree,
-            takeover_ticket,
-            disconnect_grace_sec,
-            model,
-            base_url,
-        } => {
+        Command::Agent(args) => {
+            let AgentArgs {
+                hub,
+                token,
+                tls_ca,
+                tls_pin,
+                allow_insecure_http,
+                worker_id,
+                adapter,
+                worktree,
+                takeover_ticket,
+                disconnect_grace_sec,
+                model,
+                base_url,
+                adapter_bin,
+                adapter_args,
+                readonly_sandbox_cmd,
+                generic_json_stdin,
+                api_key,
+                context_window,
+                session_store_dir,
+            } = *args;
             let mut cfg =
                 AgentDaemonConfig::with_defaults(hub, worker_id, adapter.into(), worktree);
             cfg.worker_token = token;
@@ -559,8 +592,15 @@ async fn execute(command: Command) -> Result<(), DomainError> {
             cfg.allow_insecure_http = allow_insecure_http;
             cfg.model_id = model;
             cfg.base_url = base_url;
+            cfg.adapter_binary = adapter_bin;
+            cfg.adapter_args = adapter_args;
+            cfg.readonly_sandbox_command = readonly_sandbox_cmd;
+            cfg.generic_json_stdin = generic_json_stdin;
+            cfg.openai_api_key = api_key;
+            cfg.context_window_tokens = context_window;
+            cfg.session_store_dir = session_store_dir;
 
-            let daemon = AgentDaemon::new(cfg);
+            let daemon = AgentDaemon::try_new(cfg)?;
             let shutdown = spawn_ctrl_c_shutdown();
             daemon.run_until(shutdown).await
         }
@@ -2096,10 +2136,9 @@ mod tests {
             ])
             .expect("valid disconnect-grace-sec must parse");
             match parsed.command {
-                Command::Agent {
-                    disconnect_grace_sec,
-                    ..
-                } => assert_eq!(disconnect_grace_sec, valid.parse::<u64>().unwrap()),
+                Command::Agent(args) => {
+                    assert_eq!(args.disconnect_grace_sec, valid.parse::<u64>().unwrap())
+                }
                 other => panic!("expected Agent command, got {other:?}"),
             }
         }
@@ -2123,6 +2162,66 @@ mod tests {
                 .is_err(),
                 "--disconnect-grace-sec {invalid} must be rejected by CLI parser"
             );
+        }
+    }
+
+    #[test]
+    fn agent_cli_parses_five_adapter_options_and_redacts_api_key() {
+        let parsed = Cli::try_parse_from([
+            "dot-nexus",
+            "agent",
+            "--hub",
+            "http://127.0.0.1:7700",
+            "--worker-id",
+            "local-llm",
+            "--adapter",
+            "open-ai-compatible",
+            "--worktree",
+            ".",
+            "--base-url",
+            "http://127.0.0.1:11434",
+            "--model",
+            "qwen3:32b",
+            "--api-key",
+            "sk-secret-local-key",
+            "--context-window",
+            "65536",
+            "--adapter-bin",
+            "/usr/local/bin/custom-agent",
+            "--adapter-arg",
+            "--mode=fast",
+            "--readonly-sandbox-cmd",
+            "bwrap",
+            "--readonly-sandbox-cmd",
+            "--ro-bind",
+            "--generic-json-stdin",
+        ])
+        .expect("agent CLI options must parse");
+
+        let debug_repr = format!("{parsed:?}");
+        assert!(
+            !debug_repr.contains("sk-secret-local-key"),
+            "CLI Debug output must redact --api-key"
+        );
+
+        match parsed.command {
+            Command::Agent(args) => {
+                assert_eq!(args.base_url.as_deref(), Some("http://127.0.0.1:11434"));
+                assert_eq!(args.model.as_deref(), Some("qwen3:32b"));
+                assert_eq!(
+                    args.api_key.as_ref().map(|k| k.expose()),
+                    Some("sk-secret-local-key")
+                );
+                assert_eq!(args.context_window, Some(65536));
+                assert_eq!(
+                    args.adapter_bin,
+                    Some(std::path::PathBuf::from("/usr/local/bin/custom-agent"))
+                );
+                assert_eq!(args.adapter_args, vec!["--mode=fast"]);
+                assert_eq!(args.readonly_sandbox_cmd, vec!["bwrap", "--ro-bind"]);
+                assert!(args.generic_json_stdin);
+            }
+            other => panic!("expected Agent command, got {other:?}"),
         }
     }
 }

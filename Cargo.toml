@@ -36,6 +36,7 @@ hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 if-addrs = "0.13"
 io-lifetimes = "2"
 mdns-sd = "0.13"
+process-wrap = { version = "8.2", default-features = false, features = ["tokio1", "creation-flags", "job-object", "kill-on-drop", "process-group"] }
 rand = "0.8"
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem", "x509-parser"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots", "json", "multipart", "stream"] }
@@ -49,7 +50,7 @@ serde_json = "1"
 sha2 = "0.10"
 subtle = "2"
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
 tokio-util = { version = "0.7", features = ["io"] }
@@ -57,6 +58,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["serde", "v7"] }
 windows-permissions = "0.2.4"
+wiremock = "0.6"
 x509-parser = "0.16"
 
 [workspace.lints.rust]

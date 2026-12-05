@@ -42,6 +42,7 @@ use tokio_util::sync::CancellationToken;
 use crate::adapter::{
     AdapterError, AdapterEvent, AdapterInvokeRequest, AdapterInvokeResult, AgentAdapter,
 };
+use crate::adapters::build_adapter;
 use crate::tls::{build_worker_ws_url, build_ws_tls_connector};
 use crate::tombstone::{CancelledRunTombstones, DEFAULT_TOMBSTONE_CAPACITY, DEFAULT_TOMBSTONE_TTL};
 
@@ -125,6 +126,20 @@ pub struct AgentDaemonConfig {
     pub model_id: Option<String>,
     /// Optional base URL for `openai_compatible` adapter (`TASK-010`).
     pub base_url: Option<String>,
+    /// Optional executable path override for CLI adapters or required program for `generic_command`.
+    pub adapter_binary: Option<PathBuf>,
+    /// Optional fixed argument list forwarded to CLI / `generic_command` adapters.
+    pub adapter_args: Vec<String>,
+    /// Optional OS-enforced read-only sandbox wrapper for `generic_command` (`REQ-003 R1`).
+    pub readonly_sandbox_command: Vec<String>,
+    /// When `true`, `generic_command` receives structured JSON over stdin instead of plain text.
+    pub generic_json_stdin: bool,
+    /// Optional API key for `openai_compatible` backends (redacted in `Debug`).
+    pub openai_api_key: Option<SecretToken>,
+    /// Optional context window size override (tokens) for exact context % calculation.
+    pub context_window_tokens: Option<u64>,
+    /// Optional directory for persisting `openai_compatible` multi-turn session history files.
+    pub session_store_dir: Option<PathBuf>,
     /// Isolated worktree directory outside `.nexus/`.
     pub worktree_path: PathBuf,
     /// Local deadman cancellation grace period upon WS disconnect (`default 30s`, `REQ-002 R7`).
@@ -179,6 +194,13 @@ impl AgentDaemonConfig {
             adapter_kind,
             model_id: None,
             base_url: None,
+            adapter_binary: None,
+            adapter_args: Vec::new(),
+            readonly_sandbox_command: Vec::new(),
+            generic_json_stdin: false,
+            openai_api_key: None,
+            context_window_tokens: None,
+            session_store_dir: None,
             worktree_path: worktree_path.into(),
             disconnect_grace: DEFAULT_DISCONNECT_GRACE,
             tls_ca: None,
@@ -224,21 +246,16 @@ pub struct DaemonStateSnapshot {
     pub dropped_delta_count: u64,
 }
 
-/// Placeholder adapter used by `AgentDaemon::new` prior to `TASK-010` concrete adapters.
-struct PlaceholderAdapter {
+/// Fallback adapter used only when `AgentDaemon::new` received an incomplete adapter config;
+/// `run_until` surfaces the stored `DomainError` immediately before connecting.
+struct MisconfiguredAdapter {
     kind: AdapterKind,
     model_id: String,
-}
-
-impl PlaceholderAdapter {
-    fn new(kind: AdapterKind, model_override: Option<String>) -> Self {
-        let model_id = model_override.unwrap_or_else(|| default_model_id(kind).to_owned());
-        Self { kind, model_id }
-    }
+    reason: String,
 }
 
 #[async_trait]
-impl AgentAdapter for PlaceholderAdapter {
+impl AgentAdapter for MisconfiguredAdapter {
     fn kind(&self) -> AdapterKind {
         self.kind
     }
@@ -248,7 +265,7 @@ impl AgentAdapter for PlaceholderAdapter {
     }
 
     fn supports_enforced_readonly_plan(&self) -> bool {
-        !matches!(self.kind, AdapterKind::GenericCommand)
+        false
     }
 
     async fn invoke(
@@ -257,28 +274,16 @@ impl AgentAdapter for PlaceholderAdapter {
         _cancel: CancellationToken,
         _events: mpsc::Sender<AdapterEvent>,
     ) -> Result<AdapterInvokeResult, AdapterError> {
-        Err(AdapterError::BackendFailure(format!(
-            "Concrete {:?} adapter execution will be wired in TASK-010.",
-            self.kind
-        )))
+        Err(AdapterError::BackendFailure(self.reason.clone()))
     }
 }
 
-const fn default_model_id(kind: AdapterKind) -> &'static str {
-    match kind {
-        AdapterKind::ClaudeCode => "claude-default",
-        AdapterKind::Codex => "codex-default",
-        AdapterKind::Gemini => "gemini-default",
-        AdapterKind::OpenAiCompatible => "local-openai-default",
-        AdapterKind::GenericCommand => "generic-command",
-    }
-}
-
-/// Always-on worker daemon connecting to a hub over `WS /ws/worker` (`TASK-009`).
+/// Always-on worker daemon connecting to a hub over `WS /ws/worker` (`TASK-009`, `TASK-010`).
 #[derive(Clone)]
 pub struct AgentDaemon {
     config: AgentDaemonConfig,
     adapter: Arc<dyn AgentAdapter>,
+    adapter_init_error: Option<DomainError>,
     state_tx: Arc<watch::Sender<DaemonStateSnapshot>>,
     dropped_deltas: Arc<AtomicU64>,
 }
@@ -294,15 +299,39 @@ impl std::fmt::Debug for AgentDaemon {
 }
 
 impl AgentDaemon {
-    /// Creates a new `AgentDaemon` with a placeholder adapter for CLI idle/registration loops
-    /// (concrete 5-adapter implementations are wired in `TASK-010`).
+    /// Validates adapter configuration and creates a new `AgentDaemon` backed by one of the
+    /// 5 concrete `AgentAdapter` implementations (`ADR-003`, `TASK-010`).
+    pub fn try_new(config: AgentDaemonConfig) -> Result<Self, DomainError> {
+        let adapter = build_adapter(&config)?;
+        Ok(Self::with_adapter(config, adapter))
+    }
+
+    /// Creates a new `AgentDaemon` backed by the concrete adapter configured in `config`.
+    /// If adapter configuration is incomplete (e.g., missing `--base-url` or `--adapter-bin`),
+    /// the validation error is surfaced cleanly when [`Self::run_until`] starts.
     #[must_use]
     pub fn new(config: AgentDaemonConfig) -> Self {
-        let adapter = Arc::new(PlaceholderAdapter::new(
-            config.adapter_kind,
-            config.model_id.clone(),
-        ));
-        Self::with_adapter(config, adapter)
+        match build_adapter(&config) {
+            Ok(adapter) => Self::with_adapter(config, adapter),
+            Err(err) => {
+                let fallback = Arc::new(MisconfiguredAdapter {
+                    kind: config.adapter_kind,
+                    model_id: config
+                        .model_id
+                        .clone()
+                        .unwrap_or_else(|| "unconfigured".to_owned()),
+                    reason: err.message.clone(),
+                });
+                let (state_tx, _) = watch::channel(DaemonStateSnapshot::default());
+                Self {
+                    config,
+                    adapter: fallback,
+                    adapter_init_error: Some(err),
+                    state_tx: Arc::new(state_tx),
+                    dropped_deltas: Arc::new(AtomicU64::new(0)),
+                }
+            }
+        }
     }
 
     /// Creates a new `AgentDaemon` backed by an explicit [`AgentAdapter`] implementation.
@@ -312,6 +341,7 @@ impl AgentDaemon {
         Self {
             config,
             adapter,
+            adapter_init_error: None,
             state_tx: Arc::new(state_tx),
             dropped_deltas: Arc::new(AtomicU64::new(0)),
         }
@@ -343,6 +373,9 @@ impl AgentDaemon {
 
     /// Starts the daemon loop until `shutdown` is cancelled or a fatal hub rejection occurs.
     pub async fn run_until(&self, shutdown: CancellationToken) -> Result<(), DomainError> {
+        if let Some(err) = self.adapter_init_error.as_ref() {
+            return Err(err.clone());
+        }
         validate_worker_id(&self.config.worker_id)?;
         validate_worktree_path(&self.config.worktree_path)?;
         validate_disconnect_grace(self.config.disconnect_grace)?;
