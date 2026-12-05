@@ -2996,6 +2996,63 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), DomainError> {
             .map_err(map_sqlite_error)?;
         }
 
+        // v8: per-request lock acquisition/wait attribution and atomic cancellation tombstones
+        // (`REQ-057 R1`) so cancelling one call only rolls back state created by that request ID.
+        if !applied.contains(&8) {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS lock_waiters (
+                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                     resource_name TEXT NOT NULL,
+                     worker_id TEXT NOT NULL,
+                     connection_id TEXT NOT NULL,
+                     reason TEXT NOT NULL DEFAULT '',
+                     requested_ttl_sec INTEGER NOT NULL CHECK (requested_ttl_sec BETWEEN 10 AND 3600),
+                     enqueued_at TEXT NOT NULL,
+                     expires_at TEXT NOT NULL
+                 );
+                 CREATE UNIQUE INDEX IF NOT EXISTS uq_lock_waiters_resource_worker
+                     ON lock_waiters(resource_name, worker_id);
+                 CREATE INDEX IF NOT EXISTS idx_lock_waiters_fifo
+                     ON lock_waiters(resource_name, seq ASC);
+                 CREATE INDEX IF NOT EXISTS idx_lock_waiters_conn
+                     ON lock_waiters(connection_id);",
+            )
+            .map_err(map_sqlite_error)?;
+            if !table_has_column(tx, "locks", "acquired_request_id")? {
+                tx.execute(
+                    "ALTER TABLE locks ADD COLUMN acquired_request_id TEXT NULL",
+                    [],
+                )
+                .map_err(map_sqlite_error)?;
+            }
+            if !table_has_column(tx, "lock_waiters", "origin_request_id")? {
+                tx.execute(
+                    "ALTER TABLE lock_waiters ADD COLUMN origin_request_id TEXT NULL",
+                    [],
+                )
+                .map_err(map_sqlite_error)?;
+            }
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS lock_cancelled_requests (
+                     worker_id TEXT NOT NULL,
+                     resource_name TEXT NOT NULL,
+                     request_id TEXT NOT NULL,
+                     cancelled_at TEXT NOT NULL,
+                     expires_at TEXT NOT NULL,
+                     PRIMARY KEY (worker_id, resource_name, request_id)
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_lock_cancelled_requests_expires
+                     ON lock_cancelled_requests(expires_at);",
+            )
+            .map_err(map_sqlite_error)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at)
+                 VALUES (8, '0008_lock_request_attribution', ?1)",
+                params![now_str],
+            )
+            .map_err(map_sqlite_error)?;
+        }
+
         let fk_violations: usize = tx
             .prepare("PRAGMA foreign_key_check")
             .map_err(map_sqlite_error)?
@@ -3510,6 +3567,7 @@ mod tests {
             "hub_state",
             "human_sessions",
             "humans",
+            "lock_cancelled_requests",
             "lock_leases",
             "lock_waiters",
             "locks",
@@ -3527,7 +3585,7 @@ mod tests {
             "worker_skills",
             "workers",
         ];
-        assert_eq!(tables.len(), 21);
+        assert_eq!(tables.len(), 22);
         assert_eq!(tables, expected_tables);
 
         let (has_general, next_lease_id, human_count): (bool, i64, i64) = store
@@ -3585,7 +3643,7 @@ mod tests {
 
             assert!(journal_mode.eq_ignore_ascii_case("wal"));
             assert_eq!(foreign_keys, 1);
-            assert_eq!(mig_count, 7);
+            assert_eq!(mig_count, 8);
 
             let writer_sync: i64 = store
                 .write(|tx| {
@@ -3606,7 +3664,7 @@ mod tests {
                 })
                 .await
                 .expect("read migration count after reopen");
-            assert_eq!(mig_count, 7);
+            assert_eq!(mig_count, 8);
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -3875,7 +3933,7 @@ mod tests {
                 })
                 .await
                 .expect("migration count");
-            assert_eq!(mig_count, 7);
+            assert_eq!(mig_count, 8);
 
             // Existing quarantined row metadata (attempts=3, last_error) must be preserved.
             let (q_attempts, q_err): (i64, String) = store
@@ -3937,7 +3995,7 @@ mod tests {
                 })
                 .await
                 .expect("verify idempotent reopen");
-            assert_eq!(mig_count, 7);
+            assert_eq!(mig_count, 8);
             assert_eq!(row_count, 1, "only preserved quarantined row remains");
         }
 
@@ -5442,7 +5500,7 @@ mod tests {
             })
             .await
             .expect("read migration count");
-        assert_eq!(mig_count, 7);
+        assert_eq!(mig_count, 8);
 
         seed_base_fixtures(&store).await;
         let t0 = Utc.with_ymd_and_hms(2026, 11, 27, 14, 30, 0).unwrap();

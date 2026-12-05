@@ -16,7 +16,7 @@ use nexus_protocol::mcp::{
 use nexus_protocol::{DomainError, ErrorCode, MCP_PROTOCOL_VERSION, SecretToken};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -27,8 +27,8 @@ use crate::session::{
     DEFAULT_WS_PONG_TIMEOUT, McpSessionConfig, McpSessionHandle, McpSessionState,
 };
 use crate::tools::{
-    LockCoordinationState, ToolExecError, build_v0_1_base_registry, execute_validated_tool_call,
-    parse_and_validate_tool_call,
+    PendingLockAcquisition, ToolExecError, build_v0_1_base_registry, execute_validated_tool_call,
+    parse_and_validate_tool_call, rollback_pending_lock_acquisition,
 };
 
 /// Default maximum accepted single NDJSON request line over stdio (`2 MiB`).
@@ -41,12 +41,19 @@ pub const DEFAULT_MAX_CONCURRENT_TOOL_CALLS: usize = 64;
 pub const JSONRPC_ERR_SERVER_OVERLOADED: i32 = -32000;
 /// Bounded queue capacity for serialized stdout JSON-RPC response lines.
 const STDOUT_QUEUE_CAPACITY: usize = 256;
-/// Maximum time the stdin/worker tasks wait to enqueue a stdout line when stdout is stalled.
-const STDOUT_ENQUEUE_TIMEOUT: Duration = Duration::from_millis(250);
+/// Maximum time tool-call tasks wait to enqueue and flush a response line before treating stdout
+/// as stalled/broken (`REQ-057 R2`).
+const STDOUT_DELIVER_TIMEOUT: Duration = Duration::from_millis(500);
 /// Maximum time shutdown waits for the stdout writer to drain already-queued lines (`REQ-056 R4`).
 const STDOUT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
-/// Maximum time shutdown waits for cancelled in-flight tasks to unwind.
-const IN_FLIGHT_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
+/// Maximum time shutdown waits for cancelled in-flight tasks (and pending lock rollbacks) to unwind
+/// BEFORE closing the hub WS session (`REQ-057 R2`).
+const IN_FLIGHT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct OutMessage {
+    line: String,
+    ack: Option<oneshot::Sender<bool>>,
+}
 
 /// Parsed top-level JSON-RPC 2.0 NDJSON line (either a single object or an MCP `2025-03-26` batch).
 #[derive(Debug, Clone, PartialEq)]
@@ -188,6 +195,10 @@ impl McpServer {
         W: AsyncWrite + Unpin + Send + 'static,
     {
         let internal_shutdown = shutdown.child_token();
+        // Keep the background WS session alive slightly longer than `internal_shutdown` so any
+        // undelivered `acquire_lock` rollback REST call still has a live `dnx_c_` token until all
+        // in-flight tasks finish unwinding (`REQ-057 R2`).
+        let session_shutdown = CancellationToken::new();
         let display_name = self
             .config
             .display_name
@@ -207,27 +218,42 @@ impl McpServer {
                 ws_pong_timeout: self.config.ws_pong_timeout,
                 heartbeat_interval: self.config.heartbeat_interval,
             },
-            internal_shutdown.clone(),
+            session_shutdown.clone(),
         )?);
 
         if let Some(obs_tx) = session_observer {
             let _ = obs_tx.send(session.subscribe());
         }
 
-        let (out_tx, mut out_rx) = mpsc::channel::<String>(STDOUT_QUEUE_CAPACITY);
+        let (out_tx, mut out_rx) = mpsc::channel::<OutMessage>(STDOUT_QUEUE_CAPACITY);
         let writer_force_stop = CancellationToken::new();
         let writer_stop_clone = writer_force_stop.clone();
         let writer_shutdown = internal_shutdown.clone();
         let writer_task = tokio::spawn(async move {
-            while let Some(line) = out_rx.recv().await {
+            while let Some(msg) = out_rx.recv().await {
                 let write_res = tokio::select! {
                     biased;
-                    () = writer_stop_clone.cancelled() => break,
-                    res = write_ndjson_line(&mut writer, &line) => res,
+                    () = writer_stop_clone.cancelled() => {
+                        if let Some(ack) = msg.ack {
+                            let _ = ack.send(false);
+                        }
+                        break;
+                    }
+                    res = write_ndjson_line(&mut writer, &msg.line) => res,
                 };
-                if write_res.is_err() {
-                    writer_shutdown.cancel();
-                    break;
+                match write_res {
+                    Ok(()) => {
+                        if let Some(ack) = msg.ack {
+                            let _ = ack.send(true);
+                        }
+                    }
+                    Err(_) => {
+                        if let Some(ack) = msg.ack {
+                            let _ = ack.send(false);
+                        }
+                        writer_shutdown.cancel();
+                        break;
+                    }
                 }
             }
             let _ = tokio::select! {
@@ -239,7 +265,6 @@ impl McpServer {
 
         let in_flight: Arc<Mutex<HashMap<JsonRpcId, CancellationToken>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let locks = Arc::new(LockCoordinationState::default());
         let max_tools = self.config.max_concurrent_tool_calls;
         let tool_semaphore = Arc::new(Semaphore::new(max_tools));
         let mut request_tasks: JoinSet<()> = JoinSet::new();
@@ -272,7 +297,9 @@ impl McpServer {
                         ),
                         None,
                     );
-                    send_response_bounded(&out_tx, &resp, &internal_shutdown).await;
+                    if !try_send_control_response(&out_tx, &resp, &internal_shutdown) {
+                        break;
+                    }
                 }
                 Ok(ReadLineOutcome::Line(raw_line)) => {
                     let trimmed = raw_line.trim();
@@ -282,7 +309,9 @@ impl McpServer {
 
                     match parse_jsonrpc_message(trimmed) {
                         Err(err_resp) => {
-                            send_response_bounded(&out_tx, &err_resp, &internal_shutdown).await;
+                            if !try_send_control_response(&out_tx, &err_resp, &internal_shutdown) {
+                                break;
+                            }
                         }
                         Ok(ParsedJsonRpcMessage::Single(req)) => {
                             if req.is_notification() {
@@ -292,10 +321,12 @@ impl McpServer {
 
                             // Control/metadata methods (`initialize`, `ping`, `tools/list`, unknown
                             // methods) NEVER consume tool execution permits and NEVER block stdin
-                            // (`REQ-056 R3`).
+                            // (`REQ-056 R3`, `REQ-057 R2`).
                             if req.method != "tools/call" {
                                 let resp = dispatch_control_request(req, &self.registry);
-                                send_response_bounded(&out_tx, &resp, &internal_shutdown).await;
+                                if !try_send_control_response(&out_tx, &resp, &internal_shutdown) {
+                                    break;
+                                }
                                 continue;
                             }
 
@@ -310,7 +341,13 @@ impl McpServer {
                                 Ok(p) => p,
                                 Err(_) => {
                                     let resp = overloaded_response(req.id, max_tools);
-                                    send_response_bounded(&out_tx, &resp, &internal_shutdown).await;
+                                    if !try_send_control_response(
+                                        &out_tx,
+                                        &resp,
+                                        &internal_shutdown,
+                                    ) {
+                                        break;
+                                    }
                                     continue;
                                 }
                             };
@@ -322,8 +359,6 @@ impl McpServer {
                                 registry: Arc::clone(&self.registry),
                                 rest: Arc::clone(&self.rest),
                                 session: Arc::clone(&session),
-                                worker_id: self.config.worker_id.clone(),
-                                locks: Arc::clone(&locks),
                                 ready_timeout: self.config.session_ready_timeout,
                                 server_shutdown: internal_shutdown.clone(),
                             };
@@ -332,15 +367,41 @@ impl McpServer {
 
                             request_tasks.spawn(async move {
                                 let _permit = permit;
-                                let resp = handle_tools_call(req, &ctx, &req_cancel).await;
-                                unregister_in_flight(&in_flight_clone, &req_id);
-                                if !req_cancel.is_cancelled() {
-                                    send_response_bounded(
-                                        &out_tx_clone,
-                                        &resp,
-                                        &ctx.server_shutdown,
-                                    )
-                                    .await;
+                                let (resp, pending_lock) =
+                                    handle_tools_call(req, &ctx, &req_cancel).await;
+
+                                // Atomically unregister AND inspect cancellation immediately before
+                                // emitting to stdout so late `notifications/cancelled` cannot race
+                                // past lock rollback (`REQ-057 R2`).
+                                if unregister_and_check_cancelled(
+                                    &in_flight_clone,
+                                    &req_id,
+                                    &req_cancel,
+                                ) {
+                                    if let Some(pending) = pending_lock {
+                                        rollback_pending_lock_acquisition(&ctx.rest, &pending)
+                                            .await;
+                                    }
+                                    return;
+                                }
+
+                                let delivered = match serde_json::to_string(&resp) {
+                                    Ok(encoded) => {
+                                        deliver_response_confirmed(
+                                            &out_tx_clone,
+                                            encoded,
+                                            &ctx.server_shutdown,
+                                        )
+                                        .await
+                                    }
+                                    Err(_) => false,
+                                };
+                                if !delivered {
+                                    if let Some(pending) = pending_lock {
+                                        rollback_pending_lock_acquisition(&ctx.rest, &pending)
+                                            .await;
+                                    }
+                                    ctx.server_shutdown.cancel();
                                 }
                             });
                         }
@@ -414,8 +475,6 @@ impl McpServer {
                                 registry: Arc::clone(&self.registry),
                                 rest: Arc::clone(&self.rest),
                                 session: Arc::clone(&session),
-                                worker_id: self.config.worker_id.clone(),
-                                locks: Arc::clone(&locks),
                                 ready_timeout: self.config.session_ready_timeout,
                                 server_shutdown: internal_shutdown.clone(),
                             });
@@ -423,10 +482,18 @@ impl McpServer {
                             let in_flight_clone = Arc::clone(&in_flight);
 
                             request_tasks.spawn(async move {
-                                let mut sub_tasks: JoinSet<(usize, Option<JsonRpcResponse>)> =
-                                    JoinSet::new();
+                                struct BatchToolOutcome {
+                                    idx: usize,
+                                    req_id: JsonRpcId,
+                                    req_cancel: CancellationToken,
+                                    resp: JsonRpcResponse,
+                                    pending_lock: Option<PendingLockAcquisition>,
+                                }
+
+                                let mut sub_tasks: JoinSet<BatchToolOutcome> = JoinSet::new();
                                 let mut ordered: Vec<Option<JsonRpcResponse>> =
                                     vec![None; batch_plan.len()];
+                                let mut tool_outcomes: Vec<BatchToolOutcome> = Vec::new();
 
                                 for (idx, step) in batch_plan.into_iter().enumerate() {
                                     match step {
@@ -440,17 +507,19 @@ impl McpServer {
                                             permit,
                                         } => {
                                             let ctx_i = Arc::clone(&ctx);
-                                            let in_flight_i = Arc::clone(&in_flight_clone);
                                             sub_tasks.spawn(async move {
                                                 let _permit = permit;
-                                                let resp =
+                                                let (resp, pending_lock) =
                                                     handle_tools_call(req, &ctx_i, &req_cancel)
                                                         .await;
-                                                unregister_in_flight(&in_flight_i, &req_id);
-                                                if req_cancel.is_cancelled() {
-                                                    (idx, None)
-                                                } else {
-                                                    (idx, Some(resp))
+                                                // Keep `req_id` registered in `in_flight` until the
+                                                // whole batch is ready to write to stdout (`REQ-057 R2`).
+                                                BatchToolOutcome {
+                                                    idx,
+                                                    req_id,
+                                                    req_cancel,
+                                                    resp,
+                                                    pending_lock,
                                                 }
                                             });
                                         }
@@ -458,22 +527,60 @@ impl McpServer {
                                 }
 
                                 while let Some(joined) = sub_tasks.join_next().await {
-                                    if let Ok((idx, maybe_resp)) = joined {
-                                        ordered[idx] = maybe_resp;
+                                    if let Ok(outcome) = joined {
+                                        tool_outcomes.push(outcome);
                                     }
+                                }
+
+                                let mut cancelled_locks: Vec<PendingLockAcquisition> = Vec::new();
+                                let mut active_locks: Vec<PendingLockAcquisition> = Vec::new();
+                                {
+                                    let mut map = in_flight_clone
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    for outcome in tool_outcomes {
+                                        map.remove(&outcome.req_id);
+                                        if outcome.req_cancel.is_cancelled() {
+                                            if let Some(pending) = outcome.pending_lock {
+                                                cancelled_locks.push(pending);
+                                            }
+                                        } else {
+                                            ordered[outcome.idx] = Some(outcome.resp);
+                                            if let Some(pending) = outcome.pending_lock {
+                                                active_locks.push(pending);
+                                            }
+                                        }
+                                    }
+                                }
+
+                                for pending in cancelled_locks {
+                                    rollback_pending_lock_acquisition(&ctx.rest, &pending).await;
                                 }
 
                                 let responses: Vec<JsonRpcResponse> =
                                     ordered.into_iter().flatten().collect();
-                                if !responses.is_empty() && !ctx.server_shutdown.is_cancelled() {
-                                    if let Ok(encoded) = serde_json::to_string(&responses) {
-                                        send_raw_bounded(
-                                            &out_tx_clone,
-                                            encoded,
-                                            &ctx.server_shutdown,
-                                        )
-                                        .await;
+                                if responses.is_empty() {
+                                    return;
+                                }
+
+                                let delivered = if ctx.server_shutdown.is_cancelled() {
+                                    false
+                                } else if let Ok(encoded) = serde_json::to_string(&responses) {
+                                    deliver_response_confirmed(
+                                        &out_tx_clone,
+                                        encoded,
+                                        &ctx.server_shutdown,
+                                    )
+                                    .await
+                                } else {
+                                    false
+                                };
+                                if !delivered {
+                                    for pending in active_locks {
+                                        rollback_pending_lock_acquisition(&ctx.rest, &pending)
+                                            .await;
                                     }
+                                    ctx.server_shutdown.cancel();
                                 }
                             });
                         }
@@ -490,13 +597,12 @@ impl McpServer {
             }
         }
 
-        // Shutdown sequence (`REQ-056 R4`):
-        // 1. Cancel all in-flight tool calls and the background WS session immediately.
+        // Shutdown sequence (`REQ-056 R4`, `REQ-057 R2`):
+        // 1. Cancel all in-flight tool calls while keeping the WS `dnx_c_` token alive briefly so
+        //    any undelivered `acquire_lock` rolls back on the hub before WS teardown.
         internal_shutdown.cancel();
 
-        // 2. Reap in-flight tasks briefly so `Arc::try_unwrap(session)` succeeds and we can await
-        //    WS close BEFORE draining stdout — ensuring hub orphan `lock_waiters` cleanup NEVER
-        //    depends on a blocked/unread stdout pipe!
+        // 2. Reap in-flight tasks (and their pending lock rollbacks) before tearing down WS.
         let _ = tokio::time::timeout(IN_FLIGHT_SHUTDOWN_TIMEOUT, async {
             while request_tasks.join_next().await.is_some() {}
         })
@@ -504,12 +610,15 @@ impl McpServer {
         request_tasks.abort_all();
         while request_tasks.join_next().await.is_some() {}
 
+        // 3. Close the background WS session BEFORE draining stdout — ensuring hub orphan
+        //    `lock_waiters` cleanup NEVER depends on a blocked/unread stdout pipe!
+        session_shutdown.cancel();
         if let Ok(owned_session) = Arc::try_unwrap(session) {
             owned_session.close().await;
         }
 
-        // 3. Give the stdout writer a short bounded drain window, then force-stop and abort it if
-        //    the MCP host stopped reading stdout (`REQ-056 R4`).
+        // 4. Give the stdout writer a short bounded drain window, then force-stop and abort it if
+        //    the MCP host stopped reading stdout (`REQ-056 R4`, `REQ-057 R3`).
         drop(out_tx);
         let mut writer_task = writer_task;
         if tokio::time::timeout(STDOUT_SHUTDOWN_DRAIN_TIMEOUT, &mut writer_task)
@@ -529,8 +638,6 @@ struct ToolDispatchContext {
     registry: Arc<McpToolRegistry>,
     rest: Arc<HubRestClient>,
     session: Arc<McpSessionHandle>,
-    worker_id: String,
-    locks: Arc<LockCoordinationState>,
     ready_timeout: Duration,
     server_shutdown: CancellationToken,
 }
@@ -761,13 +868,16 @@ fn register_in_flight(
     }
 }
 
-fn unregister_in_flight(
+fn unregister_and_check_cancelled(
     in_flight: &Arc<Mutex<HashMap<JsonRpcId, CancellationToken>>>,
     id: &JsonRpcId,
-) {
-    if let Ok(mut map) = in_flight.lock() {
-        map.remove(id);
-    }
+    token: &CancellationToken,
+) -> bool {
+    let mut map = in_flight
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.remove(id);
+    token.is_cancelled()
 }
 
 fn handle_notification(
@@ -836,13 +946,16 @@ async fn handle_tools_call(
     req: JsonRpcRequest,
     ctx: &ToolDispatchContext,
     req_cancel: &CancellationToken,
-) -> JsonRpcResponse {
+) -> (JsonRpcResponse, Option<PendingLockAcquisition>) {
     let Some(params_obj) = req.params.as_ref().and_then(Value::as_object) else {
-        return JsonRpcResponse::err(
-            req.id,
-            JSONRPC_ERR_INVALID_PARAMS,
-            "Invalid params: 'tools/call' requires a parameter object.",
-            Some(json!({ "error_code": ErrorCode::ErrValidation.as_str() })),
+        return (
+            JsonRpcResponse::err(
+                req.id,
+                JSONRPC_ERR_INVALID_PARAMS,
+                "Invalid params: 'tools/call' requires a parameter object.",
+                Some(json!({ "error_code": ErrorCode::ErrValidation.as_str() })),
+            ),
+            None,
         );
     };
 
@@ -851,11 +964,14 @@ async fn handle_tools_call(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     else {
-        return JsonRpcResponse::err(
-            req.id,
-            JSONRPC_ERR_INVALID_PARAMS,
-            "Invalid params: 'name' must be a non-empty string.",
-            Some(json!({ "error_code": ErrorCode::ErrValidation.as_str() })),
+        return (
+            JsonRpcResponse::err(
+                req.id,
+                JSONRPC_ERR_INVALID_PARAMS,
+                "Invalid params: 'name' must be a non-empty string.",
+                Some(json!({ "error_code": ErrorCode::ErrValidation.as_str() })),
+            ),
+            None,
         );
     };
 
@@ -867,14 +983,17 @@ async fn handle_tools_call(
         } else {
             ErrorCode::ErrHumanPrivilegeRequired
         };
-        return JsonRpcResponse::err(
-            req.id,
-            JSONRPC_ERR_METHOD_NOT_FOUND,
-            ErrorCode::ErrFeatureNotEnabled.as_str(),
-            Some(json!({
-                "tool": tool_name,
-                "error_code": error_code.as_str(),
-            })),
+        return (
+            JsonRpcResponse::err(
+                req.id,
+                JSONRPC_ERR_METHOD_NOT_FOUND,
+                ErrorCode::ErrFeatureNotEnabled.as_str(),
+                Some(json!({
+                    "tool": tool_name,
+                    "error_code": error_code.as_str(),
+                })),
+            ),
+            None,
         );
     }
 
@@ -882,11 +1001,14 @@ async fn handle_tools_call(
         None | Some(Value::Null) => json!({}),
         Some(val) if val.is_object() => val.clone(),
         Some(_) => {
-            return JsonRpcResponse::err(
-                req.id,
-                JSONRPC_ERR_INVALID_PARAMS,
-                "Invalid params: 'arguments' must be a JSON object.",
-                Some(json!({ "error_code": ErrorCode::ErrValidation.as_str() })),
+            return (
+                JsonRpcResponse::err(
+                    req.id,
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "Invalid params: 'arguments' must be a JSON object.",
+                    Some(json!({ "error_code": ErrorCode::ErrValidation.as_str() })),
+                ),
+                None,
             );
         }
     };
@@ -894,15 +1016,21 @@ async fn handle_tools_call(
     let validated = match parse_and_validate_tool_call(tool_name, raw_args) {
         Ok(call) => call,
         Err(ToolExecError::InvalidParams(msg)) => {
-            return JsonRpcResponse::err(
-                req.id,
-                JSONRPC_ERR_INVALID_PARAMS,
-                msg,
-                Some(json!({ "error_code": ErrorCode::ErrValidation.as_str() })),
+            return (
+                JsonRpcResponse::err(
+                    req.id,
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    msg,
+                    Some(json!({ "error_code": ErrorCode::ErrValidation.as_str() })),
+                ),
+                None,
             );
         }
         Err(ToolExecError::HubError(err)) => {
-            return JsonRpcResponse::ok(req.id, format_tool_error_result(&err));
+            return (
+                JsonRpcResponse::ok(req.id, format_tool_error_result(&err)),
+                None,
+            );
         }
     };
 
@@ -913,31 +1041,31 @@ async fn handle_tools_call(
     {
         Ok(tok) => tok,
         Err(err) => {
-            return JsonRpcResponse::ok(req.id, format_tool_error_result(&err));
+            return (
+                JsonRpcResponse::ok(req.id, format_tool_error_result(&err)),
+                None,
+            );
         }
     };
 
-    match execute_validated_tool_call(
-        validated,
-        &ctx.rest,
-        &conn_token,
-        &ctx.worker_id,
-        &ctx.locks,
-        req_cancel,
-        &ctx.server_shutdown,
-    )
-    .await
-    {
-        Ok(payload) => JsonRpcResponse::ok(req.id, format_tool_success_result(payload)),
-        Err(ToolExecError::InvalidParams(msg)) => JsonRpcResponse::err(
-            req.id,
-            JSONRPC_ERR_INVALID_PARAMS,
-            msg,
-            Some(json!({ "error_code": ErrorCode::ErrValidation.as_str() })),
+    match execute_validated_tool_call(validated, &ctx.rest, &conn_token, req_cancel).await {
+        Ok((payload, pending_lock)) => (
+            JsonRpcResponse::ok(req.id, format_tool_success_result(payload)),
+            pending_lock,
         ),
-        Err(ToolExecError::HubError(err)) => {
-            JsonRpcResponse::ok(req.id, format_tool_error_result(&err))
-        }
+        Err(ToolExecError::InvalidParams(msg)) => (
+            JsonRpcResponse::err(
+                req.id,
+                JSONRPC_ERR_INVALID_PARAMS,
+                msg,
+                Some(json!({ "error_code": ErrorCode::ErrValidation.as_str() })),
+            ),
+            None,
+        ),
+        Err(ToolExecError::HubError(err)) => (
+            JsonRpcResponse::ok(req.id, format_tool_error_result(&err)),
+            None,
+        ),
     }
 }
 
@@ -977,38 +1105,80 @@ fn format_tool_error_result(err: &DomainError) -> Value {
     })
 }
 
-async fn send_response_bounded(
-    tx: &mpsc::Sender<String>,
+/// Non-blocking enqueue for immediate control/error responses on the stdin loop (`REQ-057 R2`).
+///
+/// Never stalls the stdin loop and never silently drops a response while keeping the session open:
+/// if the stdout queue is full or closed, triggers `shutdown` and returns `false`.
+fn try_send_control_response(
+    tx: &mpsc::Sender<OutMessage>,
     resp: &JsonRpcResponse,
     shutdown: &CancellationToken,
-) {
-    if let Ok(encoded) = serde_json::to_string(resp) {
-        send_raw_bounded(tx, encoded, shutdown).await;
+) -> bool {
+    let Ok(encoded) = serde_json::to_string(resp) else {
+        shutdown.cancel();
+        return false;
+    };
+    match tx.try_send(OutMessage {
+        line: encoded,
+        ack: None,
+    }) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_) | mpsc::error::TrySendError::Closed(_)) => {
+            tracing::warn!(
+                "MCP stdout queue full or closed while emitting control response; terminating session"
+            );
+            shutdown.cancel();
+            false
+        }
     }
 }
 
-async fn send_raw_bounded(
-    tx: &mpsc::Sender<String>,
+/// Enqueues a response line and awaits confirmation that `writer_task` wrote and flushed it to
+/// stdout (`REQ-057 R2`). Returns `false` if enqueue or flush fails or times out.
+async fn deliver_response_confirmed(
+    tx: &mpsc::Sender<OutMessage>,
     encoded: String,
     shutdown: &CancellationToken,
-) {
-    match tx.try_send(encoded) {
-        Ok(()) => {}
-        Err(mpsc::error::TrySendError::Closed(_)) => {}
-        Err(mpsc::error::TrySendError::Full(payload)) => {
-            let send_fut = tx.send(payload);
-            let sent = tokio::select! {
+) -> bool {
+    let (ack_tx, ack_rx) = oneshot::channel::<bool>();
+    let msg = OutMessage {
+        line: encoded,
+        ack: Some(ack_tx),
+    };
+
+    let enqueued = match tx.try_send(msg) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+        Err(mpsc::error::TrySendError::Full(msg)) => {
+            let send_fut = tx.send(msg);
+            tokio::select! {
                 biased;
                 () = shutdown.cancelled() => false,
-                res = tokio::time::timeout(STDOUT_ENQUEUE_TIMEOUT, send_fut) => {
+                res = tokio::time::timeout(STDOUT_DELIVER_TIMEOUT, send_fut) => {
                     res.is_ok_and(|r| r.is_ok())
                 }
-            };
-            if !sent {
-                tracing::warn!(
-                    "dropping MCP stdout response because stdout queue remained full past drain timeout"
-                );
             }
         }
+    };
+
+    if !enqueued {
+        tracing::warn!(
+            "MCP stdout queue failed to accept response within timeout; terminating session"
+        );
+        return false;
     }
+
+    let flushed = tokio::select! {
+        biased;
+        () = shutdown.cancelled() => false,
+        res = tokio::time::timeout(STDOUT_DELIVER_TIMEOUT, ack_rx) => {
+            matches!(res, Ok(Ok(true)))
+        }
+    };
+    if !flushed {
+        tracing::warn!(
+            "MCP stdout writer failed to flush response within timeout; terminating session"
+        );
+    }
+    flushed
 }

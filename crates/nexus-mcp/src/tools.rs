@@ -1,8 +1,6 @@
 //! `v0.1` base 10 MCP tool definitions, input validation, and Hub REST dispatch
 //! (`interface_contract.md` §4, `ADR-004`, `BR-007`, `TASK-011`).
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nexus_protocol::mcp::{McpMilestoneGate, McpToolDefinition};
@@ -10,7 +8,7 @@ use nexus_protocol::{
     AcquireLockRequest, AcquireLockResponse, CancelLockWaitResponse, DomainError, LeaderType,
     LockListResponse, MessageDto, MessageListResponse, PostMessageRequest, ReleaseLockRequest,
     ReleaseLockResponse, RenewLockRequest, ResourceLockDto, RoomListResponse, RoomSummary,
-    SecretToken, TransferLeaderRequest, WorkerListResponse,
+    SecretToken, TransferLeaderRequest, WorkerListResponse, new_uuid_v7,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -25,6 +23,7 @@ const MAX_POST_BODY_BYTES: usize = 256 * 1024;
 const MAX_SLUG_BYTES: usize = 64;
 const MAX_LOCK_REASON_BYTES: usize = 512;
 const SLUG_JSON_PATTERN: &str = "^[a-z0-9][a-z0-9_-]{0,63}$";
+const NO_NUL_JSON_PATTERN: &str = "^[^\\u0000]*$";
 const MIN_LOCK_TTL_SEC: u64 = 10;
 const MAX_LOCK_TTL_SEC: u64 = 3_600;
 const DEFAULT_WAIT_TIMEOUT_SEC: u64 = 30;
@@ -33,56 +32,42 @@ const MIN_QUEUE_TIMEOUT_SEC: u64 = 10;
 const MAX_QUEUE_TIMEOUT_SEC: u64 = 3_600;
 const MAX_INBOX_LIMIT: usize = 200;
 const CANCEL_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
-const CANCEL_ACQUIRE_SETTLE_GRACE: Duration = Duration::from_millis(500);
 
-/// Coordinates per-resource `acquire_lock` execution and cancellation cleanup (`REQ-056 R2`).
+/// Identifies an `acquire_lock` call whose response has not yet been confirmed written to stdio
+/// (`REQ-057 R1/R2`).
 ///
-/// - Serializes concurrent `acquire_lock` + cancellation cleanup per `resource` so a cancelled
-///   request never deletes a subsequent request's waiter row.
-/// - Tracks `lease_id`s already delivered to the MCP host so cancellation/promotion races only
-///   release newly promoted undelivered leases and never touch already-delivered locks.
-#[derive(Debug, Default)]
-pub(crate) struct LockCoordinationState {
-    resource_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    delivered_leases: Mutex<HashMap<String, u64>>,
+/// Rolling back via `DELETE /api/v1/locks/{resource}/wait?request_id=<id>&release_if_acquired=true`
+/// atomically removes only a wait row or lease originated by this specific `request_id` on the hub,
+/// preserving any earlier queued turn or pre-existing ownership.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingLockAcquisition {
+    pub(crate) resource: String,
+    pub(crate) request_id: String,
+    pub(crate) conn_token: SecretToken,
 }
 
-impl LockCoordinationState {
-    fn resource_gate(&self, resource: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut map = self
-            .resource_gates
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Arc::clone(
-            map.entry(resource.to_owned())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+/// Atomically rolls back any hub lock waiter or newly acquired/promoted lease attributed to
+/// `pending.request_id` (`REQ-057 R1/R2`).
+///
+/// Uses an independent non-cancelled token with a bounded HTTP timeout so rollback completes even
+/// while the MCP server is shutting down (before `McpSessionHandle::close` drops `dnx_c_`).
+pub(crate) async fn rollback_pending_lock_acquisition(
+    rest: &HubRestClient,
+    pending: &PendingLockAcquisition,
+) {
+    let no_cancel = CancellationToken::new();
+    let _ = rest
+        .delete_json_with_query::<CancelLockWaitResponse>(
+            &["api", "v1", "locks", &pending.resource, "wait"],
+            &[
+                ("request_id", pending.request_id.clone()),
+                ("release_if_acquired", "true".to_owned()),
+            ],
+            &pending.conn_token,
+            CANCEL_CLEANUP_TIMEOUT,
+            &no_cancel,
         )
-    }
-
-    fn delivered_lease(&self, resource: &str) -> Option<u64> {
-        self.delivered_leases
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(resource)
-            .copied()
-    }
-
-    fn record_delivered_lease(&self, resource: &str, lease_id: u64) {
-        self.delivered_leases
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(resource.to_owned(), lease_id);
-    }
-
-    fn clear_delivered_lease(&self, resource: &str, lease_id: u64) {
-        let mut map = self
-            .delivered_leases
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if map.get(resource).copied() == Some(lease_id) {
-            map.remove(resource);
-        }
-    }
+        .await;
 }
 
 /// Outcome classification for executing a registered MCP tool.
@@ -160,7 +145,7 @@ pub fn v0_1_base_tool_definitions() -> Vec<McpToolDefinition> {
                 "type": "object",
                 "properties": {
                     "resource": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": SLUG_JSON_PATTERN, "description": "Shared resource slug (e.g. 'docker', 'build')." },
-                    "reason": { "type": "string", "maxLength": 512, "description": "Optional human-readable reason for holding the lock (<= 512 bytes, no NUL)." },
+                    "reason": { "type": "string", "pattern": NO_NUL_JSON_PATTERN, "description": "Optional human-readable reason for holding the lock (no NUL characters; server trims leading/trailing whitespace and enforces <= 512 UTF-8 bytes)." },
                     "ttl_sec": { "type": "integer", "minimum": 10, "maximum": 3600, "description": "Lock TTL in seconds (default 300)." },
                     "wait_timeout_sec": { "type": "integer", "minimum": 0, "maximum": 120, "description": "Bounded wait duration in seconds when queued (default 30)." },
                     "queue_timeout_sec": { "type": "integer", "minimum": 10, "maximum": 3600, "description": "FIFO queue residency timeout in seconds (default 600)." }
@@ -528,15 +513,16 @@ pub(crate) enum ValidatedToolCall {
 }
 
 /// Executes a pre-validated MCP tool call against the hub REST API using ONLY `conn_token` (`dnx_c_`).
+///
+/// For `acquire_lock`, also returns a [`PendingLockAcquisition`] handle so the stdio server can
+/// atomically roll back any newly created wait entry or lease if the call is cancelled or fails to
+/// flush to stdout before reaching the host (`REQ-057 R1/R2`).
 pub(crate) async fn execute_validated_tool_call(
     call: ValidatedToolCall,
     rest: &HubRestClient,
     conn_token: &SecretToken,
-    worker_id: &str,
-    locks: &LockCoordinationState,
     req_cancel: &CancellationToken,
-    server_shutdown: &CancellationToken,
-) -> Result<Value, ToolExecError> {
+) -> Result<(Value, Option<PendingLockAcquisition>), ToolExecError> {
     match call {
         ValidatedToolCall::Post(args) => {
             let req = PostMessageRequest {
@@ -554,13 +540,16 @@ pub(crate) async fn execute_validated_tool_call(
                 )
                 .await
                 .map_err(ToolExecError::HubError)?;
-            Ok(json!({
-                "message_id": msg.message_id,
-                "seq_id": msg.seq_id,
-                "room_id": msg.room_id,
-                "thread_id": msg.thread_id,
-                "created_at": msg.created_at,
-            }))
+            Ok((
+                json!({
+                    "message_id": msg.message_id,
+                    "seq_id": msg.seq_id,
+                    "room_id": msg.room_id,
+                    "thread_id": msg.thread_id,
+                    "created_at": msg.created_at,
+                }),
+                None,
+            ))
         }
         ValidatedToolCall::ReadInbox(args) => {
             let mut query: Vec<(&str, String)> = Vec::new();
@@ -589,12 +578,15 @@ pub(crate) async fn execute_validated_tool_call(
                 .map(|m| m.seq_id)
                 .or(args.after_seq)
                 .unwrap_or(0);
-            Ok(json!({
-                "messages": resp.messages,
-                "latest_seq": latest_seq,
-                "next_seq": resp.next_seq,
-                "has_more": resp.has_more,
-            }))
+            Ok((
+                json!({
+                    "messages": resp.messages,
+                    "latest_seq": latest_seq,
+                    "next_seq": resp.next_seq,
+                    "has_more": resp.has_more,
+                }),
+                None,
+            ))
         }
         ValidatedToolCall::ListRooms => {
             let resp: RoomListResponse = rest
@@ -607,24 +599,16 @@ pub(crate) async fn execute_validated_tool_call(
                 )
                 .await
                 .map_err(ToolExecError::HubError)?;
-            serde_json::to_value(resp).map_err(|err| {
+            let val = serde_json::to_value(resp).map_err(|err| {
                 ToolExecError::HubError(DomainError::new(
                     nexus_protocol::ErrorCode::ErrInternal,
                     format!("Failed to serialize list_rooms response: {err}"),
                 ))
-            })
+            })?;
+            Ok((val, None))
         }
         ValidatedToolCall::AcquireLock(args) => {
-            execute_acquire_lock_with_cancel_cleanup(
-                args,
-                rest,
-                conn_token,
-                worker_id,
-                locks,
-                req_cancel,
-                server_shutdown,
-            )
-            .await
+            execute_acquire_lock_with_request_id(args, rest, conn_token, req_cancel).await
         }
         ValidatedToolCall::CancelLockWait(args) => {
             let resp: CancelLockWaitResponse = rest
@@ -636,12 +620,13 @@ pub(crate) async fn execute_validated_tool_call(
                 )
                 .await
                 .map_err(ToolExecError::HubError)?;
-            serde_json::to_value(resp).map_err(|err| {
+            let val = serde_json::to_value(resp).map_err(|err| {
                 ToolExecError::HubError(DomainError::new(
                     nexus_protocol::ErrorCode::ErrInternal,
                     format!("Failed to serialize cancel_lock_wait response: {err}"),
                 ))
-            })
+            })?;
+            Ok((val, None))
         }
         ValidatedToolCall::RenewLock(args) => {
             let req = RenewLockRequest {
@@ -658,8 +643,7 @@ pub(crate) async fn execute_validated_tool_call(
                 )
                 .await
                 .map_err(ToolExecError::HubError)?;
-            locks.record_delivered_lease(&args.resource, lock.lease_id);
-            Ok(json!({ "lock": lock }))
+            Ok((json!({ "lock": lock }), None))
         }
         ValidatedToolCall::ReleaseLock(args) => {
             let req = ReleaseLockRequest {
@@ -675,15 +659,13 @@ pub(crate) async fn execute_validated_tool_call(
                 )
                 .await
                 .map_err(ToolExecError::HubError)?;
-            if resp.released {
-                locks.clear_delivered_lease(&args.resource, args.lease_id);
-            }
-            serde_json::to_value(resp).map_err(|err| {
+            let val = serde_json::to_value(resp).map_err(|err| {
                 ToolExecError::HubError(DomainError::new(
                     nexus_protocol::ErrorCode::ErrInternal,
                     format!("Failed to serialize release_lock response: {err}"),
                 ))
-            })
+            })?;
+            Ok((val, None))
         }
         ValidatedToolCall::ListLocks => {
             let resp: LockListResponse = rest
@@ -696,12 +678,13 @@ pub(crate) async fn execute_validated_tool_call(
                 )
                 .await
                 .map_err(ToolExecError::HubError)?;
-            serde_json::to_value(resp).map_err(|err| {
+            let val = serde_json::to_value(resp).map_err(|err| {
                 ToolExecError::HubError(DomainError::new(
                     nexus_protocol::ErrorCode::ErrInternal,
                     format!("Failed to serialize list_locks response: {err}"),
                 ))
-            })
+            })?;
+            Ok((val, None))
         }
         ValidatedToolCall::TransferLeader(args) => {
             let req = TransferLeaderRequest {
@@ -719,7 +702,7 @@ pub(crate) async fn execute_validated_tool_call(
                 )
                 .await
                 .map_err(ToolExecError::HubError)?;
-            Ok(json!({ "room": room }))
+            Ok((json!({ "room": room }), None))
         }
         ValidatedToolCall::ListWorkers => {
             let resp: WorkerListResponse = rest
@@ -732,222 +715,80 @@ pub(crate) async fn execute_validated_tool_call(
                 )
                 .await
                 .map_err(ToolExecError::HubError)?;
-            serde_json::to_value(resp).map_err(|err| {
+            let val = serde_json::to_value(resp).map_err(|err| {
                 ToolExecError::HubError(DomainError::new(
                     nexus_protocol::ErrorCode::ErrInternal,
                     format!("Failed to serialize list_workers response: {err}"),
                 ))
-            })
+            })?;
+            Ok((val, None))
         }
     }
 }
 
-/// Executes `acquire_lock` under the per-resource gate so `notifications/cancelled` atomically
-/// removes any hub FIFO waiter created by this request and releases any undelivered lease won in
-/// a cancel/promotion race without ever disturbing prior delivered leases or subsequent requests
-/// (`REQ-056 R2`).
-async fn execute_acquire_lock_with_cancel_cleanup(
+/// Executes `acquire_lock` with a fresh per-call `request_id` (`REQ-057 R1/R2`).
+///
+/// If cancelled at any point before returning, invokes `rollback_pending_lock_acquisition` so the
+/// hub DB atomically records a cancellation tombstone and rolls back ONLY any wait entry or lease
+/// originated by this `request_id` (preserving prior queued turns and existing ownership).
+async fn execute_acquire_lock_with_request_id(
     args: AcquireLockArgs,
     rest: &HubRestClient,
     conn_token: &SecretToken,
-    worker_id: &str,
-    locks: &LockCoordinationState,
     req_cancel: &CancellationToken,
-    server_shutdown: &CancellationToken,
-) -> Result<Value, ToolExecError> {
-    let gate = locks.resource_gate(&args.resource);
-    let _resource_guard = tokio::select! {
-        biased;
-        () = req_cancel.cancelled() => {
-            return Err(ToolExecError::HubError(DomainError::new(
-                nexus_protocol::ErrorCode::ErrStaleConnection,
-                "MCP acquire_lock request cancelled prior to hub submission.",
-            )));
-        }
-        guard = gate.lock_owned() => guard,
-    };
+) -> Result<(Value, Option<PendingLockAcquisition>), ToolExecError> {
+    if req_cancel.is_cancelled() {
+        return Err(ToolExecError::HubError(DomainError::new(
+            nexus_protocol::ErrorCode::ErrStaleConnection,
+            "MCP acquire_lock request cancelled prior to hub submission.",
+        )));
+    }
 
-    let prior_delivered_lease = locks.delivered_lease(&args.resource);
+    let request_id = new_uuid_v7();
     let wait_sec = args.wait_timeout_sec.unwrap_or(DEFAULT_WAIT_TIMEOUT_SEC);
     let http_timeout = Duration::from_secs(wait_sec) + BOUNDED_WAIT_TIMEOUT_MARGIN;
     let resource = args.resource;
+    let pending = PendingLockAcquisition {
+        resource: resource.clone(),
+        request_id: request_id.clone(),
+        conn_token: conn_token.clone(),
+    };
     let req = AcquireLockRequest {
         reason: args.reason,
         ttl_sec: args.ttl_sec,
         wait_timeout_sec: args.wait_timeout_sec,
         queue_timeout_sec: args.queue_timeout_sec,
+        request_id: Some(request_id),
     };
 
-    // Drive the HTTP `POST /acquire` against `server_shutdown` (NOT `req_cancel`) so that on
-    // `notifications/cancelled` while the WS connection remains alive we can deterministically
-    // delete the hub FIFO waiter and observe whether a concurrent promotion occurred.
     let acquire_segments = ["api", "v1", "locks", resource.as_str(), "acquire"];
-    let acquire_fut = rest.post_json::<AcquireLockRequest, AcquireLockResponse>(
-        &acquire_segments,
-        &req,
-        conn_token,
-        http_timeout,
-        server_shutdown,
-    );
-    tokio::pin!(acquire_fut);
+    let outcome = rest
+        .post_json::<AcquireLockRequest, AcquireLockResponse>(
+            &acquire_segments,
+            &req,
+            conn_token,
+            http_timeout,
+            req_cancel,
+        )
+        .await;
 
-    let outcome = tokio::select! {
-        biased;
-        () = req_cancel.cancelled() => {
-            // If the whole server is shutting down (stdio EOF / SIGTERM), closing WS purges all
-            // waiters on the hub automatically; skip extra REST traffic.
-            if !server_shutdown.is_cancelled() {
-                // 1. Remove the hub FIFO waiter first; this atomically deletes `lock_waiters` and
-                //    wakes the hub's bounded-wait loop immediately (`WaitInspectOutcome::Removed`).
-                let _ = rest
-                    .delete_json::<CancelLockWaitResponse>(
-                        &["api", "v1", "locks", &resource, "wait"],
-                        conn_token,
-                        CANCEL_CLEANUP_TIMEOUT,
-                        server_shutdown,
-                    )
-                    .await;
-
-                // 2. Settle the in-flight `POST /acquire` briefly to detect whether promotion or
-                //    late queueing raced with `DELETE /wait`.
-                match tokio::time::timeout(CANCEL_ACQUIRE_SETTLE_GRACE, &mut acquire_fut).await {
-                    Ok(Ok(AcquireLockResponse::Acquired { lock })) => {
-                        release_if_undelivered_lease(
-                            rest,
-                            conn_token,
-                            &resource,
-                            lock.lease_id,
-                            prior_delivered_lease,
-                            server_shutdown,
-                        )
-                        .await;
-                    }
-                    Ok(Ok(AcquireLockResponse::Queued { .. })) => {
-                        // Rare in-flight race where `POST /acquire` enqueued after the first
-                        // `DELETE /wait`; issue a follow-up removal while still holding the gate.
-                        let _ = rest
-                            .delete_json::<CancelLockWaitResponse>(
-                                &["api", "v1", "locks", &resource, "wait"],
-                                conn_token,
-                                CANCEL_CLEANUP_TIMEOUT,
-                                server_shutdown,
-                            )
-                            .await;
-                    }
-                    Ok(Err(_)) => {}
-                    Err(_elapsed) => {
-                        // Drop the HTTP wait and perform a final check for any undelivered lease
-                        // or residual waiter while still holding the per-resource gate.
-                        let _ = rest
-                            .delete_json::<CancelLockWaitResponse>(
-                                &["api", "v1", "locks", &resource, "wait"],
-                                conn_token,
-                                CANCEL_CLEANUP_TIMEOUT,
-                                server_shutdown,
-                            )
-                            .await;
-                        if let Ok(lock_list) = rest
-                            .get_json::<LockListResponse>(
-                                &["api", "v1", "locks"],
-                                &[],
-                                conn_token,
-                                CANCEL_CLEANUP_TIMEOUT,
-                                server_shutdown,
-                            )
-                            .await
-                        {
-                            if let Some(owned) = lock_list.locks.iter().find(|l| {
-                                l.resource_name == resource && l.owner_worker_id == worker_id
-                            }) {
-                                release_if_undelivered_lease(
-                                    rest,
-                                    conn_token,
-                                    &resource,
-                                    owned.lease_id,
-                                    prior_delivered_lease,
-                                    server_shutdown,
-                                )
-                                .await;
-                            }
-                        }
-                    }
-                }
-            }
-            return Err(ToolExecError::HubError(DomainError::new(
-                nexus_protocol::ErrorCode::ErrStaleConnection,
-                "MCP acquire_lock request cancelled by client.",
-            )));
-        }
-        res = &mut acquire_fut => res,
-    };
-
-    let resp = outcome.map_err(ToolExecError::HubError)?;
-
-    // Final check in case `notifications/cancelled` arrived concurrently with `acquire_fut`
-    // resolving: never leak an undelivered newly acquired lease if we will suppress the response.
     if req_cancel.is_cancelled() {
-        if !server_shutdown.is_cancelled() {
-            match &resp {
-                AcquireLockResponse::Acquired { lock } => {
-                    release_if_undelivered_lease(
-                        rest,
-                        conn_token,
-                        &resource,
-                        lock.lease_id,
-                        prior_delivered_lease,
-                        server_shutdown,
-                    )
-                    .await;
-                }
-                AcquireLockResponse::Queued { .. } => {
-                    let _ = rest
-                        .delete_json::<CancelLockWaitResponse>(
-                            &["api", "v1", "locks", &resource, "wait"],
-                            conn_token,
-                            CANCEL_CLEANUP_TIMEOUT,
-                            server_shutdown,
-                        )
-                        .await;
-                }
-            }
-        }
+        // Whether `POST /acquire` reached the hub before or after this cancellation, a single
+        // atomic `DELETE /wait?request_id=<id>&release_if_acquired=true` records the tombstone and
+        // rolls back only state originated by `pending.request_id`.
+        rollback_pending_lock_acquisition(rest, &pending).await;
         return Err(ToolExecError::HubError(DomainError::new(
             nexus_protocol::ErrorCode::ErrStaleConnection,
-            "MCP acquire_lock request cancelled prior to response delivery.",
+            "MCP acquire_lock request cancelled by client.",
         )));
     }
 
-    if let AcquireLockResponse::Acquired { ref lock } = resp {
-        locks.record_delivered_lease(&resource, lock.lease_id);
-    }
-
-    serde_json::to_value(resp).map_err(|err| {
+    let resp = outcome.map_err(ToolExecError::HubError)?;
+    let val = serde_json::to_value(resp).map_err(|err| {
         ToolExecError::HubError(DomainError::new(
             nexus_protocol::ErrorCode::ErrInternal,
             format!("Failed to serialize acquire_lock response: {err}"),
         ))
-    })
-}
-
-async fn release_if_undelivered_lease(
-    rest: &HubRestClient,
-    conn_token: &SecretToken,
-    resource: &str,
-    lease_id: u64,
-    prior_delivered_lease: Option<u64>,
-    server_shutdown: &CancellationToken,
-) {
-    if Some(lease_id) == prior_delivered_lease {
-        // Already owned and delivered to the host before this cancelled call; preserve it!
-        return;
-    }
-    let _ = rest
-        .post_json::<ReleaseLockRequest, ReleaseLockResponse>(
-            &["api", "v1", "locks", resource, "release"],
-            &ReleaseLockRequest { lease_id },
-            conn_token,
-            CANCEL_CLEANUP_TIMEOUT,
-            server_shutdown,
-        )
-        .await;
+    })?;
+    Ok((val, Some(pending)))
 }

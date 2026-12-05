@@ -1508,3 +1508,447 @@ async fn mcp_lock_slug_and_reason_validation_returns_32602_offline_and_online() 
     online.close_stdin_and_join().await;
     hub.shutdown().await;
 }
+
+#[tokio::test]
+async fn mcp_cancel_preserves_prior_queued_turn_and_existing_ownership_while_rolling_back_undelivered_batch_lock()
+ {
+    let hub = TestHub::start(false).await;
+
+    let mut cfg_h = McpServerConfig::with_defaults(hub.base_url(), "mcp-r1-holder");
+    cfg_h.worker_token = Some(hub.worker_token.clone());
+    let mut holder = McpClientHarness::spawn(cfg_h).await;
+    holder.wait_connected().await;
+
+    let mut cfg_w = McpServerConfig::with_defaults(hub.base_url(), "mcp-r1-worker");
+    cfg_w.worker_token = Some(hub.worker_token.clone());
+    let mut worker = McpClientHarness::spawn(cfg_w).await;
+    worker.wait_connected().await;
+
+    // Holder locks `r1-shared` and `r1-gate`.
+    let acq_shared = holder
+        .call_tool(
+            json!(1),
+            "acquire_lock",
+            json!({ "resource": "r1-shared", "ttl_sec": 120 }),
+        )
+        .await;
+    let holder_shared_lease = acq_shared["result"]["structuredContent"]["lock"]["lease_id"]
+        .as_u64()
+        .expect("holder shared lease");
+
+    let acq_gate = holder
+        .call_tool(
+            json!(2),
+            "acquire_lock",
+            json!({ "resource": "r1-gate", "ttl_sec": 120 }),
+        )
+        .await;
+    assert_eq!(
+        acq_gate["result"]["structuredContent"]["status"],
+        "acquired"
+    );
+
+    // 1. Worker gets a delivered `queued (position=1)` turn on `r1-shared` via Call 1.
+    let q1 = worker
+        .call_tool(
+            json!("q-1"),
+            "acquire_lock",
+            json!({ "resource": "r1-shared", "wait_timeout_sec": 0 }),
+        )
+        .await;
+    assert_eq!(q1["result"]["structuredContent"]["status"], "queued");
+    assert_eq!(q1["result"]["structuredContent"]["position"], 1);
+    let initial_q1_seq = {
+        let locks_before = holder.call_tool(json!(201), "list_locks", json!({})).await;
+        locks_before["result"]["structuredContent"]["waiters"]
+            .as_array()
+            .and_then(|ws| {
+                ws.iter().find(|w| {
+                    w["resource_name"] == "r1-shared" && w["worker_id"] == "mcp-r1-worker"
+                })
+            })
+            .and_then(|w| w["seq"].as_i64())
+            .expect("initial q-1 waiter seq")
+    };
+
+    // 2. Worker starts a second bounded-wait re-wait Call 2 on `r1-shared` and cancels Call 2:
+    //    Call 1's FIFO waiter entry MUST remain intact!
+    worker
+        .send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": "q-2",
+            "method": "tools/call",
+            "params": {
+                "name": "acquire_lock",
+                "arguments": { "resource": "r1-shared", "wait_timeout_sec": 30 }
+            }
+        }))
+        .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    worker
+        .send_json(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": "q-2", "reason": "abort re-wait only" }
+        }))
+        .await;
+    worker
+        .send_json(&json!({ "jsonrpc": "2.0", "id": "p-1", "method": "ping" }))
+        .await;
+    let ping1 = worker.recv_json().await;
+    assert_eq!(ping1["id"], "p-1");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let locks_after_q2 = holder.call_tool(json!(3), "list_locks", json!({})).await;
+    assert!(
+        locks_after_q2["result"]["structuredContent"]["waiters"]
+            .as_array()
+            .is_some_and(|ws| ws.iter().any(|w| {
+                w["resource_name"] == "r1-shared"
+                    && w["worker_id"] == "mcp-r1-worker"
+                    && w["seq"].as_i64() == Some(initial_q1_seq)
+            })),
+        "cancelling second re-wait q-2 MUST preserve Call 1's FIFO waiter row and seq: {locks_after_q2}"
+    );
+
+    // 3. Holder releases `r1-shared` -> `mcp-r1-worker` is promoted via Call 1's preserved waiter.
+    let rel_h = holder
+        .call_tool(
+            json!(4),
+            "release_lock",
+            json!({ "resource": "r1-shared", "lease_id": holder_shared_lease }),
+        )
+        .await;
+    assert_eq!(
+        rel_h["result"]["structuredContent"]["promoted_worker_id"],
+        "mcp-r1-worker"
+    );
+    let promoted_lease = {
+        let locks = holder.call_tool(json!(5), "list_locks", json!({})).await;
+        locks["result"]["structuredContent"]["locks"]
+            .as_array()
+            .and_then(|arr| {
+                arr.iter().find(|l| {
+                    l["resource_name"] == "r1-shared" && l["owner_worker_id"] == "mcp-r1-worker"
+                })
+            })
+            .and_then(|l| l["lease_id"].as_u64())
+            .expect("promoted lease")
+    };
+
+    // 4. Worker sends a batch containing:
+    //    - `b-reacq`: idempotent re-acquire of already-owned `r1-shared` (succeeds immediately)
+    //    - `b-fresh`: brand-new acquire of unheld `r1-fresh` (succeeds immediately, NOT yet emitted)
+    //    - `b-slow`: bounded wait on held `r1-gate` (keeps the batch pending before stdout emit)
+    worker
+        .send_json(&json!([
+            {
+                "jsonrpc": "2.0",
+                "id": "b-reacq",
+                "method": "tools/call",
+                "params": {
+                    "name": "acquire_lock",
+                    "arguments": { "resource": "r1-shared", "ttl_sec": 180, "wait_timeout_sec": 0 }
+                }
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": "b-fresh",
+                "method": "tools/call",
+                "params": {
+                    "name": "acquire_lock",
+                    "arguments": { "resource": "r1-fresh", "ttl_sec": 120, "wait_timeout_sec": 0 }
+                }
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": "b-slow",
+                "method": "tools/call",
+                "params": {
+                    "name": "acquire_lock",
+                    "arguments": { "resource": "r1-gate", "wait_timeout_sec": 30 }
+                }
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": "b-ping",
+                "method": "ping"
+            }
+        ]))
+        .await;
+
+    // Wait until `r1-fresh` is visibly acquired on the hub while the batch response is still
+    // held back waiting on `b-slow` (`REQ-057 R2`).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut fresh_seen = false;
+    while tokio::time::Instant::now() < deadline {
+        let locks = holder.call_tool(json!(6), "list_locks", json!({})).await;
+        if locks["result"]["structuredContent"]["locks"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter().any(|l| {
+                    l["resource_name"] == "r1-fresh" && l["owner_worker_id"] == "mcp-r1-worker"
+                })
+            })
+        {
+            fresh_seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        fresh_seen,
+        "r1-fresh should be acquired on hub prior to batch emission"
+    );
+
+    // Cancel ALL THREE tool calls in the pending batch BEFORE the batch writes to stdout:
+    // - `b-reacq` MUST preserve existing `r1-shared` ownership (`promoted_lease`)!
+    // - `b-fresh` MUST roll back its newly acquired undelivered `r1-fresh` lock!
+    // - `b-slow` MUST cancel its waiter on `r1-gate` so the batch completes with only `b-ping`!
+    worker
+        .send_json(&json!([
+            {
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": "b-reacq" }
+            },
+            {
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": "b-fresh" }
+            },
+            {
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": "b-slow" }
+            }
+        ]))
+        .await;
+
+    let batch_reply = worker.recv_json().await;
+    let arr = batch_reply
+        .as_array()
+        .expect("batch response must be JSON array");
+    assert_eq!(
+        arr.len(),
+        1,
+        "cancelled batch tool calls must be suppressed, leaving only b-ping: {batch_reply}"
+    );
+    assert_eq!(arr[0]["id"], "b-ping");
+
+    let final_locks = holder.call_tool(json!(7), "list_locks", json!({})).await;
+    let active = final_locks["result"]["structuredContent"]["locks"]
+        .as_array()
+        .expect("locks array");
+    assert!(
+        active.iter().any(|l| {
+            l["resource_name"] == "r1-shared"
+                && l["owner_worker_id"] == "mcp-r1-worker"
+                && l["lease_id"].as_u64() == Some(promoted_lease)
+        }),
+        "pre-existing r1-shared ownership MUST be preserved after cancelling b-reacq: {final_locks}"
+    );
+    assert!(
+        !active.iter().any(|l| l["resource_name"] == "r1-fresh"),
+        "undelivered new lock r1-fresh MUST be rolled back when cancelled before batch emit: {final_locks}"
+    );
+    assert!(
+        final_locks["result"]["structuredContent"]["waiters"]
+            .as_array()
+            .is_some_and(|ws| !ws.iter().any(|w| w["worker_id"] == "mcp-r1-worker")),
+        "cancelled b-slow waiter must also be removed: {final_locks}"
+    );
+
+    worker.close_stdin_and_join().await;
+    holder.close_stdin_and_join().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_stalled_stdout_rolls_back_undelivered_acquire_lock_and_terminates_session() {
+    let hub = TestHub::start(false).await;
+
+    let mut cfg_obs = McpServerConfig::with_defaults(hub.base_url(), "mcp-r2-observer");
+    cfg_obs.worker_token = Some(hub.worker_token.clone());
+    let mut observer = McpClientHarness::spawn(cfg_obs).await;
+    observer.wait_connected().await;
+
+    for (case_idx, (worker_id, resource, payload)) in [
+        (
+            "mcp-r2-single",
+            "r2-stalled-single",
+            json!({
+                "jsonrpc": "2.0",
+                "id": "s-1",
+                "method": "tools/call",
+                "params": {
+                    "name": "acquire_lock",
+                    "arguments": { "resource": "r2-stalled-single", "wait_timeout_sec": 0 }
+                }
+            }),
+        ),
+        (
+            "mcp-r2-batch",
+            "r2-stalled-batch",
+            json!([
+                {
+                    "jsonrpc": "2.0",
+                    "id": "b-1",
+                    "method": "tools/call",
+                    "params": {
+                        "name": "acquire_lock",
+                        "arguments": { "resource": "r2-stalled-batch", "wait_timeout_sec": 0 }
+                    }
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": "b-2",
+                    "method": "ping"
+                }
+            ]),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Tiny 32-byte stdout pipe, intentionally NEVER read: `write_ndjson_line` blocks and fails
+        // confirmation -> MCP MUST roll back the undelivered lock AND terminate the session rather
+        // than silently dropping the response (`REQ-057 R2`).
+        let mut cfg = McpServerConfig::with_defaults(hub.base_url(), worker_id);
+        cfg.worker_token = Some(hub.worker_token.clone());
+        let server = McpServer::try_new(cfg).expect("valid cfg");
+        let (mut stdin_w, stdin_r) = tokio::io::duplex(16 * 1024);
+        let (stdout_w, _unread_stdout) = tokio::io::duplex(32);
+        let (obs_tx, obs_rx) = oneshot::channel();
+        let shutdown = CancellationToken::new();
+        let s_shutdown = shutdown.clone();
+        let server_task = tokio::spawn(async move {
+            server
+                .serve_io(stdin_r, stdout_w, s_shutdown, Some(obs_tx))
+                .await
+        });
+        let mut session_rx = obs_rx.await.expect("obs");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if session_rx.borrow().is_connected() {
+                    break;
+                }
+                session_rx.changed().await.expect("watch");
+            }
+        })
+        .await
+        .expect("connected");
+
+        let line = serde_json::to_string(&payload).expect("json");
+        stdin_w.write_all(line.as_bytes()).await.expect("w");
+        stdin_w.write_all(b"\n").await.expect("nl");
+        stdin_w.flush().await.expect("fl");
+
+        // Keep `stdin_w` OPEN on purpose: the server MUST self-terminate on stdout delivery
+        // failure rather than dropping the response and staying alive!
+        let exit_res = tokio::time::timeout(Duration::from_secs(4), server_task)
+            .await
+            .expect("server MUST self-terminate when stdout delivery fails instead of silently dropping responses")
+            .expect("join server");
+        assert!(exit_res.is_ok(), "clean shutdown expected: {exit_res:?}");
+        drop(stdin_w);
+
+        let locks = observer
+            .call_tool(json!(10 + case_idx), "list_locks", json!({}))
+            .await;
+        assert!(
+            locks["result"]["structuredContent"]["locks"]
+                .as_array()
+                .is_some_and(|arr| !arr.iter().any(|l| l["resource_name"] == resource)),
+            "undelivered lock '{resource}' MUST be rolled back on hub when stdout delivery fails: {locks}"
+        );
+    }
+
+    observer.close_stdin_and_join().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_lock_reason_schema_and_utf8_byte_trim_boundaries_match_runtime() {
+    let hub = TestHub::start(false).await;
+    let mut cfg = McpServerConfig::with_defaults(hub.base_url(), "mcp-r4-schema");
+    cfg.worker_token = Some(hub.worker_token.clone());
+    let mut client = McpClientHarness::spawn(cfg).await;
+    client.wait_connected().await;
+
+    // 1. Inspect public JSON Schema for `acquire_lock.properties.reason` (`REQ-057 R4`).
+    client
+        .send_json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+        .await;
+    let tools_resp = client.recv_json().await;
+    let acquire_schema = tools_resp["result"]["tools"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|t| t["name"] == "acquire_lock"))
+        .expect("acquire_lock tool definition");
+    let reason_schema = &acquire_schema["inputSchema"]["properties"]["reason"];
+    assert!(
+        reason_schema.get("maxLength").is_none(),
+        "reason schema must not advertise Unicode-char maxLength that conflicts with trimmed UTF-8 byte checks: {reason_schema}"
+    );
+    assert_eq!(reason_schema["pattern"], "^[^\\u0000]*$");
+    let desc = reason_schema["description"].as_str().unwrap_or("");
+    assert!(
+        desc.contains("512 UTF-8 bytes") && desc.contains("trims"),
+        "reason schema description should document trimmed UTF-8 byte enforcement: {desc}"
+    );
+
+    // 2. Non-ASCII Hangul boundary: 170 chars = 510 UTF-8 bytes (allowed), 171 chars = 513 bytes (-32602).
+    let hangul_510 = "가".repeat(170);
+    assert_eq!(hangul_510.len(), 510);
+    let ok_hangul = client
+        .call_tool(
+            json!(2),
+            "acquire_lock",
+            json!({ "resource": "r4-utf8", "reason": hangul_510 }),
+        )
+        .await;
+    assert_eq!(
+        ok_hangul["result"]["structuredContent"]["status"],
+        "acquired"
+    );
+
+    let hangul_513 = "가".repeat(171);
+    assert_eq!(hangul_513.len(), 513);
+    let err_hangul = client
+        .call_tool(
+            json!(3),
+            "acquire_lock",
+            json!({ "resource": "r4-utf8", "reason": hangul_513 }),
+        )
+        .await;
+    assert_eq!(err_hangul["error"]["code"], JSONRPC_ERR_INVALID_PARAMS);
+
+    // 3. Whitespace-padded ASCII boundary: 5 spaces + 512 'a' + 5 spaces = 522 chars, 512 bytes trimmed (allowed).
+    let padded_512 = format!("     {}     ", "a".repeat(512));
+    assert_eq!(padded_512.chars().count(), 522);
+    assert_eq!(padded_512.trim().len(), 512);
+    let ok_padded = client
+        .call_tool(
+            json!(4),
+            "acquire_lock",
+            json!({ "resource": "r4-padded", "reason": padded_512 }),
+        )
+        .await;
+    assert_eq!(
+        ok_padded["result"]["structuredContent"]["status"],
+        "acquired"
+    );
+
+    let padded_513 = format!("  {}  ", "a".repeat(513));
+    let err_padded = client
+        .call_tool(
+            json!(5),
+            "acquire_lock",
+            json!({ "resource": "r4-padded", "reason": padded_513 }),
+        )
+        .await;
+    assert_eq!(err_padded["error"]["code"], JSONRPC_ERR_INVALID_PARAMS);
+
+    client.close_stdin_and_join().await;
+    hub.shutdown().await;
+}

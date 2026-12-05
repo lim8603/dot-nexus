@@ -467,11 +467,11 @@ enum AdminTlsCommand {
     },
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let cli = Cli::parse();
+    let is_mcp = matches!(cli.command, Command::Mcp { .. });
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    if matches!(cli.command, Command::Mcp { .. }) {
+    if is_mcp {
         // MCP JSON-RPC 2.0 over stdio reserves stdout exclusively for protocol frames.
         tracing_subscriber::fmt()
             .with_env_filter(env_filter)
@@ -482,7 +482,30 @@ async fn main() -> ExitCode {
         tracing_subscriber::fmt().with_env_filter(env_filter).init();
     }
 
-    match execute(cli.command).await {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("dot-nexus error: failed to initialize async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let outcome = rt.block_on(execute(cli.command));
+
+    if is_mcp {
+        // `tokio::io::stdout()` executes OS writes on Tokio's blocking pool (`REQ-057 R3`).
+        // `McpServer::serve_io` has already rolled back undelivered locks and closed the hub WS
+        // session before returning; bound runtime shutdown so a stalled OS stdout pipe cannot
+        // hold the CLI process open indefinitely.
+        rt.shutdown_timeout(Duration::from_millis(500));
+    } else {
+        drop(rt);
+    }
+
+    match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("dot-nexus error: {err}");

@@ -28,6 +28,11 @@ use crate::domain::model::{
 use crate::infra::store::{HubStore, format_utc_ts};
 use crate::ports::{Clock, EventPublisher};
 
+/// Maximum accepted UTF-8 byte length for caller-provided lock `request_id` (`REQ-057 R1`).
+const MAX_LOCK_REQUEST_ID_BYTES: usize = 128;
+/// Retention TTL for per-request lock cancellation tombstones (`15` minutes, `REQ-057 R1`).
+const LOCK_CANCELLED_REQUEST_TTL_SEC: i64 = 900;
+
 #[derive(Debug)]
 struct NotifierEntry {
     notify: Arc<Notify>,
@@ -367,6 +372,10 @@ impl LockService {
             req.wait_timeout_sec
                 .unwrap_or(DEFAULT_LOCK_WAIT_TIMEOUT_SEC),
         )?;
+        let request_id_opt = match req.request_id.as_deref() {
+            Some(raw) => Some(validate_lock_request_id(raw)?),
+            None => None,
+        };
 
         let initial = self
             .try_acquire_once(
@@ -377,6 +386,7 @@ impl LockService {
                 reason_opt,
                 ttl_sec,
                 queue_timeout_sec,
+                request_id_opt.as_deref(),
             )
             .await?;
 
@@ -401,7 +411,13 @@ impl LockService {
             notified.as_mut().enable();
 
             let current_queued = match self
-                .inspect_wait_state(worker_id, connection_id, conn_epoch, resource)
+                .inspect_wait_state(
+                    worker_id,
+                    connection_id,
+                    conn_epoch,
+                    resource,
+                    request_id_opt.as_deref(),
+                )
                 .await?
             {
                 WaitInspectOutcome::Promoted(lock) => {
@@ -475,10 +491,12 @@ impl LockService {
         reason_opt: Option<String>,
         ttl_sec: u64,
         queue_timeout_sec: u64,
+        request_id: Option<&str>,
     ) -> Result<AcquireLockResponse, DomainError> {
         let worker_id_owned = worker_id.to_owned();
         let conn_id_owned = connection_id.to_owned();
         let resource_owned = resource.to_owned();
+        let request_id_owned = request_id.map(str::to_owned);
         let ttl_i64 = i64::try_from(ttl_sec).unwrap_or(DEFAULT_LOCK_TTL_SEC as i64);
         let queue_timeout_i64 =
             i64::try_from(queue_timeout_sec).unwrap_or(DEFAULT_LOCK_QUEUE_TIMEOUT_SEC as i64);
@@ -507,6 +525,22 @@ impl LockService {
                                 conn_epoch,
                             )? {
                                 return Ok(BusinessCheck::Rejected(err));
+                            }
+
+                            if let Some(rid) = request_id_owned.as_deref() {
+                                if is_request_cancelled_in_tx(
+                                    tx,
+                                    &worker_id_owned,
+                                    &resource_owned,
+                                    rid,
+                                    &now_str,
+                                )? {
+                                    return Ok(BusinessCheck::Rejected(DomainError::not_found(
+                                        format!(
+                                            "Lock acquire request '{rid}' for resource '{resource_owned}' was already cancelled."
+                                        ),
+                                    )));
+                                }
                             }
 
                             if is_worker_in_gated_mission_plan_in_tx(tx, &worker_id_owned)? {
@@ -584,6 +618,7 @@ impl LockService {
                                     now,
                                     &now_str,
                                     queue_timeout_i64,
+                                    request_id_owned.as_deref(),
                                 )?;
                                 if queued.inserted {
                                     changed = true;
@@ -633,6 +668,7 @@ impl LockService {
                                         now,
                                         &now_str,
                                         queue_timeout_i64,
+                                        request_id_owned.as_deref(),
                                     )?;
                                     return Ok(BusinessCheck::Allowed(
                                         AcquireLockResponse::Queued {
@@ -659,6 +695,7 @@ impl LockService {
                                 ttl_i64,
                                 &now_str,
                                 &expires_str,
+                                request_id_owned.as_deref(),
                             )?;
                             changed = true;
                             Ok(BusinessCheck::Allowed(AcquireLockResponse::Acquired {
@@ -707,10 +744,12 @@ impl LockService {
         connection_id: &str,
         conn_epoch: u64,
         resource: &str,
+        request_id: Option<&str>,
     ) -> Result<WaitInspectOutcome, DomainError> {
         let worker_id_owned = worker_id.to_owned();
         let conn_id_owned = connection_id.to_owned();
         let resource_owned = resource.to_owned();
+        let request_id_owned = request_id.map(str::to_owned);
 
         let clock_tx = Arc::clone(&self.clock);
         let events_post = Arc::clone(&self.events);
@@ -736,6 +775,18 @@ impl LockService {
                                 conn_epoch,
                             )? {
                                 return Ok(BusinessCheck::Rejected(err));
+                            }
+
+                            if let Some(rid) = request_id_owned.as_deref() {
+                                if is_request_cancelled_in_tx(
+                                    tx,
+                                    &worker_id_owned,
+                                    &resource_owned,
+                                    rid,
+                                    &now_str,
+                                )? {
+                                    return Ok(BusinessCheck::Allowed(WaitInspectOutcome::Removed));
+                                }
                             }
 
                             // Promotion eligibility (including the gated mission
@@ -1192,6 +1243,158 @@ impl LockService {
         tx_res.outcome
     }
 
+    /// Atomically cancels only lock state attributed to `request_id` for the authenticated worker
+    /// inside a single `BEGIN IMMEDIATE` transaction (`DELETE /api/v1/locks/{resource}/wait?request_id=...`,
+    /// `REQ-057 R1`):
+    ///
+    /// 1. Records a bounded cancellation tombstone so any late-arriving `POST /acquire` carrying
+    ///    the same `request_id` is rejected without mutating DB state.
+    /// 2. Deletes `lock_waiters` ONLY if `origin_request_id = request_id` (preserving any earlier
+    ///    queued turn created by a prior call).
+    /// 3. When `release_if_acquired` is `true`, releases `locks` ONLY if `acquired_request_id = request_id`
+    ///    (preserving any lock already owned prior to this call) and atomically promotes the next
+    ///    eligible FIFO waiter.
+    /// 4. Wakes bounded-wait subscribers on `resource` so an in-flight call with `request_id` exits
+    ///    immediately even when an earlier waiter row was preserved.
+    pub async fn cancel_lock_wait_for_request(
+        &self,
+        actor: &ActorContext,
+        resource: &str,
+        request_id: &str,
+        release_if_acquired: bool,
+    ) -> Result<CancelLockWaitResponse, DomainError> {
+        let (worker_id, connection_id, conn_epoch) = require_worker_actor(actor)?;
+        validate_lock_resource_name(resource)?;
+        let validated_rid = validate_lock_request_id(request_id)?;
+
+        let worker_id_owned = worker_id.to_owned();
+        let conn_id_owned = connection_id.to_owned();
+        let resource_owned = resource.to_owned();
+
+        let clock_tx = Arc::clone(&self.clock);
+        let events_post = Arc::clone(&self.events);
+        let notifiers_post = self.notifiers.clone();
+
+        let tx_res = self
+            .store
+            .write_with_post_commit(
+                move |tx| {
+                    let now = clock_tx.now_utc();
+                    let now_str = format_utc_ts(now);
+                    let tombstone_expires_str =
+                        format_utc_ts(now + Duration::seconds(LOCK_CANCELLED_REQUEST_TTL_SEC));
+                    let mut side_effects = TxSideEffects::default();
+                    let sweep = sweep_expired_in_tx(tx, now, &now_str, &mut side_effects)?;
+                    let mut changed = sweep.any_changed();
+
+                    let outcome: Result<CancelLockWaitResponse, DomainError> =
+                        match (|| -> Result<BusinessCheck<CancelLockWaitResponse>, DomainError> {
+                            if let BusinessCheck::Rejected(err) = verify_worker_connection_in_tx(
+                                tx,
+                                &worker_id_owned,
+                                &conn_id_owned,
+                                conn_epoch,
+                            )? {
+                                return Ok(BusinessCheck::Rejected(err));
+                            }
+
+                            tx.execute(
+                                "INSERT OR REPLACE INTO lock_cancelled_requests (
+                                     worker_id, resource_name, request_id, cancelled_at, expires_at
+                                 ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                                params![
+                                    worker_id_owned,
+                                    resource_owned,
+                                    validated_rid,
+                                    now_str,
+                                    tombstone_expires_str
+                                ],
+                            )
+                            .map_err(map_sqlite_err)?;
+
+                            let deleted_waiters = tx
+                                .execute(
+                                    "DELETE FROM lock_waiters
+                                     WHERE resource_name = ?1
+                                       AND worker_id = ?2
+                                       AND origin_request_id = ?3",
+                                    params![resource_owned, worker_id_owned, validated_rid],
+                                )
+                                .map_err(map_sqlite_err)?;
+
+                            let mut released_lock = false;
+                            if release_if_acquired {
+                                let matching_lease: Option<i64> = tx
+                                    .query_row(
+                                        "SELECT lease_id
+                                         FROM locks
+                                         WHERE resource_name = ?1
+                                           AND owner_worker_id = ?2
+                                           AND acquired_request_id = ?3",
+                                        params![resource_owned, worker_id_owned, validated_rid],
+                                        |row| row.get(0),
+                                    )
+                                    .optional()
+                                    .map_err(map_sqlite_err)?;
+
+                                if let Some(lease_i64) = matching_lease {
+                                    let lease_id = u64::try_from(lease_i64).unwrap_or(1);
+                                    tx.execute(
+                                        "DELETE FROM locks WHERE resource_name = ?1",
+                                        params![resource_owned],
+                                    )
+                                    .map_err(map_sqlite_err)?;
+                                    mark_lease_ended_in_tx(tx, lease_id, "released", &now_str)?;
+                                    let _promo = promote_head_waiter_counting_in_tx(
+                                        tx,
+                                        &resource_owned,
+                                        now,
+                                        &now_str,
+                                        &mut side_effects,
+                                    )?;
+                                    released_lock = true;
+                                    changed = true;
+                                }
+                            }
+
+                            if deleted_waiters > 0 {
+                                changed = true;
+                            }
+                            side_effects.notify_resources.insert(resource_owned);
+
+                            Ok(BusinessCheck::Allowed(CancelLockWaitResponse {
+                                cancelled: deleted_waiters > 0 || released_lock,
+                            }))
+                        })()? {
+                            BusinessCheck::Allowed(resp) => Ok(resp),
+                            BusinessCheck::Rejected(err) => Err(err),
+                        };
+
+                    let snapshot = if changed {
+                        Some(bump_and_query_lock_snapshot_in_tx(tx, &now_str)?)
+                    } else {
+                        None
+                    };
+                    Ok(TxCommitEnvelope {
+                        outcome,
+                        snapshot,
+                        side_effects,
+                    })
+                },
+                move |env| {
+                    commit_post_effects(
+                        &events_post,
+                        &notifiers_post,
+                        env.snapshot.as_ref(),
+                        &env.side_effects,
+                    );
+                },
+            )
+            .await?;
+
+        tx_res.outcome
+    }
+
     /// Admin-only forced release of an active shared resource lock with atomic FIFO promotion
     /// (`POST /api/v1/admin/locks/{resource}/force-release`, `BR-004`, `BR-007`).
     pub async fn force_release_lock(
@@ -1477,6 +1680,41 @@ fn validate_lock_reason(raw: &str) -> Result<String, DomainError> {
     Ok(trimmed.to_owned())
 }
 
+fn validate_lock_request_id(raw: &str) -> Result<String, DomainError> {
+    if raw.is_empty() || raw.len() > MAX_LOCK_REQUEST_ID_BYTES {
+        return Err(DomainError::validation(format!(
+            "request_id must be between 1 and {MAX_LOCK_REQUEST_ID_BYTES} bytes."
+        )));
+    }
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(DomainError::validation(
+            "request_id must not contain whitespace or control characters.",
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
+fn is_request_cancelled_in_tx(
+    tx: &Transaction<'_>,
+    worker_id: &str,
+    resource_name: &str,
+    request_id: &str,
+    now_str: &str,
+) -> Result<bool, DomainError> {
+    tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM lock_cancelled_requests
+             WHERE worker_id = ?1
+               AND resource_name = ?2
+               AND request_id = ?3
+               AND expires_at > ?4
+         )",
+        params![worker_id, resource_name, request_id, now_str],
+        |row| row.get::<_, i64>(0).map(|v| v != 0),
+    )
+    .map_err(map_sqlite_err)
+}
+
 fn validate_ttl_sec(ttl_sec: u64) -> Result<u64, DomainError> {
     if !(MIN_LOCK_TTL_SEC..=MAX_LOCK_TTL_SEC).contains(&ttl_sec) {
         return Err(DomainError::validation(format!(
@@ -1667,13 +1905,14 @@ fn insert_active_lock_and_lease_in_tx(
     ttl_sec: i64,
     now_str: &str,
     expires_str: &str,
+    acquired_request_id: Option<&str>,
 ) -> Result<(), DomainError> {
     let lease_i64 = i64::try_from(lease_id).unwrap_or(i64::MAX);
     tx.execute(
         "INSERT INTO locks (
             resource_name, lease_id, owner_worker_id, owner_connection_id,
-            reason, ttl_sec, acquired_at, expires_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7)",
+            reason, ttl_sec, acquired_at, expires_at, updated_at, acquired_request_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7, ?9)",
         params![
             resource_name,
             lease_i64,
@@ -1682,7 +1921,8 @@ fn insert_active_lock_and_lease_in_tx(
             reason,
             ttl_sec,
             now_str,
-            expires_str
+            expires_str,
+            acquired_request_id
         ],
     )
     .map_err(map_sqlite_err)?;
@@ -1804,6 +2044,13 @@ fn sweep_expired_in_tx(
     side_effects: &mut TxSideEffects,
 ) -> Result<LockSweepReport, DomainError> {
     let mut report = LockSweepReport::default();
+
+    // 0. Prune expired per-request cancellation tombstones without bumping lock snapshot revision.
+    tx.execute(
+        "DELETE FROM lock_cancelled_requests WHERE expires_at <= ?1",
+        params![now_str],
+    )
+    .map_err(map_sqlite_err)?;
 
     // 1. Delete expired waiters FIRST so expired entries can never be promoted below (`ADR-004`).
     {
@@ -1943,12 +2190,13 @@ fn promote_head_waiter_counting_in_tx(
         connection_id: String,
         reason: String,
         requested_ttl_sec: i64,
+        origin_request_id: Option<String>,
     }
 
     let candidates: Vec<WaiterCandidate> = {
         let mut stmt = tx
             .prepare(
-                "SELECT seq, worker_id, connection_id, reason, requested_ttl_sec
+                "SELECT seq, worker_id, connection_id, reason, requested_ttl_sec, origin_request_id
                  FROM lock_waiters
                  WHERE resource_name = ?1
                  ORDER BY seq ASC",
@@ -1962,6 +2210,7 @@ fn promote_head_waiter_counting_in_tx(
                     connection_id: r.get(2)?,
                     reason: r.get(3)?,
                     requested_ttl_sec: r.get(4)?,
+                    origin_request_id: r.get(5)?,
                 })
             })
             .map_err(map_sqlite_err)?;
@@ -2012,6 +2261,16 @@ fn promote_head_waiter_counting_in_tx(
             continue;
         }
 
+        // 3. Defense-in-depth: skip any waiter whose originating `request_id` was cancelled (`REQ-057 R1`).
+        if let Some(rid) = candidate.origin_request_id.as_deref() {
+            if is_request_cancelled_in_tx(tx, &candidate.worker_id, resource_name, rid, now_str)? {
+                side_effects
+                    .notify_resources
+                    .insert(resource_name.to_owned());
+                continue;
+            }
+        }
+
         let lease_id = allocate_lease_id_in_tx(tx, now_str)?;
         let ttl_clamped = candidate
             .requested_ttl_sec
@@ -2029,6 +2288,7 @@ fn promote_head_waiter_counting_in_tx(
             ttl_clamped,
             now_str,
             &expires_str,
+            candidate.origin_request_id.as_deref(),
         )?;
 
         let lock_dto = ResourceLockDto {
@@ -2085,6 +2345,7 @@ fn enqueue_or_preserve_waiter_in_tx(
     now: DateTime<Utc>,
     now_str: &str,
     queue_timeout_sec: i64,
+    origin_request_id: Option<&str>,
 ) -> Result<EnqueuedWaiter, DomainError> {
     let existing: Option<(i64, String)> = tx
         .query_row(
@@ -2099,8 +2360,8 @@ fn enqueue_or_preserve_waiter_in_tx(
 
     let (seq, expires_at, inserted) = match existing {
         Some((seq, exp_str)) => {
-            // Preserve original FIFO `seq` position and expiration (`ADR-004` idempotent re-wait),
-            // while refreshing `connection_id` in case the worker reconnected.
+            // Preserve original FIFO `seq`, expiration, and `origin_request_id` (`ADR-004`,
+            // `REQ-057 R1`), while refreshing `connection_id` in case the worker reconnected.
             tx.execute(
                 "UPDATE lock_waiters SET connection_id = ?1 WHERE seq = ?2",
                 params![connection_id, seq],
@@ -2114,8 +2375,8 @@ fn enqueue_or_preserve_waiter_in_tx(
             tx.execute(
                 "INSERT INTO lock_waiters (
                     resource_name, worker_id, connection_id, reason,
-                    requested_ttl_sec, enqueued_at, expires_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    requested_ttl_sec, enqueued_at, expires_at, origin_request_id
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     resource_name,
                     worker_id,
@@ -2123,7 +2384,8 @@ fn enqueue_or_preserve_waiter_in_tx(
                     reason,
                     requested_ttl_sec,
                     now_str,
-                    expires_str
+                    expires_str,
+                    origin_request_id
                 ],
             )
             .map_err(map_sqlite_err)?;

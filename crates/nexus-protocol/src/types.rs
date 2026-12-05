@@ -633,6 +633,11 @@ pub struct AcquireLockRequest {
     /// Maximum FIFO queue residency timeout in seconds (`10..=3600`, default `600`).
     #[serde(default)]
     pub queue_timeout_sec: Option<u64>,
+    /// Optional caller-generated per-request identifier (`<= 128` bytes, no whitespace/control)
+    /// attributing any newly created wait entry or newly acquired/promoted lease to this call
+    /// so per-call cancellation never disturbs earlier queued turns or prior lock ownership.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 /// Response body for `POST /api/v1/locks/{resource}/acquire` (`interface_contract.md` §2.4).

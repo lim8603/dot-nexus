@@ -110,12 +110,28 @@ impl HubRestClient {
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<T, DomainError> {
+        self.delete_json_with_query(segments, &[], conn_token, timeout, cancel)
+            .await
+    }
+
+    /// Sends a `DELETE` request with optional query parameters, authenticating with `conn_token`.
+    pub(crate) async fn delete_json_with_query<T: DeserializeOwned>(
+        &self,
+        segments: &[&str],
+        query: &[(&str, String)],
+        conn_token: &SecretToken,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<T, DomainError> {
         let url = self.build_url(segments)?;
-        let req = self
+        let mut req = self
             .http
             .request(Method::DELETE, &url)
             .bearer_auth(conn_token.expose())
             .timeout(timeout);
+        if !query.is_empty() {
+            req = req.query(query);
+        }
         execute_json_request(req, cancel).await
     }
 

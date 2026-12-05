@@ -137,6 +137,7 @@ async fn concurrent_acquire_contention_grants_single_owner_and_preserves_fifo_an
                         ttl_sec: Some(60),
                         wait_timeout_sec: Some(0),
                         queue_timeout_sec: Some(600),
+                        request_id: None,
                     },
                 )
                 .await
@@ -182,6 +183,7 @@ async fn concurrent_acquire_contention_grants_single_owner_and_preserves_fifo_an
                 ttl_sec: Some(120),
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: None,
+                request_id: None,
             },
         )
         .await
@@ -216,6 +218,7 @@ async fn concurrent_acquire_contention_grants_single_owner_and_preserves_fifo_an
                 ttl_sec: Some(90),
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: Some(600),
+                request_id: None,
             },
         )
         .await
@@ -296,6 +299,7 @@ async fn fencing_token_rejects_stale_same_worker_reacquire_and_preserves_lazy_sw
                 ttl_sec: Some(30),
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: None,
+                request_id: None,
             },
         )
         .await
@@ -344,6 +348,7 @@ async fn fencing_token_rejects_stale_same_worker_reacquire_and_preserves_lazy_sw
                 ttl_sec: Some(60),
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: None,
+                request_id: None,
             },
         )
         .await
@@ -400,6 +405,7 @@ async fn fencing_token_rejects_stale_same_worker_reacquire_and_preserves_lazy_sw
                 ttl_sec: Some(120),
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: Some(600),
+                request_id: None,
             },
         )
         .await
@@ -485,6 +491,7 @@ async fn no_queue_jumping_on_release_ttl_expiry_and_admin_force_release() {
                 ttl_sec: Some(20),
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: None,
+                request_id: None,
             },
         )
         .await
@@ -499,6 +506,7 @@ async fn no_queue_jumping_on_release_ttl_expiry_and_admin_force_release() {
                 ttl_sec: Some(60),
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: Some(600),
+                request_id: None,
             },
         )
         .await
@@ -516,6 +524,7 @@ async fn no_queue_jumping_on_release_ttl_expiry_and_admin_force_release() {
                 ttl_sec: Some(60),
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: Some(600),
+                request_id: None,
             },
         )
         .await
@@ -551,6 +560,7 @@ async fn no_queue_jumping_on_release_ttl_expiry_and_admin_force_release() {
                 ttl_sec: Some(60),
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: Some(600),
+                request_id: None,
             },
         )
     );
@@ -585,6 +595,7 @@ async fn no_queue_jumping_on_release_ttl_expiry_and_admin_force_release() {
                 ttl_sec: Some(60),
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: Some(600),
+                request_id: None,
             },
         )
     );
@@ -633,6 +644,7 @@ async fn disconnect_purges_orphan_waiter_while_preserving_owner_lock_and_wakes_b
                 ttl_sec: Some(120),
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: None,
+                request_id: None,
             },
         )
         .await
@@ -652,6 +664,7 @@ async fn disconnect_purges_orphan_waiter_while_preserving_owner_lock_and_wakes_b
                 ttl_sec: Some(60),
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: Some(600),
+                request_id: None,
             },
         )
         .await
@@ -674,6 +687,7 @@ async fn disconnect_purges_orphan_waiter_while_preserving_owner_lock_and_wakes_b
                     ttl_sec: Some(90),
                     wait_timeout_sec: Some(10),
                     queue_timeout_sec: Some(600),
+                    request_id: None,
                 },
                 Some(c_cancel),
             )
@@ -750,6 +764,7 @@ async fn disconnect_purges_orphan_waiter_while_preserving_owner_lock_and_wakes_b
                     ttl_sec: Some(60),
                     wait_timeout_sec: Some(15),
                     queue_timeout_sec: Some(600),
+                    request_id: None,
                 },
                 Some(a_cancel),
             )
@@ -850,6 +865,7 @@ async fn gated_mission_planning_and_awaiting_approval_block_lock_acquire() {
                 ttl_sec: Some(60),
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: None,
+                request_id: None,
             },
         )
         .await
@@ -886,6 +902,7 @@ async fn gated_mission_planning_and_awaiting_approval_block_lock_acquire() {
                 ttl_sec: Some(60),
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: None,
+                request_id: None,
             },
         )
         .await
@@ -977,6 +994,7 @@ async fn http_rest_rbac_no_auth_isolation_and_ws_lock_updated_end_to_end() {
             ttl_sec: Some(120),
             wait_timeout_sec: Some(0),
             queue_timeout_sec: Some(600),
+            request_id: None,
         })
         .send()
         .await
@@ -1042,6 +1060,7 @@ async fn http_rest_rbac_no_auth_isolation_and_ws_lock_updated_end_to_end() {
             ttl_sec: Some(60),
             wait_timeout_sec: Some(0),
             queue_timeout_sec: Some(600),
+            request_id: None,
         })
         .send()
         .await
@@ -1300,6 +1319,7 @@ async fn restart_boot_recovery_sweeps_expired_locks_and_orphan_waiters_preservin
                     ttl_sec: Some(20),
                     wait_timeout_sec: Some(0),
                     queue_timeout_sec: None,
+                    request_id: None,
                 },
             )
             .await
@@ -1316,6 +1336,7 @@ async fn restart_boot_recovery_sweeps_expired_locks_and_orphan_waiters_preservin
                     ttl_sec: Some(300),
                     wait_timeout_sec: Some(0),
                     queue_timeout_sec: None,
+                    request_id: None,
                 },
             )
             .await
@@ -1481,6 +1502,7 @@ async fn bounded_wait_timeout_preserves_queue_position_and_background_sweeper_pr
                 ttl_sec: Some(20),
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: None,
+                request_id: None,
             },
         )
         .await
@@ -1497,6 +1519,7 @@ async fn bounded_wait_timeout_preserves_queue_position_and_background_sweeper_pr
                 ttl_sec: Some(60),
                 wait_timeout_sec: Some(1),
                 queue_timeout_sec: Some(600),
+                request_id: None,
             },
         )
         .await
@@ -1588,6 +1611,7 @@ async fn writer_queue_delay_past_ttl_expires_lock_and_waiter_inside_tx() {
                 ttl_sec: Some(20),
                 wait_timeout_sec: Some(0),
                 queue_timeout_sec: None,
+                request_id: None,
             },
         )
         .await
@@ -3106,4 +3130,258 @@ async fn bounded_wait_notifier_entries_reclaimed_and_concurrent_waiters_do_not_l
     assert!(final_snap.locks.is_empty());
     assert!(final_snap.waiters.is_empty());
     assert_eq!(state.lock.active_wait_notifier_count(), 0);
+}
+
+#[tokio::test]
+async fn request_scoped_lock_cancel_preserves_prior_waiter_and_ownership_and_blocks_late_acquire() {
+    let start = Utc.with_ymd_and_hms(2026, 12, 5, 14, 0, 0).unwrap();
+    let clock = Arc::new(FixedClock::new(start));
+    let recorder = Arc::new(RecordingEventPublisher::new());
+    let store = Arc::new(HubStore::in_memory().expect("in-memory store"));
+    let state = Arc::new(AppState::new(
+        HubConfig::default(),
+        Arc::clone(&store),
+        clock,
+        recorder,
+    ));
+    let boot = state.auth.bootstrap().await.expect("bootstrap");
+    let worker_tok = boot.initial_worker_token.expect("worker token");
+    seed_workers(&store, &format_utc_ts(start), &["w-a", "w-b", "w-c"]).await;
+    let (actor_a, _grant_a) = connect_worker(&state, "w-a", "inst-a", &worker_tok).await;
+    let (actor_b, _grant_b) = connect_worker(&state, "w-b", "inst-b", &worker_tok).await;
+    let (actor_c, _grant_c) = connect_worker(&state, "w-c", "inst-c", &worker_tok).await;
+
+    // 1. Worker A holds `docker`.
+    let lease_a = match state
+        .lock
+        .acquire_lock(
+            &actor_a,
+            "docker",
+            AcquireLockRequest {
+                ttl_sec: Some(120),
+                wait_timeout_sec: Some(0),
+                request_id: Some("req-a-1".to_owned()),
+                ..AcquireLockRequest::default()
+            },
+        )
+        .await
+        .expect("a acquires docker")
+    {
+        AcquireLockResponse::Acquired { lock } => lock.lease_id,
+        AcquireLockResponse::Queued { .. } => panic!("expected immediate acquire for A"),
+    };
+
+    // 2. Worker B queues via `req-b-1` (wait_timeout_sec=0) and receives a delivered `queued` turn.
+    let queued_b1 = state
+        .lock
+        .acquire_lock(
+            &actor_b,
+            "docker",
+            AcquireLockRequest {
+                ttl_sec: Some(120),
+                wait_timeout_sec: Some(0),
+                queue_timeout_sec: Some(600),
+                request_id: Some("req-b-1".to_owned()),
+                ..AcquireLockRequest::default()
+            },
+        )
+        .await
+        .expect("b1 queues");
+    assert!(matches!(
+        queued_b1,
+        AcquireLockResponse::Queued { position: 1, .. }
+    ));
+    let initial_b1_seq = state
+        .lock
+        .list_locks(&admin_actor())
+        .await
+        .expect("list")
+        .waiters
+        .into_iter()
+        .find(|w| w.resource_name == "docker" && w.worker_id == "w-b")
+        .expect("w-b waiter row")
+        .seq;
+
+    // 3. Worker B starts a second bounded-wait re-wait `req-b-2` and cancels `req-b-2`:
+    //    `req-b-2` MUST wake and fail immediately while `req-b-1`'s FIFO waiter row stays intact!
+    let svc_b = state.lock.clone();
+    let actor_b_clone = actor_b.clone();
+    let wait_b2 = tokio::spawn(async move {
+        svc_b
+            .acquire_lock(
+                &actor_b_clone,
+                "docker",
+                AcquireLockRequest {
+                    ttl_sec: Some(120),
+                    wait_timeout_sec: Some(30),
+                    queue_timeout_sec: Some(600),
+                    request_id: Some("req-b-2".to_owned()),
+                    ..AcquireLockRequest::default()
+                },
+            )
+            .await
+    });
+    for _ in 0..100 {
+        if state.lock.active_wait_notifier_count() == 1 {
+            break;
+        }
+        tokio::time::sleep(StdDuration::from_millis(5)).await;
+    }
+
+    let cancel_b2 = state
+        .lock
+        .cancel_lock_wait_for_request(&actor_b, "docker", "req-b-2", true)
+        .await
+        .expect("cancel req-b-2");
+    assert!(
+        !cancel_b2.cancelled,
+        "req-b-2 did not create the preserved req-b-1 waiter row and must not delete it"
+    );
+    let err_b2 = tokio::time::timeout(StdDuration::from_secs(2), wait_b2)
+        .await
+        .expect("req-b-2 exits immediately on request-scoped cancel")
+        .expect("join b2")
+        .expect_err("req-b-2 cancelled");
+    assert_eq!(err_b2.code, ErrorCode::ErrNotFound);
+
+    let snap_after_b2 = state.lock.list_locks(&admin_actor()).await.expect("list");
+    assert!(
+        snap_after_b2
+            .waiters
+            .iter()
+            .any(|w| w.resource_name == "docker"
+                && w.worker_id == "w-b"
+                && w.seq == initial_b1_seq),
+        "req-b-1 waiter row (and original FIFO seq) MUST remain intact after cancelling req-b-2"
+    );
+
+    // 4. Worker A releases `docker` -> Worker B is promoted via `req-b-1` (`acquired_request_id = req-b-1`).
+    let rel_a = state
+        .lock
+        .release_lock(&actor_a, "docker", ReleaseLockRequest { lease_id: lease_a })
+        .await
+        .expect("a releases");
+    assert_eq!(rel_a.promoted_worker_id.as_deref(), Some("w-b"));
+
+    // 5. Worker B idempotently re-acquires `docker` with `req-b-3` and then cancels `req-b-3`:
+    //    existing ownership (`req-b-1`) MUST remain preserved!
+    let renewed_b = state
+        .lock
+        .acquire_lock(
+            &actor_b,
+            "docker",
+            AcquireLockRequest {
+                reason: Some("renew-via-reacquire".to_owned()),
+                ttl_sec: Some(180),
+                wait_timeout_sec: Some(0),
+                request_id: Some("req-b-3".to_owned()),
+                ..AcquireLockRequest::default()
+            },
+        )
+        .await
+        .expect("b idempotent reacquire");
+    let lease_b = match renewed_b {
+        AcquireLockResponse::Acquired { lock } => lock.lease_id,
+        AcquireLockResponse::Queued { .. } => panic!("expected idempotent renewal"),
+    };
+    let cancel_b3 = state
+        .lock
+        .cancel_lock_wait_for_request(&actor_b, "docker", "req-b-3", true)
+        .await
+        .expect("cancel req-b-3");
+    assert!(
+        !cancel_b3.cancelled,
+        "cancelling an idempotent re-acquire must NOT release already-owned lock"
+    );
+    let snap_after_b3 = state.lock.list_locks(&admin_actor()).await.expect("list");
+    assert!(
+        snap_after_b3.locks.iter().any(|l| {
+            l.resource_name == "docker" && l.owner_worker_id == "w-b" && l.lease_id == lease_b
+        }),
+        "w-b's pre-existing lock lease must remain active"
+    );
+
+    // 6. Cancel arrives BEFORE `POST /acquire` (pre-cancellation tombstone):
+    //    the late-arriving `acquire_lock` MUST fail without creating a lock or waiter row.
+    let pre_cancel = state
+        .lock
+        .cancel_lock_wait_for_request(&actor_b, "build", "req-pre-cancelled", true)
+        .await
+        .expect("pre-cancel");
+    assert!(!pre_cancel.cancelled);
+    let late_err = state
+        .lock
+        .acquire_lock(
+            &actor_b,
+            "build",
+            AcquireLockRequest {
+                ttl_sec: Some(60),
+                wait_timeout_sec: Some(0),
+                request_id: Some("req-pre-cancelled".to_owned()),
+                ..AcquireLockRequest::default()
+            },
+        )
+        .await
+        .expect_err("late acquire carrying pre-cancelled request_id must be rejected");
+    assert_eq!(late_err.code, ErrorCode::ErrNotFound);
+    let snap_build = state.lock.list_locks(&admin_actor()).await.expect("list");
+    assert!(
+        !snap_build.locks.iter().any(|l| l.resource_name == "build"),
+        "pre-cancelled acquire must not mutate DB locks"
+    );
+
+    // 7. Undelivered new acquisition (`req-b-deploy`) cancelled with `release_if_acquired=true`
+    //    atomically releases the lock AND promotes queued Worker C!
+    let deploy_b = state
+        .lock
+        .acquire_lock(
+            &actor_b,
+            "deploy",
+            AcquireLockRequest {
+                ttl_sec: Some(60),
+                wait_timeout_sec: Some(0),
+                request_id: Some("req-b-deploy".to_owned()),
+                ..AcquireLockRequest::default()
+            },
+        )
+        .await
+        .expect("b acquires deploy");
+    assert!(matches!(deploy_b, AcquireLockResponse::Acquired { .. }));
+
+    let deploy_c_queued = state
+        .lock
+        .acquire_lock(
+            &actor_c,
+            "deploy",
+            AcquireLockRequest {
+                ttl_sec: Some(60),
+                wait_timeout_sec: Some(0),
+                request_id: Some("req-c-deploy".to_owned()),
+                ..AcquireLockRequest::default()
+            },
+        )
+        .await
+        .expect("c queues deploy");
+    assert!(matches!(
+        deploy_c_queued,
+        AcquireLockResponse::Queued { position: 1, .. }
+    ));
+
+    let cancel_deploy = state
+        .lock
+        .cancel_lock_wait_for_request(&actor_b, "deploy", "req-b-deploy", true)
+        .await
+        .expect("cancel undelivered req-b-deploy");
+    assert!(
+        cancel_deploy.cancelled,
+        "cancelling the originating request_id with release_if_acquired=true must release the lock"
+    );
+    let snap_deploy = state.lock.list_locks(&admin_actor()).await.expect("list");
+    assert!(
+        snap_deploy
+            .locks
+            .iter()
+            .any(|l| l.resource_name == "deploy" && l.owner_worker_id == "w-c"),
+        "queued worker w-c must be promoted atomically when req-b-deploy is rolled back"
+    );
 }

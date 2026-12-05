@@ -582,6 +582,7 @@ async fn ws_worker_receives_lock_promoted_and_cleans_waiters_on_disconnect() {
             ttl_sec: Some(60),
             wait_timeout_sec: Some(0),
             queue_timeout_sec: Some(60),
+            request_id: None,
         })
         .send()
         .await
@@ -598,6 +599,7 @@ async fn ws_worker_receives_lock_promoted_and_cleans_waiters_on_disconnect() {
             ttl_sec: Some(60),
             wait_timeout_sec: Some(0),
             queue_timeout_sec: Some(60),
+            request_id: None,
         })
         .send()
         .await

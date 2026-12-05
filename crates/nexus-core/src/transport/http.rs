@@ -1067,12 +1067,42 @@ async fn release_lock_handler(
     Ok(Json(resp))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct CancelLockWaitQuery {
+    #[serde(default)]
+    request_id: Option<String>,
+    #[serde(default)]
+    release_if_acquired: Option<bool>,
+}
+
 async fn cancel_lock_wait_handler(
     State(state): State<Arc<AppState>>,
     SharedActor(auth): SharedActor,
     Path(resource): Path<String>,
+    Query(query): Query<CancelLockWaitQuery>,
 ) -> Result<Json<CancelLockWaitResponse>, ApiError> {
-    let resp = state.lock.cancel_lock_wait(&auth.actor, &resource).await?;
+    let resp = match query.request_id.as_deref() {
+        Some(request_id) => {
+            state
+                .lock
+                .cancel_lock_wait_for_request(
+                    &auth.actor,
+                    &resource,
+                    request_id,
+                    query.release_if_acquired.unwrap_or(false),
+                )
+                .await?
+        }
+        None => {
+            if query.release_if_acquired == Some(true) {
+                return Err(DomainError::validation(
+                    "Query parameter 'release_if_acquired=true' requires 'request_id'.",
+                )
+                .into());
+            }
+            state.lock.cancel_lock_wait(&auth.actor, &resource).await?
+        }
+    };
     Ok(Json(resp))
 }
 
