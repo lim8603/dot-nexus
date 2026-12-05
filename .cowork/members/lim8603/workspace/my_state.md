@@ -25,7 +25,7 @@
 | `TASK-006` | 공유 자원 락 · Fencing Token(`lease_id`) · FIFO 대기 큐 원자 승격 · 복구 엔진 | `MS-2` | Done | 100% | 없음 (`REQ-037` 0/0/2 사인오프 + R1·R2 보완 및 테스트 도메인 리네임 `199d15c`, Rust 98/98 통과) |
 | `TASK-007` | 동적 지휘자 · 멘션 파서 · 방 턴 예산 · Kill Switch/Resume · `DispatchFence`/`WorkerOutboundGate` · `admin` CLI | `MS-2` | Done | 100% | 없음 (`REQ-043` 통과 권고 0/0/1 · 기준점 `1a6cd8c` 전진 · Minor 1 보완 `41ee246`, Rust 120/120 통과) |
 | `TASK-008` | Web UI 좌측 락/FIFO 패널 · 상단 지휘자/턴예산/Kill Switch 바 · 우측 워커 기본 패널 연동 | `MS-2` | Done | 100% | 없음 (`REQ-046` 통과 권고 0/0/1 · 기준점 `d458d51` 전진 · Minor 1 `interface_contract.md` 즉시 반영, Web 27/27 · 52.40 kB gzip · Rust 121/121 통과) |
-| `TASK-009` | `dot-nexus agent` 상시 대기 데몬 (`WS /ws/worker`, `conn_epoch`/`dnx_c_`, 재연결 `rebound_runs` 조정, 단절 `30s` 데드맨 취소, `cancelled_run_ids` 툼스톤) | `MS-3` | Review | 99% | `REQ-051` 최종 재검증 대기 (`4a92100`, `REQ-050` R1~R3 전수 해소 · 양 feature Rust 149/149 · 실측 유휴 RSS 10.27 MB[`bcb2dcb` 기준]) |
+| `TASK-009` | `dot-nexus agent` 상시 대기 데몬 (`WS /ws/worker`, `conn_epoch`/`dnx_c_`, 재연결 `rebound_runs` 조정, 단절 `30s` 데드맨 취소, `cancelled_run_ids` 툼스톤) | `MS-3` | Done | 100% | 없음 (`REQ-051` 통과 권고 0/0/1 · 기준점 `858bb02` 전진 · Minor 1 보완 `ee22e49`, 양 feature Rust 150/150 · 최신 릴리즈 유휴 RSS 10.20 MB) |
 
 ---
 
@@ -51,11 +51,13 @@
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: **`MS-3` `TASK-009` `REQ-051` 최종 재검증 응답 확인** → `review.py pull` 반입·처리 → 사인오프 후 `TASK-010`(`AgentAdapter` 5종) 착수.
+- 다음 순서: **`MS-3` `TASK-010` (`AgentAdapter` 5종 어댑터 구현)** 착수.
 
 ---
 
 ## 최근 결정/작업 메모
+
+- 2026-12-05: **`REQ-051` (`review_2026-12-05_005.md`, 통과 권고 · Critical 0 · Major 0 · Minor 1 · 기준점 `858bb02` 전진) 반입 및 사인오프 수락 → `TASK-009` `Done` 확정.** Minor 1 즉시 보완(`ee22e49`: 구 허브 ID 전용 재등록 확인 시 `last_context_pct`/`last_context_metric_kind` 초기화 및 세대 변경 시 로컬 지표 초기화, 허브 `handle_heartbeat` `turn_count_in_gen = MAX(...)` 비역행, `interface_contract.md` §3.2 호환 제약 명시 및 회귀 추가; 양 feature `fmt`/`clippy --locked` 경고 0건 · **Rust 150/150 통과**) 및 최신 릴리즈 바이너리 인증 `idle` 유휴 RSS 재실측 완료(**10.20 MB**, Private **2.03 MB** `<= 20 MB`). 다음은 `MS-3` `TASK-010`(`AgentAdapter` 5종).
 
 - 2026-12-05: **`REQ-050` (`review_2026-12-05_004.md`, Critical 0 · Major 2 · Minor 1) 반입 및 R1~R3 전수 해소(`4a92100`) → `REQ-051` 최종 재검증 발행·발송(새 리뷰어 세션 `be7cb44c-29d8-4a60-a614-44fc17a191e2`)** — ① `daemon.rs` `validate_adapter_result`로 `NaN`/`±∞` 컨텍스트 지표 및 `256 KiB` 초과 결과를 버퍼 저장 전 사전 검증해 `LocalRunOutcome::Failed`로 전환(`clamp`/`serde_json` `NaN→null` 우회 차단, R1), ② `ws.rs` `WorkerRegisteredPayload.acknowledged_runs` + `auth.rs` 확정 상태 기록 + `daemon.rs` `apply_acknowledged_run` `Succeeded` 전용 메타데이터 반영 및 재연결 `active_session_handle` 동기화로 실패 확정 결과의 세션·지표 유출 차단(R2), ③ `delta_queue_capacity`·`dropped_delta_count` 추가 및 WS 프록시 일시 정지 기반 결정론적 델타 큐 포화 패닉 회귀 강화(R3) + `interface_contract.md` §3.2 동기화. 양 feature `fmt`/`clippy --locked` 경고 0건 · **Rust 149/149 통과**.
 
