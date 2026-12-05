@@ -449,10 +449,12 @@ impl ClaudeStreamAccumulator {
             self.result_text = Some(res_text.to_owned());
         }
 
-        // CRITICAL (`B1`, `ADR-003`, `REQ-052 R7`, `REQ-053 R6`): Extract ONLY the LAST LLM
-        // iteration's usage (`usage.iterations[-1]`) paired with its own model (or the active
-        // call snapshot's paired `(model, usage)`). Never combine usage from one call with model
-        // from another call, and never promote top-level `result.usage` as an `Exact` numerator.
+        // CRITICAL (`B1`, `ADR-003`, `REQ-052 R7`, `REQ-053 R6`, `REQ-054 R4`): Extract ONLY the
+        // LAST LLM iteration's usage (`usage.iterations[-1]`) paired with its own proven model (or
+        // the active call snapshot's paired `(model, usage)`). Never link `last_call.model` to a
+        // model-less `iteration` unless an explicit call/message ID proves they are the same call;
+        // never promote top-level `result.usage` as an `Exact` numerator.
+        let mut final_iteration_message_id: Option<String> = None;
         if let Some(last_iter_val) = val
             .get("usage")
             .and_then(|u| u.get("iterations"))
@@ -467,13 +469,24 @@ impl ClaudeStreamAccumulator {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
+                final_iteration_message_id = last_iter_val
+                    .get("message_id")
+                    .or_else(|| last_iter_val.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
             }
         }
 
         let paired_model = if self.final_iteration_usage.is_some() {
-            self.final_iteration_model
-                .as_deref()
-                .or_else(|| self.last_call.as_ref().and_then(|c| c.model.as_deref()))
+            self.final_iteration_model.as_deref().or_else(|| {
+                let iter_id = final_iteration_message_id.as_deref()?;
+                self.last_call
+                    .as_ref()
+                    .filter(|c| c.message_id.as_deref() == Some(iter_id))
+                    .and_then(|c| c.model.as_deref())
+            })
         } else {
             // Only use `last_call.model` when that SAME call also supplied `usage` (`REQ-053 R6`).
             self.last_call
@@ -867,6 +880,41 @@ mod tests {
             acc4.context_window.is_none(),
             "Call 2 without paired usage must not bind a mismatched model window"
         );
+
+        // 5. REQ-054 R4 regression: Multi-model result where `iterations[-1]` has usage ONLY (no
+        //    `model` and no `message_id`/`id` linking it to the earlier `assistant` event) -> MUST
+        //    NOT bind `last_call.model` across distinct windows; falls back to `Estimated`.
+        let mut acc5 = ClaudeStreamAccumulator::default();
+        acc5.handle_line(
+            r#"{"type":"assistant","message":{"id":"msg_earlier","model":"claude-haiku","content":[{"type":"text","text":"step1"}],"usage":{"input_tokens":5000,"output_tokens":10}}}"#,
+            DEFAULT_CLAUDE_MODEL_ID,
+        )
+        .expect("assistant ok");
+        acc5.handle_line(
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"done","usage":{"iterations":[{"input_tokens":5000,"output_tokens":10},{"input_tokens":50000,"output_tokens":20}]},"modelUsage":{"claude-haiku":{"contextWindow":200000},"claude-opus-1m":{"contextWindow":1000000}}}"#,
+            DEFAULT_CLAUDE_MODEL_ID,
+        )
+        .expect("result ok");
+        assert!(acc5.final_iteration_usage.is_some());
+        assert!(
+            acc5.context_window.is_none(),
+            "unlinked model-less last iteration across distinct multi-model windows must fall back to Estimated"
+        );
+
+        // 6. REQ-054 R4 positive case: When `iterations[-1]` explicitly carries matching
+        //    `message_id` (linking it to `last_call`) OR explicit `model`, the proven window is used.
+        let mut acc6 = ClaudeStreamAccumulator::default();
+        acc6.handle_line(
+            r#"{"type":"assistant","message":{"id":"msg_linked","model":"claude-haiku","content":[{"type":"text","text":"done"}]}}"#,
+            DEFAULT_CLAUDE_MODEL_ID,
+        )
+        .expect("assistant ok");
+        acc6.handle_line(
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"done","usage":{"iterations":[{"message_id":"msg_linked","input_tokens":20000,"output_tokens":10}]},"modelUsage":{"claude-haiku":{"contextWindow":200000},"claude-opus-1m":{"contextWindow":1000000}}}"#,
+            DEFAULT_CLAUDE_MODEL_ID,
+        )
+        .expect("result ok");
+        assert_eq!(acc6.context_window, Some(200_000));
     }
 
     #[test]

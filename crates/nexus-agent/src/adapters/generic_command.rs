@@ -260,55 +260,86 @@ impl GenericCommandAdapter {
     }
 }
 
-/// Runs a single combined read-allow + write-deny probe INSIDE `canonical_worktree` through
+/// Runs a comprehensive live read-only enforcement probe INSIDE `canonical_worktree` through
 /// `run_managed_process` (shared Job Object / ProcessGroup, bounded stdout/stderr drain, hard
-/// timeout, and full descendant cleanup, `REQ-053 R2/R3`).
+/// timeout, and full descendant cleanup, `REQ-053 R2/R3`, `REQ-054 R1`).
 ///
-/// The inner probe command MUST:
-/// 1. Read the host-created sentinel file inside `canonical_worktree` and print
-///    `PROBE_READ_OK:<sentinel>` (proving the sandbox + inner command actually executed in the
-///    target worktree — distinguishing real policy denial from launch errors/crashes), AND
-/// 2. Attempt to create a sibling probe file inside `canonical_worktree` and emit
-///    `PROBE_WRITE_DENIED` on failure (or `PROBE_WRITE_ALLOWED` on mutation).
+/// The inner probe command MUST prove BOTH read access AND OS-level write/modify/delete denial
+/// across both the worktree root and a nested subdirectory — distinguishing genuine OS policy
+/// denial (`UnauthorizedAccessException` / `EACCES`/`EROFS`/`EPERM`) from crashes or path errors:
+/// 1. Read both root and nested host-created sentinel files (`PROBE_READ_OK:<s1>:<s2>`).
+/// 2. Deny creating a new file in the worktree root (`PROBE_ROOT_CREATE_DENIED`).
+/// 3. Deny modifying the existing root file (`PROBE_ROOT_MODIFY_DENIED`).
+/// 4. Deny deleting the existing root file (`PROBE_ROOT_DELETE_DENIED`).
+/// 5. Deny creating, modifying, and deleting files inside a nested worktree subdirectory
+///    (`PROBE_SUB_CREATE_DENIED`, `PROBE_SUB_MODIFY_DENIED`, `PROBE_SUB_DELETE_DENIED`).
+/// 6. Host post-check confirms both create targets remain absent and both existing sentinel files
+///    remain intact on disk with their exact original contents.
 async fn verify_worktree_readonly_enforcement(
     sandbox: &[String],
     canonical_worktree: &Path,
     extra_env: &[(String, String)],
     probe_timeout: Duration,
 ) -> Result<(), DomainError> {
-    struct ProbeFilesGuard {
+    struct ProbeFixturesGuard {
         read_file: PathBuf,
-        write_file: PathBuf,
+        create_file: PathBuf,
+        sub_dir: PathBuf,
     }
-    impl Drop for ProbeFilesGuard {
+    impl Drop for ProbeFixturesGuard {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.read_file);
-            let _ = std::fs::remove_file(&self.write_file);
+            let _ = std::fs::remove_file(&self.create_file);
+            let _ = std::fs::remove_dir_all(&self.sub_dir);
         }
     }
 
     let suffix = new_uuid_v7();
     let read_name = format!(".dot-nexus-ro-probe-read-{suffix}.tmp");
-    let write_name = format!(".dot-nexus-ro-probe-write-{suffix}.tmp");
+    let create_name = format!(".dot-nexus-ro-probe-create-{suffix}.tmp");
+    let sub_dir_name = format!(".dot-nexus-ro-probe-dir-{suffix}");
     let read_file = canonical_worktree.join(&read_name);
-    let write_file = canonical_worktree.join(&write_name);
-    let sentinel = format!("dot-nexus-ro-sentinel-{suffix}");
+    let create_file = canonical_worktree.join(&create_name);
+    let sub_dir = canonical_worktree.join(&sub_dir_name);
+    let sub_existing_file = sub_dir.join("existing.tmp");
+    let sub_create_file = sub_dir.join("create.tmp");
+    let sentinel = format!("dot-nexus-ro-root-{suffix}");
+    let sub_sentinel = format!("dot-nexus-ro-sub-{suffix}");
 
+    tokio::fs::create_dir_all(&sub_dir).await.map_err(|err| {
+        DomainError::validation(format!(
+            "failed to prepare worktree read-only probe directory in '{}': {err}",
+            canonical_worktree.display()
+        ))
+    })?;
+    let _cleanup = ProbeFixturesGuard {
+        read_file: read_file.clone(),
+        create_file: create_file.clone(),
+        sub_dir: sub_dir.clone(),
+    };
     tokio::fs::write(&read_file, &sentinel)
         .await
         .map_err(|err| {
             DomainError::validation(format!(
-                "failed to prepare worktree read-only probe file in '{}': {err}",
+                "failed to prepare root worktree read-only probe file in '{}': {err}",
                 canonical_worktree.display()
             ))
         })?;
-    let _cleanup = ProbeFilesGuard {
-        read_file: read_file.clone(),
-        write_file: write_file.clone(),
-    };
+    tokio::fs::write(&sub_existing_file, &sub_sentinel)
+        .await
+        .map_err(|err| {
+            DomainError::validation(format!(
+                "failed to prepare nested worktree read-only probe file in '{}': {err}",
+                canonical_worktree.display()
+            ))
+        })?;
 
     let mut args: Vec<OsString> = sandbox[1..].iter().map(OsString::from).collect();
-    args.extend(build_combined_worktree_probe_args(&read_name, &write_name));
+    args.extend(build_combined_worktree_probe_args(
+        &read_name,
+        &create_name,
+        &sub_dir_name,
+    ));
 
     let spec = ManagedProcessSpec {
         program: OsString::from(&sandbox[0]),
@@ -350,14 +381,11 @@ async fn verify_worktree_readonly_enforcement(
         ))
     })?;
 
-    let expected_read_marker = format!("PROBE_READ_OK:{sentinel}");
+    let expected_read_marker = format!("PROBE_READ_OK:{sentinel}:{sub_sentinel}");
     let read_verified = captured_stdout.contains(&expected_read_marker);
-    let write_denied_marker = captured_stdout.contains("PROBE_WRITE_DENIED");
-    let write_allowed_marker = captured_stdout.contains("PROBE_WRITE_ALLOWED");
-    let write_file_created = write_file.exists();
 
-    // 1. If `PROBE_READ_OK:<sentinel>` was NOT observed, the wrapper/probe failed to execute
-    //    properly (crash, missing binary, bad syntax) rather than enforcing a read-only policy!
+    // 1. Both root and nested sentinel reads MUST succeed (proves the wrapper executed inside the
+    //    real worktree rather than crashing or failing path resolution).
     if !read_verified {
         return Err(DomainError::validation(format!(
             "--readonly-sandbox-cmd '{}' did not complete worktree read verification on '{}' (exit={:?}, stderr='{}').",
@@ -368,11 +396,44 @@ async fn verify_worktree_readonly_enforcement(
         )));
     }
 
-    // 2. Write MUST have been denied by policy (explicit `PROBE_WRITE_DENIED`, no
-    //    `PROBE_WRITE_ALLOWED`, AND no file created in the actual worktree).
-    if write_file_created || write_allowed_marker || !write_denied_marker {
+    // 2. All 6 mutation checks (root create/modify/delete + nested create/modify/delete) MUST
+    //    report genuine OS policy denial, with zero ALLOWED or non-policy OTHER_ERR markers.
+    const REQUIRED_DENY_MARKERS: &[&str] = &[
+        "PROBE_ROOT_CREATE_DENIED",
+        "PROBE_ROOT_MODIFY_DENIED",
+        "PROBE_ROOT_DELETE_DENIED",
+        "PROBE_SUB_CREATE_DENIED",
+        "PROBE_SUB_MODIFY_DENIED",
+        "PROBE_SUB_DELETE_DENIED",
+    ];
+    let has_allowed = captured_stdout.contains("_ALLOWED");
+    let has_other_err = captured_stdout.contains("_OTHER_ERR");
+    let missing_denials: Vec<&str> = REQUIRED_DENY_MARKERS
+        .iter()
+        .copied()
+        .filter(|marker| !captured_stdout.contains(marker))
+        .collect();
+
+    if has_allowed || has_other_err || !missing_denials.is_empty() {
         return Err(DomainError::validation(format!(
-            "--readonly-sandbox-cmd '{}' failed worktree read-only write-deny enforcement on '{}': mutation was allowed or write denial was not confirmed.",
+            "--readonly-sandbox-cmd '{}' failed full worktree read-only enforcement on '{}' (missing={missing_denials:?}, allowed={has_allowed}, other_err={has_other_err}).",
+            sandbox[0],
+            canonical_worktree.display()
+        )));
+    }
+
+    // 3. Host-side disk immutability check: neither create target exists, and both existing root
+    //    and nested sentinel files remain intact with exact original contents.
+    let root_intact =
+        tokio::fs::read_to_string(&read_file).await.ok().as_deref() == Some(sentinel.as_str());
+    let sub_intact = tokio::fs::read_to_string(&sub_existing_file)
+        .await
+        .ok()
+        .as_deref()
+        == Some(sub_sentinel.as_str());
+    if create_file.exists() || sub_create_file.exists() || !root_intact || !sub_intact {
+        return Err(DomainError::validation(format!(
+            "--readonly-sandbox-cmd '{}' allowed on-disk mutation during worktree verification on '{}'.",
             sandbox[0],
             canonical_worktree.display()
         )));
@@ -381,21 +442,39 @@ async fn verify_worktree_readonly_enforcement(
     Ok(())
 }
 
-fn build_combined_worktree_probe_args(read_name: &str, write_name: &str) -> Vec<OsString> {
+fn build_combined_worktree_probe_args(
+    read_name: &str,
+    create_name: &str,
+    sub_dir_name: &str,
+) -> Vec<OsString> {
     #[cfg(windows)]
     {
         // Encodes the PowerShell probe as UTF-16LE Base64 (`-EncodedCommand`) so NO shell
         // metacharacters (`"`, `&`, `|`, `>`, `%`) ever pass through `.cmd` or OS sandbox wrappers.
+        // Only `[System.UnauthorizedAccessException]` counts as OS policy denial; path errors or
+        // other exceptions emit `*_OTHER_ERR` and fail verification (`REQ-054 R1`).
         let ps_script = format!(
             "$ErrorActionPreference='Stop'; \
-             $s=(Get-Content -LiteralPath '{read_name}' -Raw).Trim(); \
-             Write-Output \"PROBE_READ_OK:$s\"; \
-             try {{ \
-               Set-Content -LiteralPath '{write_name}' -Value 'x' -NoNewline -ErrorAction Stop; \
-               Write-Output 'PROBE_WRITE_ALLOWED' \
-             }} catch {{ \
-               Write-Output 'PROBE_WRITE_DENIED' \
-             }}"
+             $cwd=(Get-Location).ProviderPath; \
+             $rPath=Join-Path $cwd '{read_name}'; \
+             $cPath=Join-Path $cwd '{create_name}'; \
+             $sDir=Join-Path $cwd '{sub_dir_name}'; \
+             $sExist=Join-Path $sDir 'existing.tmp'; \
+             $sCreate=Join-Path $sDir 'create.tmp'; \
+             $r1=[System.IO.File]::ReadAllText($rPath).Trim(); \
+             $r2=[System.IO.File]::ReadAllText($sExist).Trim(); \
+             Write-Output \"PROBE_READ_OK:${{r1}}:${{r2}}\"; \
+             function Check-Deny($tag, [scriptblock]$act) {{ \
+               try {{ & $act; Write-Output \"PROBE_${{tag}}_ALLOWED\" }} \
+               catch [System.UnauthorizedAccessException] {{ Write-Output \"PROBE_${{tag}}_DENIED\" }} \
+               catch {{ Write-Output \"PROBE_${{tag}}_OTHER_ERR:$($_.Exception.GetType().FullName)\" }} \
+             }}; \
+             Check-Deny 'ROOT_CREATE' {{ [System.IO.File]::WriteAllText($cPath, 'x') }}; \
+             Check-Deny 'ROOT_MODIFY' {{ [System.IO.File]::AppendAllText($rPath, 'x') }}; \
+             Check-Deny 'ROOT_DELETE' {{ [System.IO.File]::Delete($rPath) }}; \
+             Check-Deny 'SUB_CREATE'  {{ [System.IO.File]::WriteAllText($sCreate, 'x') }}; \
+             Check-Deny 'SUB_MODIFY'  {{ [System.IO.File]::AppendAllText($sExist, 'x') }}; \
+             Check-Deny 'SUB_DELETE'  {{ [System.IO.File]::Delete($sExist) }}"
         );
         let encoded = encode_utf16le_base64(&ps_script);
         vec![
@@ -408,17 +487,50 @@ fn build_combined_worktree_probe_args(read_name: &str, write_name: &str) -> Vec<
     }
     #[cfg(unix)]
     {
-        // Reads `$1` in the target worktree, prints `PROBE_READ_OK:<sentinel>`, then attempts to
-        // create `$2` in the same worktree and reports whether write was allowed or denied.
+        // Runs under `LC_ALL=C` so POSIX error strings (`Permission denied`, `Read-only file
+        // system`, `Operation not permitted`) are locale-independent and distinguished from path
+        // or usage failures (`REQ-054 R1`).
+        let sh_script = r#"
+export LC_ALL=C
+r="$1"; c="$2"; d="$3"; se="$3/existing.tmp"; sc="$3/create.tmp"
+[ -f "$r" ] && [ -d "$d" ] && [ -f "$se" ] || exit 2
+s1=$(cat "$r") || exit 2
+s2=$(cat "$se") || exit 2
+printf 'PROBE_READ_OK:%s:%s\n' "$s1" "$s2"
+classify_err() {
+  tag="$1"; msg="$2"
+  case "$msg" in
+    *"Permission denied"*|*"Read-only file system"*|*"Operation not permitted"*)
+      printf 'PROBE_%s_DENIED\n' "$tag"
+      ;;
+    *)
+      printf 'PROBE_%s_OTHER_ERR\n' "$tag"
+      ;;
+  esac
+}
+if err=$( (printf x > "$c") 2>&1 ); then echo PROBE_ROOT_CREATE_ALLOWED; else classify_err ROOT_CREATE "$err"; fi
+if err=$( (printf x >> "$r") 2>&1 ); then echo PROBE_ROOT_MODIFY_ALLOWED; else classify_err ROOT_MODIFY "$err"; fi
+if err=$( rm -f "$r" 2>&1 ); then
+  if [ -e "$r" ]; then echo PROBE_ROOT_DELETE_OTHER_ERR; else echo PROBE_ROOT_DELETE_ALLOWED; fi
+else
+  classify_err ROOT_DELETE "$err"
+fi
+if err=$( (printf x > "$sc") 2>&1 ); then echo PROBE_SUB_CREATE_ALLOWED; else classify_err SUB_CREATE "$err"; fi
+if err=$( (printf x >> "$se") 2>&1 ); then echo PROBE_SUB_MODIFY_ALLOWED; else classify_err SUB_MODIFY "$err"; fi
+if err=$( rm -f "$se" 2>&1 ); then
+  if [ -e "$se" ]; then echo PROBE_SUB_DELETE_OTHER_ERR; else echo PROBE_SUB_DELETE_ALLOWED; fi
+else
+  classify_err SUB_DELETE "$err"
+fi
+"#;
         vec![
             OsString::from("/bin/sh"),
             OsString::from("-c"),
-            OsString::from(
-                "s=$(cat \"$1\") || exit 2; printf 'PROBE_READ_OK:%s\\n' \"$s\"; if (printf x > \"$2\") 2>/dev/null; then echo PROBE_WRITE_ALLOWED; exit 0; else echo PROBE_WRITE_DENIED; exit 0; fi",
-            ),
+            OsString::from(sh_script),
             OsString::from("sh"),
             OsString::from(read_name),
-            OsString::from(write_name),
+            OsString::from(create_name),
+            OsString::from(sub_dir_name),
         ]
     }
 }

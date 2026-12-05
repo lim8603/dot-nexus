@@ -741,6 +741,12 @@ impl DaemonRuntime {
         !self.in_flight_adapter_runs.is_empty()
     }
 
+    fn has_pending_commit_in_active_generation(&self) -> bool {
+        self.pending_session_commits
+            .iter()
+            .any(|p| p.generation == self.active_generation)
+    }
+
     /// Attempts to durably commit every hub-confirmed `Succeeded` turn in FIFO order
     /// (`REQ-053 R4`). Stops on the first failure without dropping the pending entry so the next
     /// ack or dispatch retries persistence and never resumes with a missing turn.
@@ -1246,12 +1252,24 @@ async fn run_connected_session(
                 } else {
                     WorkerStatus::Busy
                 };
+                // While a hub-confirmed turn in the active generation is awaiting local history
+                // persistence retry, omit the stale pre-turn context metric so the hub's
+                // `COALESCE(?, context_pct)` preserves the newly committed hub metric (`REQ-054 R3`).
+                let omit_stale_context = runtime.has_pending_commit_in_active_generation();
                 let hb = WorkerClientFrame::Heartbeat(WorkerHeartbeatPayload {
                     conn_epoch,
                     generation: runtime.active_generation,
                     status,
-                    context_pct: runtime.last_context_pct,
-                    context_metric_kind: runtime.last_context_metric_kind,
+                    context_pct: if omit_stale_context {
+                        None
+                    } else {
+                        runtime.last_context_pct
+                    },
+                    context_metric_kind: if omit_stale_context {
+                        None
+                    } else {
+                        runtime.last_context_metric_kind
+                    },
                     turn_count_in_gen: runtime.turn_count_in_gen,
                 });
                 if !send_client_frame(ws_stream, &hb).await {
@@ -1780,13 +1798,17 @@ async fn start_dispatch_request(
         const RACE_COMPLETED: u8 = 1;
         const RACE_TIMED_OUT: u8 = 2;
 
+        // Compute a single absolute deadline BEFORE spawning the adapter/timer tasks so timer task
+        // scheduling delay can NEVER let an execution that already crossed the wall-clock deadline
+        // win completion (`REQ-054 R2`).
+        let deadline = tokio::time::Instant::now() + run_timeout;
         let adapter_for_discard = Arc::clone(&adapter_clone);
         let invoke_handle = tokio::spawn(async move {
             let race = Arc::new(AtomicU8::new(RACE_RUNNING));
             let timer_cancel = run_cancel.clone();
             let timer_race = Arc::clone(&race);
             let timer = tokio::spawn(async move {
-                tokio::time::sleep(run_timeout).await;
+                tokio::time::sleep_until(deadline).await;
                 if timer_race
                     .compare_exchange(
                         RACE_RUNNING,
@@ -1805,6 +1827,17 @@ async fn start_dispatch_request(
                 .await;
             timer.abort();
 
+            let deadline_exceeded = tokio::time::Instant::now() >= deadline;
+            if deadline_exceeded {
+                let _ = race.compare_exchange(
+                    RACE_RUNNING,
+                    RACE_TIMED_OUT,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                return Err(AdapterError::TimedOut(run_timeout));
+            }
+
             match race.compare_exchange(
                 RACE_RUNNING,
                 RACE_COMPLETED,
@@ -1812,8 +1845,8 @@ async fn start_dispatch_request(
                 Ordering::SeqCst,
             ) {
                 Ok(_) => {
-                    // Returned before the hard deadline; still reject late `Ok` if externally
-                    // cancelled (Kill Switch / deadman / shutdown, `REQ-053 R1`).
+                    // Returned strictly before the absolute deadline; still reject late `Ok` if
+                    // externally cancelled (Kill Switch / deadman / shutdown, `REQ-053 R1`).
                     if run_cancel.is_cancelled() {
                         Err(AdapterError::Cancelled(
                             "run cancelled prior to adapter completion".to_owned(),

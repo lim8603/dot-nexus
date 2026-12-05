@@ -922,8 +922,17 @@ async fn generic_adapter_supports_sandboxed_readonly_plan_and_estimated_context_
     let worktree = make_temp_dir("dot-nexus-generic-sbx-wt");
     let bin_dir = make_temp_dir("dot-nexus-generic-sbx-bin");
 
+    // Pre-create an existing file and nested subdirectory inside `worktree` so the live
+    // `ReadOnlyPlan` responder can also verify OS protection of existing root + nested files.
+    let existing_root_file = worktree.join("existing_source.txt");
+    let existing_nested_dir = worktree.join("src_nested");
+    std::fs::create_dir_all(&existing_nested_dir).expect("create nested dir");
+    std::fs::write(&existing_root_file, "immutable-root").expect("write existing root");
+    std::fs::write(existing_nested_dir.join("mod.rs"), "immutable-nested")
+        .expect("write existing nested");
+
     // Plain-text responder echoing stdin length and emitting 2 streamed lines; when invoked under
-    // `--worker-flag`, also checks whether the current worktree is OS-enforced read-only.
+    // `--worker-flag`, verifies root create + existing root modify + nested create are ALL denied.
     let responder = write_mock_cli_script(
         &bin_dir,
         "plain_responder",
@@ -931,13 +940,12 @@ async fn generic_adapter_supports_sandboxed_readonly_plan_and_estimated_context_
 $stdin = [Console]::In.ReadToEnd()
 Write-Output "LINE1:$($stdin.Length)"
 if ($env:SANDBOX_GUARD_TAG) {
-    $probeStatus = "WRITE_ALLOWED"
-    try {
-        Set-Content -LiteralPath ".plan-mode-mutation-check.tmp" -Value "x" -ErrorAction Stop
-        Remove-Item -LiteralPath ".plan-mode-mutation-check.tmp" -Force -ErrorAction SilentlyContinue
-    } catch {
-        $probeStatus = "RO_ENFORCED"
-    }
+    $cwd = (Get-Location).ProviderPath
+    $ok = $true
+    try { [System.IO.File]::WriteAllText((Join-Path $cwd ".plan-mode-check.tmp"), "x"); $ok = $false } catch [System.UnauthorizedAccessException] {}
+    try { [System.IO.File]::AppendAllText((Join-Path $cwd "existing_source.txt"), "x"); $ok = $false } catch [System.UnauthorizedAccessException] {}
+    try { [System.IO.File]::WriteAllText((Join-Path $cwd "src_nested\new.tmp"), "x"); $ok = $false } catch [System.UnauthorizedAccessException] {}
+    $probeStatus = if ($ok) { "RO_ENFORCED" } else { "WRITE_ALLOWED" }
     Write-Output "SANDBOXED:$($env:SANDBOX_GUARD_TAG)|$probeStatus"
 }
 Write-Output "LINE2:OK"
@@ -946,20 +954,24 @@ Write-Output "LINE2:OK"
 stdin=$(cat)
 printf 'LINE1:%s\n' "${#stdin}"
 if [ -n "${SANDBOX_GUARD_TAG:-}" ]; then
-  if (printf x > .plan-mode-mutation-check.tmp) 2>/dev/null; then
-    rm -f .plan-mode-mutation-check.tmp
-    echo "SANDBOXED:${SANDBOX_GUARD_TAG}|WRITE_ALLOWED"
-  else
+  ok=1
+  if (printf x > .plan-mode-check.tmp) 2>/dev/null; then rm -f .plan-mode-check.tmp; ok=0; fi
+  if (printf x >> existing_source.txt) 2>/dev/null; then ok=0; fi
+  if (printf x > src_nested/new.tmp) 2>/dev/null; then rm -f src_nested/new.tmp; ok=0; fi
+  if [ "$ok" -eq 1 ]; then
     echo "SANDBOXED:${SANDBOX_GUARD_TAG}|RO_ENFORCED"
+  else
+    echo "SANDBOXED:${SANDBOX_GUARD_TAG}|WRITE_ALLOWED"
   fi
 fi
 echo "LINE2:OK"
 "#,
     );
 
-    // Real OS-enforcing sandbox wrapper: applies OS read-only directory policy (`icacls /deny` on
-    // Windows, `chmod u-w` on Unix) to the actual current worktree, executes the real inner probe
-    // or worker command intact, and restores permissions on exit (`REQ-053 R2/R3`).
+    // Real OS-enforcing sandbox wrapper: applies inheritable OS read-only policy
+    // (`icacls /inheritance:r /grant:r "...:(OI)(CI)(RX)"` on Windows, `chmod -R a-w .` on Unix)
+    // across the entire worktree root + subdirectories, executes the real inner probe or worker
+    // command intact, and restores permissions on exit (`REQ-053 R2/R3`, `REQ-054 R1`).
     let enforcing_sandbox = write_passthrough_wrapper_script(
         &bin_dir,
         "enforcing_sandbox",
@@ -979,7 +991,7 @@ $prog = $argv[0]
 $rest = if ($argv.Count -gt 1) { @($argv[1..($argv.Count - 1)]) } else { @() }
 $cwd = (Get-Location).ProviderPath
 $env:SANDBOX_GUARD_TAG = $guardTag
-& icacls $cwd /deny "$($env:USERNAME):(W,AD,WD)" | Out-Null
+& icacls $cwd /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)(RX)" | Out-Null
 try {
     if ([Console]::IsInputRedirected) {
         $stdinText = [Console]::In.ReadToEnd()
@@ -989,7 +1001,7 @@ try {
     }
     $code = $LASTEXITCODE
 } finally {
-    & icacls $cwd /remove:d $env:USERNAME | Out-Null
+    & icacls $cwd /reset /T | Out-Null
 }
 exit $code
 "#,
@@ -1001,6 +1013,34 @@ if [ "${1:-}" = "--ro-guard" ]; then
 fi
 [ $# -gt 0 ] || exit 2
 export SANDBOX_GUARD_TAG="$guard_tag"
+chmod -R a-w .
+trap 'chmod -R u+w .' EXIT
+"$@"
+"#,
+    );
+
+    // Incomplete wrapper: blocks ONLY creating new files in the worktree root (non-inheritable
+    // root-only ACL / `chmod u-w .`) while leaving existing root files and nested subdirectories
+    // writable -> MUST BE REJECTED by the 6-check live probe (`REQ-054 R1`).
+    let root_create_only_sandbox = write_passthrough_wrapper_script(
+        &bin_dir,
+        "root_create_only_sandbox",
+        r#"
+$argv = @($args)
+if ($argv.Count -eq 0) { exit 2 }
+$prog = $argv[0]
+$rest = if ($argv.Count -gt 1) { @($argv[1..($argv.Count - 1)]) } else { @() }
+$cwd = (Get-Location).ProviderPath
+& icacls $cwd /deny "$($env:USERNAME):(W,AD,WD)" | Out-Null
+try {
+    & $prog @rest
+    $code = $LASTEXITCODE
+} finally {
+    & icacls $cwd /remove:d $env:USERNAME | Out-Null
+}
+exit $code
+"#,
+        r#"
 chmod u-w .
 trap 'chmod u+w .' EXIT
 "$@"
@@ -1020,20 +1060,20 @@ $argv = @($args)
 if ($argv.Count -eq 0) {{ exit 2 }}
 $prog = $argv[0]
 $rest = if ($argv.Count -gt 1) {{ @($argv[1..($argv.Count - 1)]) }} else {{ @() }}
-& icacls "{mismatch_temp_str}" /deny "$($env:USERNAME):(W,AD,WD)" | Out-Null
+& icacls "{mismatch_temp_str}" /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)(RX)" | Out-Null
 try {{
     & $prog @rest
     $code = $LASTEXITCODE
 }} finally {{
-    & icacls "{mismatch_temp_str}" /remove:d $env:USERNAME | Out-Null
+    & icacls "{mismatch_temp_str}" /reset /T | Out-Null
 }}
 exit $code
 "#
         ),
         &format!(
             r#"
-chmod u-w "{mismatch_temp_str}"
-trap 'chmod u+w "{mismatch_temp_str}"' EXIT
+chmod -R a-w "{mismatch_temp_str}"
+trap 'chmod -R u+w "{mismatch_temp_str}"' EXIT
 "$@"
 "#
         ),
@@ -1191,6 +1231,20 @@ exit 0
         .expect_err("temp-only sandbox policy mismatch must be rejected on real worktree");
     assert_eq!(mismatch_err.code, ErrorCode::ErrValidation);
     assert!(!mismatch_adapter.supports_enforced_readonly_plan());
+
+    // 2b-3. Wrapper blocking ONLY root file creation while allowing existing file edits / nested
+    //       directory writes MUST fail verification (`REQ-054 R1`).
+    let mut partial_cfg = GenericCommandConfig::new(responder.clone(), Vec::new());
+    partial_cfg.readonly_sandbox_command = Some(vec![
+        root_create_only_sandbox.to_string_lossy().into_owned(),
+    ]);
+    let partial_adapter = GenericCommandAdapter::try_new(partial_cfg).expect("static config ok");
+    let partial_err = partial_adapter
+        .verify_readonly_sandbox(&worktree)
+        .await
+        .expect_err("root-create-only wrapper leaving existing/nested files writable must fail");
+    assert_eq!(partial_err.code, ErrorCode::ErrValidation);
+    assert!(!partial_adapter.supports_enforced_readonly_plan());
 
     // 2c. Leader-exit wrapper leaving an open stdout-holding descendant MUST time out within the
     //     probe deadline AND terminate the surviving descendant tree (`REQ-053 R3`).
@@ -1952,11 +2006,14 @@ async fn daemon_timeout_rejects_late_ok_result_after_cleanup_and_advances_slot()
 
 #[tokio::test]
 async fn daemon_retries_transient_session_commit_failure_before_next_dispatch() {
-    // R4 regression:
-    // 1. Run 1 succeeds on hub -> first `commit_run_session` fails transiently (simulated disk error).
-    // 2. Daemon retains the pending commit (does NOT advance `active_session_handle` prematurely).
-    // 3. Before Run 2 starts, daemon retries `flush_pending_session_commits` -> succeeds on attempt 2!
-    // 4. Run 2 receives Run 1's committed `session_handle` and completes with full history.
+    // REQ-053 R4 + REQ-054 R3 regression:
+    // 1. Turn 1 succeeds and commits (`context_pct = 10.0`, `handle = oai_sess_t1`).
+    // 2. Turn 2 succeeds on hub (`context_pct = 25.0`, `handle = oai_sess_t2`) -> first
+    //    `commit_run_session` fails transiently and remains in `pending_session_commits`.
+    // 3. Multiple heartbeats fire while Turn 2 is pending -> daemon omits stale `10.0` so the
+    //    hub preserves the newly committed `25.0` (`REQ-054 R3`).
+    // 4. Before Turn 3 starts, daemon retries Turn 2's pending commit -> succeeds -> Turn 3
+    //    receives Turn 2's `oai_sess_t2` handle and completes with full history (`REQ-053 R4`).
     struct TransientCommitFailAdapter {
         commit_attempts: Arc<AtomicUsize>,
         committed_runs: Arc<Mutex<Vec<String>>>,
@@ -1985,19 +2042,26 @@ async fn daemon_retries_transient_session_commit_failure_before_next_dispatch() 
                 g.push(req.session_handle.clone());
                 g.len()
             };
+            let (handle, pct) = match turn {
+                1 => ("oai_sess_t1", 10.0),
+                2 => ("oai_sess_t2", 25.0),
+                _ => ("oai_sess_t3", 32.0),
+            };
             Ok(AdapterInvokeResult {
                 final_text: format!("COMMIT_TEST_TURN_{turn}"),
                 reasoning_text: None,
-                session_handle: Some("oai_sess_durable".to_owned()),
+                session_handle: Some(handle.to_owned()),
                 usage: None,
-                context_metric: ContextMetric::Exact { pct: 10.0 },
+                context_metric: ContextMetric::Exact { pct },
             })
         }
         async fn commit_run_session(&self, run_id: &str) -> Result<(), AdapterError> {
             let attempt = self.commit_attempts.fetch_add(1, Ordering::SeqCst);
-            if attempt == 0 {
+            // Attempt 0 (Turn 1): succeeds; Attempt 1 (Turn 2 first try): transient disk failure;
+            // Attempt 2+ (Turn 2 retry & Turn 3): succeeds.
+            if attempt == 1 {
                 return Err(AdapterError::BackendFailure(
-                    "transient local disk error on first commit".to_owned(),
+                    "transient local disk error on Turn 2 commit".to_owned(),
                 ));
             }
             self.committed_runs
@@ -2056,6 +2120,7 @@ async fn daemon_retries_transient_session_commit_failure_before_next_dispatch() 
         &worktree,
     );
     cfg.worker_token = Some(worker_token);
+    cfg.heartbeat_interval = Duration::from_millis(80);
     let daemon = AgentDaemon::with_adapter(cfg, adapter);
     let mut rx = daemon.subscribe_state();
     let daemon_shutdown = CancellationToken::new();
@@ -2077,7 +2142,7 @@ async fn daemon_retries_transient_session_commit_failure_before_next_dispatch() 
 
     let http = reqwest::Client::builder().no_proxy().build().expect("http");
 
-    // Turn 1: hub acks Succeeded -> attempt 0 fails transiently, kept in `pending_session_commits`.
+    // Turn 1: succeeds and commits cleanly (`context_pct = 10.0`).
     let resp1 = http
         .post(format!("http://{hub_addr}/api/v1/rooms/general/messages"))
         .header("authorization", format!("Bearer {admin_token}"))
@@ -2095,12 +2160,10 @@ async fn daemon_retries_transient_session_commit_failure_before_next_dispatch() 
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     assert_eq!(commit_attempts.load(Ordering::SeqCst), 1);
-    assert!(
-        committed_runs.lock().expect("lock").is_empty(),
-        "Turn 1 commit failed on attempt 0 and must remain pending"
-    );
+    assert_eq!(committed_runs.lock().expect("lock").len(), 1);
 
-    // Turn 2: before starting Turn 2, daemon retries Turn 1's pending commit -> succeeds -> Turn 2 runs!
+    // Turn 2: hub commits `context_pct = 25.0`, local commit attempt 1 fails transiently -> stays
+    // pending while heartbeats tick (`heartbeat_interval = 80ms`).
     let resp2 = http
         .post(format!("http://{hub_addr}/api/v1/rooms/general/messages"))
         .header("authorization", format!("Bearer {admin_token}"))
@@ -2110,9 +2173,59 @@ async fn daemon_retries_transient_session_commit_failure_before_next_dispatch() 
         .expect("post 2");
     assert_eq!(resp2.status(), reqwest::StatusCode::CREATED);
 
-    let mut turn2_posted = false;
     let d2 = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < d2 {
+        if commit_attempts.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(commit_attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        committed_runs.lock().expect("lock").len(),
+        1,
+        "Turn 2 commit failed on attempt 1 and must remain pending"
+    );
+
+    // Let >= 3 heartbeats fire while Turn 2 is pending and verify hub's `context_pct` stays `25.0`
+    // (NOT overwritten back to Turn 1's `10.0`, `REQ-054 R3`).
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    let workers_val: Value = http
+        .get(format!("http://{hub_addr}/api/v1/workers"))
+        .header("authorization", format!("Bearer {admin_token}"))
+        .send()
+        .await
+        .expect("get workers")
+        .json()
+        .await
+        .expect("workers json");
+    let worker_entry = workers_val["workers"]
+        .as_array()
+        .expect("workers")
+        .iter()
+        .find(|w| w["worker_id"] == "retry-commit-worker")
+        .expect("worker present");
+    let hub_pct = worker_entry["context_pct"]
+        .as_f64()
+        .expect("hub context_pct present");
+    assert!(
+        (hub_pct - 25.0).abs() < 0.1,
+        "heartbeat during pending commit must NOT regress hub context_pct from 25.0 back to 10.0 (got {hub_pct})"
+    );
+
+    // Turn 3: before starting Turn 3, daemon retries Turn 2's pending commit -> succeeds -> Turn 3 runs!
+    let resp3 = http
+        .post(format!("http://{hub_addr}/api/v1/rooms/general/messages"))
+        .header("authorization", format!("Bearer {admin_token}"))
+        .json(&json!({ "body_md": "@retry-commit-worker turn 3" }))
+        .send()
+        .await
+        .expect("post 3");
+    assert_eq!(resp3.status(), reqwest::StatusCode::CREATED);
+
+    let mut turn3_posted = false;
+    let d3 = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < d3 {
         let val: Value = http
             .get(format!("http://{hub_addr}/api/v1/rooms/general/messages"))
             .header("authorization", format!("Bearer {admin_token}"))
@@ -2124,28 +2237,216 @@ async fn daemon_retries_transient_session_commit_failure_before_next_dispatch() 
             .expect("json");
         if val["messages"]
             .as_array()
-            .is_some_and(|arr| arr.iter().any(|m| m["body_md"] == "COMMIT_TEST_TURN_2"))
+            .is_some_and(|arr| arr.iter().any(|m| m["body_md"] == "COMMIT_TEST_TURN_3"))
         {
-            turn2_posted = true;
+            turn3_posted = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     assert!(
-        turn2_posted,
-        "Turn 2 must succeed after pending commit retry"
+        turn3_posted,
+        "Turn 3 must succeed after Turn 2 pending commit retry"
     );
     assert!(
-        commit_attempts.load(Ordering::SeqCst) >= 2,
-        "Turn 1 pending commit must have been retried"
+        commit_attempts.load(Ordering::SeqCst) >= 3,
+        "Turn 2 pending commit must have been retried"
     );
     let handles = observed_handles.lock().expect("lock").clone();
-    assert_eq!(handles.len(), 2);
+    assert_eq!(handles.len(), 3);
     assert_eq!(handles[0], None);
+    assert_eq!(handles[1].as_deref(), Some("oai_sess_t1"));
     assert_eq!(
-        handles[1].as_deref(),
-        Some("oai_sess_durable"),
-        "Turn 2 must receive Turn 1's handle after retry succeeded"
+        handles[2].as_deref(),
+        Some("oai_sess_t2"),
+        "Turn 3 must receive Turn 2's handle after retry succeeded"
+    );
+
+    daemon_shutdown.cancel();
+    daemon_task.await.expect("join").expect("clean exit");
+    hub_shutdown.cancel();
+    let _ = hub_task.await;
+    let _ = std::fs::remove_dir_all(&worktree);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn daemon_rejects_ok_past_absolute_deadline_even_when_timer_task_has_not_preempted() {
+    // REQ-054 R2 regression:
+    // Run 1 crosses the absolute `run_timeout` deadline synchronously via blocking sleep inside
+    // `invoke` and immediately returns `Ok` BEFORE the separate supervisor timer task can be
+    // scheduled to flip the race latch. The daemon MUST still classify Run 1 as `TimedOut` via
+    // its single pre-computed `Instant` deadline, discard Run 1's session, and allow Run 2 to pass.
+    struct PastDeadlineImmediateOkAdapter {
+        calls: Arc<AtomicUsize>,
+        discarded_run_ids: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl AgentAdapter for PastDeadlineImmediateOkAdapter {
+        fn kind(&self) -> AdapterKind {
+            AdapterKind::OpenAiCompatible
+        }
+        fn model_id(&self) -> &str {
+            "past-deadline-ok-test"
+        }
+        fn supports_enforced_readonly_plan(&self) -> bool {
+            true
+        }
+        async fn invoke(
+            &self,
+            _req: AdapterInvokeRequest,
+            _cancel: CancellationToken,
+            _events: mpsc::Sender<AdapterEvent>,
+        ) -> Result<AdapterInvokeResult, AdapterError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // Intentionally block synchronously past the 80ms deadline without yielding so the
+                // separate timer task never wins the latch first (`REQ-054 R2`).
+                std::thread::sleep(Duration::from_millis(180));
+                Ok(AdapterInvokeResult {
+                    final_text: "PAST_DEADLINE_OK_MUST_NOT_POST".to_owned(),
+                    reasoning_text: None,
+                    session_handle: Some("sess-past-deadline".to_owned()),
+                    usage: None,
+                    context_metric: ContextMetric::Exact { pct: 5.0 },
+                })
+            } else {
+                Ok(AdapterInvokeResult {
+                    final_text: "RUN2_AFTER_ABSOLUTE_DEADLINE_OK".to_owned(),
+                    reasoning_text: None,
+                    session_handle: Some("sess-ok-2".to_owned()),
+                    usage: None,
+                    context_metric: ContextMetric::Exact { pct: 6.0 },
+                })
+            }
+        }
+        async fn discard_run_session(&self, run_id: &str) {
+            if let Ok(mut g) = self.discarded_run_ids.lock() {
+                g.push(run_id.to_owned());
+            }
+        }
+    }
+
+    let data_dir = make_temp_dir("dot-nexus-r2-abs-hub");
+    let worktree = make_temp_dir("dot-nexus-r2-abs-wt");
+    let store = HubStore::in_memory().expect("store");
+    let (state, _pub) = AppState::with_defaults(
+        HubConfig {
+            data_dir: data_dir.clone(),
+            bind_host: "127.0.0.1".to_owned(),
+            auth_enabled: true,
+            tls_enabled: false,
+            is_up_mode: true,
+            save_tokens: false,
+            allow_insecure_http: false,
+            ..HubConfig::default()
+        },
+        store,
+    );
+    let boot = state.auth.bootstrap().await.expect("bootstrap");
+    let admin_token = boot.initial_admin_token.expect("admin").expose().to_owned();
+    let worker_token = boot.initial_worker_token.expect("worker");
+    let state = Arc::new(state);
+    let server = BoundHubServer::bind("127.0.0.1", 0, build_router(Arc::clone(&state)), None)
+        .await
+        .expect("bind");
+    let hub_addr = server.local_addr();
+    let hub_shutdown = CancellationToken::new();
+    let hub_task = {
+        let s = hub_shutdown.clone();
+        tokio::spawn(async move {
+            let _ = server.serve_until(s).await;
+        })
+    };
+
+    let discarded = Arc::new(Mutex::new(Vec::new()));
+    let adapter = Arc::new(PastDeadlineImmediateOkAdapter {
+        calls: Arc::new(AtomicUsize::new(0)),
+        discarded_run_ids: Arc::clone(&discarded),
+    });
+
+    let mut cfg = AgentDaemonConfig::with_defaults(
+        format!("http://{hub_addr}"),
+        "abs-deadline-worker",
+        AdapterKind::OpenAiCompatible,
+        &worktree,
+    );
+    cfg.worker_token = Some(worker_token);
+    cfg.run_timeout = Duration::from_millis(80);
+    let daemon = AgentDaemon::with_adapter(cfg, adapter);
+    let mut rx = daemon.subscribe_state();
+    let daemon_shutdown = CancellationToken::new();
+    let daemon_task = {
+        let d = daemon.clone();
+        let s = daemon_shutdown.clone();
+        tokio::spawn(async move { d.run_until(s).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if rx.borrow().connected {
+                break;
+            }
+            rx.changed().await.expect("state");
+        }
+    })
+    .await
+    .expect("connected");
+
+    let http = reqwest::Client::builder().no_proxy().build().expect("http");
+    for msg in [
+        "@abs-deadline-worker slow first",
+        "@abs-deadline-worker fast second",
+    ] {
+        let resp = http
+            .post(format!("http://{hub_addr}/api/v1/rooms/general/messages"))
+            .header("authorization", format!("Bearer {admin_token}"))
+            .json(&json!({ "body_md": msg }))
+            .send()
+            .await
+            .expect("post");
+        assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+    }
+
+    let mut msgs_snapshot = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < deadline {
+        let val: Value = http
+            .get(format!("http://{hub_addr}/api/v1/rooms/general/messages"))
+            .header("authorization", format!("Bearer {admin_token}"))
+            .send()
+            .await
+            .expect("get")
+            .json()
+            .await
+            .expect("json");
+        let arr = val["messages"].as_array().cloned().unwrap_or_default();
+        if arr
+            .iter()
+            .any(|m| m["body_md"] == "RUN2_AFTER_ABSOLUTE_DEADLINE_OK")
+        {
+            msgs_snapshot = arr;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    assert!(
+        msgs_snapshot
+            .iter()
+            .any(|m| m["body_md"] == "RUN2_AFTER_ABSOLUTE_DEADLINE_OK"),
+        "Run 2 must complete normally"
+    );
+    assert!(
+        !msgs_snapshot.iter().any(|m| m["body_md"]
+            .as_str()
+            .unwrap_or("")
+            .contains("PAST_DEADLINE_OK_MUST_NOT_POST")),
+        "Ok returned past the absolute deadline MUST be rejected as TimedOut even without timer preemption"
+    );
+    assert!(
+        !discarded.lock().expect("lock").is_empty(),
+        "past-deadline Run 1 must discard its staged session"
     );
 
     daemon_shutdown.cancel();
