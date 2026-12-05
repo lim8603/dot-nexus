@@ -142,10 +142,10 @@
 | 경로 | 메서드 | 요청 / 응답 핵심 |
 |---|---|---|
 | `/api/v1/locks` | `GET` | 전체 활성 락(`lease_id` 포함), 자원별 FIFO `waiters` 배열, 및 서버 락 커밋 단조 리비전 `revision` (`hub_state.lock_revision`, `REQ-045 R2`) 반환 |
-| `/api/v1/locks/:resource/acquire` | `POST` | `{ "reason": "...", "ttl_sec": 300, "wait_timeout_sec": 30, "queue_timeout_sec": 600 }` → `200 { "status": "acquired", "lock": { ..., "lease_id": 42 } }` 또는 `{ "status": "queued", "position": 2, "owner": {...}, "expires_at": "..." }` (`Planning`/`AwaitingApproval` 미션 실행 중에는 락 획득 차단, `R5`) |
+| `/api/v1/locks/:resource/acquire` | `POST` | `{ "reason": "...", "ttl_sec": 300, "wait_timeout_sec": 30, "queue_timeout_sec": 600, "request_id"?: "..." }` → `200 { "status": "acquired", "lock": { ..., "lease_id": 42 } }` 또는 `{ "status": "queued", "position": 2, "owner": {...}, "expires_at": "..." }` (`Planning`/`AwaitingApproval` 미션 실행 중에는 락 획득 차단, `R5`; 선택 `request_id` 지정 시 신규 대기·획득·승격을 해당 호출에 원자 귀속, `REQ-057 R1`) |
 | `/api/v1/locks/:resource/renew` | `POST` | `{ "lease_id": 42, "ttl_sec": 300 }` → `200 Lock` (비소유자 `403`, 구 점유 `409 ERR_STALE_LEASE`, `R3`) |
 | `/api/v1/locks/:resource/release` | `POST` | `{ "lease_id": 42 }` → `200 { "released": true, "promoted_worker_id": "...", "promoted_lease_id": 43 }` (비소유자 `403`, 구 점유 `409 ERR_STALE_LEASE`, `R3`) |
-| `/api/v1/locks/:resource/wait` | `DELETE` | 현재 인증 워커의 대기 큐 자진 취소 |
+| `/api/v1/locks/:resource/wait` | `DELETE` | 현재 인증 워커의 대기 큐 자진 취소. 선택 쿼리 `?request_id=<id>&release_if_acquired=<bool>` 지정 시 단일 트랜잭션에서 취소 툼스톤을 기록하고 해당 `request_id`가 생성한 대기 행(및 `release_if_acquired=true`일 때 해당 `request_id`로 획득/승격된 락)만 원자 롤백하며 이전 순번·기존 소유권은 보존 (`REQ-057 R1`; `request_id` 없이 `release_if_acquired=true`는 `400 ERR_VALIDATION`) |
 
 ### 2.5 워커 · 업무 이력 · 핸드오프 · 스킬·평가·리더보드
 
