@@ -44,7 +44,9 @@ impl HubRestClient {
         let (base_url, _is_tls) = build_hub_http_url(hub_url, allow_insecure_http)?;
         let rustls_cfg = build_rustls_client_config(tls_ca, tls_pin)?;
 
-        let mut builder = reqwest::Client::builder().no_proxy();
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none());
         if let Some(cfg) = rustls_cfg {
             builder = builder.use_preconfigured_tls((*cfg).clone());
         } else {
@@ -178,6 +180,12 @@ async fn execute_json_request<T: DeserializeOwned>(
     };
 
     let status = response.status();
+    if status.is_redirection() {
+        return Err(DomainError::validation(format!(
+            "Hub REST endpoint returned unexpected HTTP {} redirect; automatic redirects are disabled to preserve transport and token boundaries.",
+            status.as_u16()
+        )));
+    }
     let bytes = read_bounded_body(response, cancel).await?;
 
     if !status.is_success() {

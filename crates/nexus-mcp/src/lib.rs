@@ -13,7 +13,10 @@ use nexus_protocol::mcp::{
 use nexus_protocol::{DomainError, ErrorCode, MCP_PROTOCOL_VERSION};
 use serde_json::json;
 
-pub use server::{McpServer, McpServerConfig, parse_jsonrpc_line};
+pub use server::{
+    DEFAULT_MAX_CONCURRENT_TOOL_CALLS, JSONRPC_ERR_SERVER_OVERLOADED, MAX_JSONRPC_BATCH_SIZE,
+    McpServer, McpServerConfig, ParsedJsonRpcMessage, parse_jsonrpc_line, parse_jsonrpc_message,
+};
 pub use session::{
     ActiveMcpSession, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_SESSION_READY_TIMEOUT,
     DEFAULT_WS_PING_INTERVAL, DEFAULT_WS_PONG_TIMEOUT, McpSessionHandle, McpSessionState,

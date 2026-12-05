@@ -1,6 +1,8 @@
 //! `v0.1` base 10 MCP tool definitions, input validation, and Hub REST dispatch
 //! (`interface_contract.md` §4, `ADR-004`, `BR-007`, `TASK-011`).
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nexus_protocol::mcp::{McpMilestoneGate, McpToolDefinition};
@@ -20,6 +22,9 @@ use crate::client::{
 };
 
 const MAX_POST_BODY_BYTES: usize = 256 * 1024;
+const MAX_SLUG_BYTES: usize = 64;
+const MAX_LOCK_REASON_BYTES: usize = 512;
+const SLUG_JSON_PATTERN: &str = "^[a-z0-9][a-z0-9_-]{0,63}$";
 const MIN_LOCK_TTL_SEC: u64 = 10;
 const MAX_LOCK_TTL_SEC: u64 = 3_600;
 const DEFAULT_WAIT_TIMEOUT_SEC: u64 = 30;
@@ -27,6 +32,58 @@ const MAX_WAIT_TIMEOUT_SEC: u64 = 120;
 const MIN_QUEUE_TIMEOUT_SEC: u64 = 10;
 const MAX_QUEUE_TIMEOUT_SEC: u64 = 3_600;
 const MAX_INBOX_LIMIT: usize = 200;
+const CANCEL_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
+const CANCEL_ACQUIRE_SETTLE_GRACE: Duration = Duration::from_millis(500);
+
+/// Coordinates per-resource `acquire_lock` execution and cancellation cleanup (`REQ-056 R2`).
+///
+/// - Serializes concurrent `acquire_lock` + cancellation cleanup per `resource` so a cancelled
+///   request never deletes a subsequent request's waiter row.
+/// - Tracks `lease_id`s already delivered to the MCP host so cancellation/promotion races only
+///   release newly promoted undelivered leases and never touch already-delivered locks.
+#[derive(Debug, Default)]
+pub(crate) struct LockCoordinationState {
+    resource_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    delivered_leases: Mutex<HashMap<String, u64>>,
+}
+
+impl LockCoordinationState {
+    fn resource_gate(&self, resource: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self
+            .resource_gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            map.entry(resource.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    fn delivered_lease(&self, resource: &str) -> Option<u64> {
+        self.delivered_leases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(resource)
+            .copied()
+    }
+
+    fn record_delivered_lease(&self, resource: &str, lease_id: u64) {
+        self.delivered_leases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(resource.to_owned(), lease_id);
+    }
+
+    fn clear_delivered_lease(&self, resource: &str, lease_id: u64) {
+        let mut map = self
+            .delivered_leases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if map.get(resource).copied() == Some(lease_id) {
+            map.remove(resource);
+        }
+    }
+}
 
 /// Outcome classification for executing a registered MCP tool.
 #[derive(Debug)]
@@ -61,8 +118,8 @@ pub fn v0_1_base_tool_definitions() -> Vec<McpToolDefinition> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "room_id": { "type": "string", "description": "Target room slug (e.g. 'general')." },
-                    "body_md": { "type": "string", "description": "Markdown message body (<= 256 KiB)." },
+                    "room_id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": SLUG_JSON_PATTERN, "description": "Target room slug (e.g. 'general')." },
+                    "body_md": { "type": "string", "minLength": 1, "maxLength": 262144, "description": "Markdown message body (<= 256 KiB)." },
                     "thread_id": { "type": "string", "description": "Optional thread ID within the same room." }
                 },
                 "required": ["room_id", "body_md"],
@@ -76,7 +133,7 @@ pub fn v0_1_base_tool_definitions() -> Vec<McpToolDefinition> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "room_id": { "type": "string", "description": "Target room slug." },
+                    "room_id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": SLUG_JSON_PATTERN, "description": "Target room slug." },
                     "after_seq": { "type": "integer", "minimum": 0, "description": "Return messages strictly after this sequence ID." },
                     "thread_id": { "type": "string", "description": "Optional thread ID within the same room." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum number of messages (1..=200)." }
@@ -102,8 +159,8 @@ pub fn v0_1_base_tool_definitions() -> Vec<McpToolDefinition> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "resource": { "type": "string", "description": "Shared resource slug (e.g. 'docker', 'build')." },
-                    "reason": { "type": "string", "description": "Optional human-readable reason for holding the lock." },
+                    "resource": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": SLUG_JSON_PATTERN, "description": "Shared resource slug (e.g. 'docker', 'build')." },
+                    "reason": { "type": "string", "maxLength": 512, "description": "Optional human-readable reason for holding the lock (<= 512 bytes, no NUL)." },
                     "ttl_sec": { "type": "integer", "minimum": 10, "maximum": 3600, "description": "Lock TTL in seconds (default 300)." },
                     "wait_timeout_sec": { "type": "integer", "minimum": 0, "maximum": 120, "description": "Bounded wait duration in seconds when queued (default 30)." },
                     "queue_timeout_sec": { "type": "integer", "minimum": 10, "maximum": 3600, "description": "FIFO queue residency timeout in seconds (default 600)." }
@@ -119,7 +176,7 @@ pub fn v0_1_base_tool_definitions() -> Vec<McpToolDefinition> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "resource": { "type": "string", "description": "Shared resource slug." }
+                    "resource": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": SLUG_JSON_PATTERN, "description": "Shared resource slug." }
                 },
                 "required": ["resource"],
                 "additionalProperties": false
@@ -132,7 +189,7 @@ pub fn v0_1_base_tool_definitions() -> Vec<McpToolDefinition> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "resource": { "type": "string", "description": "Shared resource slug." },
+                    "resource": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": SLUG_JSON_PATTERN, "description": "Shared resource slug." },
                     "lease_id": { "type": "integer", "minimum": 1, "description": "Monotonic Fencing Token returned by acquire_lock." },
                     "ttl_sec": { "type": "integer", "minimum": 10, "maximum": 3600, "description": "Updated TTL in seconds (default 300)." }
                 },
@@ -147,7 +204,7 @@ pub fn v0_1_base_tool_definitions() -> Vec<McpToolDefinition> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "resource": { "type": "string", "description": "Shared resource slug." },
+                    "resource": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": SLUG_JSON_PATTERN, "description": "Shared resource slug." },
                     "lease_id": { "type": "integer", "minimum": 1, "description": "Monotonic Fencing Token returned by acquire_lock." }
                 },
                 "required": ["resource", "lease_id"],
@@ -171,9 +228,9 @@ pub fn v0_1_base_tool_definitions() -> Vec<McpToolDefinition> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "room_id": { "type": "string", "description": "Target room slug." },
+                    "room_id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": SLUG_JSON_PATTERN, "description": "Target room slug." },
                     "target_type": { "type": "string", "enum": ["worker", "human"], "description": "Leader target kind ('worker' or 'human')." },
-                    "target_id": { "type": "string", "description": "Target worker_id or human_id." },
+                    "target_id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": SLUG_JSON_PATTERN, "description": "Target worker_id or human_id." },
                     "reason": { "type": "string", "description": "Optional handoff reason." }
                 },
                 "required": ["room_id", "target_type", "target_id"],
@@ -269,9 +326,45 @@ fn parse_args<T: for<'de> Deserialize<'de>>(raw: Value) -> Result<T, ToolExecErr
         .map_err(|err| ToolExecError::InvalidParams(format!("Invalid tool arguments: {err}")))
 }
 
-fn validate_segment_param(name: &str, value: &str) -> Result<(), ToolExecError> {
-    validate_path_segment(value)
-        .map_err(|err| ToolExecError::InvalidParams(format!("Invalid '{name}': {}", err.message)))
+/// Validates a canonical hub slug (`^[a-z0-9][a-z0-9_-]{0,63}$`, matching `nexus-core`'s
+/// `validate_slug` and `validate_lock_resource_name`, `REQ-056 R6`).
+fn validate_slug_param(name: &str, value: &str) -> Result<(), ToolExecError> {
+    validate_path_segment(value).map_err(|err| {
+        ToolExecError::InvalidParams(format!("Invalid '{name}': {}", err.message))
+    })?;
+    if value.is_empty() || value.len() > MAX_SLUG_BYTES {
+        return Err(ToolExecError::InvalidParams(format!(
+            "Invalid '{name}': must be between 1 and {MAX_SLUG_BYTES} characters."
+        )));
+    }
+    let starts_alnum = value
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let all_valid = value
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+    if !starts_alnum || !all_valid {
+        return Err(ToolExecError::InvalidParams(format!(
+            "Invalid '{name}': must start with a lowercase ASCII letter or digit and use only [a-z0-9-_]."
+        )));
+    }
+    Ok(())
+}
+
+/// Validates lock reason text identically to `nexus-core`'s `validate_lock_reason` (`REQ-056 R6`).
+fn validate_lock_reason_param(raw: &str) -> Result<(), ToolExecError> {
+    if raw.contains('\0') {
+        return Err(ToolExecError::InvalidParams(
+            "Invalid 'reason': lock reason must not contain NUL characters.".to_owned(),
+        ));
+    }
+    if raw.trim().len() > MAX_LOCK_REASON_BYTES {
+        return Err(ToolExecError::InvalidParams(format!(
+            "Invalid 'reason': lock reason must be at most {MAX_LOCK_REASON_BYTES} bytes."
+        )));
+    }
+    Ok(())
 }
 
 /// Validates arguments for one of the 10 `v0.1` base tools BEFORE waiting for the WS session
@@ -283,7 +376,7 @@ pub(crate) fn parse_and_validate_tool_call(
     match tool_name {
         "post" => {
             let args: PostArgs = parse_args(raw_args)?;
-            validate_segment_param("room_id", &args.room_id)?;
+            validate_slug_param("room_id", &args.room_id)?;
             if args.body_md.trim().is_empty() {
                 return Err(ToolExecError::InvalidParams(
                     "'body_md' must not be empty.".to_owned(),
@@ -305,7 +398,7 @@ pub(crate) fn parse_and_validate_tool_call(
         }
         "read_inbox" => {
             let args: ReadInboxArgs = parse_args(raw_args)?;
-            validate_segment_param("room_id", &args.room_id)?;
+            validate_slug_param("room_id", &args.room_id)?;
             if let Some(after) = args.after_seq {
                 if after < 0 {
                     return Err(ToolExecError::InvalidParams(
@@ -335,7 +428,10 @@ pub(crate) fn parse_and_validate_tool_call(
         }
         "acquire_lock" => {
             let args: AcquireLockArgs = parse_args(raw_args)?;
-            validate_segment_param("resource", &args.resource)?;
+            validate_slug_param("resource", &args.resource)?;
+            if let Some(reason) = args.reason.as_deref() {
+                validate_lock_reason_param(reason)?;
+            }
             if let Some(ttl) = args.ttl_sec {
                 if !(MIN_LOCK_TTL_SEC..=MAX_LOCK_TTL_SEC).contains(&ttl) {
                     return Err(ToolExecError::InvalidParams(format!(
@@ -361,12 +457,12 @@ pub(crate) fn parse_and_validate_tool_call(
         }
         "cancel_lock_wait" => {
             let args: CancelLockWaitArgs = parse_args(raw_args)?;
-            validate_segment_param("resource", &args.resource)?;
+            validate_slug_param("resource", &args.resource)?;
             Ok(ValidatedToolCall::CancelLockWait(args))
         }
         "renew_lock" => {
             let args: RenewLockArgs = parse_args(raw_args)?;
-            validate_segment_param("resource", &args.resource)?;
+            validate_slug_param("resource", &args.resource)?;
             if args.lease_id == 0 {
                 return Err(ToolExecError::InvalidParams(
                     "'lease_id' must be >= 1.".to_owned(),
@@ -383,7 +479,7 @@ pub(crate) fn parse_and_validate_tool_call(
         }
         "release_lock" => {
             let args: ReleaseLockArgs = parse_args(raw_args)?;
-            validate_segment_param("resource", &args.resource)?;
+            validate_slug_param("resource", &args.resource)?;
             if args.lease_id == 0 {
                 return Err(ToolExecError::InvalidParams(
                     "'lease_id' must be >= 1.".to_owned(),
@@ -397,17 +493,13 @@ pub(crate) fn parse_and_validate_tool_call(
         }
         "transfer_leader" => {
             let args: TransferLeaderArgs = parse_args(raw_args)?;
-            validate_segment_param("room_id", &args.room_id)?;
+            validate_slug_param("room_id", &args.room_id)?;
             if args.target_type == LeaderType::None {
                 return Err(ToolExecError::InvalidParams(
                     "'target_type' must be 'worker' or 'human'.".to_owned(),
                 ));
             }
-            if args.target_id.trim().is_empty() {
-                return Err(ToolExecError::InvalidParams(
-                    "'target_id' must not be empty.".to_owned(),
-                ));
-            }
+            validate_slug_param("target_id", &args.target_id)?;
             Ok(ValidatedToolCall::TransferLeader(args))
         }
         "list_workers" => {
@@ -440,7 +532,10 @@ pub(crate) async fn execute_validated_tool_call(
     call: ValidatedToolCall,
     rest: &HubRestClient,
     conn_token: &SecretToken,
-    cancel: &CancellationToken,
+    worker_id: &str,
+    locks: &LockCoordinationState,
+    req_cancel: &CancellationToken,
+    server_shutdown: &CancellationToken,
 ) -> Result<Value, ToolExecError> {
     match call {
         ValidatedToolCall::Post(args) => {
@@ -455,7 +550,7 @@ pub(crate) async fn execute_validated_tool_call(
                     &req,
                     conn_token,
                     DEFAULT_REST_TIMEOUT,
-                    cancel,
+                    req_cancel,
                 )
                 .await
                 .map_err(ToolExecError::HubError)?;
@@ -484,7 +579,7 @@ pub(crate) async fn execute_validated_tool_call(
                     &query,
                     conn_token,
                     DEFAULT_REST_TIMEOUT,
-                    cancel,
+                    req_cancel,
                 )
                 .await
                 .map_err(ToolExecError::HubError)?;
@@ -508,7 +603,7 @@ pub(crate) async fn execute_validated_tool_call(
                     &[],
                     conn_token,
                     DEFAULT_REST_TIMEOUT,
-                    cancel,
+                    req_cancel,
                 )
                 .await
                 .map_err(ToolExecError::HubError)?;
@@ -520,30 +615,16 @@ pub(crate) async fn execute_validated_tool_call(
             })
         }
         ValidatedToolCall::AcquireLock(args) => {
-            let wait_sec = args.wait_timeout_sec.unwrap_or(DEFAULT_WAIT_TIMEOUT_SEC);
-            let http_timeout = Duration::from_secs(wait_sec) + BOUNDED_WAIT_TIMEOUT_MARGIN;
-            let req = AcquireLockRequest {
-                reason: args.reason,
-                ttl_sec: args.ttl_sec,
-                wait_timeout_sec: args.wait_timeout_sec,
-                queue_timeout_sec: args.queue_timeout_sec,
-            };
-            let resp: AcquireLockResponse = rest
-                .post_json(
-                    &["api", "v1", "locks", &args.resource, "acquire"],
-                    &req,
-                    conn_token,
-                    http_timeout,
-                    cancel,
-                )
-                .await
-                .map_err(ToolExecError::HubError)?;
-            serde_json::to_value(resp).map_err(|err| {
-                ToolExecError::HubError(DomainError::new(
-                    nexus_protocol::ErrorCode::ErrInternal,
-                    format!("Failed to serialize acquire_lock response: {err}"),
-                ))
-            })
+            execute_acquire_lock_with_cancel_cleanup(
+                args,
+                rest,
+                conn_token,
+                worker_id,
+                locks,
+                req_cancel,
+                server_shutdown,
+            )
+            .await
         }
         ValidatedToolCall::CancelLockWait(args) => {
             let resp: CancelLockWaitResponse = rest
@@ -551,7 +632,7 @@ pub(crate) async fn execute_validated_tool_call(
                     &["api", "v1", "locks", &args.resource, "wait"],
                     conn_token,
                     DEFAULT_REST_TIMEOUT,
-                    cancel,
+                    req_cancel,
                 )
                 .await
                 .map_err(ToolExecError::HubError)?;
@@ -573,10 +654,11 @@ pub(crate) async fn execute_validated_tool_call(
                     &req,
                     conn_token,
                     DEFAULT_REST_TIMEOUT,
-                    cancel,
+                    req_cancel,
                 )
                 .await
                 .map_err(ToolExecError::HubError)?;
+            locks.record_delivered_lease(&args.resource, lock.lease_id);
             Ok(json!({ "lock": lock }))
         }
         ValidatedToolCall::ReleaseLock(args) => {
@@ -589,10 +671,13 @@ pub(crate) async fn execute_validated_tool_call(
                     &req,
                     conn_token,
                     DEFAULT_REST_TIMEOUT,
-                    cancel,
+                    req_cancel,
                 )
                 .await
                 .map_err(ToolExecError::HubError)?;
+            if resp.released {
+                locks.clear_delivered_lease(&args.resource, args.lease_id);
+            }
             serde_json::to_value(resp).map_err(|err| {
                 ToolExecError::HubError(DomainError::new(
                     nexus_protocol::ErrorCode::ErrInternal,
@@ -607,7 +692,7 @@ pub(crate) async fn execute_validated_tool_call(
                     &[],
                     conn_token,
                     DEFAULT_REST_TIMEOUT,
-                    cancel,
+                    req_cancel,
                 )
                 .await
                 .map_err(ToolExecError::HubError)?;
@@ -630,7 +715,7 @@ pub(crate) async fn execute_validated_tool_call(
                     &req,
                     conn_token,
                     DEFAULT_REST_TIMEOUT,
-                    cancel,
+                    req_cancel,
                 )
                 .await
                 .map_err(ToolExecError::HubError)?;
@@ -643,7 +728,7 @@ pub(crate) async fn execute_validated_tool_call(
                     &[],
                     conn_token,
                     DEFAULT_REST_TIMEOUT,
-                    cancel,
+                    req_cancel,
                 )
                 .await
                 .map_err(ToolExecError::HubError)?;
@@ -655,4 +740,214 @@ pub(crate) async fn execute_validated_tool_call(
             })
         }
     }
+}
+
+/// Executes `acquire_lock` under the per-resource gate so `notifications/cancelled` atomically
+/// removes any hub FIFO waiter created by this request and releases any undelivered lease won in
+/// a cancel/promotion race without ever disturbing prior delivered leases or subsequent requests
+/// (`REQ-056 R2`).
+async fn execute_acquire_lock_with_cancel_cleanup(
+    args: AcquireLockArgs,
+    rest: &HubRestClient,
+    conn_token: &SecretToken,
+    worker_id: &str,
+    locks: &LockCoordinationState,
+    req_cancel: &CancellationToken,
+    server_shutdown: &CancellationToken,
+) -> Result<Value, ToolExecError> {
+    let gate = locks.resource_gate(&args.resource);
+    let _resource_guard = tokio::select! {
+        biased;
+        () = req_cancel.cancelled() => {
+            return Err(ToolExecError::HubError(DomainError::new(
+                nexus_protocol::ErrorCode::ErrStaleConnection,
+                "MCP acquire_lock request cancelled prior to hub submission.",
+            )));
+        }
+        guard = gate.lock_owned() => guard,
+    };
+
+    let prior_delivered_lease = locks.delivered_lease(&args.resource);
+    let wait_sec = args.wait_timeout_sec.unwrap_or(DEFAULT_WAIT_TIMEOUT_SEC);
+    let http_timeout = Duration::from_secs(wait_sec) + BOUNDED_WAIT_TIMEOUT_MARGIN;
+    let resource = args.resource;
+    let req = AcquireLockRequest {
+        reason: args.reason,
+        ttl_sec: args.ttl_sec,
+        wait_timeout_sec: args.wait_timeout_sec,
+        queue_timeout_sec: args.queue_timeout_sec,
+    };
+
+    // Drive the HTTP `POST /acquire` against `server_shutdown` (NOT `req_cancel`) so that on
+    // `notifications/cancelled` while the WS connection remains alive we can deterministically
+    // delete the hub FIFO waiter and observe whether a concurrent promotion occurred.
+    let acquire_segments = ["api", "v1", "locks", resource.as_str(), "acquire"];
+    let acquire_fut = rest.post_json::<AcquireLockRequest, AcquireLockResponse>(
+        &acquire_segments,
+        &req,
+        conn_token,
+        http_timeout,
+        server_shutdown,
+    );
+    tokio::pin!(acquire_fut);
+
+    let outcome = tokio::select! {
+        biased;
+        () = req_cancel.cancelled() => {
+            // If the whole server is shutting down (stdio EOF / SIGTERM), closing WS purges all
+            // waiters on the hub automatically; skip extra REST traffic.
+            if !server_shutdown.is_cancelled() {
+                // 1. Remove the hub FIFO waiter first; this atomically deletes `lock_waiters` and
+                //    wakes the hub's bounded-wait loop immediately (`WaitInspectOutcome::Removed`).
+                let _ = rest
+                    .delete_json::<CancelLockWaitResponse>(
+                        &["api", "v1", "locks", &resource, "wait"],
+                        conn_token,
+                        CANCEL_CLEANUP_TIMEOUT,
+                        server_shutdown,
+                    )
+                    .await;
+
+                // 2. Settle the in-flight `POST /acquire` briefly to detect whether promotion or
+                //    late queueing raced with `DELETE /wait`.
+                match tokio::time::timeout(CANCEL_ACQUIRE_SETTLE_GRACE, &mut acquire_fut).await {
+                    Ok(Ok(AcquireLockResponse::Acquired { lock })) => {
+                        release_if_undelivered_lease(
+                            rest,
+                            conn_token,
+                            &resource,
+                            lock.lease_id,
+                            prior_delivered_lease,
+                            server_shutdown,
+                        )
+                        .await;
+                    }
+                    Ok(Ok(AcquireLockResponse::Queued { .. })) => {
+                        // Rare in-flight race where `POST /acquire` enqueued after the first
+                        // `DELETE /wait`; issue a follow-up removal while still holding the gate.
+                        let _ = rest
+                            .delete_json::<CancelLockWaitResponse>(
+                                &["api", "v1", "locks", &resource, "wait"],
+                                conn_token,
+                                CANCEL_CLEANUP_TIMEOUT,
+                                server_shutdown,
+                            )
+                            .await;
+                    }
+                    Ok(Err(_)) => {}
+                    Err(_elapsed) => {
+                        // Drop the HTTP wait and perform a final check for any undelivered lease
+                        // or residual waiter while still holding the per-resource gate.
+                        let _ = rest
+                            .delete_json::<CancelLockWaitResponse>(
+                                &["api", "v1", "locks", &resource, "wait"],
+                                conn_token,
+                                CANCEL_CLEANUP_TIMEOUT,
+                                server_shutdown,
+                            )
+                            .await;
+                        if let Ok(lock_list) = rest
+                            .get_json::<LockListResponse>(
+                                &["api", "v1", "locks"],
+                                &[],
+                                conn_token,
+                                CANCEL_CLEANUP_TIMEOUT,
+                                server_shutdown,
+                            )
+                            .await
+                        {
+                            if let Some(owned) = lock_list.locks.iter().find(|l| {
+                                l.resource_name == resource && l.owner_worker_id == worker_id
+                            }) {
+                                release_if_undelivered_lease(
+                                    rest,
+                                    conn_token,
+                                    &resource,
+                                    owned.lease_id,
+                                    prior_delivered_lease,
+                                    server_shutdown,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }
+            }
+            return Err(ToolExecError::HubError(DomainError::new(
+                nexus_protocol::ErrorCode::ErrStaleConnection,
+                "MCP acquire_lock request cancelled by client.",
+            )));
+        }
+        res = &mut acquire_fut => res,
+    };
+
+    let resp = outcome.map_err(ToolExecError::HubError)?;
+
+    // Final check in case `notifications/cancelled` arrived concurrently with `acquire_fut`
+    // resolving: never leak an undelivered newly acquired lease if we will suppress the response.
+    if req_cancel.is_cancelled() {
+        if !server_shutdown.is_cancelled() {
+            match &resp {
+                AcquireLockResponse::Acquired { lock } => {
+                    release_if_undelivered_lease(
+                        rest,
+                        conn_token,
+                        &resource,
+                        lock.lease_id,
+                        prior_delivered_lease,
+                        server_shutdown,
+                    )
+                    .await;
+                }
+                AcquireLockResponse::Queued { .. } => {
+                    let _ = rest
+                        .delete_json::<CancelLockWaitResponse>(
+                            &["api", "v1", "locks", &resource, "wait"],
+                            conn_token,
+                            CANCEL_CLEANUP_TIMEOUT,
+                            server_shutdown,
+                        )
+                        .await;
+                }
+            }
+        }
+        return Err(ToolExecError::HubError(DomainError::new(
+            nexus_protocol::ErrorCode::ErrStaleConnection,
+            "MCP acquire_lock request cancelled prior to response delivery.",
+        )));
+    }
+
+    if let AcquireLockResponse::Acquired { ref lock } = resp {
+        locks.record_delivered_lease(&resource, lock.lease_id);
+    }
+
+    serde_json::to_value(resp).map_err(|err| {
+        ToolExecError::HubError(DomainError::new(
+            nexus_protocol::ErrorCode::ErrInternal,
+            format!("Failed to serialize acquire_lock response: {err}"),
+        ))
+    })
+}
+
+async fn release_if_undelivered_lease(
+    rest: &HubRestClient,
+    conn_token: &SecretToken,
+    resource: &str,
+    lease_id: u64,
+    prior_delivered_lease: Option<u64>,
+    server_shutdown: &CancellationToken,
+) {
+    if Some(lease_id) == prior_delivered_lease {
+        // Already owned and delivered to the host before this cancelled call; preserve it!
+        return;
+    }
+    let _ = rest
+        .post_json::<ReleaseLockRequest, ReleaseLockResponse>(
+            &["api", "v1", "locks", resource, "release"],
+            &ReleaseLockRequest { lease_id },
+            conn_token,
+            CANCEL_CLEANUP_TIMEOUT,
+            server_shutdown,
+        )
+        .await;
 }

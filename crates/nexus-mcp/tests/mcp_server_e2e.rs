@@ -10,21 +10,26 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use futures_util::{SinkExt, StreamExt};
 use nexus_core::domain::model::HubConfig;
 use nexus_core::infra::fs::NexusDataDir;
 use nexus_core::infra::store::HubStore;
 use nexus_core::infra::tls::{TlsConfig, prepare_tls_runtime};
 use nexus_core::{AppState, BoundHubServer, build_router};
-use nexus_mcp::{McpServer, McpServerConfig, McpSessionState};
+use nexus_mcp::{JSONRPC_ERR_SERVER_OVERLOADED, McpServer, McpServerConfig, McpSessionState};
 use nexus_protocol::mcp::{
     JSONRPC_ERR_INVALID_PARAMS, JSONRPC_ERR_INVALID_REQUEST, JSONRPC_ERR_METHOD_NOT_FOUND,
     JSONRPC_ERR_PARSE,
 };
-use nexus_protocol::{ErrorCode, MCP_PROTOCOL_VERSION, SecretToken, new_uuid_v7};
+use nexus_protocol::ws::{WorkerRegisteredPayload, WorkerServerFrame};
+use nexus_protocol::{
+    ErrorCode, KillSwitchStateDto, MCP_PROTOCOL_VERSION, SecretToken, new_uuid_v7,
+};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -893,5 +898,613 @@ async fn mcp_tls_ca_and_pin_work_over_https_wss_and_non_loopback_plaintext_is_re
     bad_client.shutdown.cancel();
     bad_client.close_stdin_and_join().await;
 
+    hub.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// REQ-056 R1~R6 Targeted Regression Tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn mcp_2025_03_26_batch_requests_notifications_and_element_errors() {
+    let hub = TestHub::start(false).await;
+    let mut cfg = McpServerConfig::with_defaults(hub.base_url(), "mcp-batch");
+    cfg.worker_token = Some(hub.worker_token.clone());
+
+    let mut client = McpClientHarness::spawn(cfg).await;
+    client.wait_connected().await;
+
+    // 1. Standalone initialize succeeds.
+    client
+        .send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        }))
+        .await;
+    let init_resp = client.recv_json().await;
+    assert_eq!(init_resp["id"], 1);
+    assert_eq!(init_resp["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+
+    // 2. Empty batch `[]` -> single `-32600 Invalid Request`.
+    client.send_raw_line("[]").await;
+    let empty_err = client.recv_json().await;
+    assert_eq!(empty_err["id"], Value::Null);
+    assert_eq!(empty_err["error"]["code"], JSONRPC_ERR_INVALID_REQUEST);
+
+    // 3. Notification-only batch -> MUST emit zero response lines; following `ping` comes next.
+    client
+        .send_json(&json!([
+            { "jsonrpc": "2.0", "method": "notifications/initialized" },
+            { "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 999 } }
+        ]))
+        .await;
+    client
+        .send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": "after-notif-batch",
+            "method": "ping"
+        }))
+        .await;
+    let after_notif = client.recv_json().await;
+    assert_eq!(after_notif["id"], "after-notif-batch");
+    assert_eq!(after_notif["result"], json!({}));
+
+    // 4. Mixed batch: valid `ping`, omitted-id notification, valid `tools/call` (`list_rooms`),
+    //    disallowed batched `initialize`, and invalid element (`id: null`).
+    client
+        .send_json(&json!([
+            { "jsonrpc": "2.0", "id": "b-ping", "method": "ping" },
+            { "jsonrpc": "2.0", "method": "notifications/initialized" },
+            {
+                "jsonrpc": "2.0",
+                "id": "b-rooms",
+                "method": "tools/call",
+                "params": { "name": "list_rooms", "arguments": {} }
+            },
+            { "jsonrpc": "2.0", "id": "b-init", "method": "initialize", "params": {} },
+            { "jsonrpc": "2.0", "id": null, "method": "ping" }
+        ]))
+        .await;
+    let batch_resp = client.recv_json().await;
+    let arr = batch_resp
+        .as_array()
+        .expect("mixed batch must return a JSON array");
+    // Notification omitted -> exactly 4 responses.
+    assert_eq!(arr.len(), 4);
+    assert_eq!(arr[0]["id"], "b-ping");
+    assert_eq!(arr[0]["result"], json!({}));
+    assert_eq!(arr[1]["id"], "b-rooms");
+    assert_eq!(arr[1]["result"]["isError"], false);
+    assert!(
+        arr[1]["result"]["structuredContent"]["rooms"]
+            .as_array()
+            .expect("rooms")
+            .iter()
+            .any(|r| r["room_id"] == "general")
+    );
+    assert_eq!(arr[2]["id"], "b-init");
+    assert_eq!(arr[2]["error"]["code"], JSONRPC_ERR_INVALID_REQUEST);
+    assert_eq!(arr[3]["id"], Value::Null);
+    assert_eq!(arr[3]["error"]["code"], JSONRPC_ERR_INVALID_REQUEST);
+
+    client.close_stdin_and_join().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_cancel_acquire_lock_removes_hub_fifo_waiter_while_connected() {
+    let hub = TestHub::start(false).await;
+    let mut cfg_h = McpServerConfig::with_defaults(hub.base_url(), "mcp-r2-holder");
+    cfg_h.worker_token = Some(hub.worker_token.clone());
+    let mut cfg_w = McpServerConfig::with_defaults(hub.base_url(), "mcp-r2-waiter");
+    cfg_w.worker_token = Some(hub.worker_token.clone());
+
+    let mut holder = McpClientHarness::spawn(cfg_h).await;
+    let mut waiter = McpClientHarness::spawn(cfg_w).await;
+    holder.wait_connected().await;
+    waiter.wait_connected().await;
+
+    // Holder acquires `r2-lock`.
+    let acq = holder
+        .call_tool(
+            json!(1),
+            "acquire_lock",
+            json!({ "resource": "r2-lock", "ttl_sec": 120 }),
+        )
+        .await;
+    let lease_1 = acq["result"]["structuredContent"]["lock"]["lease_id"]
+        .as_u64()
+        .expect("lease_1");
+
+    // Waiter enters a 30s Bounded Wait on `r2-lock`.
+    waiter
+        .send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": "r2-cancel-acq",
+            "method": "tools/call",
+            "params": {
+                "name": "acquire_lock",
+                "arguments": { "resource": "r2-lock", "wait_timeout_sec": 30 }
+            }
+        }))
+        .await;
+
+    let q_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_waiter = false;
+    while tokio::time::Instant::now() < q_deadline {
+        let locks = holder.call_tool(json!(2), "list_locks", json!({})).await;
+        if locks["result"]["structuredContent"]["waiters"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|e| e["worker_id"] == "mcp-r2-waiter"))
+        {
+            saw_waiter = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(saw_waiter, "waiter must be registered in hub lock_waiters");
+
+    // Cancel `r2-cancel-acq` while KEEPING waiter's stdio + WS session CONNECTED (`REQ-056 R2`).
+    waiter
+        .send_json(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": "r2-cancel-acq", "reason": "user aborted" }
+        }))
+        .await;
+
+    // Wait until hub removes `mcp-r2-waiter` from `lock_waiters` while WS stays alive!
+    let rm_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut removed = false;
+    while tokio::time::Instant::now() < rm_deadline {
+        let locks = holder.call_tool(json!(3), "list_locks", json!({})).await;
+        let still_queued = locks["result"]["structuredContent"]["waiters"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|e| e["worker_id"] == "mcp-r2-waiter"));
+        if !still_queued {
+            removed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        removed,
+        "notifications/cancelled MUST delete hub FIFO waiter row while WS connection stays alive"
+    );
+
+    // Holder releases `r2-lock` -> MUST NOT promote cancelled `mcp-r2-waiter`!
+    let rel = holder
+        .call_tool(
+            json!(4),
+            "release_lock",
+            json!({ "resource": "r2-lock", "lease_id": lease_1 }),
+        )
+        .await;
+    assert_eq!(rel["result"]["isError"], false);
+    assert_eq!(
+        rel["result"]["structuredContent"]["promoted_worker_id"],
+        Value::Null,
+        "cancelled waiter must NEVER be promoted to lock owner"
+    );
+
+    let final_locks = holder.call_tool(json!(5), "list_locks", json!({})).await;
+    assert!(
+        final_locks["result"]["structuredContent"]["locks"]
+            .as_array()
+            .expect("locks")
+            .is_empty(),
+        "no zombie lock may remain after cancelled waiter"
+    );
+
+    // Normal Bounded Wait expiry (NOT cancelled) MUST still return `queued` and preserve position.
+    let acq2 = holder
+        .call_tool(
+            json!(6),
+            "acquire_lock",
+            json!({ "resource": "r2-lock", "ttl_sec": 120 }),
+        )
+        .await;
+    assert_eq!(acq2["result"]["structuredContent"]["status"], "acquired");
+
+    let normal_exp = waiter
+        .call_tool(
+            json!(7),
+            "acquire_lock",
+            json!({ "resource": "r2-lock", "wait_timeout_sec": 0 }),
+        )
+        .await;
+    assert_eq!(normal_exp["result"]["isError"], false);
+    assert_eq!(
+        normal_exp["result"]["structuredContent"]["status"],
+        "queued"
+    );
+    assert_eq!(normal_exp["result"]["structuredContent"]["position"], 1);
+
+    holder.close_stdin_and_join().await;
+    waiter.close_stdin_and_join().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_saturated_tool_slots_keep_ping_cancel_and_eof_responsive() {
+    let hub = TestHub::start(false).await;
+    let mut cfg_h = McpServerConfig::with_defaults(hub.base_url(), "mcp-r3-holder");
+    cfg_h.worker_token = Some(hub.worker_token.clone());
+    let mut cfg_w = McpServerConfig::with_defaults(hub.base_url(), "mcp-r3-worker");
+    cfg_w.worker_token = Some(hub.worker_token.clone());
+    cfg_w.max_concurrent_tool_calls = 2;
+
+    let mut holder = McpClientHarness::spawn(cfg_h).await;
+    let mut worker = McpClientHarness::spawn(cfg_w).await;
+    holder.wait_connected().await;
+    worker.wait_connected().await;
+
+    for (idx, res) in ["sat-res-1", "sat-res-2"].iter().enumerate() {
+        let r = holder
+            .call_tool(
+                json!(idx + 1),
+                "acquire_lock",
+                json!({ "resource": res, "ttl_sec": 120 }),
+            )
+            .await;
+        assert_eq!(r["result"]["structuredContent"]["status"], "acquired");
+    }
+
+    // Saturate both tool slots (`max_concurrent_tool_calls = 2`) with Bounded Wait calls.
+    worker
+        .send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": "sat-1",
+            "method": "tools/call",
+            "params": { "name": "acquire_lock", "arguments": { "resource": "sat-res-1", "wait_timeout_sec": 30 } }
+        }))
+        .await;
+    worker
+        .send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": "sat-2",
+            "method": "tools/call",
+            "params": { "name": "acquire_lock", "arguments": { "resource": "sat-res-2", "wait_timeout_sec": 30 } }
+        }))
+        .await;
+
+    // Wait until both are active on the hub so both permits are held.
+    let d = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < d {
+        let locks = holder.call_tool(json!(10), "list_locks", json!({})).await;
+        let count = locks["result"]["structuredContent"]["waiters"]
+            .as_array()
+            .map_or(0, |arr| {
+                arr.iter()
+                    .filter(|w| w["worker_id"] == "mcp-r3-worker")
+                    .count()
+            });
+        if count == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 3rd tool call while saturated MUST return immediate overload error (`-32000`) without
+    // blocking the stdin loop (`REQ-056 R3`).
+    let over = worker
+        .call_tool(json!("sat-3-over"), "list_rooms", json!({}))
+        .await;
+    assert_eq!(over["id"], "sat-3-over");
+    assert_eq!(over["error"]["code"], JSONRPC_ERR_SERVER_OVERLOADED);
+
+    // `ping` while saturated MUST still respond immediately!
+    worker
+        .send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": "ping-under-saturation",
+            "method": "ping"
+        }))
+        .await;
+    let ping_ok = worker.recv_json().await;
+    assert_eq!(ping_ok["id"], "ping-under-saturation");
+    assert_eq!(ping_ok["result"], json!({}));
+
+    // Cancel `sat-1` via `notifications/cancelled` -> frees a slot -> next `list_rooms` succeeds!
+    worker
+        .send_json(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": "sat-1" }
+        }))
+        .await;
+
+    let free_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut succeeded = false;
+    while tokio::time::Instant::now() < free_deadline {
+        let try_call = worker
+            .call_tool(json!("after-cancel"), "list_rooms", json!({}))
+            .await;
+        if try_call
+            .get("result")
+            .is_some_and(|r| r["isError"] == false)
+        {
+            succeeded = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        succeeded,
+        "cancelling one saturated tool call must release its permit promptly"
+    );
+
+    worker.close_stdin_and_join().await;
+    holder.close_stdin_and_join().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_blocked_stdout_does_not_hang_shutdown_or_orphan_waiter_purge() {
+    let hub = TestHub::start(false).await;
+    let mut cfg_h = McpServerConfig::with_defaults(hub.base_url(), "mcp-r4-holder");
+    cfg_h.worker_token = Some(hub.worker_token.clone());
+    let mut holder = McpClientHarness::spawn(cfg_h).await;
+    holder.wait_connected().await;
+
+    let acq = holder
+        .call_tool(
+            json!(1),
+            "acquire_lock",
+            json!({ "resource": "r4-stalled", "ttl_sec": 120 }),
+        )
+        .await;
+    assert_eq!(acq["result"]["structuredContent"]["status"], "acquired");
+
+    // Create a tiny 64-byte stdout pipe and intentionally NEVER read from `_unread_stdout`!
+    let mut cfg_s = McpServerConfig::with_defaults(hub.base_url(), "mcp-r4-stalled");
+    cfg_s.worker_token = Some(hub.worker_token.clone());
+    let server = McpServer::try_new(cfg_s).expect("valid cfg");
+    let (mut stdin_w, stdin_r) = tokio::io::duplex(16 * 1024);
+    let (stdout_w, _unread_stdout) = tokio::io::duplex(64);
+    let (obs_tx, obs_rx) = oneshot::channel();
+    let shutdown = CancellationToken::new();
+    let s_shutdown = shutdown.clone();
+    let server_task = tokio::spawn(async move {
+        server
+            .serve_io(stdin_r, stdout_w, s_shutdown, Some(obs_tx))
+            .await
+    });
+    let mut session_rx = obs_rx.await.expect("obs");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if session_rx.borrow().is_connected() {
+                break;
+            }
+            session_rx.changed().await.expect("watch");
+        }
+    })
+    .await
+    .expect("connected");
+
+    // Enqueue a Bounded Wait on the hub AND flood stdout with large `tools/list` responses so the
+    // 64-byte unread stdout pipe blocks `write_all` completely.
+    let wait_req = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": "r4-wait",
+        "method": "tools/call",
+        "params": { "name": "acquire_lock", "arguments": { "resource": "r4-stalled", "wait_timeout_sec": 60 } }
+    }))
+    .expect("json");
+    stdin_w.write_all(wait_req.as_bytes()).await.expect("w");
+    stdin_w.write_all(b"\n").await.expect("nl");
+    stdin_w.flush().await.expect("fl");
+
+    let wait_seen_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut seen = false;
+    while tokio::time::Instant::now() < wait_seen_deadline {
+        let locks = holder.call_tool(json!(2), "list_locks", json!({})).await;
+        if locks["result"]["structuredContent"]["waiters"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|e| e["worker_id"] == "mcp-r4-stalled"))
+        {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(seen, "mcp-r4-stalled must be registered in hub waiters");
+
+    for i in 0..8 {
+        let req = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": i,
+            "method": "tools/list"
+        }))
+        .expect("json");
+        stdin_w.write_all(req.as_bytes()).await.expect("w");
+        stdin_w.write_all(b"\n").await.expect("nl");
+    }
+    stdin_w.flush().await.expect("fl");
+
+    // Close stdin (EOF) while stdout remains completely blocked/unread -> server MUST exit within
+    // bounded time AND close WS so hub purges the orphaned FIFO waiter (`REQ-056 R4`)!
+    drop(stdin_w);
+    let exit_res = tokio::time::timeout(Duration::from_secs(3), server_task)
+        .await
+        .expect("blocked stdout MUST NOT hang MCP server shutdown")
+        .expect("join");
+    exit_res.expect("clean shutdown");
+
+    let purge_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut purged = false;
+    while tokio::time::Instant::now() < purge_deadline {
+        let locks = holder.call_tool(json!(3), "list_locks", json!({})).await;
+        let still = locks["result"]["structuredContent"]["waiters"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|e| e["worker_id"] == "mcp-r4-stalled"));
+        if !still {
+            purged = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        purged,
+        "hub must purge orphaned waiter promptly even when MCP stdout was blocked"
+    );
+
+    holder.close_stdin_and_join().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_rest_client_disables_redirects_and_never_contacts_redirect_target() {
+    // 1. Target server that MUST receive 0 hits (simulates external/plaintext redirect target).
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind target");
+    let target_addr = target_listener.local_addr().expect("addr");
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let target_hits_bg = Arc::clone(&target_hits);
+    let target_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = target_listener.accept().await {
+            target_hits_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await;
+        }
+    });
+
+    // 2. Mock hub server: accepts `WS /ws/worker` registration with a valid `dnx_c_`, and returns
+    //    `302 Found` pointing to `target_addr` on any REST call (`REQ-056 R5`).
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock hub");
+    let mock_addr = mock_listener.local_addr().expect("mock addr");
+    let redirect_location = format!("http://{target_addr}/leaked");
+    let mock_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = mock_listener.accept().await {
+            let loc = redirect_location.clone();
+            tokio::spawn(async move {
+                let mut peek_buf = [0u8; 512];
+                let Ok(n) = stream.peek(&mut peek_buf).await else {
+                    return;
+                };
+                let head = String::from_utf8_lossy(&peek_buf[..n]);
+                if head.starts_with("GET /ws/worker") {
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                        if let Some(Ok(_reg)) = ws.next().await {
+                            let frame = WorkerServerFrame::Registered(WorkerRegisteredPayload {
+                                connection_id: "conn-redirect-test".to_owned(),
+                                conn_epoch: 1,
+                                conn_token: SecretToken::new("dnx_c_redirect_secret_123"),
+                                active_generation: 1,
+                                active_session_handle: None,
+                                assigned_skills: Vec::new(),
+                                pending_handoff: None,
+                                rebound_runs: Vec::new(),
+                                acknowledged_runs: Vec::new(),
+                                acknowledged_run_ids: Vec::new(),
+                                cancelled_run_ids: Vec::new(),
+                                unknown_run_ids: Vec::new(),
+                                kill_switch: KillSwitchStateDto::default(),
+                            });
+                            let txt = serde_json::to_string(&frame).expect("json");
+                            let _ = ws
+                                .send(tokio_tungstenite::tungstenite::Message::Text(txt.into()))
+                                .await;
+                            while let Some(Ok(_)) = ws.next().await {}
+                        }
+                    }
+                } else {
+                    let mut req_buf = [0u8; 2048];
+                    let _ = stream.read(&mut req_buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let cfg = McpServerConfig::with_defaults(format!("http://{mock_addr}"), "mcp-redir");
+    let mut client = McpClientHarness::spawn(cfg).await;
+    client.wait_connected().await;
+
+    let res = client.call_tool(json!(1), "list_rooms", json!({})).await;
+    assert_eq!(res["result"]["isError"], true);
+    assert!(
+        res["result"]["structuredContent"]["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("redirect"),
+        "expected redirect rejection error, got: {res}"
+    );
+    assert_eq!(
+        target_hits.load(Ordering::SeqCst),
+        0,
+        "REST client MUST NOT follow HTTP redirects or send dnx_c_ to redirect targets"
+    );
+
+    client.close_stdin_and_join().await;
+    mock_task.abort();
+    target_task.abort();
+}
+
+#[tokio::test]
+async fn mcp_lock_slug_and_reason_validation_returns_32602_offline_and_online() {
+    let hub = TestHub::start(false).await;
+
+    // 1. Offline client (unreachable loopback port, never connects).
+    let mut offline_cfg = McpServerConfig::with_defaults("http://127.0.0.1:1", "mcp-r6-off");
+    offline_cfg.session_ready_timeout = Duration::from_millis(200);
+    let mut offline = McpClientHarness::spawn(offline_cfg).await;
+
+    // 2. Online client (connected to live hub).
+    let mut online_cfg = McpServerConfig::with_defaults(hub.base_url(), "mcp-r6-on");
+    online_cfg.worker_token = Some(hub.worker_token.clone());
+    let mut online = McpClientHarness::spawn(online_cfg).await;
+    online.wait_connected().await;
+
+    let long_slug = "a".repeat(65);
+    let long_reason = "x".repeat(513);
+    let invalid_cases = [
+        ("acquire_lock", json!({ "resource": "UpperCase" })),
+        ("acquire_lock", json!({ "resource": "-leading-dash" })),
+        ("acquire_lock", json!({ "resource": "bad!slug" })),
+        ("acquire_lock", json!({ "resource": long_slug })),
+        (
+            "acquire_lock",
+            json!({ "resource": "valid-lock", "reason": long_reason }),
+        ),
+        (
+            "acquire_lock",
+            json!({ "resource": "valid-lock", "reason": "bad\0reason" }),
+        ),
+        (
+            "renew_lock",
+            json!({ "resource": "BadSlug", "lease_id": 1 }),
+        ),
+        (
+            "release_lock",
+            json!({ "resource": "BadSlug", "lease_id": 1 }),
+        ),
+        ("cancel_lock_wait", json!({ "resource": "BadSlug" })),
+    ];
+
+    for (idx, (tool, args)) in invalid_cases.iter().enumerate() {
+        let off_resp = offline.call_tool(json!(idx + 1), tool, args.clone()).await;
+        assert_eq!(
+            off_resp["error"]["code"], JSONRPC_ERR_INVALID_PARAMS,
+            "offline {tool}({args}) must return -32602"
+        );
+        let on_resp = online.call_tool(json!(idx + 100), tool, args.clone()).await;
+        assert_eq!(
+            on_resp["error"]["code"], JSONRPC_ERR_INVALID_PARAMS,
+            "online {tool}({args}) must return -32602"
+        );
+    }
+
+    offline.close_stdin_and_join().await;
+    online.close_stdin_and_join().await;
     hub.shutdown().await;
 }

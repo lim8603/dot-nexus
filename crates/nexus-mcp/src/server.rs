@@ -1,5 +1,5 @@
 //! MCP `2025-03-26` JSON-RPC 2.0 over stdio server runtime (`interface_contract.md` §4,
-//! `ADR-004`, `BR-007`, `REQ-013 R1`, `TASK-011`).
+//! `ADR-004`, `BR-007`, `REQ-013 R1`, `REQ-056 R1~R6`, `TASK-011`).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -16,7 +16,7 @@ use nexus_protocol::mcp::{
 use nexus_protocol::{DomainError, ErrorCode, MCP_PROTOCOL_VERSION, SecretToken};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -27,16 +27,35 @@ use crate::session::{
     DEFAULT_WS_PONG_TIMEOUT, McpSessionConfig, McpSessionHandle, McpSessionState,
 };
 use crate::tools::{
-    ToolExecError, build_v0_1_base_registry, execute_validated_tool_call,
+    LockCoordinationState, ToolExecError, build_v0_1_base_registry, execute_validated_tool_call,
     parse_and_validate_tool_call,
 };
 
-/// Maximum accepted single NDJSON request line over stdio (`2 MiB`).
+/// Default maximum accepted single NDJSON request line over stdio (`2 MiB`).
 const MAX_STDIO_LINE_BYTES: usize = 2 * 1024 * 1024;
-/// Maximum concurrent in-flight MCP requests per stdio bridge instance.
-const MAX_CONCURRENT_REQUESTS: usize = 64;
+/// Default maximum JSON-RPC items allowed in a single MCP `2025-03-26` batch (`64`).
+pub const MAX_JSONRPC_BATCH_SIZE: usize = 64;
+/// Default maximum concurrent in-flight `tools/call` executions per stdio bridge (`64`).
+pub const DEFAULT_MAX_CONCURRENT_TOOL_CALLS: usize = 64;
+/// JSON-RPC 2.0 server error returned when `max_concurrent_tool_calls` is saturated (`REQ-056 R3`).
+pub const JSONRPC_ERR_SERVER_OVERLOADED: i32 = -32000;
 /// Bounded queue capacity for serialized stdout JSON-RPC response lines.
 const STDOUT_QUEUE_CAPACITY: usize = 256;
+/// Maximum time the stdin/worker tasks wait to enqueue a stdout line when stdout is stalled.
+const STDOUT_ENQUEUE_TIMEOUT: Duration = Duration::from_millis(250);
+/// Maximum time shutdown waits for the stdout writer to drain already-queued lines (`REQ-056 R4`).
+const STDOUT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+/// Maximum time shutdown waits for cancelled in-flight tasks to unwind.
+const IN_FLIGHT_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Parsed top-level JSON-RPC 2.0 NDJSON line (either a single object or an MCP `2025-03-26` batch).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParsedJsonRpcMessage {
+    /// Single JSON-RPC 2.0 request or notification.
+    Single(JsonRpcRequest),
+    /// Non-empty JSON-RPC 2.0 batch whose elements were individually validated (`REQ-056 R1`).
+    Batch(Vec<Result<JsonRpcRequest, JsonRpcResponse>>),
+}
 
 /// Configuration for `dot-nexus mcp` (`interface_contract.md` §4 & §6, `TASK-011`).
 #[derive(Debug, Clone)]
@@ -65,6 +84,8 @@ pub struct McpServerConfig {
     pub heartbeat_interval: Duration,
     /// Maximum time a tool call waits for initial/reconnecting `dnx_c_` token (defaults to `10s`).
     pub session_ready_timeout: Duration,
+    /// Maximum concurrent in-flight `tools/call` executions (`>= 1`, defaults to `64`, `REQ-056 R3`).
+    pub max_concurrent_tool_calls: usize,
 }
 
 impl McpServerConfig {
@@ -84,6 +105,7 @@ impl McpServerConfig {
             ws_pong_timeout: DEFAULT_WS_PONG_TIMEOUT,
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             session_ready_timeout: DEFAULT_SESSION_READY_TIMEOUT,
+            max_concurrent_tool_calls: DEFAULT_MAX_CONCURRENT_TOOL_CALLS,
         }
     }
 }
@@ -102,6 +124,11 @@ impl McpServer {
     /// registry (`V0_1Base`: 10 tools).
     pub fn try_new(config: McpServerConfig) -> Result<Self, DomainError> {
         validate_worker_id(&config.worker_id)?;
+        if config.max_concurrent_tool_calls == 0 {
+            return Err(DomainError::validation(
+                "max_concurrent_tool_calls must be at least 1.",
+            ));
+        }
         let (ws_url, _is_tls) = build_worker_ws_url(&config.hub_url, config.allow_insecure_http)?;
         let rest = HubRestClient::try_new(
             &config.hub_url,
@@ -188,28 +215,38 @@ impl McpServer {
         }
 
         let (out_tx, mut out_rx) = mpsc::channel::<String>(STDOUT_QUEUE_CAPACITY);
+        let writer_force_stop = CancellationToken::new();
+        let writer_stop_clone = writer_force_stop.clone();
         let writer_shutdown = internal_shutdown.clone();
         let writer_task = tokio::spawn(async move {
             while let Some(line) = out_rx.recv().await {
-                if writer.write_all(line.as_bytes()).await.is_err()
-                    || writer.write_all(b"\n").await.is_err()
-                    || writer.flush().await.is_err()
-                {
+                let write_res = tokio::select! {
+                    biased;
+                    () = writer_stop_clone.cancelled() => break,
+                    res = write_ndjson_line(&mut writer, &line) => res,
+                };
+                if write_res.is_err() {
                     writer_shutdown.cancel();
                     break;
                 }
             }
-            let _ = writer.flush().await;
+            let _ = tokio::select! {
+                biased;
+                () = writer_stop_clone.cancelled() => Ok(()),
+                res = writer.flush() => res,
+            };
         });
 
         let in_flight: Arc<Mutex<HashMap<JsonRpcId, CancellationToken>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let concurrency = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
+        let locks = Arc::new(LockCoordinationState::default());
+        let max_tools = self.config.max_concurrent_tool_calls;
+        let tool_semaphore = Arc::new(Semaphore::new(max_tools));
         let mut request_tasks: JoinSet<()> = JoinSet::new();
         let mut buf_reader = BufReader::new(reader);
 
         loop {
-            // Reap any already-completed request tasks without blocking stdin reads.
+            // Reap already-completed request tasks without blocking stdin reads.
             while request_tasks.try_join_next().is_some() {}
 
             let read_res = tokio::select! {
@@ -235,7 +272,7 @@ impl McpServer {
                         ),
                         None,
                     );
-                    send_response(&out_tx, &resp).await;
+                    send_response_bounded(&out_tx, &resp, &internal_shutdown).await;
                 }
                 Ok(ReadLineOutcome::Line(raw_line)) => {
                     let trimmed = raw_line.trim();
@@ -243,13 +280,22 @@ impl McpServer {
                         continue;
                     }
 
-                    match parse_jsonrpc_line(trimmed) {
+                    match parse_jsonrpc_message(trimmed) {
                         Err(err_resp) => {
-                            send_response(&out_tx, &err_resp).await;
+                            send_response_bounded(&out_tx, &err_resp, &internal_shutdown).await;
                         }
-                        Ok(req) => {
+                        Ok(ParsedJsonRpcMessage::Single(req)) => {
                             if req.is_notification() {
                                 handle_notification(&req, &in_flight);
+                                continue;
+                            }
+
+                            // Control/metadata methods (`initialize`, `ping`, `tools/list`, unknown
+                            // methods) NEVER consume tool execution permits and NEVER block stdin
+                            // (`REQ-056 R3`).
+                            if req.method != "tools/call" {
+                                let resp = dispatch_control_request(req, &self.registry);
+                                send_response_bounded(&out_tx, &resp, &internal_shutdown).await;
                                 continue;
                             }
 
@@ -257,38 +303,177 @@ impl McpServer {
                                 continue;
                             };
 
-                            let Ok(permit) = Arc::clone(&concurrency).acquire_owned().await else {
-                                break;
+                            // Acquire a tool execution permit WITHOUT blocking the stdin loop so
+                            // `ping`, `notifications/cancelled`, and EOF always stay responsive
+                            // even under saturation (`REQ-056 R3`).
+                            let permit = match Arc::clone(&tool_semaphore).try_acquire_owned() {
+                                Ok(p) => p,
+                                Err(_) => {
+                                    let resp = overloaded_response(req.id, max_tools);
+                                    send_response_bounded(&out_tx, &resp, &internal_shutdown).await;
+                                    continue;
+                                }
                             };
 
                             let req_cancel = internal_shutdown.child_token();
-                            if let Ok(mut map) = in_flight.lock() {
-                                map.insert(req_id.clone(), req_cancel.clone());
-                            }
+                            register_in_flight(&in_flight, req_id.clone(), req_cancel.clone());
 
-                            let registry = Arc::clone(&self.registry);
-                            let rest = Arc::clone(&self.rest);
-                            let session_ref = Arc::clone(&session);
-                            let ready_timeout = self.config.session_ready_timeout;
+                            let ctx = ToolDispatchContext {
+                                registry: Arc::clone(&self.registry),
+                                rest: Arc::clone(&self.rest),
+                                session: Arc::clone(&session),
+                                worker_id: self.config.worker_id.clone(),
+                                locks: Arc::clone(&locks),
+                                ready_timeout: self.config.session_ready_timeout,
+                                server_shutdown: internal_shutdown.clone(),
+                            };
                             let out_tx_clone = out_tx.clone();
                             let in_flight_clone = Arc::clone(&in_flight);
 
                             request_tasks.spawn(async move {
                                 let _permit = permit;
-                                let resp = dispatch_request(
-                                    req,
-                                    &registry,
-                                    &rest,
-                                    &session_ref,
-                                    ready_timeout,
-                                    &req_cancel,
-                                )
-                                .await;
-                                if let Ok(mut map) = in_flight_clone.lock() {
-                                    map.remove(&req_id);
-                                }
+                                let resp = handle_tools_call(req, &ctx, &req_cancel).await;
+                                unregister_in_flight(&in_flight_clone, &req_id);
                                 if !req_cancel.is_cancelled() {
-                                    send_response(&out_tx_clone, &resp).await;
+                                    send_response_bounded(
+                                        &out_tx_clone,
+                                        &resp,
+                                        &ctx.server_shutdown,
+                                    )
+                                    .await;
+                                }
+                            });
+                        }
+                        Ok(ParsedJsonRpcMessage::Batch(items)) => {
+                            // Process notifications inside the batch immediately on the stdin loop
+                            // (e.g., `notifications/cancelled`), then run the remaining batch items
+                            // asynchronously without blocking stdin (`REQ-056 R1/R3`).
+                            let mut batch_plan: Vec<BatchItemPlan> =
+                                Vec::with_capacity(items.len());
+                            for item in items {
+                                match item {
+                                    Err(err_resp) => {
+                                        batch_plan.push(BatchItemPlan::ImmediateResponse(err_resp));
+                                    }
+                                    Ok(req) => {
+                                        if req.is_notification() {
+                                            handle_notification(&req, &in_flight);
+                                            continue;
+                                        }
+                                        if req.method == "initialize" {
+                                            batch_plan.push(BatchItemPlan::ImmediateResponse(
+                                                JsonRpcResponse::err(
+                                                    req.id,
+                                                    JSONRPC_ERR_INVALID_REQUEST,
+                                                    "Invalid Request: 'initialize' must be sent as a single request, not inside a batch.",
+                                                    None,
+                                                ),
+                                            ));
+                                            continue;
+                                        }
+                                        if req.method != "tools/call" {
+                                            batch_plan.push(BatchItemPlan::ImmediateResponse(
+                                                dispatch_control_request(req, &self.registry),
+                                            ));
+                                            continue;
+                                        }
+                                        let Some(req_id) = req.id.clone() else {
+                                            continue;
+                                        };
+                                        match Arc::clone(&tool_semaphore).try_acquire_owned() {
+                                            Ok(permit) => {
+                                                let req_cancel = internal_shutdown.child_token();
+                                                register_in_flight(
+                                                    &in_flight,
+                                                    req_id.clone(),
+                                                    req_cancel.clone(),
+                                                );
+                                                batch_plan.push(BatchItemPlan::ToolCall {
+                                                    req,
+                                                    req_id,
+                                                    req_cancel,
+                                                    permit,
+                                                });
+                                            }
+                                            Err(_) => {
+                                                batch_plan.push(BatchItemPlan::ImmediateResponse(
+                                                    overloaded_response(req.id, max_tools),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Notification-only batch MUST emit NO response line (`REQ-056 R1`).
+                            if batch_plan.is_empty() {
+                                continue;
+                            }
+
+                            let ctx = Arc::new(ToolDispatchContext {
+                                registry: Arc::clone(&self.registry),
+                                rest: Arc::clone(&self.rest),
+                                session: Arc::clone(&session),
+                                worker_id: self.config.worker_id.clone(),
+                                locks: Arc::clone(&locks),
+                                ready_timeout: self.config.session_ready_timeout,
+                                server_shutdown: internal_shutdown.clone(),
+                            });
+                            let out_tx_clone = out_tx.clone();
+                            let in_flight_clone = Arc::clone(&in_flight);
+
+                            request_tasks.spawn(async move {
+                                let mut sub_tasks: JoinSet<(usize, Option<JsonRpcResponse>)> =
+                                    JoinSet::new();
+                                let mut ordered: Vec<Option<JsonRpcResponse>> =
+                                    vec![None; batch_plan.len()];
+
+                                for (idx, step) in batch_plan.into_iter().enumerate() {
+                                    match step {
+                                        BatchItemPlan::ImmediateResponse(resp) => {
+                                            ordered[idx] = Some(resp);
+                                        }
+                                        BatchItemPlan::ToolCall {
+                                            req,
+                                            req_id,
+                                            req_cancel,
+                                            permit,
+                                        } => {
+                                            let ctx_i = Arc::clone(&ctx);
+                                            let in_flight_i = Arc::clone(&in_flight_clone);
+                                            sub_tasks.spawn(async move {
+                                                let _permit = permit;
+                                                let resp =
+                                                    handle_tools_call(req, &ctx_i, &req_cancel)
+                                                        .await;
+                                                unregister_in_flight(&in_flight_i, &req_id);
+                                                if req_cancel.is_cancelled() {
+                                                    (idx, None)
+                                                } else {
+                                                    (idx, Some(resp))
+                                                }
+                                            });
+                                        }
+                                    }
+                                }
+
+                                while let Some(joined) = sub_tasks.join_next().await {
+                                    if let Ok((idx, maybe_resp)) = joined {
+                                        ordered[idx] = maybe_resp;
+                                    }
+                                }
+
+                                let responses: Vec<JsonRpcResponse> =
+                                    ordered.into_iter().flatten().collect();
+                                if !responses.is_empty() && !ctx.server_shutdown.is_cancelled() {
+                                    if let Ok(encoded) = serde_json::to_string(&responses) {
+                                        send_raw_bounded(
+                                            &out_tx_clone,
+                                            encoded,
+                                            &ctx.server_shutdown,
+                                        )
+                                        .await;
+                                    }
                                 }
                             });
                         }
@@ -305,34 +490,74 @@ impl McpServer {
             }
         }
 
-        // Cancel all in-flight tool calls and the background WS session immediately on EOF/shutdown
-        // so the hub detects disconnect and purges any orphaned FIFO lock waiters (`ADR-004`).
+        // Shutdown sequence (`REQ-056 R4`):
+        // 1. Cancel all in-flight tool calls and the background WS session immediately.
         internal_shutdown.cancel();
 
-        // Wait briefly for in-flight request tasks to unwind cleanly.
-        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        // 2. Reap in-flight tasks briefly so `Arc::try_unwrap(session)` succeeds and we can await
+        //    WS close BEFORE draining stdout — ensuring hub orphan `lock_waiters` cleanup NEVER
+        //    depends on a blocked/unread stdout pipe!
+        let _ = tokio::time::timeout(IN_FLIGHT_SHUTDOWN_TIMEOUT, async {
             while request_tasks.join_next().await.is_some() {}
         })
         .await;
         request_tasks.abort_all();
+        while request_tasks.join_next().await.is_some() {}
 
-        // Drop stdout sender so writer flushes all already-enqueued responses and finishes.
-        drop(out_tx);
-        let _ = writer_task.await;
-
-        // Ensure background WS task has sent Close and dropped the TCP socket before returning.
         if let Ok(owned_session) = Arc::try_unwrap(session) {
             owned_session.close().await;
+        }
+
+        // 3. Give the stdout writer a short bounded drain window, then force-stop and abort it if
+        //    the MCP host stopped reading stdout (`REQ-056 R4`).
+        drop(out_tx);
+        let mut writer_task = writer_task;
+        if tokio::time::timeout(STDOUT_SHUTDOWN_DRAIN_TIMEOUT, &mut writer_task)
+            .await
+            .is_err()
+        {
+            writer_force_stop.cancel();
+            writer_task.abort();
+            let _ = writer_task.await;
         }
 
         Ok(())
     }
 }
 
+struct ToolDispatchContext {
+    registry: Arc<McpToolRegistry>,
+    rest: Arc<HubRestClient>,
+    session: Arc<McpSessionHandle>,
+    worker_id: String,
+    locks: Arc<LockCoordinationState>,
+    ready_timeout: Duration,
+    server_shutdown: CancellationToken,
+}
+
+enum BatchItemPlan {
+    ImmediateResponse(JsonRpcResponse),
+    ToolCall {
+        req: JsonRpcRequest,
+        req_id: JsonRpcId,
+        req_cancel: CancellationToken,
+        permit: OwnedSemaphorePermit,
+    },
+}
+
 enum ReadLineOutcome {
     Eof,
     Line(String),
     LineTooLong,
+}
+
+async fn write_ndjson_line<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    line: &str,
+) -> std::io::Result<()> {
+    writer.write_all(line.as_bytes()).await?;
+    writer.write_all(b"\n").await?;
+    writer.flush().await
 }
 
 async fn read_bounded_line<R: AsyncRead + Unpin>(
@@ -392,15 +617,55 @@ async fn read_bounded_line<R: AsyncRead + Unpin>(
     Ok(ReadLineOutcome::Line(text))
 }
 
-/// Strictly parses a single NDJSON JSON-RPC 2.0 message according to MCP `2025-03-26` (`REQ-013 R1`).
-///
-/// - Syntax errors return `-32700` with `id: null`.
-/// - Explicit `"id": null` is rejected with `-32600 Invalid Request` (never treated as a notification).
-/// - Omitted `"id"` deserializes as a notification (`req.is_notification() == true`).
-pub fn parse_jsonrpc_line(raw: &str) -> Result<JsonRpcRequest, JsonRpcResponse> {
+/// Strictly parses a single NDJSON JSON-RPC 2.0 line according to MCP `2025-03-26`, accepting
+/// either a single request/notification object or a non-empty JSON-RPC batch array (`REQ-013 R1`,
+/// `REQ-056 R1`).
+pub fn parse_jsonrpc_message(raw: &str) -> Result<ParsedJsonRpcMessage, JsonRpcResponse> {
     let raw_val: Value = serde_json::from_str(raw)
         .map_err(|_| JsonRpcResponse::err(None, JSONRPC_ERR_PARSE, "Parse error", None))?;
 
+    match raw_val {
+        Value::Object(_) => parse_jsonrpc_value(raw_val).map(ParsedJsonRpcMessage::Single),
+        Value::Array(items) => {
+            if items.is_empty() {
+                return Err(JsonRpcResponse::err(
+                    None,
+                    JSONRPC_ERR_INVALID_REQUEST,
+                    "Invalid Request: empty JSON-RPC batch is not permitted.",
+                    None,
+                ));
+            }
+            if items.len() > MAX_JSONRPC_BATCH_SIZE {
+                return Err(JsonRpcResponse::err(
+                    None,
+                    JSONRPC_ERR_INVALID_REQUEST,
+                    format!(
+                        "Invalid Request: JSON-RPC batch exceeded maximum size of {MAX_JSONRPC_BATCH_SIZE} items."
+                    ),
+                    None,
+                ));
+            }
+            let parsed = items.into_iter().map(parse_jsonrpc_value).collect();
+            Ok(ParsedJsonRpcMessage::Batch(parsed))
+        }
+        _ => Err(JsonRpcResponse::err(
+            None,
+            JSONRPC_ERR_INVALID_REQUEST,
+            "Invalid Request: expected JSON object or non-empty batch array.",
+            None,
+        )),
+    }
+}
+
+/// Strictly parses a single NDJSON JSON-RPC 2.0 object message according to MCP `2025-03-26`
+/// (`REQ-013 R1`).
+pub fn parse_jsonrpc_line(raw: &str) -> Result<JsonRpcRequest, JsonRpcResponse> {
+    let raw_val: Value = serde_json::from_str(raw)
+        .map_err(|_| JsonRpcResponse::err(None, JSONRPC_ERR_PARSE, "Parse error", None))?;
+    parse_jsonrpc_value(raw_val)
+}
+
+fn parse_jsonrpc_value(raw_val: Value) -> Result<JsonRpcRequest, JsonRpcResponse> {
     let Some(obj) = raw_val.as_object() else {
         return Err(JsonRpcResponse::err(
             None,
@@ -486,6 +751,25 @@ pub fn parse_jsonrpc_line(raw: &str) -> Result<JsonRpcRequest, JsonRpcResponse> 
     })
 }
 
+fn register_in_flight(
+    in_flight: &Arc<Mutex<HashMap<JsonRpcId, CancellationToken>>>,
+    id: JsonRpcId,
+    token: CancellationToken,
+) {
+    if let Ok(mut map) = in_flight.lock() {
+        map.insert(id, token);
+    }
+}
+
+fn unregister_in_flight(
+    in_flight: &Arc<Mutex<HashMap<JsonRpcId, CancellationToken>>>,
+    id: &JsonRpcId,
+) {
+    if let Ok(mut map) = in_flight.lock() {
+        map.remove(id);
+    }
+}
+
 fn handle_notification(
     req: &JsonRpcRequest,
     in_flight: &Arc<Mutex<HashMap<JsonRpcId, CancellationToken>>>,
@@ -506,14 +790,7 @@ fn handle_notification(
     }
 }
 
-async fn dispatch_request(
-    req: JsonRpcRequest,
-    registry: &McpToolRegistry,
-    rest: &HubRestClient,
-    session: &McpSessionHandle,
-    session_ready_timeout: Duration,
-    cancel: &CancellationToken,
-) -> JsonRpcResponse {
+fn dispatch_control_request(req: JsonRpcRequest, registry: &McpToolRegistry) -> JsonRpcResponse {
     match req.method.as_str() {
         "initialize" => JsonRpcResponse::ok(
             req.id,
@@ -535,9 +812,6 @@ async fn dispatch_request(
                 "tools": registry.list()
             }),
         ),
-        "tools/call" => {
-            handle_tools_call(req, registry, rest, session, session_ready_timeout, cancel).await
-        }
         _ => JsonRpcResponse::err(
             req.id,
             JSONRPC_ERR_METHOD_NOT_FOUND,
@@ -547,13 +821,21 @@ async fn dispatch_request(
     }
 }
 
+fn overloaded_response(id: Option<JsonRpcId>, max_calls: usize) -> JsonRpcResponse {
+    JsonRpcResponse::err(
+        id,
+        JSONRPC_ERR_SERVER_OVERLOADED,
+        format!(
+            "Server overloaded: maximum concurrent tool calls ({max_calls}) reached; retry or cancel an in-flight call."
+        ),
+        Some(json!({ "max_concurrent_tool_calls": max_calls })),
+    )
+}
+
 async fn handle_tools_call(
     req: JsonRpcRequest,
-    registry: &McpToolRegistry,
-    rest: &HubRestClient,
-    session: &McpSessionHandle,
-    session_ready_timeout: Duration,
-    cancel: &CancellationToken,
+    ctx: &ToolDispatchContext,
+    req_cancel: &CancellationToken,
 ) -> JsonRpcResponse {
     let Some(params_obj) = req.params.as_ref().and_then(Value::as_object) else {
         return JsonRpcResponse::err(
@@ -579,7 +861,7 @@ async fn handle_tools_call(
 
     // Enforce authoritative catalog allowlist (`BR-007`) and milestone gate (`R10`) BEFORE
     // checking arguments or contacting the hub.
-    if !registry.is_tool_enabled(tool_name) {
+    if !ctx.registry.is_tool_enabled(tool_name) {
         let error_code = if lookup_approved_mcp_tool(tool_name).is_some() {
             ErrorCode::ErrFeatureNotEnabled
         } else {
@@ -624,8 +906,9 @@ async fn handle_tools_call(
         }
     };
 
-    let conn_token = match session
-        .wait_for_conn_token(session_ready_timeout, cancel)
+    let conn_token = match ctx
+        .session
+        .wait_for_conn_token(ctx.ready_timeout, req_cancel)
         .await
     {
         Ok(tok) => tok,
@@ -634,7 +917,17 @@ async fn handle_tools_call(
         }
     };
 
-    match execute_validated_tool_call(validated, rest, &conn_token, cancel).await {
+    match execute_validated_tool_call(
+        validated,
+        &ctx.rest,
+        &conn_token,
+        &ctx.worker_id,
+        &ctx.locks,
+        req_cancel,
+        &ctx.server_shutdown,
+    )
+    .await
+    {
         Ok(payload) => JsonRpcResponse::ok(req.id, format_tool_success_result(payload)),
         Err(ToolExecError::InvalidParams(msg)) => JsonRpcResponse::err(
             req.id,
@@ -684,8 +977,38 @@ fn format_tool_error_result(err: &DomainError) -> Value {
     })
 }
 
-async fn send_response(tx: &mpsc::Sender<String>, resp: &JsonRpcResponse) {
+async fn send_response_bounded(
+    tx: &mpsc::Sender<String>,
+    resp: &JsonRpcResponse,
+    shutdown: &CancellationToken,
+) {
     if let Ok(encoded) = serde_json::to_string(resp) {
-        let _ = tx.send(encoded).await;
+        send_raw_bounded(tx, encoded, shutdown).await;
+    }
+}
+
+async fn send_raw_bounded(
+    tx: &mpsc::Sender<String>,
+    encoded: String,
+    shutdown: &CancellationToken,
+) {
+    match tx.try_send(encoded) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
+        Err(mpsc::error::TrySendError::Full(payload)) => {
+            let send_fut = tx.send(payload);
+            let sent = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => false,
+                res = tokio::time::timeout(STDOUT_ENQUEUE_TIMEOUT, send_fut) => {
+                    res.is_ok_and(|r| r.is_ok())
+                }
+            };
+            if !sent {
+                tracing::warn!(
+                    "dropping MCP stdout response because stdout queue remained full past drain timeout"
+                );
+            }
+        }
     }
 }
