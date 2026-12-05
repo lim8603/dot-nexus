@@ -4754,3 +4754,504 @@ async fn mcp_req061_r2_publishing_lock_without_rollback_or_after_abort_reclaims_
     proxy_task.abort();
     hub.shutdown().await;
 }
+
+#[tokio::test]
+async fn mcp_req062_r1_published_confirm_failures_preserve_live_session_lease_and_recover_on_retry()
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Use 1s disconnect grace so any bogus reclamation of a live session would trigger within ~2s.
+    let hub = TestHub::start_with_publishing_grace(false, 1).await;
+    let hub_addr = hub.addr;
+
+    let transient_pub_hits = Arc::new(AtomicUsize::new(0));
+    let transient_pub_recovered = Arc::new(tokio::sync::Notify::new());
+    let perm_pub_hits = Arc::new(AtomicUsize::new(0));
+
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind proxy");
+    let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+
+    let tr_hits_c = Arc::clone(&transient_pub_hits);
+    let tr_rec_c = Arc::clone(&transient_pub_recovered);
+    let pm_hits_c = Arc::clone(&perm_pub_hits);
+
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut client_stream, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            let tr_hits_i = Arc::clone(&tr_hits_c);
+            let tr_rec_i = Arc::clone(&tr_rec_c);
+            let pm_hits_i = Arc::clone(&pm_hits_c);
+            tokio::spawn(async move {
+                let mut head = Vec::with_capacity(2048);
+                let mut byte = [0u8; 1];
+                while head.len() < 16 * 1024 {
+                    match client_stream.read(&mut byte).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {
+                            head.push(byte[0]);
+                            if head.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let head_str = String::from_utf8_lossy(&head);
+                let first_line = head_str.lines().next().unwrap_or("");
+                let content_len: usize = head_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.eq_ignore_ascii_case("content-length") {
+                            v.trim().parse().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                let is_ws = head_str
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("upgrade: websocket"));
+
+                let mut req_body = Vec::new();
+                if !is_ws && content_len > 0 {
+                    req_body.resize(content_len, 0);
+                    if client_stream.read_exact(&mut req_body).await.is_err() {
+                        return;
+                    }
+                }
+                let body_str = String::from_utf8_lossy(&req_body);
+
+                // Case A: First 3 `stage="published"` calls on `r62-r1-retry` return 503;
+                // 4th attempt forwards to hub (proving background publish retry recovers!).
+                if first_line.starts_with("POST /api/v1/locks/r62-r1-retry/confirm")
+                    && body_str.contains("\"published\"")
+                    && tr_hits_i.fetch_add(1, Ordering::SeqCst) < 3
+                {
+                    let _ = client_stream
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = client_stream.shutdown().await;
+                    return;
+                }
+
+                // Case B: ALL `stage="published"` calls on `r62-r1-perm503` return 503 permanently.
+                if first_line.starts_with("POST /api/v1/locks/r62-r1-perm503/confirm")
+                    && body_str.contains("\"published\"")
+                {
+                    pm_hits_i.fetch_add(1, Ordering::SeqCst);
+                    let _ = client_stream
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = client_stream.shutdown().await;
+                    return;
+                }
+
+                let Ok(mut upstream) = tokio::net::TcpStream::connect(hub_addr).await else {
+                    return;
+                };
+                let forwarded_head: Vec<u8> = if is_ws {
+                    head.clone()
+                } else {
+                    let mut out = String::new();
+                    for line in head_str.split("\r\n") {
+                        if line.is_empty() || line.to_ascii_lowercase().starts_with("connection:") {
+                            continue;
+                        }
+                        out.push_str(line);
+                        out.push_str("\r\n");
+                    }
+                    out.push_str("Connection: close\r\n\r\n");
+                    out.into_bytes()
+                };
+                if upstream.write_all(&forwarded_head).await.is_err() {
+                    return;
+                }
+                if !req_body.is_empty() && upstream.write_all(&req_body).await.is_err() {
+                    return;
+                }
+
+                if first_line.starts_with("POST /api/v1/locks/r62-r1-retry/confirm")
+                    && body_str.contains("\"published\"")
+                {
+                    let mut hub_resp = Vec::new();
+                    if upstream.read_to_end(&mut hub_resp).await.is_ok() {
+                        let _ = client_stream.write_all(&hub_resp).await;
+                        let _ = client_stream.shutdown().await;
+                        tr_rec_i.notify_one();
+                    }
+                    return;
+                }
+
+                let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream).await;
+            });
+        }
+    });
+
+    let proxy_url = format!("http://{proxy_addr}");
+    let mut cfg_waiter = McpServerConfig::with_defaults(hub.base_url(), "mcp-r62-r1-waiter");
+    cfg_waiter.worker_token = Some(hub.worker_token.clone());
+    let mut waiter = McpClientHarness::spawn(cfg_waiter).await;
+    waiter.wait_connected().await;
+
+    // --- Case A: 3 consecutive 503s on `stage="published"`, 4th succeeds via background retry ->
+    //     lease becomes permanently `Published (2)` and survives even AFTER closing session!
+    let retry_lease = {
+        let mut cfg = McpServerConfig::with_defaults(&proxy_url, "mcp-r62-r1-worker-a");
+        cfg.worker_token = Some(hub.worker_token.clone());
+        let mut client = McpClientHarness::spawn(cfg).await;
+        client.wait_connected().await;
+
+        let acq = client
+            .call_tool(
+                json!("r1-a"),
+                "acquire_lock",
+                json!({ "resource": "r62-r1-retry", "ttl_sec": 300, "wait_timeout_sec": 0 }),
+            )
+            .await;
+        assert_eq!(acq["result"]["structuredContent"]["status"], "acquired");
+        let lid = acq["result"]["structuredContent"]["lock"]["lease_id"]
+            .as_u64()
+            .expect("lease_id");
+
+        let q = waiter
+            .call_tool(
+                json!("wq-a"),
+                "acquire_lock",
+                json!({ "resource": "r62-r1-retry", "wait_timeout_sec": 0 }),
+            )
+            .await;
+        assert_eq!(q["result"]["structuredContent"]["status"], "queued");
+
+        tokio::time::timeout(Duration::from_secs(5), transient_pub_recovered.notified())
+            .await
+            .expect("background retry must recover on 4th published confirm attempt");
+        assert!(transient_pub_hits.load(Ordering::SeqCst) >= 4);
+
+        client.close_stdin_and_join().await;
+        lid
+    };
+
+    // Wait well past 1s disconnect grace -> `r62-r1-retry` MUST stay owned by worker-a!
+    tokio::time::sleep(Duration::from_millis(2_200)).await;
+    let locks_a = waiter
+        .call_tool(json!("list-a"), "list_locks", json!({}))
+        .await;
+    assert!(
+        locks_a["result"]["structuredContent"]["locks"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|l| {
+                l["resource_name"] == "r62-r1-retry"
+                    && l["owner_worker_id"] == "mcp-r62-r1-worker-a"
+                    && l["lease_id"].as_u64() == Some(retry_lease)
+            })),
+        "lease recovered on 4th published retry MUST survive disconnect past grace: {locks_a}"
+    );
+
+    // --- Case B: Permanent 503 on `stage="published"` while session stays LIVE ->
+    //     live WS session MUST keep the delivered lease alive past 1s grace (never promote waiter)!
+    let mut cfg_b = McpServerConfig::with_defaults(&proxy_url, "mcp-r62-r1-worker-b");
+    cfg_b.worker_token = Some(hub.worker_token.clone());
+    let mut client_b = McpClientHarness::spawn(cfg_b).await;
+    client_b.wait_connected().await;
+
+    let acq_b = client_b
+        .call_tool(
+            json!("r1-b"),
+            "acquire_lock",
+            json!({ "resource": "r62-r1-perm503", "ttl_sec": 300, "wait_timeout_sec": 0 }),
+        )
+        .await;
+    assert_eq!(acq_b["result"]["structuredContent"]["status"], "acquired");
+    let lid_b = acq_b["result"]["structuredContent"]["lock"]["lease_id"]
+        .as_u64()
+        .expect("lease_id b");
+
+    let q_b = waiter
+        .call_tool(
+            json!("wq-b"),
+            "acquire_lock",
+            json!({ "resource": "r62-r1-perm503", "wait_timeout_sec": 0 }),
+        )
+        .await;
+    assert_eq!(q_b["result"]["structuredContent"]["status"], "queued");
+
+    // Wait > 2x disconnect grace while `client_b` stays connected.
+    tokio::time::sleep(Duration::from_millis(2_300)).await;
+    assert!(perm_pub_hits.load(Ordering::SeqCst) >= 4);
+
+    let locks_b = waiter
+        .call_tool(json!("list-b"), "list_locks", json!({}))
+        .await;
+    assert!(
+        locks_b["result"]["structuredContent"]["locks"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|l| {
+                l["resource_name"] == "r62-r1-perm503"
+                    && l["owner_worker_id"] == "mcp-r62-r1-worker-b"
+                    && l["lease_id"].as_u64() == Some(lid_b)
+            })),
+        "live session's delivered lease MUST NOT be reclaimed on published confirm 503: {locks_b}"
+    );
+    let renew_b = client_b
+        .call_tool(
+            json!("renew-b"),
+            "renew_lock",
+            json!({ "resource": "r62-r1-perm503", "lease_id": lid_b, "ttl_sec": 300 }),
+        )
+        .await;
+    assert_eq!(renew_b["result"]["isError"], false);
+
+    client_b.close_stdin_and_join().await;
+    waiter.close_stdin_and_join().await;
+    proxy_task.abort();
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_req062_r2_batch_reconfirms_surviving_lease_after_sibling_cancel_and_rejects_reclaimed_lease()
+ {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hub = TestHub::start(false).await;
+    let hub_addr = hub.addr;
+
+    let a_confirmed_first = Arc::new(tokio::sync::Notify::new());
+    let b_confirm_entered = Arc::new(tokio::sync::Notify::new());
+    let b_delete_entered = Arc::new(tokio::sync::Notify::new());
+    let release_b_delete = Arc::new(tokio::sync::Notify::new());
+    let a_confirm_hits = Arc::new(AtomicUsize::new(0));
+
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind proxy");
+    let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+
+    let a_conf_c = Arc::clone(&a_confirmed_first);
+    let b_conf_c = Arc::clone(&b_confirm_entered);
+    let b_del_c = Arc::clone(&b_delete_entered);
+    let rel_b_del_c = Arc::clone(&release_b_delete);
+    let a_hits_c = Arc::clone(&a_confirm_hits);
+
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut client_stream, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            let a_conf_i = Arc::clone(&a_conf_c);
+            let b_conf_i = Arc::clone(&b_conf_c);
+            let b_del_i = Arc::clone(&b_del_c);
+            let rel_b_del_i = Arc::clone(&rel_b_del_c);
+            let a_hits_i = Arc::clone(&a_hits_c);
+            tokio::spawn(async move {
+                let mut head = Vec::with_capacity(2048);
+                let mut byte = [0u8; 1];
+                while head.len() < 16 * 1024 {
+                    match client_stream.read(&mut byte).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {
+                            head.push(byte[0]);
+                            if head.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let head_str = String::from_utf8_lossy(&head);
+                let first_line = head_str.lines().next().unwrap_or("");
+                let content_len: usize = head_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.eq_ignore_ascii_case("content-length") {
+                            v.trim().parse().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                let is_ws = head_str
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("upgrade: websocket"));
+
+                let mut req_body = Vec::new();
+                if !is_ws && content_len > 0 {
+                    req_body.resize(content_len, 0);
+                    if client_stream.read_exact(&mut req_body).await.is_err() {
+                        return;
+                    }
+                }
+
+                // Hold B's `/confirm` until client cancels B.
+                if first_line.starts_with("POST /api/v1/locks/r62-r2-b/confirm") {
+                    b_conf_i.notify_one();
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    return;
+                }
+
+                // Hold B's `DELETE /wait` until test force-releases A (promoting waiter on A!),
+                // then allow B's `DELETE /wait` to complete cleanly.
+                if first_line.starts_with("DELETE /api/v1/locks/r62-r2-b/wait") {
+                    b_del_i.notify_one();
+                    rel_b_del_i.notified().await;
+                }
+
+                let Ok(mut upstream) = tokio::net::TcpStream::connect(hub_addr).await else {
+                    return;
+                };
+                let forwarded_head: Vec<u8> = if is_ws {
+                    head.clone()
+                } else {
+                    let mut out = String::new();
+                    for line in head_str.split("\r\n") {
+                        if line.is_empty() || line.to_ascii_lowercase().starts_with("connection:") {
+                            continue;
+                        }
+                        out.push_str(line);
+                        out.push_str("\r\n");
+                    }
+                    out.push_str("Connection: close\r\n\r\n");
+                    out.into_bytes()
+                };
+                if upstream.write_all(&forwarded_head).await.is_err() {
+                    return;
+                }
+                if !req_body.is_empty() && upstream.write_all(&req_body).await.is_err() {
+                    return;
+                }
+
+                if first_line.starts_with("POST /api/v1/locks/r62-r2-a/confirm") {
+                    let mut hub_resp = Vec::new();
+                    if upstream.read_to_end(&mut hub_resp).await.is_ok() {
+                        let _ = client_stream.write_all(&hub_resp).await;
+                        let _ = client_stream.shutdown().await;
+                        if a_hits_i.fetch_add(1, Ordering::SeqCst) == 0 {
+                            a_conf_i.notify_one();
+                        }
+                    }
+                    return;
+                }
+
+                let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream).await;
+            });
+        }
+    });
+
+    let proxy_url = format!("http://{proxy_addr}");
+
+    let mut cfg_waiter = McpServerConfig::with_defaults(hub.base_url(), "mcp-r62-r2-waiter");
+    cfg_waiter.worker_token = Some(hub.worker_token.clone());
+    let mut waiter = McpClientHarness::spawn(cfg_waiter).await;
+    waiter.wait_connected().await;
+
+    let mut cfg = McpServerConfig::with_defaults(proxy_url, "mcp-r62-r2-worker");
+    cfg.worker_token = Some(hub.worker_token.clone());
+    let mut client = McpClientHarness::spawn(cfg).await;
+    client.wait_connected().await;
+
+    // 1. Send batch `[A(r62-r2-a), B(r62-r2-b)]`. A confirms immediately; B blocks on `/confirm`.
+    client
+        .send_json(&json!([
+            {
+                "jsonrpc": "2.0",
+                "id": "b-item-a",
+                "method": "tools/call",
+                "params": {
+                    "name": "acquire_lock",
+                    "arguments": { "resource": "r62-r2-a", "ttl_sec": 300, "wait_timeout_sec": 0 }
+                }
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": "b-item-b",
+                "method": "tools/call",
+                "params": {
+                    "name": "acquire_lock",
+                    "arguments": { "resource": "r62-r2-b", "ttl_sec": 300, "wait_timeout_sec": 0 }
+                }
+            }
+        ]))
+        .await;
+
+    tokio::time::timeout(Duration::from_secs(5), a_confirmed_first.notified())
+        .await
+        .expect("A finished initial publishing confirm");
+    tokio::time::timeout(Duration::from_secs(5), b_confirm_entered.notified())
+        .await
+        .expect("B entered blocked confirm");
+
+    // Queue `waiter` behind A.
+    let q_a = waiter
+        .call_tool(
+            json!("wq-a"),
+            "acquire_lock",
+            json!({ "resource": "r62-r2-a", "wait_timeout_sec": 0 }),
+        )
+        .await;
+    assert_eq!(q_a["result"]["structuredContent"]["status"], "queued");
+
+    // 2. Cancel B individually -> B sends `DELETE /wait` (held by proxy!).
+    client
+        .send_json(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": "b-item-b" }
+        }))
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), b_delete_entered.notified())
+        .await
+        .expect("B rollback DELETE intercepted");
+
+    // 3. While B's cleanup is running, reclaim A on hub (Admin force-release promotes `waiter`!).
+    let http_client = reqwest::Client::new();
+    let force_resp = http_client
+        .post(format!(
+            "{}/api/v1/admin/locks/r62-r2-a/force-release",
+            hub.base_url()
+        ))
+        .bearer_auth(&hub.admin_token)
+        .send()
+        .await
+        .expect("force release A");
+    assert!(force_resp.status().is_success());
+
+    // 4. Release B's `DELETE /wait` -> batch resumes, MUST re-confirm surviving item A before
+    //    stdout publication, get `confirmed: false`, and emit `ERR_STALE_LEASE` instead of stale
+    //    `acquired` (`REQ-062 R2`)!
+    release_b_delete.notify_one();
+
+    let batch_resp = tokio::time::timeout(Duration::from_secs(5), client.recv_json())
+        .await
+        .expect("batch response arrives");
+    let arr = batch_resp.as_array().expect("batch array");
+    assert_eq!(
+        arr.len(),
+        1,
+        "only non-cancelled item A remains: {batch_resp}"
+    );
+    assert_eq!(arr[0]["id"], "b-item-a");
+    assert_eq!(
+        arr[0]["result"]["isError"], true,
+        "reclaimed batch item A MUST NOT be emitted as acquired success: {batch_resp}"
+    );
+    assert_eq!(
+        arr[0]["result"]["structuredContent"]["error"]["code"],
+        "ERR_STALE_LEASE"
+    );
+    assert!(
+        a_confirm_hits.load(Ordering::SeqCst) >= 2,
+        "batch must have re-confirmed A on hub after B cleanup"
+    );
+
+    client.close_stdin_and_join().await;
+    waiter.close_stdin_and_join().await;
+    proxy_task.abort();
+    hub.shutdown().await;
+}

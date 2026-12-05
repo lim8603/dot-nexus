@@ -27,11 +27,12 @@ use crate::session::{
     DEFAULT_WS_PONG_TIMEOUT, McpSessionConfig, McpSessionHandle, McpSessionState,
 };
 use crate::tools::{
-    BatchConfirmOutcome, ConfirmOutcome, LockDeliveryLedger, PendingLockAcquisition, ToolExecError,
-    build_v0_1_base_registry, confirm_delivered_lock_acquisition, confirm_many_locks_strict,
-    execute_validated_tool_call, finalize_many_published_locks,
-    finalize_published_lock_acquisition, parse_and_validate_tool_call, rollback_many_pending_locks,
-    rollback_pending_lock_acquisition,
+    BatchConfirmOutcome, ConfirmOutcome, FinalizePublishOutcome, LockDeliveryLedger,
+    PendingLockAcquisition, ToolExecError, build_v0_1_base_registry,
+    confirm_delivered_lock_acquisition, confirm_many_locks_strict, execute_validated_tool_call,
+    finalize_many_published_locks, finalize_published_lock_acquisition,
+    parse_and_validate_tool_call, rollback_many_pending_locks, rollback_pending_lock_acquisition,
+    spawn_background_publish_retry,
 };
 
 /// Default maximum accepted single NDJSON request line over stdio (`2 MiB`).
@@ -53,6 +54,12 @@ const STDOUT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 /// Maximum time shutdown waits for cancelled in-flight tasks (and retried lock rollbacks/confirms)
 /// to unwind BEFORE closing the hub WS session (`REQ-057 R2`, `REQ-058 R3`).
 const IN_FLIGHT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Freshness window for pre-publish confirmation inside multi-item batches (`REQ-062 R2`):
+/// if another batch element's cancellation/rollback/retry delays publication beyond this window,
+/// surviving leases are re-verified on the hub right before enqueuing to `writer_task`.
+const BATCH_CONFIRM_FRESHNESS_WINDOW: Duration = Duration::from_millis(250);
+/// Upper bound on batch re-confirmation rounds to prevent unbounded retries under continuous churn.
+const MAX_BATCH_RECONFIRM_ROUNDS: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FrameState {
@@ -600,6 +607,7 @@ impl McpServer {
                                 ledger: Arc::clone(&ledger),
                                 ready_timeout: self.config.session_ready_timeout,
                                 server_shutdown: internal_shutdown.clone(),
+                                session_shutdown: session_shutdown.clone(),
                                 writer_force_stop: writer_force_stop.clone(),
                             };
                             let out_tx_clone = out_tx.clone();
@@ -764,14 +772,23 @@ impl McpServer {
                                     DeliveryDecision::Written => {
                                         // Promote `Publishing (1) -> Published (2)` outside
                                         // `writer_task` so the lease survives WS disconnects and
-                                        // restarts until TTL expiry (`REQ-061 R1/R2`).
-                                        if let Some(pending) = pending_lock.as_ref() {
-                                            if pending.acquired_lease_id.is_some() {
-                                                let _ = finalize_published_lock_acquisition(
-                                                    &ctx.rest,
-                                                    pending,
+                                        // restarts until TTL expiry (`REQ-061 R1/R2`, `REQ-062 R1`).
+                                        if let Some(pending) = pending_lock {
+                                            if pending.acquired_lease_id.is_some()
+                                                && finalize_published_lock_acquisition(
+                                                    &ctx.rest, &pending,
                                                 )
-                                                .await;
+                                                .await
+                                                    == FinalizePublishOutcome::TransientError
+                                                && !ctx.session_shutdown.is_cancelled()
+                                            {
+                                                spawn_background_publish_retry(
+                                                    Arc::clone(&ctx.rest),
+                                                    Arc::clone(&ctx.session),
+                                                    ctx.ready_timeout,
+                                                    pending,
+                                                    ctx.session_shutdown.clone(),
+                                                );
                                             }
                                         }
                                     }
@@ -901,6 +918,7 @@ impl McpServer {
                                 ledger: Arc::clone(&ledger),
                                 ready_timeout: self.config.session_ready_timeout,
                                 server_shutdown: internal_shutdown.clone(),
+                                session_shutdown: session_shutdown.clone(),
                                 writer_force_stop: writer_force_stop.clone(),
                             });
                             let out_tx_clone = out_tx.clone();
@@ -913,7 +931,7 @@ impl McpServer {
                                     req_cancel: CancellationToken,
                                     resp: JsonRpcResponse,
                                     pending_lock: Option<PendingLockAcquisition>,
-                                    confirmed_on_hub: bool,
+                                    confirmed_at: Option<tokio::time::Instant>,
                                 }
 
                                 let mut sub_tasks: JoinSet<BatchToolOutcome> = JoinSet::new();
@@ -947,7 +965,7 @@ impl McpServer {
                                                     req_cancel,
                                                     resp,
                                                     pending_lock,
-                                                    confirmed_on_hub: false,
+                                                    confirmed_at: None,
                                                 }
                                             });
                                         }
@@ -962,8 +980,11 @@ impl McpServer {
 
                                 // Loop so pre-publish hub confirmation runs OUTSIDE `writer_task`
                                 // (`REQ-060 R3`), rejected items downgrade to `ERR_STALE_LEASE`,
-                                // and cancelled items roll back cleanly before re-emitting the
-                                // remaining batch (`REQ-058 R2`, `REQ-060 R1/R2`).
+                                // cancelled items roll back cleanly, and surviving leases are
+                                // freshly re-verified on the hub right before writing stdout so
+                                // leases expired/reclaimed during sibling cleanup are never
+                                // emitted as successes (`REQ-058 R2`, `REQ-060 R1/R2`, `REQ-062 R2`).
+                                let mut reconfirm_rounds: usize = 0;
                                 loop {
                                     let mut still_active = Vec::with_capacity(active_tools.len());
                                     let mut cancelled_locks: Vec<PendingLockAcquisition> =
@@ -995,6 +1016,11 @@ impl McpServer {
                                         .await;
                                         if !confirmed {
                                             ctx.server_shutdown.cancel();
+                                        }
+                                        // Force fresh hub re-verification of all surviving leases
+                                        // after sibling rollback completed (`REQ-062 R2`).
+                                        for item in &mut active_tools {
+                                            item.confirmed_at = None;
                                         }
                                     }
 
@@ -1031,12 +1057,17 @@ impl McpServer {
                                         break;
                                     }
 
-                                    // Confirm any not-yet-confirmed acquired leases concurrently
-                                    // inside this batch task (never inside `writer_task`, `REQ-060 R3`).
+                                    // Confirm any not-yet-confirmed or stale-confirmed acquired
+                                    // leases concurrently inside this batch task (never inside
+                                    // `writer_task`, `REQ-060 R3`, `REQ-062 R2`).
                                     let to_confirm: Vec<(PendingLockAcquisition, CancellationToken)> =
                                         active_tools
                                             .iter()
-                                            .filter(|t| !t.confirmed_on_hub)
+                                            .filter(|t| {
+                                                t.confirmed_at.is_none_or(|ts| {
+                                                    ts.elapsed() >= BATCH_CONFIRM_FRESHNESS_WINDOW
+                                                })
+                                            })
                                             .filter_map(|t| {
                                                 let p = t.pending_lock.as_ref()?;
                                                 p.acquired_lease_id?;
@@ -1045,47 +1076,53 @@ impl McpServer {
                                             .collect();
 
                                     if !to_confirm.is_empty() {
+                                        let confirm_started = tokio::time::Instant::now();
+                                        let batch_had_multiple = to_confirm.len() > 1;
                                         match confirm_many_locks_strict(&ctx.rest, &to_confirm)
                                             .await
                                         {
                                             BatchConfirmOutcome::AllConfirmed => {
+                                                let now_inst = tokio::time::Instant::now();
                                                 for item in &mut active_tools {
                                                     if item
                                                         .pending_lock
                                                         .as_ref()
                                                         .is_some_and(|p| p.acquired_lease_id.is_some())
                                                     {
-                                                        item.confirmed_on_hub = true;
+                                                        item.confirmed_at = Some(now_inst);
                                                     }
                                                 }
                                                 if active_tools
                                                     .iter()
                                                     .any(|t| t.req_cancel.is_cancelled())
                                                 {
+                                                    for item in &mut active_tools {
+                                                        item.confirmed_at = None;
+                                                    }
+                                                    continue;
+                                                }
+                                                if batch_had_multiple
+                                                    && confirm_started.elapsed()
+                                                        >= BATCH_CONFIRM_FRESHNESS_WINDOW
+                                                    && reconfirm_rounds < MAX_BATCH_RECONFIRM_ROUNDS
+                                                {
+                                                    reconfirm_rounds += 1;
+                                                    for item in &mut active_tools {
+                                                        item.confirmed_at = None;
+                                                    }
                                                     continue;
                                                 }
                                             }
-                                            BatchConfirmOutcome::SomeCancelled { confirmed } => {
+                                            BatchConfirmOutcome::SomeCancelled => {
                                                 for item in &mut active_tools {
-                                                    if item.pending_lock.as_ref().is_some_and(|p| {
-                                                        confirmed.contains(&p.request_id)
-                                                    }) {
-                                                        item.confirmed_on_hub = true;
-                                                    }
+                                                    item.confirmed_at = None;
                                                 }
                                                 continue;
                                             }
-                                            BatchConfirmOutcome::Rejected {
-                                                confirmed,
-                                                rejected,
-                                            } => {
+                                            BatchConfirmOutcome::Rejected(rejected) => {
                                                 let mut rejected_locks = Vec::new();
                                                 for item in &mut active_tools {
-                                                    if item.pending_lock.as_ref().is_some_and(|p| {
-                                                        confirmed.contains(&p.request_id)
-                                                    }) {
-                                                        item.confirmed_on_hub = true;
-                                                    }
+                                                    item.confirmed_at = None;
                                                     if item.pending_lock.as_ref().is_some_and(|p| {
                                                         rejected.contains(&p.request_id)
                                                     }) {
@@ -1203,11 +1240,22 @@ impl McpServer {
                                                     .filter(|p| p.acquired_lease_id.is_some())
                                                     .collect();
                                             if !published_locks.is_empty() {
-                                                let _ = finalize_many_published_locks(
+                                                let transient = finalize_many_published_locks(
                                                     &ctx.rest,
                                                     published_locks,
                                                 )
                                                 .await;
+                                                if !ctx.session_shutdown.is_cancelled() {
+                                                    for pending in transient {
+                                                        spawn_background_publish_retry(
+                                                            Arc::clone(&ctx.rest),
+                                                            Arc::clone(&ctx.session),
+                                                            ctx.ready_timeout,
+                                                            pending,
+                                                            ctx.session_shutdown.clone(),
+                                                        );
+                                                    }
+                                                }
                                             }
                                             break;
                                         }
@@ -1333,6 +1381,7 @@ struct ToolDispatchContext {
     ledger: Arc<LockDeliveryLedger>,
     ready_timeout: Duration,
     server_shutdown: CancellationToken,
+    session_shutdown: CancellationToken,
     writer_force_stop: CancellationToken,
 }
 

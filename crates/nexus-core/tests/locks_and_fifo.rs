@@ -3999,7 +3999,7 @@ async fn publishing_grace_reclaims_abandoned_locks_while_published_and_concurren
     let boot = state.auth.bootstrap().await.expect("bootstrap");
     let worker_tok = boot.initial_worker_token.expect("worker token");
     seed_workers(&store, &format_utc_ts(start), &["w-pub-a", "w-pub-b"]).await;
-    let (actor_a, _grant_a) = connect_worker(&state, "w-pub-a", "inst-a", &worker_tok).await;
+    let (actor_a, grant_a) = connect_worker(&state, "w-pub-a", "inst-a", &worker_tok).await;
     let (actor_b, _grant_b) = connect_worker(&state, "w-pub-b", "inst-b", &worker_tok).await;
 
     // 1. REQ-061 R1: A acquires & enters `Publishing`, B concurrently re-acquires in hub DB
@@ -4162,13 +4162,26 @@ async fn publishing_grace_reclaims_abandoned_locks_while_published_and_concurren
         AcquireLockResponse::Queued { position: 1, .. }
     ));
 
-    // At +3s (within 5s grace), sweep keeps both locks.
+    // While `actor_a`'s WS connection stays LIVE, `Publishing` grace does NOT reclaim the lock
+    // prematurely (`REQ-062 R1`): +6s sweep keeps both locks.
+    clock.advance(Duration::seconds(6));
+    let sweep_live = state.lock.sweep_expired().await.expect("sweep live");
+    assert_eq!(sweep_live.expired_locks, 0);
+
+    // Now `actor_a` disconnects without finalizing `Published`: hub starts the 5s grace countdown.
+    state
+        .auth
+        .disconnect_worker_session(&grant_a.connection_id)
+        .await
+        .expect("disconnect w-pub-a");
+
+    // At +3s after disconnect (within 5s grace), sweep keeps both locks.
     clock.advance(Duration::seconds(3));
     let sweep_3s = state.lock.sweep_expired().await.expect("sweep 3s");
     assert_eq!(sweep_3s.expired_locks, 0);
 
-    // At +6s (past 5s grace, well before 300s TTL), sweep MUST reclaim `res-r61-abandoned` and
-    // atomically promote `w-pub-b`, while preserving `Published` `res-r61-r1`!
+    // At +6s after disconnect (past 5s grace, well before 300s TTL), sweep MUST reclaim
+    // `res-r61-abandoned` and atomically promote `w-pub-b`, while preserving `Published` `res-r61-r1`!
     clock.advance(Duration::seconds(3));
     let sweep_6s = state.lock.sweep_expired().await.expect("sweep 6s");
     assert_eq!(sweep_6s.expired_locks, 1);
@@ -4179,7 +4192,7 @@ async fn publishing_grace_reclaims_abandoned_locks_while_published_and_concurren
         snap.locks
             .iter()
             .any(|l| l.resource_name == "res-r61-abandoned" && l.owner_worker_id == "w-pub-b"),
-        "abandoned Publishing lock must promote head waiter after grace: {snap:?}"
+        "abandoned Publishing lock must promote head waiter after disconnect grace: {snap:?}"
     );
     assert!(
         snap.locks.iter().any(|l| {
@@ -4187,6 +4200,129 @@ async fn publishing_grace_reclaims_abandoned_locks_while_published_and_concurren
                 && l.owner_worker_id == "w-pub-a"
                 && l.lease_id == lease_r1
         }),
-        "Published control lock must survive past publishing grace until TTL: {snap:?}"
+        "Published control lock must survive past disconnect grace until TTL: {snap:?}"
+    );
+}
+
+#[tokio::test]
+async fn delayed_publishing_confirm_from_cancelled_request_is_rejected_and_does_not_resurrect_ref()
+{
+    let start = Utc.with_ymd_and_hms(2026, 12, 6, 1, 30, 0).unwrap();
+    let clock = Arc::new(FixedClock::new(start));
+    let recorder = Arc::new(RecordingEventPublisher::new());
+    let store = Arc::new(HubStore::in_memory().expect("in-memory store"));
+    let state = Arc::new(AppState::new(
+        HubConfig::default(),
+        Arc::clone(&store),
+        clock,
+        recorder,
+    ));
+    let boot = state.auth.bootstrap().await.expect("bootstrap");
+    let worker_tok = boot.initial_worker_token.expect("worker token");
+    seed_workers(&store, &format_utc_ts(start), &["w-r62-a", "w-r62-b"]).await;
+    let (actor_a, _grant_a) = connect_worker(&state, "w-r62-a", "inst-a", &worker_tok).await;
+    let (actor_b, _grant_b) = connect_worker(&state, "w-r62-b", "inst-b", &worker_tok).await;
+
+    // 1. Worker A acquires `res-r62-r3` with `req-a`, then concurrently re-acquires with `req-b`.
+    let lease_id = match state
+        .lock
+        .acquire_lock(
+            &actor_a,
+            "res-r62-r3",
+            AcquireLockRequest {
+                ttl_sec: Some(300),
+                wait_timeout_sec: Some(0),
+                request_id: Some("req-a".to_owned()),
+                require_delivery_ack: true,
+                ..AcquireLockRequest::default()
+            },
+        )
+        .await
+        .expect("a acquires")
+    {
+        AcquireLockResponse::Acquired { lock } => lock.lease_id,
+        AcquireLockResponse::Queued { .. } => panic!("expected acquire"),
+    };
+    assert!(matches!(
+        state
+            .lock
+            .acquire_lock(
+                &actor_a,
+                "res-r62-r3",
+                AcquireLockRequest {
+                    ttl_sec: Some(300),
+                    wait_timeout_sec: Some(0),
+                    request_id: Some("req-b".to_owned()),
+                    require_delivery_ack: true,
+                    ..AcquireLockRequest::default()
+                },
+            )
+            .await
+            .expect("a reacquires b"),
+        AcquireLockResponse::Acquired { .. }
+    ));
+    // Worker B queues behind A.
+    assert!(matches!(
+        state
+            .lock
+            .acquire_lock(
+                &actor_b,
+                "res-r62-r3",
+                AcquireLockRequest {
+                    ttl_sec: Some(300),
+                    wait_timeout_sec: Some(0),
+                    ..AcquireLockRequest::default()
+                },
+            )
+            .await
+            .expect("b queues"),
+        AcquireLockResponse::Queued { position: 1, .. }
+    ));
+
+    // 2. Cancel `req-a` first (removes `req-a` ref and records cancellation tombstone; `req-b` keeps lock).
+    let cancel_a = state
+        .lock
+        .cancel_lock_wait_for_request_with_options(&actor_a, "res-r62-r3", "req-a", true, true)
+        .await
+        .expect("cancel req-a");
+    assert!(!cancel_a.cancelled);
+
+    // 3. Delayed `confirm(stage="publishing")` from cancelled `req-a` arrives -> MUST be rejected
+    //    (`confirmed: false`) and MUST NOT resurrect `req-a` in `lock_request_refs` (`REQ-062 R3`)!
+    let delayed_conf = state
+        .lock
+        .confirm_lock_delivery(
+            &actor_a,
+            "res-r62-r3",
+            nexus_protocol::ConfirmLockDeliveryRequest {
+                lease_id,
+                request_id: Some("req-a".to_owned()),
+                stage: nexus_protocol::ConfirmLockStage::Publishing,
+            },
+        )
+        .await
+        .expect("delayed confirm req-a");
+    assert!(
+        !delayed_conf.confirmed,
+        "delayed publishing confirm from cancelled req-a must return confirmed=false"
+    );
+
+    // 4. Now cancel the last active request `req-b` -> MUST immediately release the lock and
+    //    atomically promote queued `w-r62-b` (proving `req-a` ref was never resurrected)!
+    let cancel_b = state
+        .lock
+        .cancel_lock_wait_for_request_with_options(&actor_a, "res-r62-r3", "req-b", true, true)
+        .await
+        .expect("cancel req-b");
+    assert!(
+        cancel_b.cancelled,
+        "cancelling last active req-b must immediately release lock and promote waiter"
+    );
+    let snap = state.lock.list_locks(&admin_actor()).await.expect("list");
+    assert!(
+        snap.locks
+            .iter()
+            .any(|l| l.resource_name == "res-r62-r3" && l.owner_worker_id == "w-r62-b"),
+        "w-r62-b must be promoted immediately on req-b cancel: {snap:?}"
     );
 }

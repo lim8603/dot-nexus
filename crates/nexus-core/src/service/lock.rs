@@ -221,6 +221,13 @@ impl LockService {
         }
     }
 
+    /// Returns the configured grace window (seconds) before a disconnected `Publishing` lock
+    /// is reclaimed by the expiry sweeper (`REQ-061 R2`, `REQ-062 R1`).
+    #[must_use]
+    pub const fn publishing_grace_sec(&self) -> u64 {
+        self.publishing_grace_sec
+    }
+
     /// Returns a reference to the backing `HubStore`.
     #[must_use]
     pub fn store(&self) -> &Arc<HubStore> {
@@ -1550,12 +1557,14 @@ impl LockService {
     }
 
     /// Advances a lock's delivery lifecycle (`POST /api/v1/locks/{resource}/confirm`,
-    /// `REQ-058 R1/R3`, `REQ-060 R1/R2`, `REQ-061 R1/R2`):
+    /// `REQ-058 R1/R3`, `REQ-060 R1/R2`, `REQ-061 R1/R2`, `REQ-062 R1/R3`):
     ///
-    /// - `stage = publishing`: transitions `Pending (0) -> Publishing (1)` (or extends an active
-    ///   `Publishing` grace deadline), keeps `request_id` in `lock_request_refs` so concurrent
-    ///   re-acquisitions remain coordinated in hub SQLite, and preserves already-`Published (2)`
-    ///   leases untouched.
+    /// - `stage = publishing`: transitions `Pending (0) -> Publishing (1)` on an active worker
+    ///   connection (`publish_grace_until = NULL` while the WS session remains live; the grace
+    ///   timer begins ONLY if the connection drops or the hub restarts before `Published`).
+    ///   When `request_id` is supplied, rejects cancelled requests (`lock_cancelled_requests`)
+    ///   and refuses to resurrect removed `lock_request_refs` (`REQ-062 R3`). Preserves already-
+    ///   `Published (2)` leases untouched.
     /// - `stage = published` (default): transitions the lease to `Published (2)`, clears
     ///   `publish_grace_until` and `lock_request_refs`, and permanently preserves the lease across
     ///   WS disconnects and restarts until TTL expiry or explicit release (`ADR-004`).
@@ -1577,7 +1586,6 @@ impl LockService {
             None => None,
         };
         let stage = req.stage;
-        let grace_sec = i64::try_from(self.publishing_grace_sec.max(1)).unwrap_or(5);
 
         let worker_id_owned = worker_id.to_owned();
         let conn_id_owned = connection_id.to_owned();
@@ -1609,20 +1617,20 @@ impl LockService {
                                 return Ok(BusinessCheck::Rejected(err));
                             }
 
-                            let existing_state: Option<i64> = tx
+                            let existing_row: Option<(i64, Option<String>)> = tx
                                 .query_row(
-                                    "SELECT delivery_state
+                                    "SELECT delivery_state, acquired_request_id
                                      FROM locks
                                      WHERE resource_name = ?1
                                        AND owner_worker_id = ?2
                                        AND lease_id = ?3",
                                     params![resource_owned, worker_id_owned, lease_i64],
-                                    |r| r.get(0),
+                                    |r| Ok((r.get(0)?, r.get(1)?)),
                                 )
                                 .optional()
                                 .map_err(map_sqlite_err)?;
 
-                            let Some(cur_state) = existing_state else {
+                            let Some((cur_state, _acquired_rid)) = existing_row else {
                                 return Ok(BusinessCheck::Allowed(ConfirmLockDeliveryResponse {
                                     confirmed: false,
                                 }));
@@ -1630,30 +1638,81 @@ impl LockService {
 
                             match stage {
                                 ConfirmLockStage::Publishing => {
+                                    if let Some(rid) = request_id_opt.as_deref() {
+                                        // Reject delayed `publishing` confirmations from already-
+                                        // cancelled requests (`REQ-062 R3`).
+                                        let is_cancelled: bool = tx
+                                            .query_row(
+                                                "SELECT 1
+                                                 FROM lock_cancelled_requests
+                                                 WHERE worker_id = ?1
+                                                   AND resource_name = ?2
+                                                   AND request_id = ?3
+                                                   AND expires_at > ?4",
+                                                params![
+                                                    worker_id_owned,
+                                                    resource_owned,
+                                                    rid,
+                                                    now_str
+                                                ],
+                                                |_| Ok(true),
+                                            )
+                                            .optional()
+                                            .map_err(map_sqlite_err)?
+                                            .unwrap_or(false);
+                                        if is_cancelled {
+                                            return Ok(BusinessCheck::Allowed(
+                                                ConfirmLockDeliveryResponse { confirmed: false },
+                                            ));
+                                        }
+                                        // For non-Published leases, require an active ref in
+                                        // `lock_request_refs` so a delayed confirm can NEVER
+                                        // resurrect a deleted/cancelled reference (`REQ-062 R3`).
+                                        if cur_state < DELIVERY_STATE_PUBLISHED {
+                                            let has_ref: bool = tx
+                                                .query_row(
+                                                    "SELECT 1
+                                                     FROM lock_request_refs
+                                                     WHERE resource_name = ?1
+                                                       AND lease_id = ?2
+                                                       AND request_id = ?3",
+                                                    params![resource_owned, lease_i64, rid],
+                                                    |_| Ok(true),
+                                                )
+                                                .optional()
+                                                .map_err(map_sqlite_err)?
+                                                .unwrap_or(false);
+                                            if !has_ref {
+                                                return Ok(BusinessCheck::Allowed(
+                                                    ConfirmLockDeliveryResponse {
+                                                        confirmed: false,
+                                                    },
+                                                ));
+                                            }
+                                        }
+                                    }
+
                                     if cur_state < DELIVERY_STATE_PUBLISHED {
-                                        let grace_until_str =
-                                            format_utc_ts(now + Duration::seconds(grace_sec));
+                                        // Keep `publish_grace_until = NULL` while the owning WS
+                                        // connection stays live (`REQ-062 R1`); the bounded grace
+                                        // countdown starts ONLY upon WS disconnect or hub restart.
                                         tx.execute(
                                             "UPDATE locks
                                              SET confirmed_by_request_id = CASE
                                                      WHEN delivery_state = 0 THEN ?1
                                                      ELSE confirmed_by_request_id
                                                  END,
+                                                 owner_connection_id = ?2,
                                                  delivery_confirmed = 1,
                                                  delivery_state = 1,
-                                                 publish_grace_until = CASE
-                                                     WHEN publish_grace_until IS NULL
-                                                       OR publish_grace_until < ?2
-                                                     THEN ?2
-                                                     ELSE publish_grace_until
-                                                 END,
+                                                 publish_grace_until = NULL,
                                                  updated_at = ?3
                                              WHERE resource_name = ?4
                                                AND owner_worker_id = ?5
                                                AND lease_id = ?6",
                                             params![
                                                 request_id_opt,
-                                                grace_until_str,
+                                                conn_id_owned,
                                                 now_str,
                                                 resource_owned,
                                                 worker_id_owned,
@@ -1661,15 +1720,6 @@ impl LockService {
                                             ],
                                         )
                                         .map_err(map_sqlite_err)?;
-                                        if let Some(rid) = request_id_opt.as_deref() {
-                                            tx.execute(
-                                                "INSERT OR IGNORE INTO lock_request_refs (
-                                                     resource_name, lease_id, request_id
-                                                 ) VALUES (?1, ?2, ?3)",
-                                                params![resource_owned, lease_i64, rid],
-                                            )
-                                            .map_err(map_sqlite_err)?;
-                                        }
                                     }
                                 }
                                 ConfirmLockStage::Published => {
@@ -2435,8 +2485,8 @@ fn sweep_expired_in_tx(
         )
         .map_err(map_sqlite_err)?;
 
-    // 2. Expire overdue locks (TTL expired OR unfinalized `Publishing` grace expired, `REQ-061 R2`)
-    //    and atomically promote the head eligible active FIFO waiter.
+    // 2. Expire overdue locks (TTL expired OR disconnected/restarted `Publishing` grace expired,
+    //    `REQ-061 R2`, `REQ-062 R1`) and atomically promote the head eligible active FIFO waiter.
     let expired_locks: Vec<(String, u64, String, bool)> = {
         let mut stmt = tx
             .prepare(
@@ -2446,7 +2496,8 @@ fn sweep_expired_in_tx(
                  WHERE expires_at <= ?1
                     OR (
                         delivery_state = 1
-                        AND (publish_grace_until IS NULL OR publish_grace_until <= ?1)
+                        AND publish_grace_until IS NOT NULL
+                        AND publish_grace_until <= ?1
                     )
                  ORDER BY resource_name ASC",
             )
@@ -3023,20 +3074,38 @@ pub(crate) struct UnconfirmedLockCleanupEffects {
     pub(crate) promoted: Vec<(String, String, ResourceLockDto)>,
 }
 
-/// Atomically releases all `Pending` (`delivery_state = 0`) and grace-expired `Publishing`
+/// Atomically releases all `Pending` (`delivery_state = 0`) and already-expired `Publishing`
 /// (`delivery_state = 1 AND publish_grace_until <= now`) locks matching `selector` inside the
 /// caller's `BEGIN IMMEDIATE` transaction and promotes the next eligible FIFO waiter for each
-/// released resource (`REQ-058 R3`, `REQ-061 R2`). `Published` (`delivery_state = 2`) locks are
-/// NEVER touched; still-within-grace `Publishing` locks are reclaimed by the 1s expiry sweeper if
-/// not finalized before `publish_grace_until`.
+/// released resource (`REQ-058 R3`, `REQ-061 R2`, `REQ-062 R1`).
+///
+/// For any `Publishing` (`delivery_state = 1`) lock whose grace timer has not yet started
+/// (`publish_grace_until IS NULL`), starts its bounded grace window (`now + publishing_grace_sec`)
+/// upon disconnect so abandoned or crashed publishers auto-reclaim without cutting off live
+/// sessions. `Published` (`delivery_state = 2`) locks are NEVER touched.
 pub(crate) fn release_unconfirmed_locks_in_tx(
     tx: &Transaction<'_>,
     selector: UnconfirmedLockSelector<'_>,
     now: DateTime<Utc>,
     now_str: &str,
+    publishing_grace_sec: u64,
 ) -> Result<UnconfirmedLockCleanupEffects, DomainError> {
+    let grace_sec = i64::try_from(publishing_grace_sec.max(1)).unwrap_or(5);
+    let grace_until_str = format_utc_ts(now + Duration::seconds(grace_sec));
+
     let targets: Vec<(String, u64)> = match selector {
         UnconfirmedLockSelector::Connection(conn_id) => {
+            tx.execute(
+                "UPDATE locks
+                 SET publish_grace_until = ?1,
+                     updated_at = ?2
+                 WHERE owner_connection_id = ?3
+                   AND delivery_state = 1
+                   AND publish_grace_until IS NULL",
+                params![grace_until_str, now_str, conn_id],
+            )
+            .map_err(map_sqlite_err)?;
+
             let mut stmt = tx
                 .prepare(
                     "SELECT resource_name, lease_id
@@ -3046,7 +3115,8 @@ pub(crate) fn release_unconfirmed_locks_in_tx(
                            delivery_state = 0
                            OR (
                                delivery_state = 1
-                               AND (publish_grace_until IS NULL OR publish_grace_until <= ?2)
+                               AND publish_grace_until IS NOT NULL
+                               AND publish_grace_until <= ?2
                            )
                        )
                      ORDER BY resource_name ASC",
@@ -3068,6 +3138,17 @@ pub(crate) fn release_unconfirmed_locks_in_tx(
             list
         }
         UnconfirmedLockSelector::Worker(worker_id) => {
+            tx.execute(
+                "UPDATE locks
+                 SET publish_grace_until = ?1,
+                     updated_at = ?2
+                 WHERE owner_worker_id = ?3
+                   AND delivery_state = 1
+                   AND publish_grace_until IS NULL",
+                params![grace_until_str, now_str, worker_id],
+            )
+            .map_err(map_sqlite_err)?;
+
             let mut stmt = tx
                 .prepare(
                     "SELECT resource_name, lease_id
@@ -3077,7 +3158,8 @@ pub(crate) fn release_unconfirmed_locks_in_tx(
                            delivery_state = 0
                            OR (
                                delivery_state = 1
-                               AND (publish_grace_until IS NULL OR publish_grace_until <= ?2)
+                               AND publish_grace_until IS NOT NULL
+                               AND publish_grace_until <= ?2
                            )
                        )
                      ORDER BY resource_name ASC",
@@ -3102,6 +3184,18 @@ pub(crate) fn release_unconfirmed_locks_in_tx(
             worker_id,
             active_connection_id,
         } => {
+            tx.execute(
+                "UPDATE locks
+                 SET publish_grace_until = ?1,
+                     updated_at = ?2
+                 WHERE owner_worker_id = ?3
+                   AND (owner_connection_id IS NULL OR owner_connection_id != ?4)
+                   AND delivery_state = 1
+                   AND publish_grace_until IS NULL",
+                params![grace_until_str, now_str, worker_id, active_connection_id],
+            )
+            .map_err(map_sqlite_err)?;
+
             let mut stmt = tx
                 .prepare(
                     "SELECT resource_name, lease_id
@@ -3112,7 +3206,8 @@ pub(crate) fn release_unconfirmed_locks_in_tx(
                            delivery_state = 0
                            OR (
                                delivery_state = 1
-                               AND (publish_grace_until IS NULL OR publish_grace_until <= ?3)
+                               AND publish_grace_until IS NOT NULL
+                               AND publish_grace_until <= ?3
                            )
                        )
                      ORDER BY resource_name ASC",

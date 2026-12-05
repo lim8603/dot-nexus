@@ -22,6 +22,7 @@ use crate::McpToolRegistry;
 use crate::client::{
     BOUNDED_WAIT_TIMEOUT_MARGIN, DEFAULT_REST_TIMEOUT, HubRestClient, validate_path_segment,
 };
+use crate::session::McpSessionHandle;
 
 const MAX_POST_BODY_BYTES: usize = 256 * 1024;
 const MAX_SLUG_BYTES: usize = 64;
@@ -329,18 +330,15 @@ pub(crate) enum ConfirmOutcome {
 }
 
 /// Aggregated outcome of confirming all acquired leases in a batch frame outside `writer_task`
-/// (`REQ-059 R3`, `REQ-060 R1/R3`).
+/// (`REQ-059 R3`, `REQ-060 R1/R3`, `REQ-062 R2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BatchConfirmOutcome {
     /// Every requested lease in the batch was confirmed (`confirmed: true`) on the hub.
     AllConfirmed,
     /// At least one item was cancelled before/during confirm (no transport error).
-    SomeCancelled { confirmed: HashSet<String> },
+    SomeCancelled,
     /// One or more leases returned `confirmed: false` (identified by `request_id`).
-    Rejected {
-        confirmed: HashSet<String>,
-        rejected: HashSet<String>,
-    },
+    Rejected(HashSet<String>),
     /// At least one confirm call failed with a transport/5xx error after retries.
     TransportError,
 }
@@ -441,15 +439,12 @@ pub(crate) async fn confirm_many_locks_strict(
         }
     }
 
-    let mut confirmed = HashSet::new();
     let mut rejected = HashSet::new();
     let mut had_cancelled = false;
     let mut had_transport_error = false;
     while let Some(joined) = set.join_next().await {
         match joined {
-            Ok((rid, ConfirmOutcome::Confirmed)) => {
-                confirmed.insert(rid);
-            }
+            Ok((_, ConfirmOutcome::Confirmed)) => {}
             Ok((_, ConfirmOutcome::Cancelled)) => {
                 had_cancelled = true;
             }
@@ -465,26 +460,36 @@ pub(crate) async fn confirm_many_locks_strict(
     if had_transport_error {
         BatchConfirmOutcome::TransportError
     } else if !rejected.is_empty() {
-        BatchConfirmOutcome::Rejected {
-            confirmed,
-            rejected,
-        }
+        BatchConfirmOutcome::Rejected(rejected)
     } else if had_cancelled {
-        BatchConfirmOutcome::SomeCancelled { confirmed }
+        BatchConfirmOutcome::SomeCancelled
     } else {
         BatchConfirmOutcome::AllConfirmed
     }
 }
 
+/// Outcome of post-newline `stage = published` finalization (`REQ-062 R1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FinalizePublishOutcome {
+    /// Hub confirmed `delivery_state = 2` (`Published`).
+    Confirmed,
+    /// Hub authoritatively returned `confirmed: false` or permanent auth/validation rejection.
+    Rejected,
+    /// Transient transport/5xx failure after fast retries; caller should keep retrying while the
+    /// live WS session remains open.
+    TransientError,
+}
+
 /// Post-newline publication finalization (`stage = published`, `delivery_state = 2`,
-/// `REQ-061 R1/R2`) executed outside `writer_task` with an uncancelled token so an immediate
-/// client EOF after receiving the success line still promotes the lease to permanent `Published`.
+/// `REQ-061 R1/R2`, `REQ-062 R1`) executed outside `writer_task` with an uncancelled token so an
+/// immediate client EOF after receiving the success line still promotes the lease to permanent
+/// `Published`.
 pub(crate) async fn finalize_published_lock_acquisition(
     rest: &HubRestClient,
     pending: &PendingLockAcquisition,
-) -> bool {
+) -> FinalizePublishOutcome {
     let Some(lease_id) = pending.acquired_lease_id else {
-        return true;
+        return FinalizePublishOutcome::Confirmed;
     };
     let no_cancel = CancellationToken::new();
     let req = ConfirmLockDeliveryRequest {
@@ -503,7 +508,8 @@ pub(crate) async fn finalize_published_lock_acquisition(
             )
             .await;
         match res {
-            Ok(resp) => return resp.confirmed,
+            Ok(resp) if resp.confirmed => return FinalizePublishOutcome::Confirmed,
+            Ok(_) => return FinalizePublishOutcome::Rejected,
             Err(err) => {
                 tracing::warn!(
                     resource = %pending.resource,
@@ -519,7 +525,7 @@ pub(crate) async fn finalize_published_lock_acquisition(
                         | ErrorCode::ErrUnauthorized
                         | ErrorCode::ErrHumanPrivilegeRequired
                 ) {
-                    return false;
+                    return FinalizePublishOutcome::Rejected;
                 }
                 if attempt < CONFIRM_MAX_ATTEMPTS {
                     tokio::time::sleep(ROLLBACK_RETRY_BASE_BACKOFF * attempt as u32).await;
@@ -527,29 +533,93 @@ pub(crate) async fn finalize_published_lock_acquisition(
             }
         }
     }
-    false
+    FinalizePublishOutcome::TransientError
+}
+
+/// Spawns a bounded background retry task that continues finalizing `stage = published` while the
+/// MCP session stays open (`REQ-062 R1`), refreshing `dnx_c_` if the WS session reconnects.
+pub(crate) fn spawn_background_publish_retry(
+    rest: std::sync::Arc<HubRestClient>,
+    session: std::sync::Arc<McpSessionHandle>,
+    ready_timeout: Duration,
+    pending: PendingLockAcquisition,
+    stop_token: CancellationToken,
+) {
+    let Some(lease_id) = pending.acquired_lease_id else {
+        return;
+    };
+    tokio::spawn(async move {
+        let mut backoff = Duration::from_millis(250);
+        let max_backoff = Duration::from_millis(1_000);
+        loop {
+            tokio::select! {
+                biased;
+                () = stop_token.cancelled() => return,
+                () = tokio::time::sleep(backoff) => {}
+            }
+            if stop_token.is_cancelled() {
+                return;
+            }
+            let conn_token = session
+                .wait_for_conn_token(ready_timeout.min(Duration::from_secs(2)), &stop_token)
+                .await
+                .unwrap_or_else(|_| pending.conn_token.clone());
+            let req = ConfirmLockDeliveryRequest {
+                lease_id,
+                request_id: Some(pending.request_id.clone()),
+                stage: ConfirmLockStage::Published,
+            };
+            match rest
+                .post_json::<ConfirmLockDeliveryRequest, ConfirmLockDeliveryResponse>(
+                    &["api", "v1", "locks", &pending.resource, "confirm"],
+                    &req,
+                    &conn_token,
+                    CONFIRM_ATTEMPT_TIMEOUT,
+                    &stop_token,
+                )
+                .await
+            {
+                Ok(_) => return,
+                Err(err) => {
+                    if matches!(
+                        err.code,
+                        ErrorCode::ErrValidation
+                            | ErrorCode::ErrUnauthorized
+                            | ErrorCode::ErrHumanPrivilegeRequired
+                    ) {
+                        return;
+                    }
+                    backoff = (backoff * 2).min(max_backoff);
+                }
+            }
+        }
+    });
 }
 
 /// Finalizes all published acquired leases in a batch concurrently outside `writer_task`
-/// (`REQ-061 R1/R2`).
+/// (`REQ-061 R1/R2`, `REQ-062 R1`), returning any leases that hit transient transport/5xx errors
+/// so the caller can continue retrying them while the session remains live.
 pub(crate) async fn finalize_many_published_locks(
     rest: &HubRestClient,
     pendings: Vec<PendingLockAcquisition>,
-) -> bool {
-    let mut set: JoinSet<bool> = JoinSet::new();
+) -> Vec<PendingLockAcquisition> {
+    let mut set: JoinSet<(PendingLockAcquisition, FinalizePublishOutcome)> = JoinSet::new();
     for pending in pendings {
         if pending.acquired_lease_id.is_some() {
             let rest_i = rest.clone();
-            set.spawn(async move { finalize_published_lock_acquisition(&rest_i, &pending).await });
+            set.spawn(async move {
+                let outcome = finalize_published_lock_acquisition(&rest_i, &pending).await;
+                (pending, outcome)
+            });
         }
     }
-    let mut all_ok = true;
+    let mut transient_failures = Vec::new();
     while let Some(joined) = set.join_next().await {
-        if !matches!(joined, Ok(true)) {
-            all_ok = false;
+        if let Ok((pending, FinalizePublishOutcome::TransientError)) = joined {
+            transient_failures.push(pending);
         }
     }
-    all_ok
+    transient_failures
 }
 
 /// Outcome classification for executing a registered MCP tool.

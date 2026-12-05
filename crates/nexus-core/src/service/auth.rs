@@ -1796,6 +1796,7 @@ impl AuthService {
         let runtime_post = Arc::clone(&self.runtime);
         let events_post = Arc::clone(&self.events);
         let lock_notifiers_post = self.lock_notifiers.clone();
+        let publishing_grace_sec = self.config.lock_publishing_grace_sec;
 
         let (new_epoch, _, _, _, _) = self
             .store
@@ -1835,6 +1836,7 @@ impl AuthService {
                         UnconfirmedLockSelector::Worker(&target_id),
                         now,
                         &now_str,
+                        publishing_grace_sec,
                     )?;
                     affected_resources.extend(unconfirmed.affected_resources);
                     let lock_snapshot = if removed_waiters > 0 || unconfirmed.released_count > 0 {
@@ -1916,6 +1918,7 @@ impl AuthService {
         let runtime_post = Arc::clone(&self.runtime);
         let events_post = Arc::clone(&self.events);
         let lock_notifiers_post = self.lock_notifiers.clone();
+        let publishing_grace_sec = self.config.lock_publishing_grace_sec;
 
         let (new_epoch, _, _, _, _) = self
             .store
@@ -1954,6 +1957,7 @@ impl AuthService {
                         UnconfirmedLockSelector::Worker(&target_id),
                         now,
                         &now_str,
+                        publishing_grace_sec,
                     )?;
                     affected_resources.extend(unconfirmed.affected_resources);
                     let lock_snapshot = if removed_waiters > 0 || unconfirmed.released_count > 0 {
@@ -2186,6 +2190,7 @@ impl AuthService {
         let runtime_cleanup = Arc::clone(&self.runtime);
         let events_post = Arc::clone(&self.events);
         let lock_notifiers_post = self.lock_notifiers.clone();
+        let publishing_grace_sec = self.config.lock_publishing_grace_sec;
         let store_cleanup = Arc::clone(&self.store);
         let tokio_handle_cleanup = tokio::runtime::Handle::try_current().ok();
 
@@ -2534,6 +2539,7 @@ impl AuthService {
                         },
                         now,
                         &now_str,
+                        publishing_grace_sec,
                     )?;
                     affected_lock_resources.extend(unconfirmed.affected_resources);
                     let lock_snapshot = if removed_waiters > 0 || unconfirmed.released_count > 0 {
@@ -2794,6 +2800,7 @@ impl AuthService {
         let runtime_cleanup = Arc::clone(&self.runtime);
         let events_post = Arc::clone(&self.events);
         let lock_notifiers_post = self.lock_notifiers.clone();
+        let publishing_grace_sec = self.config.lock_publishing_grace_sec;
         let store_cleanup = Arc::clone(&self.store);
         let tokio_handle_cleanup = tokio::runtime::Handle::try_current().ok();
 
@@ -2926,6 +2933,7 @@ impl AuthService {
                         },
                         now,
                         &now_str,
+                        publishing_grace_sec,
                     )?;
                     affected_lock_resources.extend(unconfirmed.affected_resources);
                     let lock_snapshot = if removed_waiters > 0 || unconfirmed.released_count > 0 {
@@ -3074,6 +3082,7 @@ impl AuthService {
         let runtime_post = Arc::clone(&self.runtime);
         let events_post = Arc::clone(&self.events);
         let lock_notifiers_post = self.lock_notifiers.clone();
+        let publishing_grace_sec = self.config.lock_publishing_grace_sec;
 
         self.store
             .write_with_post_commit(
@@ -3123,6 +3132,7 @@ impl AuthService {
                         UnconfirmedLockSelector::Connection(&conn_tx),
                         now,
                         &now_str,
+                        publishing_grace_sec,
                     )?;
                     affected_resources.extend(unconfirmed.affected_resources);
                     let lock_snapshot = if removed_waiters > 0 || unconfirmed.released_count > 0 {

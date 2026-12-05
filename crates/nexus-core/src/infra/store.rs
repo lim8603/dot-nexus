@@ -1674,8 +1674,24 @@ impl HubStore {
 
             // Release any pre-restart locks that were never confirmed published to their caller
             // (`delivery_state = 0` Pending, or `delivery_state = 1` Publishing past its grace
-            // deadline, `REQ-058 R3`, `REQ-061 R2`) while preserving `Published` (`delivery_state = 2`)
-            // unexpired locks across restarts (`ADR-004`).
+            // deadline, `REQ-058 R3`, `REQ-061 R2`, `REQ-062 R1`), and start the bounded grace
+            // countdown for any `Publishing` lock that was still live when the hub crashed.
+            // `Published` (`delivery_state = 2`) unexpired locks are preserved across restarts (`ADR-004`).
+            let boot_grace_until_str = format_utc_ts(
+                now + chrono::Duration::seconds(
+                    i64::try_from(crate::domain::model::DEFAULT_LOCK_PUBLISHING_GRACE_SEC)
+                        .unwrap_or(5),
+                ),
+            );
+            tx.execute(
+                "UPDATE locks
+                 SET publish_grace_until = ?1,
+                     updated_at = ?2
+                 WHERE delivery_state = 1
+                   AND publish_grace_until IS NULL",
+                params![boot_grace_until_str, now_str],
+            )
+            .map_err(map_sqlite_error)?;
             tx.execute(
                 "UPDATE lock_leases
                  SET status = 'released',
@@ -1687,7 +1703,8 @@ impl HubStore {
                        WHERE delivery_state = 0
                           OR (
                               delivery_state = 1
-                              AND (publish_grace_until IS NULL OR publish_grace_until <= ?1)
+                              AND publish_grace_until IS NOT NULL
+                              AND publish_grace_until <= ?1
                           )
                    )",
                 params![now_str],
@@ -1699,7 +1716,8 @@ impl HubStore {
                      WHERE delivery_state = 0
                         OR (
                             delivery_state = 1
-                            AND (publish_grace_until IS NULL OR publish_grace_until <= ?1)
+                            AND publish_grace_until IS NOT NULL
+                            AND publish_grace_until <= ?1
                         )",
                     params![now_str],
                 )
