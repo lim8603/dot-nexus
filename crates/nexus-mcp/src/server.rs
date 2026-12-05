@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use nexus_agent::daemon::validate_worker_id;
 use nexus_agent::tls::build_worker_ws_url;
@@ -28,11 +28,10 @@ use crate::session::{
 };
 use crate::tools::{
     BatchConfirmOutcome, ConfirmOutcome, FinalizePublishOutcome, LockDeliveryLedger,
-    PendingLockAcquisition, ToolExecError, build_v0_1_base_registry,
+    PendingLockAcquisition, PublishFinalizerPool, ToolExecError, build_v0_1_base_registry,
     confirm_delivered_lock_acquisition, confirm_many_locks_strict, execute_validated_tool_call,
     finalize_many_published_locks, finalize_published_lock_acquisition,
     parse_and_validate_tool_call, rollback_many_pending_locks, rollback_pending_lock_acquisition,
-    spawn_background_publish_retry,
 };
 
 /// Default maximum accepted single NDJSON request line over stdio (`2 MiB`).
@@ -54,11 +53,18 @@ const STDOUT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 /// Maximum time shutdown waits for cancelled in-flight tasks (and retried lock rollbacks/confirms)
 /// to unwind BEFORE closing the hub WS session (`REQ-057 R2`, `REQ-058 R3`).
 const IN_FLIGHT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
-/// Freshness window for pre-publish confirmation inside multi-item batches (`REQ-062 R2`):
-/// if another batch element's cancellation/rollback/retry delays publication beyond this window,
-/// surviving leases are re-verified on the hub right before enqueuing to `writer_task`.
+/// Maximum time shutdown waits for pending background `stage = published` finalizations of
+/// already-emitted leases BEFORE closing the hub WS session (`REQ-063 R1`).
+const PUBLISH_FINALIZE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+/// Minimum remaining lock TTL required right before publishing an `acquired` response to stdout
+/// (`REQ-063 R2`): leases expiring within this window fail closed with `ERR_STALE_LEASE`.
+const PUBLISH_MIN_REMAINING_TTL: Duration = Duration::from_millis(500);
+/// Freshness window for pre-publish confirmation inside multi-item batches (`REQ-062 R2`,
+/// `REQ-063 R2`): if another batch element's cancellation/rollback/retry delays publication beyond
+/// this window, stale leases are re-verified on the hub right before enqueuing to `writer_task`.
 const BATCH_CONFIRM_FRESHNESS_WINDOW: Duration = Duration::from_millis(250);
-/// Upper bound on batch re-confirmation rounds to prevent unbounded retries under continuous churn.
+/// Upper bound on batch re-confirmation rounds; leases still stale at this cap fail closed with
+/// `ERR_STALE_LEASE` rather than publishing an unverified lease (`REQ-063 R2`).
 const MAX_BATCH_RECONFIRM_ROUNDS: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +84,9 @@ enum FrameFinish {
     /// Written INCLUDING `\n` (visible to host!), then `flush()` failed or timed out ->
     /// MUST NOT release/roll back locks; terminate session (`REQ-059 R2`).
     VisibleFlushFailed,
+    /// Dropped BEFORE writing any byte because an acquired lease's TTL expired while queued
+    /// (`REQ-063 R2`); session remains alive and caller emits `ERR_STALE_LEASE`.
+    ExpiredBeforeWrite,
     /// Cancelled/failed BEFORE `\n` reached stdout (never visible to host).
     NotVisible,
 }
@@ -162,6 +171,7 @@ struct OutMessage {
     slot: Option<Arc<FrameDeliverySlot>>,
     in_flight_entries: Vec<(JsonRpcId, CancellationToken)>,
     acquired_locks: Vec<(String, u64)>,
+    min_lock_expires_at: Option<SystemTime>,
 }
 
 impl OutMessage {
@@ -171,16 +181,21 @@ impl OutMessage {
             slot: None,
             in_flight_entries: Vec::new(),
             acquired_locks: Vec::new(),
+            min_lock_expires_at: None,
         }
     }
 
-    /// Atomically checks cancellation of all associated `in_flight_entries`, unregisters them,
-    /// and transitions `slot` from `Queued -> Writing`. Returns `false` if already aborted or
-    /// any element was cancelled prior to write start (`REQ-058 R2`, `REQ-060 R3`).
+    /// Atomically checks cancellation of all associated `in_flight_entries`, lease TTL expiry
+    /// (`REQ-063 R2`), unregisters them, and transitions `slot` from `Queued -> Writing`. Returns
+    /// `false` if already aborted, cancelled, or expired prior to write start (`REQ-058 R2`,
+    /// `REQ-060 R3`, `REQ-063 R2`).
     fn claim_for_writing(
         &self,
         in_flight: &Arc<Mutex<HashMap<JsonRpcId, CancellationToken>>>,
     ) -> bool {
+        let lease_expired = self
+            .min_lock_expires_at
+            .is_some_and(|exp| SystemTime::now() >= exp);
         if !self.in_flight_entries.is_empty() {
             let mut map = in_flight
                 .lock()
@@ -200,6 +215,12 @@ impl OutMessage {
                 }
                 return false;
             }
+            if lease_expired {
+                if let Some(slot) = &self.slot {
+                    slot.finish(FrameFinish::ExpiredBeforeWrite);
+                }
+                return false;
+            }
             if let Some(slot) = &self.slot {
                 let mut state = slot
                     .state
@@ -216,6 +237,12 @@ impl OutMessage {
             return true;
         }
 
+        if lease_expired {
+            if let Some(slot) = &self.slot {
+                slot.finish(FrameFinish::ExpiredBeforeWrite);
+            }
+            return false;
+        }
         if let Some(slot) = &self.slot {
             let mut state = slot
                 .state
@@ -243,6 +270,8 @@ enum DeliveryDecision {
     /// Written INCLUDING `\n` (visible to host!), then `flush()` failed or timed out ->
     /// preserve locks (do NOT roll back) and terminate session (`REQ-059 R2`).
     VisibleFlushFailed,
+    /// Dropped before write start because an acquired lease expired while queued (`REQ-063 R2`).
+    ExpiredBeforeWrite,
     /// Cancelled before `writer_task` claimed the frame; 0 bytes written; session stays alive.
     CancelledBeforeWrite,
     /// Failed/timed out BEFORE `\n` reached stdout; roll back unpublished leases via `request_id`
@@ -423,6 +452,7 @@ impl McpServer {
         let in_flight: Arc<Mutex<HashMap<JsonRpcId, CancellationToken>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let ledger = Arc::new(LockDeliveryLedger::default());
+        let finalizers = Arc::new(PublishFinalizerPool::default());
 
         let (out_tx, mut out_rx) = mpsc::channel::<OutMessage>(STDOUT_QUEUE_CAPACITY);
         let writer_force_stop = CancellationToken::new();
@@ -605,6 +635,7 @@ impl McpServer {
                                 rest: Arc::clone(&self.rest),
                                 session: Arc::clone(&session),
                                 ledger: Arc::clone(&ledger),
+                                finalizers: Arc::clone(&finalizers),
                                 ready_timeout: self.config.session_ready_timeout,
                                 server_shutdown: internal_shutdown.clone(),
                                 session_shutdown: session_shutdown.clone(),
@@ -704,6 +735,7 @@ impl McpServer {
                                                         err_encoded,
                                                         Vec::new(),
                                                         Vec::new(),
+                                                        None,
                                                         &[],
                                                         &ctx.writer_force_stop,
                                                         &ctx.server_shutdown,
@@ -729,6 +761,42 @@ impl McpServer {
                                                 ctx.server_shutdown.cancel();
                                                 return;
                                             }
+                                        }
+
+                                        // Fail closed if the lease's TTL already expired or is
+                                        // within the minimum publish margin (`REQ-063 R2`).
+                                        if lock_ttl_insufficient(pending) {
+                                            unregister_in_flight(&in_flight_clone, &req_id);
+                                            let _ = rollback_pending_lock_acquisition(
+                                                &ctx.rest,
+                                                &ctx.ledger,
+                                                pending,
+                                                true,
+                                            )
+                                            .await;
+                                            let err_resp = JsonRpcResponse::ok(
+                                                Some(req_id.clone()),
+                                                format_tool_error_result(&DomainError::new(
+                                                    ErrorCode::ErrStaleLease,
+                                                    "Lock lease expired before stdout publication.",
+                                                )),
+                                            );
+                                            if let Ok(err_encoded) =
+                                                serde_json::to_string(&err_resp)
+                                            {
+                                                let _ = deliver_frame_authoritative(
+                                                    &out_tx_clone,
+                                                    err_encoded,
+                                                    Vec::new(),
+                                                    Vec::new(),
+                                                    None,
+                                                    &[],
+                                                    &ctx.writer_force_stop,
+                                                    &ctx.server_shutdown,
+                                                )
+                                                .await;
+                                            }
+                                            return;
                                         }
                                     }
                                 }
@@ -756,12 +824,15 @@ impl McpServer {
                                     })
                                     .into_iter()
                                     .collect();
+                                let min_lock_expires_at =
+                                    pending_lock.as_ref().and_then(|p| p.expires_at);
 
                                 let decision = deliver_frame_authoritative(
                                     &out_tx_clone,
                                     encoded,
                                     vec![(req_id.clone(), req_cancel.clone())],
                                     acquired_locks,
+                                    min_lock_expires_at,
                                     std::slice::from_ref(&req_cancel),
                                     &ctx.writer_force_stop,
                                     &ctx.server_shutdown,
@@ -772,7 +843,8 @@ impl McpServer {
                                     DeliveryDecision::Written => {
                                         // Promote `Publishing (1) -> Published (2)` outside
                                         // `writer_task` so the lease survives WS disconnects and
-                                        // restarts until TTL expiry (`REQ-061 R1/R2`, `REQ-062 R1`).
+                                        // restarts until TTL expiry (`REQ-061 R1/R2`, `REQ-062 R1`,
+                                        // `REQ-063 R1/R3`).
                                         if let Some(pending) = pending_lock {
                                             if pending.acquired_lease_id.is_some()
                                                 && finalize_published_lock_acquisition(
@@ -782,7 +854,7 @@ impl McpServer {
                                                     == FinalizePublishOutcome::TransientError
                                                 && !ctx.session_shutdown.is_cancelled()
                                             {
-                                                spawn_background_publish_retry(
+                                                ctx.finalizers.ensure_retry(
                                                     Arc::clone(&ctx.rest),
                                                     Arc::clone(&ctx.session),
                                                     ctx.ready_timeout,
@@ -794,20 +866,61 @@ impl McpServer {
                                     }
                                     DeliveryDecision::VisibleFlushFailed => {
                                         // Complete NDJSON line (including `\n`) is already visible
-                                        // to host: promote to `Published (2)` before terminating
-                                        // the broken stdout session and NEVER roll back (`REQ-059 R2`,
-                                        // `REQ-061 R2`).
-                                        if let Some(pending) = pending_lock.as_ref() {
-                                            if pending.acquired_lease_id.is_some() {
-                                                let _ = finalize_published_lock_acquisition(
-                                                    &ctx.rest,
-                                                    pending,
+                                        // to host: promote to `Published (2)` (and enqueue retry
+                                        // before WS teardown on transient 5xx, `REQ-063 R1`),
+                                        // NEVER roll back (`REQ-059 R2`, `REQ-061 R2`).
+                                        if let Some(pending) = pending_lock {
+                                            if pending.acquired_lease_id.is_some()
+                                                && finalize_published_lock_acquisition(
+                                                    &ctx.rest, &pending,
                                                 )
-                                                .await;
+                                                .await
+                                                    == FinalizePublishOutcome::TransientError
+                                                && !ctx.session_shutdown.is_cancelled()
+                                            {
+                                                ctx.finalizers.ensure_retry(
+                                                    Arc::clone(&ctx.rest),
+                                                    Arc::clone(&ctx.session),
+                                                    ctx.ready_timeout,
+                                                    pending,
+                                                    ctx.session_shutdown.clone(),
+                                                );
                                             }
                                         }
                                         ctx.writer_force_stop.cancel();
                                         ctx.server_shutdown.cancel();
+                                    }
+                                    DeliveryDecision::ExpiredBeforeWrite => {
+                                        unregister_in_flight(&in_flight_clone, &req_id);
+                                        if let Some(pending) = pending_lock {
+                                            let _ = rollback_pending_lock_acquisition(
+                                                &ctx.rest,
+                                                &ctx.ledger,
+                                                &pending,
+                                                confirm_attempted,
+                                            )
+                                            .await;
+                                        }
+                                        let err_resp = JsonRpcResponse::ok(
+                                            Some(req_id.clone()),
+                                            format_tool_error_result(&DomainError::new(
+                                                ErrorCode::ErrStaleLease,
+                                                "Lock lease expired while queued for stdout publication.",
+                                            )),
+                                        );
+                                        if let Ok(err_encoded) = serde_json::to_string(&err_resp) {
+                                            let _ = deliver_frame_authoritative(
+                                                &out_tx_clone,
+                                                err_encoded,
+                                                Vec::new(),
+                                                Vec::new(),
+                                                None,
+                                                &[],
+                                                &ctx.writer_force_stop,
+                                                &ctx.server_shutdown,
+                                            )
+                                            .await;
+                                        }
                                     }
                                     DeliveryDecision::CancelledBeforeWrite => {
                                         unregister_in_flight(&in_flight_clone, &req_id);
@@ -916,6 +1029,7 @@ impl McpServer {
                                 rest: Arc::clone(&self.rest),
                                 session: Arc::clone(&session),
                                 ledger: Arc::clone(&ledger),
+                                finalizers: Arc::clone(&finalizers),
                                 ready_timeout: self.config.session_ready_timeout,
                                 server_shutdown: internal_shutdown.clone(),
                                 session_shutdown: session_shutdown.clone(),
@@ -1057,9 +1171,42 @@ impl McpServer {
                                         break;
                                     }
 
-                                    // Confirm any not-yet-confirmed or stale-confirmed acquired
-                                    // leases concurrently inside this batch task (never inside
-                                    // `writer_task`, `REQ-060 R3`, `REQ-062 R2`).
+                                    // First downgrade any acquired lease whose remaining TTL is
+                                    // already below the publish safety margin (`REQ-063 R2`).
+                                    let mut expired_locks = Vec::new();
+                                    for item in &mut active_tools {
+                                        if item
+                                            .pending_lock
+                                            .as_ref()
+                                            .is_some_and(lock_ttl_insufficient)
+                                        {
+                                            if let Some(p) = item.pending_lock.take() {
+                                                expired_locks.push(p);
+                                            }
+                                            item.confirmed_at = None;
+                                            item.resp = JsonRpcResponse::ok(
+                                                Some(item.req_id.clone()),
+                                                format_tool_error_result(&DomainError::new(
+                                                    ErrorCode::ErrStaleLease,
+                                                    "Lock lease expired before stdout publication.",
+                                                )),
+                                            );
+                                        }
+                                    }
+                                    if !expired_locks.is_empty() {
+                                        let _ = rollback_many_pending_locks(
+                                            &ctx.rest,
+                                            &ctx.ledger,
+                                            expired_locks,
+                                            true,
+                                        )
+                                        .await;
+                                        continue;
+                                    }
+
+                                    // Confirm only leases lacking a fresh confirmation timestamp
+                                    // inside this batch task (never inside `writer_task`,
+                                    // `REQ-060 R3`, `REQ-062 R2`, `REQ-063 R2`).
                                     let to_confirm: Vec<(PendingLockAcquisition, CancellationToken)> =
                                         active_tools
                                             .iter()
@@ -1076,20 +1223,17 @@ impl McpServer {
                                             .collect();
 
                                     if !to_confirm.is_empty() {
-                                        let confirm_started = tokio::time::Instant::now();
-                                        let batch_had_multiple = to_confirm.len() > 1;
                                         match confirm_many_locks_strict(&ctx.rest, &to_confirm)
                                             .await
                                         {
-                                            BatchConfirmOutcome::AllConfirmed => {
-                                                let now_inst = tokio::time::Instant::now();
+                                            BatchConfirmOutcome::AllConfirmed(timestamps) => {
                                                 for item in &mut active_tools {
-                                                    if item
+                                                    if let Some(ts) = item
                                                         .pending_lock
                                                         .as_ref()
-                                                        .is_some_and(|p| p.acquired_lease_id.is_some())
+                                                        .and_then(|p| timestamps.get(&p.request_id))
                                                     {
-                                                        item.confirmed_at = Some(now_inst);
+                                                        item.confirmed_at = Some(*ts);
                                                     }
                                                 }
                                                 if active_tools
@@ -1101,16 +1245,78 @@ impl McpServer {
                                                     }
                                                     continue;
                                                 }
-                                                if batch_had_multiple
-                                                    && confirm_started.elapsed()
-                                                        >= BATCH_CONFIRM_FRESHNESS_WINDOW
-                                                    && reconfirm_rounds < MAX_BATCH_RECONFIRM_ROUNDS
-                                                {
-                                                    reconfirm_rounds += 1;
-                                                    for item in &mut active_tools {
-                                                        item.confirmed_at = None;
-                                                    }
+                                                // Re-check per-item TTL and actual per-item
+                                                // confirmation freshness AFTER the round completes
+                                                // (`REQ-063 R2`): never allow a lease confirmed at
+                                                // the start of a slow round to slip through stale!
+                                                let any_ttl_expired = active_tools.iter().any(|t| {
+                                                    t.pending_lock
+                                                        .as_ref()
+                                                        .is_some_and(lock_ttl_insufficient)
+                                                });
+                                                if any_ttl_expired {
                                                     continue;
+                                                }
+                                                let any_stale = active_tools.iter().any(|t| {
+                                                    t.pending_lock
+                                                        .as_ref()
+                                                        .is_some_and(|p| p.acquired_lease_id.is_some())
+                                                        && t.confirmed_at.is_none_or(|ts| {
+                                                            ts.elapsed()
+                                                                >= BATCH_CONFIRM_FRESHNESS_WINDOW
+                                                        })
+                                                });
+                                                if any_stale {
+                                                    if reconfirm_rounds < MAX_BATCH_RECONFIRM_ROUNDS {
+                                                        reconfirm_rounds += 1;
+                                                        // Keep fresh items' timestamps and re-verify
+                                                        // ONLY stale items on the next loop pass!
+                                                        continue;
+                                                    }
+                                                    // Exhausted re-confirm cap: FAIL CLOSED by
+                                                    // downgrading every still-stale lease to
+                                                    // `ERR_STALE_LEASE` and rolling it back
+                                                    // (`REQ-063 R2`).
+                                                    let mut stale_locks = Vec::new();
+                                                    for item in &mut active_tools {
+                                                        let is_stale = item
+                                                            .pending_lock
+                                                            .as_ref()
+                                                            .is_some_and(|p| {
+                                                                p.acquired_lease_id.is_some()
+                                                            })
+                                                            && item.confirmed_at.is_none_or(|ts| {
+                                                                ts.elapsed()
+                                                                    >= BATCH_CONFIRM_FRESHNESS_WINDOW
+                                                            });
+                                                        if is_stale {
+                                                            if let Some(p) =
+                                                                item.pending_lock.take()
+                                                            {
+                                                                stale_locks.push(p);
+                                                            }
+                                                            item.confirmed_at = None;
+                                                            item.resp = JsonRpcResponse::ok(
+                                                                Some(item.req_id.clone()),
+                                                                format_tool_error_result(
+                                                                    &DomainError::new(
+                                                                        ErrorCode::ErrStaleLease,
+                                                                        "Lock lease could not be freshly confirmed before stdout publication.",
+                                                                    ),
+                                                                ),
+                                                            );
+                                                        }
+                                                    }
+                                                    if !stale_locks.is_empty() {
+                                                        let _ = rollback_many_pending_locks(
+                                                            &ctx.rest,
+                                                            &ctx.ledger,
+                                                            stale_locks,
+                                                            true,
+                                                        )
+                                                        .await;
+                                                        continue;
+                                                    }
                                                 }
                                             }
                                             BatchConfirmOutcome::SomeCancelled => {
@@ -1219,12 +1425,17 @@ impl McpServer {
                                             p.acquired_lease_id.map(|lid| (p.resource.clone(), lid))
                                         })
                                         .collect();
+                                    let min_lock_expires_at = active_tools
+                                        .iter()
+                                        .filter_map(|t| t.pending_lock.as_ref()?.expires_at)
+                                        .min();
 
                                     let decision = deliver_frame_authoritative(
                                         &out_tx_clone,
                                         encoded,
                                         in_flight_entries,
                                         acquired_locks,
+                                        min_lock_expires_at,
                                         &cancel_tokens,
                                         &ctx.writer_force_stop,
                                         &ctx.server_shutdown,
@@ -1247,7 +1458,7 @@ impl McpServer {
                                                 .await;
                                                 if !ctx.session_shutdown.is_cancelled() {
                                                     for pending in transient {
-                                                        spawn_background_publish_retry(
+                                                        ctx.finalizers.ensure_retry(
                                                             Arc::clone(&ctx.rest),
                                                             Arc::clone(&ctx.session),
                                                             ctx.ready_timeout,
@@ -1262,7 +1473,8 @@ impl McpServer {
                                         DeliveryDecision::VisibleFlushFailed => {
                                             // Complete NDJSON line (including `\n`) is visible to
                                             // host: promote all acquired leases to `Published (2)`
-                                            // and NEVER release/roll back (`REQ-059 R2`, `REQ-061 R2`).
+                                            // (and enqueue shutdown-drained retries on transient
+                                            // 5xx, `REQ-063 R1`), NEVER release/roll back (`REQ-059 R2`).
                                             let published_locks: Vec<PendingLockAcquisition> =
                                                 active_tools
                                                     .into_iter()
@@ -1270,15 +1482,35 @@ impl McpServer {
                                                     .filter(|p| p.acquired_lease_id.is_some())
                                                     .collect();
                                             if !published_locks.is_empty() {
-                                                let _ = finalize_many_published_locks(
+                                                let transient = finalize_many_published_locks(
                                                     &ctx.rest,
                                                     published_locks,
                                                 )
                                                 .await;
+                                                if !ctx.session_shutdown.is_cancelled() {
+                                                    for pending in transient {
+                                                        ctx.finalizers.ensure_retry(
+                                                            Arc::clone(&ctx.rest),
+                                                            Arc::clone(&ctx.session),
+                                                            ctx.ready_timeout,
+                                                            pending,
+                                                            ctx.session_shutdown.clone(),
+                                                        );
+                                                    }
+                                                }
                                             }
                                             ctx.writer_force_stop.cancel();
                                             ctx.server_shutdown.cancel();
                                             break;
+                                        }
+                                        DeliveryDecision::ExpiredBeforeWrite => {
+                                            // Writer dropped the frame with 0 bytes because a lease
+                                            // expired while queued: re-loop to downgrade expired
+                                            // items to `ERR_STALE_LEASE` and re-verify survivors.
+                                            for item in &mut active_tools {
+                                                item.confirmed_at = None;
+                                            }
+                                            continue;
                                         }
                                         DeliveryDecision::CancelledBeforeWrite => {
                                             // Re-run loop to filter/rollback the newly cancelled
@@ -1340,6 +1572,12 @@ impl McpServer {
         request_tasks.abort_all();
         while request_tasks.join_next().await.is_some() {}
 
+        // 2b. Wait up to `PUBLISH_FINALIZE_SHUTDOWN_TIMEOUT` for any pending background
+        //     `stage = published` retries of ALREADY-VISIBLE leases before closing WS (`REQ-063 R1`).
+        finalizers
+            .wait_until_drained(PUBLISH_FINALIZE_SHUTDOWN_TIMEOUT)
+            .await;
+
         // 3. Close the background WS session BEFORE draining stdout — ensuring hub orphan
         //    `lock_waiters` AND unconfirmed (`delivery_confirmed = 0`) locks are atomically cleaned
         //    up even if a rollback REST call failed or exceeded shutdown timeout!
@@ -1379,10 +1617,20 @@ struct ToolDispatchContext {
     rest: Arc<HubRestClient>,
     session: Arc<McpSessionHandle>,
     ledger: Arc<LockDeliveryLedger>,
+    finalizers: Arc<PublishFinalizerPool>,
     ready_timeout: Duration,
     server_shutdown: CancellationToken,
     session_shutdown: CancellationToken,
     writer_force_stop: CancellationToken,
+}
+
+fn lock_ttl_insufficient(pending: &PendingLockAcquisition) -> bool {
+    pending.acquired_lease_id.is_some()
+        && pending.expires_at.is_some_and(|exp| {
+            exp.duration_since(SystemTime::now())
+                .unwrap_or(Duration::ZERO)
+                <= PUBLISH_MIN_REMAINING_TTL
+        })
 }
 
 enum BatchItemPlan {
@@ -1830,6 +2078,7 @@ async fn handle_tools_call(
         &ctx.rest,
         &conn_token,
         &ctx.ledger,
+        &ctx.finalizers,
         req_cancel,
         &ctx.server_shutdown,
     )
@@ -1940,6 +2189,7 @@ fn map_finish_to_decision(
     match finish {
         FrameFinish::Written => DeliveryDecision::Written,
         FrameFinish::VisibleFlushFailed => DeliveryDecision::VisibleFlushFailed,
+        FrameFinish::ExpiredBeforeWrite => DeliveryDecision::ExpiredBeforeWrite,
         FrameFinish::NotVisible => {
             if !shutdown.is_cancelled() && cancel_tokens.iter().any(CancellationToken::is_cancelled)
             {
@@ -1953,13 +2203,14 @@ fn map_finish_to_decision(
 
 /// Enqueues a response frame with a shared [`FrameDeliverySlot`] so the pure-stdout `writer_task`
 /// and the caller always reach the exact same single decision (`REQ-058 R2`, `REQ-059 R2`,
-/// `REQ-060 R3`).
+/// `REQ-060 R3`, `REQ-063 R2`).
 #[allow(clippy::too_many_arguments)]
 async fn deliver_frame_authoritative(
     tx: &mpsc::Sender<OutMessage>,
     encoded: String,
     in_flight_entries: Vec<(JsonRpcId, CancellationToken)>,
     acquired_locks: Vec<(String, u64)>,
+    min_lock_expires_at: Option<SystemTime>,
     cancel_tokens: &[CancellationToken],
     writer_force_stop: &CancellationToken,
     shutdown: &CancellationToken,
@@ -1970,6 +2221,7 @@ async fn deliver_frame_authoritative(
         slot: Some(Arc::clone(&slot)),
         in_flight_entries,
         acquired_locks,
+        min_lock_expires_at,
     };
 
     let enqueued = match tx.try_send(msg) {
