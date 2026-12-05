@@ -357,7 +357,8 @@ impl AgentDaemon {
         let host_name = detect_host_name();
         let os_arch = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
 
-        let (run_ev_tx, mut run_ev_rx) = mpsc::channel::<LocalRunEvent>(128);
+        let (delta_tx, mut delta_rx) = mpsc::channel::<LocalRunDelta>(128);
+        let (finished_tx, mut finished_rx) = mpsc::unbounded_channel::<LocalRunFinished>();
         let mut runtime = DaemonRuntime {
             worker_id: self.config.worker_id.clone(),
             display_name,
@@ -384,7 +385,8 @@ impl AgentDaemon {
             turn_count_in_gen: 0,
             last_promoted_lock: None,
             deadman_deadline: None,
-            run_ev_tx,
+            delta_tx,
+            finished_tx,
         };
 
         let mut backoff = self.config.reconnect_initial_backoff;
@@ -403,7 +405,8 @@ impl AgentDaemon {
                 self.config.worker_token.as_ref(),
                 tls_connector.clone(),
                 &mut runtime,
-                &mut run_ev_rx,
+                &mut delta_rx,
+                &mut finished_rx,
                 &shutdown,
                 &self.state_tx,
             )
@@ -440,7 +443,8 @@ impl AgentDaemon {
                     if !sleep_backoff_watching_deadman(
                         backoff,
                         &mut runtime,
-                        &mut run_ev_rx,
+                        &mut delta_rx,
+                        &mut finished_rx,
                         &shutdown,
                         &self.state_tx,
                     )
@@ -471,7 +475,8 @@ impl AgentDaemon {
                         &self.config,
                         &self.adapter,
                         &mut runtime,
-                        &mut run_ev_rx,
+                        &mut delta_rx,
+                        &mut finished_rx,
                         &shutdown,
                         &self.state_tx,
                     )
@@ -513,7 +518,8 @@ impl AgentDaemon {
                             if !sleep_backoff_watching_deadman(
                                 backoff,
                                 &mut runtime,
-                                &mut run_ev_rx,
+                                &mut delta_rx,
+                                &mut finished_rx,
                                 &shutdown,
                                 &self.state_tx,
                             )
@@ -559,16 +565,15 @@ enum LocalRunOutcome {
     Failed(String),
 }
 
-enum LocalRunEvent {
-    Delta {
-        run_id: String,
-        generation: u64,
-        delta: String,
-    },
-    Finished {
-        run_id: String,
-        outcome: LocalRunOutcome,
-    },
+struct LocalRunDelta {
+    run_id: String,
+    generation: u64,
+    delta: String,
+}
+
+struct LocalRunFinished {
+    run_id: String,
+    outcome: LocalRunOutcome,
 }
 
 struct LocalActiveRun {
@@ -616,7 +621,12 @@ struct DaemonRuntime {
     turn_count_in_gen: u32,
     last_promoted_lock: Option<ResourceLockDto>,
     deadman_deadline: Option<tokio::time::Instant>,
-    run_ev_tx: mpsc::Sender<LocalRunEvent>,
+    /// Bounded ephemeral streaming delta channel (separated from terminal notifications so delta
+    /// bursts can never drop adapter exit signals, `REQ-049 R2`).
+    delta_tx: mpsc::Sender<LocalRunDelta>,
+    /// Unbounded terminal completion/panic channel guaranteeing every spawned adapter releases its
+    /// local execution slot (`REQ-049 R2`).
+    finished_tx: mpsc::UnboundedSender<LocalRunFinished>,
 }
 
 impl DaemonRuntime {
@@ -676,21 +686,13 @@ impl DaemonRuntime {
         self.deadman_deadline = None;
     }
 
-    fn buffer_disconnected_run_event(&mut self, ev: LocalRunEvent) {
-        match ev {
-            LocalRunEvent::Delta { .. } => {
-                // Drop ephemeral deltas while disconnected; final output will be delivered if rebound.
-            }
-            LocalRunEvent::Finished {
-                run_id, outcome, ..
-            } => {
-                // Local adapter task has actually terminated; release its execution slot (`REQ-048 R1`).
-                self.in_flight_adapter_runs.remove(&run_id);
-                if let Some(entry) = self.active_runs.get_mut(&run_id) {
-                    if !entry.cancelled_by_control.load(Ordering::SeqCst) {
-                        entry.pending_outcome = Some(outcome);
-                    }
-                }
+    fn record_disconnected_run_finished(&mut self, finished: LocalRunFinished) {
+        let LocalRunFinished { run_id, outcome } = finished;
+        // Local adapter task has actually terminated; release its execution slot (`REQ-048 R1`, `REQ-049 R2`).
+        self.in_flight_adapter_runs.remove(&run_id);
+        if let Some(entry) = self.active_runs.get_mut(&run_id) {
+            if !entry.cancelled_by_control.load(Ordering::SeqCst) {
+                entry.pending_outcome = Some(outcome);
             }
         }
     }
@@ -723,12 +725,14 @@ enum ConnectAttempt {
     Shutdown,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_and_register(
     ws_url: &str,
     worker_token: Option<&SecretToken>,
     tls_connector: Option<tokio_tungstenite::Connector>,
     runtime: &mut DaemonRuntime,
-    run_ev_rx: &mut mpsc::Receiver<LocalRunEvent>,
+    delta_rx: &mut mpsc::Receiver<LocalRunDelta>,
+    finished_rx: &mut mpsc::UnboundedReceiver<LocalRunFinished>,
     shutdown: &CancellationToken,
     state_tx: &watch::Sender<DaemonStateSnapshot>,
 ) -> ConnectAttempt {
@@ -762,8 +766,11 @@ async fn connect_and_register(
                 publish_disconnected_state(state_tx, runtime);
                 return ConnectAttempt::DeadmanTriggered;
             }
-            Some(ev) = run_ev_rx.recv() => {
-                runtime.buffer_disconnected_run_event(ev);
+            Some(fin) = finished_rx.recv() => {
+                runtime.record_disconnected_run_finished(fin);
+            }
+            Some(_delta) = delta_rx.recv() => {
+                // Drop ephemeral deltas while disconnected.
             }
             res = &mut connect_fut => {
                 match res {
@@ -824,8 +831,11 @@ async fn connect_and_register(
             () = tokio::time::sleep_until(reg_deadline) => {
                 return ConnectAttempt::Transient("timed out waiting for worker.registered".to_owned());
             }
-            Some(ev) = run_ev_rx.recv() => {
-                runtime.buffer_disconnected_run_event(ev);
+            Some(fin) = finished_rx.recv() => {
+                runtime.record_disconnected_run_finished(fin);
+            }
+            Some(_delta) = delta_rx.recv() => {
+                // Drop ephemeral deltas while disconnected.
             }
             incoming = ws_stream.next() => {
                 match incoming {
@@ -905,7 +915,8 @@ async fn run_connected_session(
     config: &AgentDaemonConfig,
     adapter: &Arc<dyn AgentAdapter>,
     runtime: &mut DaemonRuntime,
-    run_ev_rx: &mut mpsc::Receiver<LocalRunEvent>,
+    delta_rx: &mut mpsc::Receiver<LocalRunDelta>,
+    finished_rx: &mut mpsc::UnboundedReceiver<LocalRunFinished>,
     shutdown: &CancellationToken,
     state_tx: &watch::Sender<DaemonStateSnapshot>,
 ) -> SessionOutcome {
@@ -1086,67 +1097,68 @@ async fn run_connected_session(
                 }
             }
 
-            Some(ev) = run_ev_rx.recv() => {
-                match ev {
-                    LocalRunEvent::Delta { run_id, generation, delta } => {
-                        if runtime.active_runs.contains_key(&run_id) && !delta.is_empty() {
-                            let frame = WorkerClientFrame::RunStreamDelta {
-                                run_id,
-                                conn_epoch,
-                                generation,
-                                delta,
-                            };
-                            if !send_client_frame(ws_stream, &frame).await {
-                                return SessionOutcome::Disconnected("run.stream_delta send failed".to_owned());
-                            }
-                        }
+            Some(LocalRunDelta {
+                run_id,
+                generation,
+                delta,
+            }) = delta_rx.recv() => {
+                if runtime.active_runs.contains_key(&run_id) && !delta.is_empty() {
+                    let frame = WorkerClientFrame::RunStreamDelta {
+                        run_id,
+                        conn_epoch,
+                        generation,
+                        delta,
+                    };
+                    if !send_client_frame(ws_stream, &frame).await {
+                        return SessionOutcome::Disconnected("run.stream_delta send failed".to_owned());
                     }
-                    LocalRunEvent::Finished { run_id, outcome, .. } => {
-                        // Release the local adapter execution slot ONLY now that the adapter task
-                        // has actually returned (`REQ-048 R1`).
-                        runtime.in_flight_adapter_runs.remove(&run_id);
+                }
+            }
 
-                        if let Some(entry) = runtime.active_runs.get_mut(&run_id) {
-                            if entry.cancelled_by_control.load(Ordering::SeqCst) {
-                                runtime.active_runs.remove(&run_id);
-                            } else {
-                                entry.pending_outcome = Some(outcome);
-                                if !flush_active_run_outcome(
-                                    ws_stream,
-                                    runtime,
-                                    conn_epoch,
-                                    &run_id,
-                                    config.outcome_ack_timeout,
-                                )
-                                .await
-                                {
-                                    // Entry stays in `runtime.active_runs` with `pending_outcome`
-                                    // preserved for rebind upon reconnect within `disconnect_grace`.
-                                    return SessionOutcome::Disconnected(
-                                        "run completion/failure send failed".to_owned(),
-                                    );
-                                }
-                            }
-                        }
+            Some(LocalRunFinished { run_id, outcome }) = finished_rx.recv() => {
+                // Release the local adapter execution slot ONLY now that the adapter task
+                // has actually returned or panicked (`REQ-048 R1`, `REQ-049 R2`).
+                runtime.in_flight_adapter_runs.remove(&run_id);
 
-                        // Now that the local adapter slot is genuinely free, start any buffered
-                        // dispatch that waited for the previous (possibly cancelled) adapter to exit.
-                        if !start_next_pending_dispatch(
+                if let Some(entry) = runtime.active_runs.get_mut(&run_id) {
+                    if entry.cancelled_by_control.load(Ordering::SeqCst) {
+                        runtime.active_runs.remove(&run_id);
+                    } else {
+                        entry.pending_outcome = Some(outcome);
+                        if !flush_active_run_outcome(
                             ws_stream,
-                            conn_epoch,
-                            config.run_timeout,
-                            adapter,
                             runtime,
+                            conn_epoch,
+                            &run_id,
+                            config.outcome_ack_timeout,
                         )
                         .await
                         {
+                            // Entry stays in `runtime.active_runs` with `pending_outcome`
+                            // preserved for rebind upon reconnect within `disconnect_grace`.
                             return SessionOutcome::Disconnected(
-                                "run.started send failed".to_owned(),
+                                "run completion/failure send failed".to_owned(),
                             );
                         }
-                        publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
                     }
                 }
+
+                // Now that the local adapter slot is genuinely free, start any buffered
+                // dispatch that waited for the previous (possibly cancelled/panicked) adapter.
+                if !start_next_pending_dispatch(
+                    ws_stream,
+                    conn_epoch,
+                    config.run_timeout,
+                    adapter,
+                    runtime,
+                )
+                .await
+                {
+                    return SessionOutcome::Disconnected(
+                        "run.started send failed".to_owned(),
+                    );
+                }
+                publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
             }
 
             incoming = ws_stream.next() => {
@@ -1526,21 +1538,22 @@ async fn start_dispatch_request(
     };
 
     let adapter_clone = Arc::clone(adapter);
-    let run_ev_tx = runtime.run_ev_tx.clone();
+    let delta_tx = runtime.delta_tx.clone();
+    let finished_tx = runtime.finished_tx.clone();
 
     tokio::spawn(async move {
         struct AdapterSlotGuard {
             run_id: String,
-            tx: mpsc::Sender<LocalRunEvent>,
+            finished_tx: mpsc::UnboundedSender<LocalRunFinished>,
             completed: bool,
         }
         impl Drop for AdapterSlotGuard {
             fn drop(&mut self) {
                 if !self.completed {
-                    let _ = self.tx.try_send(LocalRunEvent::Finished {
+                    let _ = self.finished_tx.send(LocalRunFinished {
                         run_id: self.run_id.clone(),
                         outcome: LocalRunOutcome::Failed(
-                            "adapter task terminated unexpectedly".to_owned(),
+                            "adapter supervisor task terminated unexpectedly".to_owned(),
                         ),
                     });
                 }
@@ -1548,52 +1561,63 @@ async fn start_dispatch_request(
         }
         let mut slot_guard = AdapterSlotGuard {
             run_id: run_id.clone(),
-            tx: run_ev_tx.clone(),
+            finished_tx: finished_tx.clone(),
             completed: false,
         };
 
         let (adapter_tx, mut adapter_rx) = mpsc::channel::<AdapterEvent>(32);
-        let delta_tx = run_ev_tx.clone();
+        let delta_tx_fwd = delta_tx.clone();
         let delta_run_id = run_id.clone();
         let forwarder = tokio::spawn(async move {
             while let Some(ev) = adapter_rx.recv().await {
                 if let AdapterEvent::OutputDelta(delta) = ev {
-                    let _ = delta_tx
-                        .send(LocalRunEvent::Delta {
-                            run_id: delta_run_id.clone(),
-                            generation,
-                            delta,
-                        })
-                        .await;
+                    // Ephemeral deltas use a separate bounded channel and never block or drop
+                    // terminal completion/panic notifications (`REQ-049 R2`).
+                    let _ = delta_tx_fwd.try_send(LocalRunDelta {
+                        run_id: delta_run_id.clone(),
+                        generation,
+                        delta,
+                    });
                 }
             }
         });
 
-        let invoke_res = match tokio::time::timeout(
-            run_timeout,
-            adapter_clone.invoke(invoke_req, run_cancel.clone(), adapter_tx),
-        )
-        .await
-        {
-            Ok(res) => res,
-            Err(_) => {
-                run_cancel.cancel();
-                Err(AdapterError::TimedOut(run_timeout))
+        // Supervise the inner adapter `JoinHandle` so normal completion, timeouts, AND panics
+        // deterministically deliver exactly one `LocalRunFinished` over the unbounded channel
+        // (`REQ-049 R2`).
+        let invoke_handle = tokio::spawn(async move {
+            match tokio::time::timeout(
+                run_timeout,
+                adapter_clone.invoke(invoke_req, run_cancel.clone(), adapter_tx),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => {
+                    run_cancel.cancel();
+                    Err(AdapterError::TimedOut(run_timeout))
+                }
+            }
+        });
+
+        let outcome = match invoke_handle.await {
+            Ok(Ok(result)) => {
+                let _ = forwarder.await;
+                LocalRunOutcome::Completed(result)
+            }
+            Ok(Err(err)) => {
+                let _ = forwarder.await;
+                LocalRunOutcome::Failed(err.to_string())
+            }
+            Err(join_err) => {
+                forwarder.abort();
+                let _ = forwarder.await;
+                LocalRunOutcome::Failed(format!("adapter task panicked: {join_err}"))
             }
         };
 
-        // Ensure all output deltas have drained before publishing the terminal completion event.
-        let _ = forwarder.await;
-
-        let outcome = match invoke_res {
-            Ok(result) => LocalRunOutcome::Completed(result),
-            Err(err) => LocalRunOutcome::Failed(err.to_string()),
-        };
-
         slot_guard.completed = true;
-        let _ = run_ev_tx
-            .send(LocalRunEvent::Finished { run_id, outcome })
-            .await;
+        let _ = finished_tx.send(LocalRunFinished { run_id, outcome });
     });
 
     true
@@ -1733,7 +1757,8 @@ async fn send_ws_text_with_timeout(
 async fn sleep_backoff_watching_deadman(
     backoff: Duration,
     runtime: &mut DaemonRuntime,
-    run_ev_rx: &mut mpsc::Receiver<LocalRunEvent>,
+    delta_rx: &mut mpsc::Receiver<LocalRunDelta>,
+    finished_rx: &mut mpsc::UnboundedReceiver<LocalRunFinished>,
     shutdown: &CancellationToken,
     state_tx: &watch::Sender<DaemonStateSnapshot>,
 ) -> bool {
@@ -1746,8 +1771,11 @@ async fn sleep_backoff_watching_deadman(
                 runtime.cancel_all_active_runs("disconnect_grace_deadman_expired");
                 publish_disconnected_state(state_tx, runtime);
             }
-            Some(ev) = run_ev_rx.recv() => {
-                runtime.buffer_disconnected_run_event(ev);
+            Some(fin) = finished_rx.recv() => {
+                runtime.record_disconnected_run_finished(fin);
+            }
+            Some(_delta) = delta_rx.recv() => {
+                // Drop ephemeral deltas while disconnected.
             }
             () = tokio::time::sleep_until(wake_at) => {
                 return true;

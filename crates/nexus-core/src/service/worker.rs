@@ -594,17 +594,42 @@ impl WorkerService {
                 "run.completed conn_epoch does not match the active worker connection.",
             ));
         }
+        // Payload constraint violations (`final_text > 256 KiB` or non-finite `context_pct`) MUST
+        // NOT leave an authorized active run stuck in `running` blocking the worker's queue
+        // (`REQ-049 R1`). Delegate through `handle_run_failed`, which verifies connection,
+        // ownership, cancellation, generation, and idempotency before transitioning the run to
+        // `failed`, posting a failure summary, and returning `WorkerRunStatus::Failed` for
+        // `run.acked` + queue drain.
         if payload.final_text.len() > MAX_MESSAGE_BYTES {
-            return Err(DomainError::validation(format!(
-                "final_text exceeds maximum size of {MAX_MESSAGE_BYTES} bytes."
-            )));
+            let reason = format!(
+                "ERR_VALIDATION: final_text exceeds maximum size of {MAX_MESSAGE_BYTES} bytes (got {} bytes).",
+                payload.final_text.len()
+            );
+            return self
+                .handle_run_failed(
+                    session,
+                    &payload.run_id,
+                    payload.conn_epoch,
+                    payload.generation,
+                    reason,
+                )
+                .await;
         }
         let clamped_pct = match payload.context_pct {
             Some(pct) => {
                 if !pct.is_finite() {
-                    return Err(DomainError::validation(
-                        "context_pct must be a finite number between 0 and 100.",
-                    ));
+                    let reason =
+                        "ERR_VALIDATION: context_pct must be a finite number between 0 and 100."
+                            .to_owned();
+                    return self
+                        .handle_run_failed(
+                            session,
+                            &payload.run_id,
+                            payload.conn_epoch,
+                            payload.generation,
+                            reason,
+                        )
+                        .await;
                 }
                 Some(pct.clamp(0.0, 100.0).round() as i64)
             }

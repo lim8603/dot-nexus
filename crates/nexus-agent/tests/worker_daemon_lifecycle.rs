@@ -148,6 +148,10 @@ enum ScriptedBehavior {
         cancel_observed_tx: oneshot::Sender<()>,
         allow_exit_rx: oneshot::Receiver<()>,
     },
+    /// Floods streaming deltas beyond the bounded delta queue capacity and then panics (`REQ-049 R2`).
+    BurstDeltasThenPanic {
+        burst_count: usize,
+    },
 }
 
 struct ScriptedAdapter {
@@ -261,6 +265,14 @@ impl AgentAdapter for ScriptedAdapter {
                 Err(AdapterError::Cancelled(
                     "cancelled after cleanup completed".to_owned(),
                 ))
+            }
+            ScriptedBehavior::BurstDeltasThenPanic { burst_count } => {
+                for i in 0..burst_count {
+                    let _ = events
+                        .send(AdapterEvent::OutputDelta(format!("burst-chunk-{i} ")))
+                        .await;
+                }
+                panic!("simulated adapter crash under delta burst");
             }
         }
     }
@@ -2214,6 +2226,226 @@ async fn daemon_retries_unacked_outcome_on_live_socket_after_sqlite_commit_failu
         msgs.messages
             .iter()
             .filter(|m| m.body_md == "r2-live-b-unblocked")
+            .count(),
+        1
+    );
+    assert_eq!(adapter.invocations.load(Ordering::SeqCst), 2);
+
+    daemon_shutdown.cancel();
+    daemon_handle
+        .await
+        .expect("join daemon")
+        .expect("clean exit");
+    hub_shutdown.cancel();
+    let _ = hub_handle.await;
+    let _ = std::fs::remove_dir_all(&worktree);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn daemon_closes_oversized_result_as_failed_on_live_socket_and_advances_queue() {
+    let (state, hub_addr, worker_token, hub_shutdown, hub_handle, data_dir) =
+        start_hub_for_daemon().await;
+    let worktree = make_temp_dir("dot-nexus-wt-r1-oversize");
+
+    let oversized_text = "x".repeat(256 * 1024 + 64);
+    let adapter = Arc::new(ScriptedAdapter::new(vec![
+        ScriptedBehavior::ImmediateSuccess {
+            deltas: Vec::new(),
+            final_text: oversized_text,
+        },
+        ScriptedBehavior::ImmediateSuccess {
+            deltas: Vec::new(),
+            final_text: "after-oversize-B-succeeded".to_owned(),
+        },
+    ]));
+
+    let mut cfg = AgentDaemonConfig::with_defaults(
+        format!("http://{hub_addr}"),
+        "oversize-worker",
+        AdapterKind::ClaudeCode,
+        &worktree,
+    );
+    cfg.worker_token = Some(worker_token);
+    cfg.heartbeat_interval = Duration::from_secs(30);
+
+    let daemon = AgentDaemon::with_adapter(cfg, adapter.clone());
+    let mut state_rx = daemon.subscribe_state();
+    let daemon_shutdown = CancellationToken::new();
+    let daemon_handle = {
+        let d = daemon.clone();
+        let s = daemon_shutdown.clone();
+        tokio::spawn(async move { d.run_until(s).await })
+    };
+    let snap1 = wait_for_daemon_connected(&mut state_rx, 1).await;
+    assert_eq!(snap1.conn_epoch, 1);
+
+    // Queue A (oversized >256 KiB output) followed immediately by B.
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@oversize-worker job-a".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post A");
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@oversize-worker job-b".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post B");
+
+    // Hub MUST close A as `failed` with a room system failure summary (never leaving it `running`)
+    // and automatically drain & run B on the SAME live WS connection (`conn_epoch == 1`).
+    let fail_sys =
+        wait_for_room_message_containing(&state, "general", "final_text exceeds maximum size")
+            .await;
+    assert_eq!(fail_sys.sender_id, "system");
+    let msg_b =
+        wait_for_room_message_containing(&state, "general", "after-oversize-B-succeeded").await;
+    assert_eq!(msg_b.sender_id, "oversize-worker");
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if state_rx.borrow().active_run_ids.is_empty() {
+                return;
+            }
+            state_rx.changed().await.expect("watch alive");
+        }
+    })
+    .await
+    .expect("oversize and follow-up runs acknowledged");
+
+    assert_eq!(state_rx.borrow().conn_epoch, 1);
+    assert_eq!(adapter.invocations.load(Ordering::SeqCst), 2);
+    let running_count: i64 = state
+        .store
+        .read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM worker_runs WHERE worker_id = 'oversize-worker' AND status = 'running'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| nexus_protocol::DomainError::validation(e.to_string()))
+        })
+        .await
+        .expect("count running");
+    assert_eq!(running_count, 0);
+
+    daemon_shutdown.cancel();
+    daemon_handle
+        .await
+        .expect("join daemon")
+        .expect("clean exit");
+    hub_shutdown.cancel();
+    let _ = hub_handle.await;
+    let _ = std::fs::remove_dir_all(&worktree);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn daemon_recovers_from_adapter_panic_under_delta_burst_and_advances_queue() {
+    let (state, hub_addr, worker_token, hub_shutdown, hub_handle, data_dir) =
+        start_hub_for_daemon().await;
+    let worktree = make_temp_dir("dot-nexus-wt-r2-panic-burst");
+
+    let adapter = Arc::new(ScriptedAdapter::new(vec![
+        // Emit 256 deltas (>128 bounded delta queue) then panic immediately.
+        ScriptedBehavior::BurstDeltasThenPanic { burst_count: 256 },
+        ScriptedBehavior::ImmediateSuccess {
+            deltas: Vec::new(),
+            final_text: "after-panic-under-burst-B".to_owned(),
+        },
+    ]));
+
+    let mut cfg = AgentDaemonConfig::with_defaults(
+        format!("http://{hub_addr}"),
+        "panic-worker",
+        AdapterKind::ClaudeCode,
+        &worktree,
+    );
+    cfg.worker_token = Some(worker_token);
+    cfg.heartbeat_interval = Duration::from_secs(30);
+
+    let daemon = AgentDaemon::with_adapter(cfg, adapter.clone());
+    let mut state_rx = daemon.subscribe_state();
+    let daemon_shutdown = CancellationToken::new();
+    let daemon_handle = {
+        let d = daemon.clone();
+        let s = daemon_shutdown.clone();
+        tokio::spawn(async move { d.run_until(s).await })
+    };
+    let _ = wait_for_daemon_connected(&mut state_rx, 1).await;
+
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@panic-worker burst-panic".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post panic A");
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@panic-worker follow-up-B".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post B");
+
+    // A MUST fail cleanly with a panic summary (1x) and release the local execution slot so B
+    // runs exactly once even when the delta channel was flooded!
+    let panic_sys =
+        wait_for_room_message_containing(&state, "general", "adapter task panicked").await;
+    assert_eq!(panic_sys.sender_id, "system");
+    let msg_b =
+        wait_for_room_message_containing(&state, "general", "after-panic-under-burst-B").await;
+    assert_eq!(msg_b.sender_id, "panic-worker");
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if state_rx.borrow().active_run_ids.is_empty() {
+                return;
+            }
+            state_rx.changed().await.expect("watch alive");
+        }
+    })
+    .await
+    .expect("panic and follow-up runs acknowledged");
+
+    let msgs = state
+        .room
+        .list_messages(&admin_actor(), "general", Default::default())
+        .await
+        .expect("list messages");
+    assert_eq!(
+        msgs.messages
+            .iter()
+            .filter(|m| m.body_md.contains("adapter task panicked"))
             .count(),
         1
     );
