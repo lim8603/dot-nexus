@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -476,6 +477,8 @@ impl McpServer {
         let writer_shutdown = internal_shutdown.clone();
         let writer_in_flight = Arc::clone(&in_flight);
         let writer_ledger = Arc::clone(&ledger);
+        let stalled_newline_abort = Arc::new(AtomicBool::new(false));
+        let writer_stalled_newline = Arc::clone(&stalled_newline_abort);
         // Pure stdout writer: performs ZERO hub network I/O so slow/retrying `/confirm` RPCs in
         // one tool task never block stdout publication for unrelated calls (`REQ-060 R3`).
         let writer_task = tokio::spawn(async move {
@@ -527,9 +530,12 @@ impl McpServer {
                         break;
                     }
                     StagedWriteOutcome::NewlineWriteStalled => {
-                        // The 1-byte terminating `\n` write stalled in OS I/O past deadline
-                        // (`REQ-065 R1`): do NOT roll back (may be read right before exit) and do
-                        // NOT promote to `Published (2)`; tear down immediately before hub expiry.
+                        // The 1-byte terminating `\n` write stalled in OS I/O past the pre-expiry
+                        // cutoff (`REQ-065 R1`, `REQ-066 R1`): set `stalled_newline_abort` so
+                        // `serve_io` skips multi-second shutdown waits (in-flight 5s / finalizer
+                        // drain 3s) and exits BEFORE hub lease expiry so the stalled OS thread
+                        // cannot later emit a stale completed line!
+                        writer_stalled_newline.store(true, Ordering::SeqCst);
                         for (resource, lease_id) in &msg.acquired_locks {
                             writer_ledger.mark_delivered(resource, *lease_id);
                         }
@@ -1593,11 +1599,29 @@ impl McpServer {
             }
         }
 
-        // Shutdown sequence (`REQ-056 R4`, `REQ-057 R2`, `REQ-058 R2/R3`):
+        // Shutdown sequence (`REQ-056 R4`, `REQ-057 R2`, `REQ-058 R2/R3`, `REQ-066 R1`):
         // 1. Cancel all in-flight tool calls while keeping the WS `dnx_c_` token alive briefly so
         //    any undelivered `acquire_lock` rolls back and any written lock confirms on the hub
         //    before WS teardown.
         internal_shutdown.cancel();
+
+        if stalled_newline_abort.load(Ordering::SeqCst) {
+            // Emergency pre-expiry teardown (`REQ-066 R1`): a 1-byte terminating `\n` write is
+            // blocked in the dedicated OS stdout thread. Skip multi-second in-flight (5s) and
+            // unrelated finalizer drain (3s) waits so the CLI process closes its stdout handle and
+            // exits strictly BEFORE the hub expires the lease and promotes the next waiter!
+            request_tasks.abort_all();
+            while request_tasks.join_next().await.is_some() {}
+            session_shutdown.cancel();
+            if let Ok(owned_session) = Arc::try_unwrap(session) {
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(20), owned_session.close()).await;
+            }
+            drop(out_tx);
+            writer_task.abort();
+            let _ = writer_task.await;
+            return Ok(());
+        }
 
         // 2. Reap in-flight tasks (and their retried lock rollbacks/confirms) before tearing down WS.
         let _ = tokio::time::timeout(IN_FLIGHT_SHUTDOWN_TIMEOUT, async {

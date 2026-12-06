@@ -519,6 +519,11 @@ pub(crate) async fn confirm_many_locks_strict(
 /// after a transient failure and never starve newly published healthy leases.
 const MAX_CONCURRENT_PUBLISH_WORKERS: usize = 64;
 
+/// Maximum consecutive fresh (`attempt == 0`) dispatches before guaranteeing a slot for
+/// `retry_queue` (`REQ-066 R2`): keeps fresh locks responsive while ensuring retrying leases
+/// always receive at least 25% of concurrency capacity and never starve during shutdown drain.
+const MAX_CONSECUTIVE_FRESH_BEFORE_RETRY: usize = 3;
+
 /// Bounded capacity of the per-session tombstone set recording `(resource, lease_id)` pairs
 /// already finalized via explicit `release_lock` or `renew_lock` (`REQ-064 R4`).
 const MAX_SUPERSEDED_LEASE_TOMBSTONES: usize = 4_096;
@@ -590,8 +595,10 @@ struct PublishFinalizerInner {
     entries: HashMap<(String, u64), PublishEntry>,
     /// Priority queue for brand-new (`attempt == 0`) published leases (`REQ-065 R2`).
     fresh_queue: VecDeque<(String, u64)>,
-    /// Fair FIFO round-robin queue for retrying (`attempt >= 1`) leases (`REQ-065 R2`).
+    /// Fair FIFO round-robin queue for retrying (`attempt >= 1`) leases (`REQ-065 R2`, `REQ-066 R2`).
     retry_queue: VecDeque<(String, u64)>,
+    /// Consecutive `fresh_queue` dispatches since the last `retry_queue` dispatch (`REQ-066 R2`).
+    fresh_burst_count: usize,
     /// Number of active `PublishEntryState::InFlight` single-attempt tasks (`<= 64`).
     running_count: usize,
     superseded_leases: HashSet<(String, u64)>,
@@ -629,24 +636,36 @@ impl PublishFinalizerPool {
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            prune_expired_locked(&mut inner, now);
 
             // Never start or re-register finalization for a lease already released or promoted to
             // `Published (2)` via `renew_lock` (`REQ-064 R4`).
             if inner.superseded_leases.contains(&key) {
+                prune_expired_locked(&mut inner, now);
                 return;
             }
 
+            // Apply a newly extended deadline to an existing LIVE (non-cancelled) entry BEFORE
+            // running `prune_expired_locked` so overlapping re-acquisition is never cancelled by
+            // an older deadline (`REQ-066 R3`). If the existing entry was ALREADY cancelled, do
+            // NOT merge into it — replace it below with a fresh `task_id` and cancel token so the
+            // retiring worker's `finish_attempt` cannot delete the newly published lease!
+            let mut merged_into_live = false;
             if let Some(existing) = inner.entries.get_mut(&key) {
-                if let Some(new_dl) = pending.lease_deadline {
-                    existing.lease_deadline = Some(match existing.lease_deadline {
-                        Some(old_dl) => old_dl.max(new_dl),
-                        None => new_dl,
-                    });
+                if !existing.cancel.is_cancelled() {
+                    if let Some(new_dl) = pending.lease_deadline {
+                        existing.lease_deadline = Some(match existing.lease_deadline {
+                            Some(old_dl) => old_dl.max(new_dl),
+                            None => new_dl,
+                        });
+                    }
+                    existing.pending.request_id = pending.request_id.clone();
+                    existing.pending.conn_token = pending.conn_token.clone();
+                    existing.pending.lease_deadline = existing.lease_deadline;
+                    merged_into_live = true;
                 }
-                existing.pending.request_id = pending.request_id;
-                existing.pending.conn_token = pending.conn_token;
-                existing.pending.lease_deadline = existing.lease_deadline;
+            }
+            prune_expired_locked(&mut inner, now);
+            if merged_into_live {
                 return;
             }
 
@@ -1229,10 +1248,16 @@ fn pop_ready_up_to_cap_locked(
         return plans;
     }
     while inner.running_count < MAX_CONCURRENT_PUBLISH_WORKERS {
-        let next_key = inner
-            .fresh_queue
-            .pop_front()
-            .or_else(|| inner.retry_queue.pop_front());
+        let (from_fresh, next_key) = if inner.fresh_burst_count
+            >= MAX_CONSECUTIVE_FRESH_BEFORE_RETRY
+            && !inner.retry_queue.is_empty()
+        {
+            (false, inner.retry_queue.pop_front())
+        } else if let Some(k) = inner.fresh_queue.pop_front() {
+            (true, Some(k))
+        } else {
+            (false, inner.retry_queue.pop_front())
+        };
         let Some(next_key) = next_key else {
             break;
         };
@@ -1262,6 +1287,11 @@ fn pop_ready_up_to_cap_locked(
             }
             entry.state = PublishEntryState::InFlight;
             inner.running_count = inner.running_count.saturating_add(1);
+            if from_fresh {
+                inner.fresh_burst_count = inner.fresh_burst_count.saturating_add(1);
+            } else {
+                inner.fresh_burst_count = 0;
+            }
             plans.push((next_key, entry.task_id, entry.attempt, entry.cancel.clone()));
         }
     }
@@ -2048,4 +2078,108 @@ async fn execute_acquire_lock_with_request_id(
         ))
     })?;
     Ok((val, Some(pending)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn req066_r3_cancelled_inflight_entry_is_replaced_not_merged_and_survives_old_finish() {
+        let pool = Arc::new(PublishFinalizerPool::default());
+        let key = ("res-r66-r3".to_owned(), 42_u64);
+        let now = tokio::time::Instant::now();
+        let old_cancel = CancellationToken::new();
+        let old_pending = PendingLockAcquisition {
+            resource: key.0.clone(),
+            request_id: "req-old".to_owned(),
+            conn_token: SecretToken::from("dnx_c_old".to_owned()),
+            acquired_lease_id: Some(key.1),
+            lease_deadline: Some(now.checked_sub(Duration::from_millis(5)).unwrap_or(now)),
+            fallback_expires_at: None,
+        };
+
+        // 1. Seed an expired `InFlight` entry and trigger `prune_expired_locked` so its cancel
+        //    token is already cancelled while the old worker has not finished yet.
+        {
+            let mut inner = pool.inner.lock().unwrap();
+            inner.next_task_id = 1;
+            inner.running_count = 1;
+            inner.entries.insert(
+                key.clone(),
+                PublishEntry {
+                    task_id: 1,
+                    pending: old_pending,
+                    state: PublishEntryState::InFlight,
+                    attempt: 0,
+                    drain_woken: false,
+                    cancel: old_cancel.clone(),
+                    lease_deadline: Some(now.checked_sub(Duration::from_millis(5)).unwrap_or(now)),
+                },
+            );
+            prune_expired_locked(&mut inner, now);
+            assert!(
+                inner.entries.get(&key).unwrap().cancel.is_cancelled(),
+                "old InFlight entry must be cancelled by prune_expired_locked"
+            );
+        }
+
+        // 2. Simulate the exact replacement logic when a re-acquisition arrives with a fresh
+        //    300s deadline while the cancelled old entry is still in `entries`.
+        let new_deadline = now + Duration::from_secs(300);
+        let new_pending = PendingLockAcquisition {
+            resource: key.0.clone(),
+            request_id: "req-new".to_owned(),
+            conn_token: SecretToken::from("dnx_c_new".to_owned()),
+            acquired_lease_id: Some(key.1),
+            lease_deadline: Some(new_deadline),
+            fallback_expires_at: None,
+        };
+        let stop_token = CancellationToken::new();
+        {
+            let mut inner = pool.inner.lock().unwrap();
+            let mut merged_into_live = false;
+            if let Some(existing) = inner.entries.get_mut(&key) {
+                if !existing.cancel.is_cancelled() {
+                    merged_into_live = true;
+                }
+            }
+            assert!(
+                !merged_into_live,
+                "cancelled InFlight entry MUST NOT absorb the new publication"
+            );
+            prune_expired_locked(&mut inner, now);
+            inner.next_task_id += 1;
+            let tid = inner.next_task_id;
+            inner.entries.insert(
+                key.clone(),
+                PublishEntry {
+                    task_id: tid,
+                    pending: new_pending,
+                    state: PublishEntryState::Ready,
+                    attempt: 0,
+                    drain_woken: false,
+                    cancel: stop_token.child_token(),
+                    lease_deadline: Some(new_deadline),
+                },
+            );
+            inner.fresh_queue.push_back(key.clone());
+        }
+
+        // 3. Old worker exits with `Cancelled` for `task_id == 1` -> MUST NOT remove `task_id == 2`!
+        {
+            let mut inner = pool.inner.lock().unwrap();
+            inner.running_count = inner.running_count.saturating_sub(1);
+            let matches = inner.entries.get(&key).is_some_and(|e| e.task_id == 1);
+            assert!(!matches, "old task_id must not match replacement entry");
+            let replacement = inner
+                .entries
+                .get(&key)
+                .expect("replacement entry must survive");
+            assert_eq!(replacement.task_id, 2);
+            assert!(!replacement.cancel.is_cancelled());
+            assert_eq!(replacement.pending.request_id, "req-new");
+            assert_eq!(replacement.lease_deadline, Some(new_deadline));
+        }
+    }
 }

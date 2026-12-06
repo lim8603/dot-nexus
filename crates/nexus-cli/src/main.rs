@@ -497,9 +497,9 @@ fn main() -> ExitCode {
 
     if is_mcp {
         // `McpServer::run_stdio` writes to stdout on a dedicated OS thread outside Tokio's
-        // blocking pool (`REQ-065 R1`) and completes rollback/WS teardown before returning; keep
-        // runtime shutdown tightly bounded so a stalled pipe exits promptly before hub expiry.
-        rt.shutdown_timeout(Duration::from_millis(50));
+        // blocking pool (`REQ-065 R1`, `REQ-066 R1`) and completes teardown before returning; keep
+        // runtime shutdown minimal so a stalled `\n` pipe exits well before hub lease expiry.
+        rt.shutdown_timeout(Duration::from_millis(10));
     } else {
         drop(rt);
     }

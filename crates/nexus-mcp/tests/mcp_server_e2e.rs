@@ -7594,3 +7594,446 @@ async fn mcp_req065_r3_finalizer_enforces_monotonic_deadline_across_reconnect_an
         hub.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn mcp_req066_r2_fresh_queue_flood_does_not_starve_healthy_retry_during_shutdown_drain() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let hub = TestHub::start_with_publishing_grace(false, 1).await;
+    let hub_addr = hub.addr;
+
+    let target_pub_hits = Arc::new(AtomicUsize::new(0));
+    let target_confirmed = Arc::new(AtomicBool::new(false));
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind proxy");
+    let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+
+    let target_hits_c = Arc::clone(&target_pub_hits);
+    let target_conf_c = Arc::clone(&target_confirmed);
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut client_stream, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            let target_hits_i = Arc::clone(&target_hits_c);
+            let target_conf_i = Arc::clone(&target_conf_c);
+            tokio::spawn(async move {
+                let mut head = Vec::with_capacity(2048);
+                let mut byte = [0u8; 1];
+                while head.len() < 16 * 1024 {
+                    match client_stream.read(&mut byte).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {
+                            head.push(byte[0]);
+                            if head.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let head_str = String::from_utf8_lossy(&head);
+                let first_line = head_str.lines().next().unwrap_or("");
+                let content_len: usize = head_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.eq_ignore_ascii_case("content-length") {
+                            v.trim().parse().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                let is_ws = head_str
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("upgrade: websocket"));
+                let mut req_body = Vec::new();
+                if !is_ws && content_len > 0 {
+                    req_body.resize(content_len, 0);
+                    if client_stream.read_exact(&mut req_body).await.is_err() {
+                        return;
+                    }
+                }
+                let body_str = String::from_utf8_lossy(&req_body);
+
+                let is_target_pub = first_line
+                    .starts_with("POST /api/v1/locks/r66-r2-target/confirm")
+                    && body_str.contains("\"published\"");
+                let is_fresh_pub = first_line.starts_with("POST /api/v1/locks/r66-r2-fresh-")
+                    && first_line.contains("/confirm")
+                    && body_str.contains("\"published\"");
+
+                // Fail ONLY the first `stage="published"` of `r66-r2-target` with 503; retry succeeds immediately.
+                if is_target_pub && target_hits_i.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let _ = client_stream
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = client_stream.shutdown().await;
+                    return;
+                }
+                // Delay every fresh flood lock's `stage="published"` by 1s (> 4s total for 260 items at cap 64).
+                if is_fresh_pub {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+
+                let Ok(mut upstream) = tokio::net::TcpStream::connect(hub_addr).await else {
+                    return;
+                };
+                let forwarded_head: Vec<u8> = if is_ws {
+                    head.clone()
+                } else {
+                    let mut out = String::new();
+                    for line in head_str.split("\r\n") {
+                        if line.is_empty() || line.to_ascii_lowercase().starts_with("connection:") {
+                            continue;
+                        }
+                        out.push_str(line);
+                        out.push_str("\r\n");
+                    }
+                    out.push_str("Connection: close\r\n\r\n");
+                    out.into_bytes()
+                };
+                if upstream.write_all(&forwarded_head).await.is_err() {
+                    return;
+                }
+                if !req_body.is_empty() && upstream.write_all(&req_body).await.is_err() {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream).await;
+                if is_target_pub {
+                    target_conf_i.store(true, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+
+    let proxy_url = format!("http://{proxy_addr}");
+    let mut cfg_waiter = McpServerConfig::with_defaults(hub.base_url(), "mcp-r66-r2-waiter");
+    cfg_waiter.worker_token = Some(hub.worker_token.clone());
+    let mut waiter = McpClientHarness::spawn(cfg_waiter).await;
+    waiter.wait_connected().await;
+
+    let mut cfg = McpServerConfig::with_defaults(proxy_url, "mcp-r66-r2-worker");
+    cfg.worker_token = Some(hub.worker_token.clone());
+    let mut client = McpClientHarness::spawn(cfg).await;
+    client.wait_connected().await;
+
+    // 1. Acquire `r66-r2-target`: its 1st `published` fails 503 and enters 100ms backoff.
+    let acq_t = client
+        .call_tool(
+            json!("r66-t"),
+            "acquire_lock",
+            json!({ "resource": "r66-r2-target", "ttl_sec": 300, "wait_timeout_sec": 0 }),
+        )
+        .await;
+    assert_eq!(acq_t["result"]["structuredContent"]["status"], "acquired");
+    let target_lease = acq_t["result"]["structuredContent"]["lock"]["lease_id"]
+        .as_u64()
+        .expect("target_lease");
+
+    // 2. Flood 260 slow (1s each) fresh locks via batches so `fresh_queue` holds > 256 items
+    //    exceeding the 3s drain window while `r66-r2-target` awaits retry in `retry_queue`!
+    for batch_idx in 0..5_usize {
+        let mut reqs = Vec::with_capacity(52);
+        for k in 0..52_usize {
+            let idx = batch_idx * 52 + k;
+            reqs.push(json!({
+                "jsonrpc": "2.0",
+                "id": format!("f-{idx}"),
+                "method": "tools/call",
+                "params": {
+                    "name": "acquire_lock",
+                    "arguments": {
+                        "resource": format!("r66-r2-fresh-{idx:03}"),
+                        "ttl_sec": 300,
+                        "wait_timeout_sec": 0
+                    }
+                }
+            }));
+        }
+        client.send_json(&Value::Array(reqs)).await;
+        let resp = client.recv_json().await;
+        assert_eq!(resp.as_array().expect("batch").len(), 52);
+    }
+
+    // 3. Immediately close stdin while >256 fresh items are still pending -> weighted fair
+    //    scheduling MUST dispatch `r66-r2-target`'s retry within the 3s drain window!
+    client.close_stdin_and_join().await;
+    assert!(
+        target_confirmed.load(Ordering::SeqCst),
+        "healthy retry in retry_queue MUST NOT be starved by 260 slow fresh_queue items (hits={})",
+        target_pub_hits.load(Ordering::SeqCst)
+    );
+
+    // 4. Queue waiter on `r66-r2-target` and wait past 1s disconnect grace -> MUST stay owned!
+    let q = waiter
+        .call_tool(
+            json!("wq-r66-t"),
+            "acquire_lock",
+            json!({ "resource": "r66-r2-target", "wait_timeout_sec": 0 }),
+        )
+        .await;
+    assert_eq!(q["result"]["structuredContent"]["status"], "queued");
+
+    tokio::time::sleep(Duration::from_millis(2_200)).await;
+    let locks = waiter
+        .call_tool(json!("list-r66-t"), "list_locks", json!({}))
+        .await;
+    assert!(
+        locks["result"]["structuredContent"]["locks"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|l| {
+                l["resource_name"] == "r66-r2-target"
+                    && l["owner_worker_id"] == "mcp-r66-r2-worker"
+                    && l["lease_id"].as_u64() == Some(target_lease)
+            })),
+        "retried target lock must preserve original lease_id past disconnect grace: {locks}"
+    );
+
+    waiter.close_stdin_and_join().await;
+    proxy_task.abort();
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_req066_r3_overlapping_reacquire_replaces_expired_inflight_entry_and_preserves_lease() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let clock = Arc::new(OffsetClock::new(0));
+    let hub =
+        TestHub::start_with_clock_and_grace(false, 1, Arc::clone(&clock) as Arc<dyn Clock>).await;
+    let hub_addr = hub.addr;
+
+    let pub_hits = Arc::new(AtomicUsize::new(0));
+    let first_pub_arrived = Arc::new(tokio::sync::Notify::new());
+    let release_first_pub = Arc::new(tokio::sync::Notify::new());
+    let second_pub_confirmed = Arc::new(AtomicBool::new(false));
+    let shifted_first = Arc::new(AtomicBool::new(false));
+
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind proxy");
+    let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+
+    let clock_c = Arc::clone(&clock);
+    let hits_c = Arc::clone(&pub_hits);
+    let first_arr_c = Arc::clone(&first_pub_arrived);
+    let rel_first_c = Arc::clone(&release_first_pub);
+    let second_conf_c = Arc::clone(&second_pub_confirmed);
+    let shifted_c = Arc::clone(&shifted_first);
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut client_stream, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            let clock_i = Arc::clone(&clock_c);
+            let hits_i = Arc::clone(&hits_c);
+            let first_arr_i = Arc::clone(&first_arr_c);
+            let rel_first_i = Arc::clone(&rel_first_c);
+            let second_conf_i = Arc::clone(&second_conf_c);
+            let shifted_i = Arc::clone(&shifted_c);
+            tokio::spawn(async move {
+                let mut head = Vec::with_capacity(2048);
+                let mut byte = [0u8; 1];
+                while head.len() < 16 * 1024 {
+                    match client_stream.read(&mut byte).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {
+                            head.push(byte[0]);
+                            if head.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let head_str = String::from_utf8_lossy(&head);
+                let first_line = head_str.lines().next().unwrap_or("");
+                let content_len: usize = head_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.eq_ignore_ascii_case("content-length") {
+                            v.trim().parse().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                let is_ws = head_str
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("upgrade: websocket"));
+                let mut req_body = Vec::new();
+                if !is_ws && content_len > 0 {
+                    req_body.resize(content_len, 0);
+                    if client_stream.read_exact(&mut req_body).await.is_err() {
+                        return;
+                    }
+                }
+                let body_str = String::from_utf8_lossy(&req_body);
+
+                let is_same_publishing = first_line
+                    .starts_with("POST /api/v1/locks/r66-r3-same/confirm")
+                    && body_str.contains("\"publishing\"");
+                let is_same_published = first_line
+                    .starts_with("POST /api/v1/locks/r66-r3-same/confirm")
+                    && body_str.contains("\"published\"");
+
+                // 1st `confirm(publishing)` leaves only ~600ms TTL on the 1st submission.
+                if is_same_publishing && !shifted_i.swap(true, Ordering::SeqCst) {
+                    clock_i.shift_ms(9_400);
+                }
+
+                // 1st `stage="published"` stalls in proxy (never reaches hub!) so the 1st entry
+                // stays `InFlight` until its ~600ms deadline elapses and `prune_expired_locked`
+                // cancels it (`REQ-066 R3` exact repro).
+                let mut is_second_published = false;
+                if is_same_published {
+                    let n = hits_i.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        first_arr_i.notify_waiters();
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(5), rel_first_i.notified())
+                                .await;
+                        let _ = client_stream
+                            .write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        let _ = client_stream.shutdown().await;
+                        return;
+                    }
+                    is_second_published = true;
+                }
+
+                let Ok(mut upstream) = tokio::net::TcpStream::connect(hub_addr).await else {
+                    return;
+                };
+                let forwarded_head: Vec<u8> = if is_ws {
+                    head.clone()
+                } else {
+                    let mut out = String::new();
+                    for line in head_str.split("\r\n") {
+                        if line.is_empty() || line.to_ascii_lowercase().starts_with("connection:") {
+                            continue;
+                        }
+                        out.push_str(line);
+                        out.push_str("\r\n");
+                    }
+                    out.push_str("Connection: close\r\n\r\n");
+                    out.into_bytes()
+                };
+                if upstream.write_all(&forwarded_head).await.is_err() {
+                    return;
+                }
+                if !req_body.is_empty() && upstream.write_all(&req_body).await.is_err() {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream).await;
+                if is_second_published {
+                    second_conf_i.store(true, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+
+    let proxy_url = format!("http://{proxy_addr}");
+    let mut cfg_waiter = McpServerConfig::with_defaults(hub.base_url(), "mcp-r66-r3-waiter");
+    cfg_waiter.worker_token = Some(hub.worker_token.clone());
+    let mut waiter = McpClientHarness::spawn(cfg_waiter).await;
+    waiter.wait_connected().await;
+
+    let mut cfg = McpServerConfig::with_defaults(proxy_url, "mcp-r66-r3-worker");
+    cfg.worker_token = Some(hub.worker_token.clone());
+    let mut client = McpClientHarness::spawn(cfg).await;
+    client.wait_connected().await;
+
+    // 1. First acquisition gets ~600ms monotonic deadline; its `stage="published"` stalls in proxy.
+    let acq1 = client
+        .call_tool(
+            json!("r66-r3-1"),
+            "acquire_lock",
+            json!({ "resource": "r66-r3-same", "ttl_sec": 10, "wait_timeout_sec": 0 }),
+        )
+        .await;
+    assert_eq!(acq1["result"]["structuredContent"]["status"], "acquired");
+    let lease_id = acq1["result"]["structuredContent"]["lock"]["lease_id"]
+        .as_u64()
+        .expect("lease_id");
+    tokio::time::timeout(Duration::from_secs(5), first_pub_arrived.notified())
+        .await
+        .expect("first published arrived");
+
+    // 2. While 1st `InFlight` worker is still stalled, re-acquire the SAME lease with `ttl_sec: 300`
+    //    on hub BEFORE hub expiry (so `lease_id` stays identical and hub TTL extends to 300s),
+    //    then wait just past the 1st entry's 600ms local deadline so `prune_expired_locked` cancels
+    //    the 1st entry, and submit an unrelated trigger lock + re-acquire again right after!
+    let acq2 = client
+        .call_tool(
+            json!("r66-r3-2"),
+            "acquire_lock",
+            json!({ "resource": "r66-r3-same", "ttl_sec": 300, "wait_timeout_sec": 0 }),
+        )
+        .await;
+    assert_eq!(acq2["result"]["structuredContent"]["status"], "acquired");
+    assert_eq!(
+        acq2["result"]["structuredContent"]["lock"]["lease_id"].as_u64(),
+        Some(lease_id)
+    );
+
+    // Wait past the original 600ms deadline so the 1st attempt wakes/cancels while extended lease
+    // (300s) MUST still run its 2nd `stage="published"` and finalize `Published (2)`!
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    release_first_pub.notify_waiters();
+
+    // Also acquire a 3rd time to verify post-cancel replacement works cleanly too.
+    let acq3 = client
+        .call_tool(
+            json!("r66-r3-3"),
+            "acquire_lock",
+            json!({ "resource": "r66-r3-same", "ttl_sec": 300, "wait_timeout_sec": 0 }),
+        )
+        .await;
+    assert_eq!(acq3["result"]["structuredContent"]["status"], "acquired");
+    assert_eq!(
+        acq3["result"]["structuredContent"]["lock"]["lease_id"].as_u64(),
+        Some(lease_id)
+    );
+
+    client.close_stdin_and_join().await;
+    assert!(
+        second_pub_confirmed.load(Ordering::SeqCst),
+        "re-acquired extended lease MUST run a fresh published confirmation instead of being lost when 1st entry cancels"
+    );
+
+    // Queue waiter and wait past 1s disconnect grace -> same `lease_id` MUST survive!
+    let q = waiter
+        .call_tool(
+            json!("wq-r66-r3"),
+            "acquire_lock",
+            json!({ "resource": "r66-r3-same", "wait_timeout_sec": 0 }),
+        )
+        .await;
+    assert_eq!(q["result"]["structuredContent"]["status"], "queued");
+
+    tokio::time::sleep(Duration::from_millis(2_200)).await;
+    let locks = waiter
+        .call_tool(json!("list-r66-r3"), "list_locks", json!({}))
+        .await;
+    assert!(
+        locks["result"]["structuredContent"]["locks"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|l| {
+                l["resource_name"] == "r66-r3-same"
+                    && l["owner_worker_id"] == "mcp-r66-r3-worker"
+                    && l["lease_id"].as_u64() == Some(lease_id)
+            })),
+        "extended same-lease re-acquisition must survive disconnect past grace: {locks}"
+    );
+
+    waiter.close_stdin_and_join().await;
+    proxy_task.abort();
+    hub.shutdown().await;
+}

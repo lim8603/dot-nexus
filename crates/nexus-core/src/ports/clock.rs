@@ -36,11 +36,26 @@ impl FixedClock {
         }
     }
 
+    /// Creates a deterministic clock initialized to the current UTC second plus `.123s` so RFC3339
+    /// timestamps keep a fixed byte length across test steps without depending on `chrono` in
+    /// downstream test crates (`REQ-066 R1`).
+    #[must_use]
+    pub fn now_fixed_millis_123() -> Self {
+        let secs = Utc::now().timestamp();
+        let initial = DateTime::<Utc>::from_timestamp(secs, 123_000_000).unwrap_or_else(Utc::now);
+        Self::new(initial)
+    }
+
     /// Advances the clock forward by `delta`.
     pub fn advance(&self, delta: Duration) {
         if let Ok(mut guard) = self.current.lock() {
             *guard += delta;
         }
+    }
+
+    /// Advances the clock forward by `delta_ms` milliseconds.
+    pub fn advance_ms(&self, delta_ms: i64) {
+        self.advance(Duration::milliseconds(delta_ms));
     }
 }
 
