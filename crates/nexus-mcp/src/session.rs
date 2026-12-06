@@ -12,6 +12,8 @@
 //! - Distinguishes fatal `Close 4001` / auth / conflict errors from transient disconnects and
 //!   `Close 4002` backpressure reconnects.
 
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
@@ -24,7 +26,7 @@ use nexus_protocol::{
     AdapterKind, DomainError, ErrorCode, ResourceLockDto, SecretToken, WorkerMode, WorkerStatus,
     new_uuid_v7,
 };
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -50,6 +52,50 @@ const RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(5);
 const GRACEFUL_CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 const WS_CLOSE_FATAL_AUTH_OR_CONFLICT: u16 = 4001;
 const WS_CLOSE_TRANSIENT_BACKPRESSURE: u16 = 4002;
+/// Bounded capacity of pending 401-rejected token signals so late signals from older generations
+/// can NEVER overwrite a pending signal for the currently active token (`REQ-072 R1`).
+const MAX_PENDING_REVALIDATE_TOKENS: usize = 32;
+
+/// Bounded, overwrite-free 401 revalidation signal shared between REST callers and the background
+/// WS session loop (`REQ-070 R1`, `REQ-071 R1`, `REQ-072 R1`).
+#[derive(Debug, Default)]
+struct TokenRevalidateSignal {
+    pending: StdMutex<VecDeque<SecretToken>>,
+    notify: Notify,
+}
+
+impl TokenRevalidateSignal {
+    fn notify(&self, token: &SecretToken) {
+        {
+            let mut q = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if q.iter().any(|t| t.expose() == token.expose()) {
+                return;
+            }
+            while q.len() >= MAX_PENDING_REVALIDATE_TOKENS {
+                q.pop_front();
+            }
+            q.push_back(token.clone());
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn take_if_matches(&self, active_token: &SecretToken) -> bool {
+        let mut q = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = q.len();
+        q.retain(|t| t.expose() != active_token.expose());
+        q.len() != before
+    }
+
+    fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+}
 
 type WorkerWsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -107,7 +153,7 @@ pub(crate) struct McpSessionConfig {
 #[derive(Debug)]
 pub struct McpSessionHandle {
     state_rx: watch::Receiver<McpSessionState>,
-    revalidate_tx: watch::Sender<Option<SecretToken>>,
+    revalidate: Arc<TokenRevalidateSignal>,
     shutdown: CancellationToken,
     task: Option<JoinHandle<()>>,
     #[cfg(test)]
@@ -140,15 +186,16 @@ impl McpSessionHandle {
         let _ = build_ws_tls_connector(cfg.tls_ca.as_deref(), cfg.tls_pin.as_deref())?;
 
         let (state_tx, state_rx) = watch::channel(McpSessionState::Connecting);
-        let (revalidate_tx, revalidate_rx) = watch::channel(None);
+        let revalidate = Arc::new(TokenRevalidateSignal::default());
+        let task_revalidate = Arc::clone(&revalidate);
         let task_shutdown = shutdown.clone();
         let task = tokio::spawn(async move {
-            run_session_loop(cfg, state_tx, revalidate_rx, task_shutdown).await;
+            run_session_loop(cfg, state_tx, task_revalidate, task_shutdown).await;
         });
 
         Ok(Self {
             state_rx,
-            revalidate_tx,
+            revalidate,
             shutdown,
             task: Some(task),
             #[cfg(test)]
@@ -229,7 +276,7 @@ impl McpSessionHandle {
     /// immediately and re-registers to obtain a fresh `dnx_c_` token (or observe `Fatal`). Late
     /// notifications for an already-replaced token are ignored so reconnect storms cannot occur.
     pub(crate) fn notify_token_unauthorized(&self, stale_token: &SecretToken) {
-        let _ = self.revalidate_tx.send(Some(stale_token.clone()));
+        self.revalidate.notify(stale_token);
     }
 
     /// Waits up to `timeout` for the background WS session to register a `dnx_c_` token distinct
@@ -306,10 +353,10 @@ impl McpSessionHandle {
             active_generation: 1,
             last_promoted_lock: None,
         }));
-        let (revalidate_tx, _revalidate_rx) = watch::channel(None);
+        let revalidate = Arc::new(TokenRevalidateSignal::default());
         Self {
             state_rx,
-            revalidate_tx,
+            revalidate,
             shutdown: CancellationToken::new(),
             task: None,
             _test_state_tx: Some(state_tx),
@@ -342,7 +389,7 @@ enum ConnectedLoopOutcome {
 async fn run_session_loop(
     cfg: McpSessionConfig,
     state_tx: watch::Sender<McpSessionState>,
-    mut revalidate_rx: watch::Receiver<Option<SecretToken>>,
+    revalidate: Arc<TokenRevalidateSignal>,
     shutdown: CancellationToken,
 ) {
     let instance_id = new_uuid_v7();
@@ -408,7 +455,7 @@ async fn run_session_loop(
                     &cfg,
                     &mut active,
                     &state_tx,
-                    &mut revalidate_rx,
+                    &revalidate,
                     &shutdown,
                 )
                 .await;
@@ -618,7 +665,7 @@ async fn run_connected_session<S>(
     cfg: &McpSessionConfig,
     active: &mut ActiveMcpSession,
     state_tx: &watch::Sender<McpSessionState>,
-    revalidate_rx: &mut watch::Receiver<Option<SecretToken>>,
+    revalidate: &TokenRevalidateSignal,
     shutdown: &CancellationToken,
 ) -> ConnectedLoopOutcome
 where
@@ -632,32 +679,24 @@ where
     heartbeat_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat_interval.tick().await;
 
-    // Inspect any pending revalidation signal on loop entry: discard stale signals from an older
-    // token generation, but immediately reconnect if the ALREADY-published `active.conn_token`
-    // was rejected with 401 right before entering this loop (`REQ-070 R1`, `REQ-071 R1`).
-    if revalidate_rx
-        .borrow_and_update()
-        .as_ref()
-        .is_some_and(|tok| tok.expose() == active.conn_token.expose())
-    {
-        return ConnectedLoopOutcome::Disconnected(
-            "hub REST rejected active conn_token with 401 before session loop entered; reconnecting"
-                .to_owned(),
-        );
-    }
-
     let mut last_activity = tokio::time::Instant::now();
 
     loop {
+        let revalidate_notified = revalidate.notified();
+        tokio::pin!(revalidate_notified);
+        revalidate_notified.as_mut().enable();
+        if revalidate.take_if_matches(&active.conn_token) {
+            return ConnectedLoopOutcome::Disconnected(
+                "hub REST rejected active conn_token with 401; forcing immediate WS reconnect"
+                    .to_owned(),
+            );
+        }
+
         tokio::select! {
             biased;
             () = shutdown.cancelled() => return ConnectedLoopOutcome::Shutdown,
-            Ok(()) = revalidate_rx.changed() => {
-                let matches_active = revalidate_rx
-                    .borrow_and_update()
-                    .as_ref()
-                    .is_some_and(|tok| tok.expose() == active.conn_token.expose());
-                if matches_active {
+            () = &mut revalidate_notified => {
+                if revalidate.take_if_matches(&active.conn_token) {
                     return ConnectedLoopOutcome::Disconnected(
                         "hub REST rejected active conn_token with 401; forcing immediate WS reconnect"
                             .to_owned(),
@@ -672,7 +711,7 @@ where
                     ws_stream,
                     WsMessage::Ping(Vec::new().into()),
                     &active.conn_token,
-                    revalidate_rx,
+                    revalidate,
                     shutdown,
                 )
                 .await
@@ -706,7 +745,7 @@ where
                     ws_stream,
                     WsMessage::Text(encoded.into()),
                     &active.conn_token,
-                    revalidate_rx,
+                    revalidate,
                     shutdown,
                 )
                 .await
@@ -736,7 +775,7 @@ where
                         ws_stream,
                         WsMessage::Pong(payload),
                         &active.conn_token,
-                        revalidate_rx,
+                        revalidate,
                         shutdown,
                     )
                     .await
@@ -834,7 +873,7 @@ async fn send_ws_msg_interruptible<S>(
     ws_stream: &mut S,
     msg: WsMessage,
     active_token: &SecretToken,
-    revalidate_rx: &mut watch::Receiver<Option<SecretToken>>,
+    revalidate: &TokenRevalidateSignal,
     shutdown: &CancellationToken,
 ) -> WsSendOutcome
 where
@@ -846,18 +885,17 @@ where
     tokio::pin!(timeout);
 
     loop {
+        let revalidate_notified = revalidate.notified();
+        tokio::pin!(revalidate_notified);
+        revalidate_notified.as_mut().enable();
+        if revalidate.take_if_matches(active_token) {
+            return WsSendOutcome::RevalidateDisconnect;
+        }
+
         tokio::select! {
             biased;
             () = shutdown.cancelled() => return WsSendOutcome::Shutdown,
-            Ok(()) = revalidate_rx.changed() => {
-                let matches_active = revalidate_rx
-                    .borrow_and_update()
-                    .as_ref()
-                    .is_some_and(|tok| tok.expose() == active_token.expose());
-                if matches_active {
-                    return WsSendOutcome::RevalidateDisconnect;
-                }
-            }
+            () = &mut revalidate_notified => {}
             () = &mut timeout => return WsSendOutcome::Failed,
             res = &mut send_fut => {
                 return if res.is_ok() {
@@ -901,7 +939,6 @@ fn resolve_host_name() -> String {
 #[cfg(test)]
 mod tests {
     use std::pin::Pin;
-    use std::sync::Arc;
     use std::task::{Context, Poll};
 
     use super::*;
@@ -981,7 +1018,8 @@ mod tests {
             last_promoted_lock: None,
         };
         let (state_tx, _state_rx) = watch::channel(McpSessionState::Connected(active.clone()));
-        let (revalidate_tx, mut revalidate_rx) = watch::channel(None);
+        let revalidate = Arc::new(TokenRevalidateSignal::default());
+        let task_revalidate = Arc::clone(&revalidate);
         let shutdown = CancellationToken::new();
 
         let task_shutdown = shutdown.clone();
@@ -991,7 +1029,7 @@ mod tests {
                 &cfg,
                 &mut active,
                 &state_tx,
-                &mut revalidate_rx,
+                &task_revalidate,
                 &task_shutdown,
             )
             .await
@@ -1003,7 +1041,7 @@ mod tests {
             .expect("WS ping write must start and stall");
 
         // 2. Send a stale-generation token notification -> MUST be ignored while write remains active.
-        let _ = revalidate_tx.send(Some(SecretToken::from("dnx_c_older_gen".to_owned())));
+        revalidate.notify(&SecretToken::from("dnx_c_older_gen".to_owned()));
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(
             !loop_task.is_finished(),
@@ -1013,7 +1051,7 @@ mod tests {
         // 3. Send the CURRENT active token 401 notification -> MUST interrupt the stalled 5s WS
         //    write immediately (<< 1.5s SAME_TOKEN_UNAUTHORIZED_MAX_WAIT) and return Disconnected!
         let t0 = tokio::time::Instant::now();
-        let _ = revalidate_tx.send(Some(active_tok));
+        revalidate.notify(&active_tok);
         let outcome = tokio::time::timeout(Duration::from_millis(250), loop_task)
             .await
             .expect("active-token 401 MUST interrupt stalled 5s WS write promptly")
@@ -1023,5 +1061,61 @@ mod tests {
             matches!(outcome, ConnectedLoopOutcome::Disconnected(_)),
             "expected Disconnected outcome on active-token 401 during stalled write (elapsed={elapsed:?})"
         );
+    }
+
+    #[tokio::test]
+    async fn req072_r1_stale_generation_401_cannot_overwrite_pending_active_generation_signal() {
+        // Out-of-order generation signal regression (`REQ-072 R1`):
+        // Current generation `B` submits a 401 signal FIRST, and a delayed older generation `A`
+        // submits its 401 signal AFTER `B` BEFORE the session loop polls -> `B` MUST NOT be
+        // overwritten by `A` and MUST trigger immediate reconnect!
+        let write_started = Arc::new(tokio::sync::Notify::new());
+        let mut stream = StalledWriteWsStream {
+            write_started,
+            started_notified: false,
+        };
+        let cfg = McpSessionConfig {
+            ws_url: "ws://127.0.0.1:0/ws/worker".to_owned(),
+            worker_id: "test-r72-r1".to_owned(),
+            display_name: "Test R72 R1".to_owned(),
+            worker_token: None,
+            tls_ca: None,
+            tls_pin: None,
+            ws_ping_interval: Duration::from_secs(5),
+            ws_pong_timeout: Duration::from_secs(15),
+            heartbeat_interval: Duration::from_secs(30),
+        };
+        let gen_b_tok = SecretToken::from("dnx_c_gen_b_active".to_owned());
+        let gen_a_tok = SecretToken::from("dnx_c_gen_a_older".to_owned());
+        let mut active = ActiveMcpSession {
+            connection_id: "conn-r72".to_owned(),
+            conn_epoch: 3,
+            conn_token: gen_b_tok.clone(),
+            active_generation: 1,
+            last_promoted_lock: None,
+        };
+        let (state_tx, _state_rx) = watch::channel(McpSessionState::Connected(active.clone()));
+        let revalidate = Arc::new(TokenRevalidateSignal::default());
+        let shutdown = CancellationToken::new();
+
+        // Enqueue active generation B FIRST, then delayed older generation A AFTER B before the
+        // session reads either signal.
+        revalidate.notify(&gen_b_tok);
+        revalidate.notify(&gen_a_tok);
+
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(250),
+            run_connected_session(
+                &mut stream,
+                &cfg,
+                &mut active,
+                &state_tx,
+                &revalidate,
+                &shutdown,
+            ),
+        )
+        .await
+        .expect("pending active-generation B signal MUST NOT be overwritten by late older-generation A signal");
+        assert!(matches!(outcome, ConnectedLoopOutcome::Disconnected(_)));
     }
 }
