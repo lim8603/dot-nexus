@@ -7691,9 +7691,15 @@ async fn mcp_req066_r2_fresh_queue_flood_does_not_starve_healthy_retry_during_sh
                 // return 503 so `r66-r2-target` enters `retry_queue` while ~197 fresh items wait.
                 if is_target_pub && target_hits_i.fetch_add(1, Ordering::SeqCst) == 0 {
                     target_first_arr_i.notify_waiters();
-                    let _ =
-                        tokio::time::timeout(Duration::from_secs(10), release_target_i.notified())
-                            .await;
+                    let mut eof_probe = [0u8; 1];
+                    tokio::select! {
+                        biased;
+                        _ = client_stream.read(&mut eof_probe) => return,
+                        _ = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            release_target_i.notified(),
+                        ) => {}
+                    }
                     let _ = client_stream
                         .write_all(
                             b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -7703,18 +7709,27 @@ async fn mcp_req066_r2_fresh_queue_flood_does_not_starve_healthy_retry_during_sh
                     return;
                 }
                 // Hold the first 63 concurrent fresh publishes on a barrier until `target` has
-                // entered `retry_queue` under true 64/64 saturation; subsequent waves sleep 1s.
+                // entered `retry_queue` under true 64/64 saturation; drop the active-slot guard
+                // immediately if MCP closes/times out its HTTP connection (`REQ-069 R2`).
                 let _active_guard = if is_fresh_pub {
                     fresh_active_i.fetch_add(1, Ordering::SeqCst);
                     let guard = ActiveSlotGuard(Arc::clone(&fresh_active_i));
+                    let mut eof_probe = [0u8; 1];
                     if fresh_wave1_i.fetch_add(1, Ordering::SeqCst) < 63 {
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(10),
-                            release_fresh_i.notified(),
-                        )
-                        .await;
+                        tokio::select! {
+                            biased;
+                            _ = client_stream.read(&mut eof_probe) => return,
+                            _ = tokio::time::timeout(
+                                Duration::from_secs(10),
+                                release_fresh_i.notified(),
+                            ) => {}
+                        }
                     } else {
-                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        tokio::select! {
+                            biased;
+                            _ = client_stream.read(&mut eof_probe) => return,
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        }
                     }
                     Some(guard)
                 } else {
@@ -7825,6 +7840,11 @@ async fn mcp_req066_r2_fresh_queue_flood_does_not_starve_healthy_retry_during_sh
         fresh_active_in_flight.load(Ordering::SeqCst),
         63,
         "all 63 remaining publish slots MUST be simultaneously active before target fails"
+    );
+    assert_eq!(
+        target_pub_hits.load(Ordering::SeqCst),
+        1,
+        "target MUST still be on its held 1st attempt (not timed out at 1.2s) when saturation is reached"
     );
     assert!(
         !target_confirmed.load(Ordering::SeqCst),
@@ -8710,4 +8730,330 @@ async fn mcp_req068_r1_eof_after_newline_written_still_publishes_and_drains() {
     waiter.close_stdin_and_join().await;
     proxy_task.abort();
     hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_req069_r1_hub_restart_stale_conn_token_401_retries_with_new_ws_token() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::RwLock;
+
+    // Real file-backed SQLite hub restart test (`REQ-069 R1`):
+    // 1. Acquire `r69-r1-restart` on Hub #1 and receive the complete stdout success line.
+    // 2. Hold the 1st `stage="published"` HTTP request (carrying Hub #1's `dnx_c_` token) in the
+    //    proxy briefly (< 1.2s MCP HTTP timeout) while Hub #1 shuts down and Hub #2 boots from
+    //    the SAME SQLite DB (`recover_on_boot` sets 5s publishing boot grace on `Publishing(1)`).
+    // 3. Wait for MCP's background WS to reconnect to Hub #2 and obtain a fresh `dnx_c_` token.
+    // 4. Release the held stale-token request into Hub #2 -> Hub #2 returns REAL `401
+    //    ERR_UNAUTHORIZED` -> `PublishFinalizerPool` MUST NOT drop the entry on stale-token 401;
+    //    it retries with the new WS `dnx_c_` token, receives `200 OK` (`Published(2)`), and the
+    //    original `lease_id` survives past the 5s boot publishing grace!
+    let data_dir = make_temp_dir("dot-nexus-mcp-r69-r1-restart");
+    let layout = NexusDataDir::new(&data_dir);
+    let clock = Arc::new(OffsetClock::new(0));
+
+    let hub_cfg = HubConfig {
+        data_dir: data_dir.clone(),
+        bind_host: "127.0.0.1".to_owned(),
+        auth_enabled: true,
+        tls_enabled: false,
+        is_up_mode: false,
+        save_tokens: false,
+        allow_insecure_http: true,
+        lock_publishing_grace_sec: 5,
+        ..HubConfig::default()
+    };
+
+    // Start Hub #1.
+    let store1 = Arc::new(HubStore::open_file(layout.db_path()).expect("open db #1"));
+    let _ = store1
+        .recover_on_boot(clock.now_utc())
+        .await
+        .expect("recover #1");
+    let state1 = Arc::new(AppState::new(
+        hub_cfg.clone(),
+        Arc::clone(&store1),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::new(BroadcastEventPublisher::new(256)),
+    ));
+    let boot1 = state1.auth.bootstrap().await.expect("bootstrap #1");
+    let worker_token = boot1
+        .initial_worker_token
+        .expect("initial worker token")
+        .clone();
+    let server1 = BoundHubServer::bind("127.0.0.1", 0, build_router(Arc::clone(&state1)), None)
+        .await
+        .expect("bind hub #1");
+    let hub1_addr = server1.local_addr();
+    let hub1_shutdown = CancellationToken::new();
+    let sweeper1 = state1.lock.spawn_expiry_sweeper(hub1_shutdown.clone());
+    let hub1_task = {
+        let s = hub1_shutdown.clone();
+        tokio::spawn(async move {
+            let _ = server1.serve_until(s).await;
+        })
+    };
+
+    // Switchable proxy pointing initially to Hub #1, then swapped to Hub #2 on restart.
+    let upstream_addr = Arc::new(RwLock::new(hub1_addr));
+    let hub1_ws_cancel = CancellationToken::new();
+    let first_pub_arrived = Arc::new(tokio::sync::Notify::new());
+    let release_first_pub = Arc::new(tokio::sync::Notify::new());
+    let pub_hits = Arc::new(AtomicUsize::new(0));
+    let saw_real_401 = Arc::new(AtomicBool::new(false));
+    let saw_real_200 = Arc::new(AtomicBool::new(false));
+
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind proxy");
+    let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+
+    let up_c = Arc::clone(&upstream_addr);
+    let ws1_c = hub1_ws_cancel.clone();
+    let arr_c = Arc::clone(&first_pub_arrived);
+    let rel_c = Arc::clone(&release_first_pub);
+    let hits_c = Arc::clone(&pub_hits);
+    let r401_c = Arc::clone(&saw_real_401);
+    let r200_c = Arc::clone(&saw_real_200);
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut client_stream, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            let up_i = Arc::clone(&up_c);
+            let ws1_i = ws1_c.clone();
+            let arr_i = Arc::clone(&arr_c);
+            let rel_i = Arc::clone(&rel_c);
+            let hits_i = Arc::clone(&hits_c);
+            let r401_i = Arc::clone(&r401_c);
+            let r200_i = Arc::clone(&r200_c);
+            tokio::spawn(async move {
+                let mut head = Vec::with_capacity(2048);
+                let mut byte = [0u8; 1];
+                while head.len() < 16 * 1024 {
+                    match client_stream.read(&mut byte).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {
+                            head.push(byte[0]);
+                            if head.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let head_str = String::from_utf8_lossy(&head);
+                let first_line = head_str.lines().next().unwrap_or("");
+                let content_len: usize = head_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.eq_ignore_ascii_case("content-length") {
+                            v.trim().parse().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                let is_ws = head_str
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("upgrade: websocket"));
+                let mut req_body = Vec::new();
+                if !is_ws && content_len > 0 {
+                    req_body.resize(content_len, 0);
+                    if client_stream.read_exact(&mut req_body).await.is_err() {
+                        return;
+                    }
+                }
+                let body_str = String::from_utf8_lossy(&req_body);
+
+                let is_target_pub = first_line
+                    .starts_with("POST /api/v1/locks/r69-r1-restart/confirm")
+                    && body_str.contains("\"published\"");
+
+                if is_target_pub && hits_i.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // Hold 1st stale-token `stage="published"` until Hub #2 is live and WS has
+                    // re-registered with a new token (well under 1.2s HTTP timeout!).
+                    arr_i.notify_waiters();
+                    let _ = tokio::time::timeout(Duration::from_secs(5), rel_i.notified()).await;
+                }
+
+                let target_addr = *up_i.read().await;
+                let Ok(mut upstream) = tokio::net::TcpStream::connect(target_addr).await else {
+                    return;
+                };
+                let forwarded_head: Vec<u8> = if is_ws {
+                    head.clone()
+                } else {
+                    let mut out = String::new();
+                    for line in head_str.split("\r\n") {
+                        if line.is_empty() || line.to_ascii_lowercase().starts_with("connection:") {
+                            continue;
+                        }
+                        out.push_str(line);
+                        out.push_str("\r\n");
+                    }
+                    out.push_str("Connection: close\r\n\r\n");
+                    out.into_bytes()
+                };
+                if upstream.write_all(&forwarded_head).await.is_err() {
+                    return;
+                }
+                if !req_body.is_empty() && upstream.write_all(&req_body).await.is_err() {
+                    return;
+                }
+
+                if is_target_pub {
+                    let mut resp_buf = Vec::new();
+                    if upstream.read_to_end(&mut resp_buf).await.is_ok() {
+                        if resp_buf.starts_with(b"HTTP/1.1 401")
+                            || resp_buf.starts_with(b"HTTP/1.0 401")
+                        {
+                            r401_i.store(true, Ordering::SeqCst);
+                        } else if resp_buf.starts_with(b"HTTP/1.1 200")
+                            || resp_buf.starts_with(b"HTTP/1.0 200")
+                        {
+                            r200_i.store(true, Ordering::SeqCst);
+                        }
+                        let _ = client_stream.write_all(&resp_buf).await;
+                        let _ = client_stream.shutdown().await;
+                    }
+                } else if is_ws && !ws1_i.is_cancelled() {
+                    tokio::select! {
+                        () = ws1_i.cancelled() => {}
+                        _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream) => {}
+                    }
+                } else {
+                    let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream).await;
+                }
+            });
+        }
+    });
+
+    let mut cfg = McpServerConfig::with_defaults(format!("http://{proxy_addr}"), "mcp-r69-r1-w");
+    cfg.worker_token = Some(worker_token.clone());
+    let mut client = McpClientHarness::spawn(cfg).await;
+    client.wait_connected().await;
+    let initial_token = match client.session_rx.borrow().clone() {
+        McpSessionState::Connected(active) => active.conn_token.expose().to_owned(),
+        other => panic!("expected connected session, got {other:?}"),
+    };
+
+    // 1. Acquire `r69-r1-restart` on Hub #1; its 1st `stage="published"` (with `initial_token`)
+    //    pauses inside the proxy right before hitting the hub.
+    let acq = client
+        .call_tool(
+            json!("r69-acq"),
+            "acquire_lock",
+            json!({ "resource": "r69-r1-restart", "ttl_sec": 300, "wait_timeout_sec": 0 }),
+        )
+        .await;
+    assert_eq!(acq["result"]["structuredContent"]["status"], "acquired");
+    let lease_id = acq["result"]["structuredContent"]["lock"]["lease_id"]
+        .as_u64()
+        .expect("lease_id");
+    tokio::time::timeout(Duration::from_secs(5), first_pub_arrived.notified())
+        .await
+        .expect("1st stale-token published request arrived");
+
+    // 2. Shut down Hub #1 cleanly (dropping active Hub #1 WS handlers so `.nexus.lock` releases)
+    //    and restart Hub #2 on the SAME SQLite DB file!
+    hub1_ws_cancel.cancel();
+    hub1_shutdown.cancel();
+    let _ = sweeper1.await;
+    let _ = hub1_task.await;
+    drop(state1);
+    drop(store1);
+
+    let open_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let store2 = loop {
+        match HubStore::open_file(layout.db_path()) {
+            Ok(s) => break Arc::new(s),
+            Err(_) if tokio::time::Instant::now() < open_deadline => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(err) => panic!("open db #2: {err:?}"),
+        }
+    };
+    let _ = store2
+        .recover_on_boot(clock.now_utc())
+        .await
+        .expect("recover #2");
+    let state2 = Arc::new(AppState::new(
+        hub_cfg,
+        Arc::clone(&store2),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::new(BroadcastEventPublisher::new(256)),
+    ));
+    let _ = state2.auth.bootstrap().await.expect("bootstrap #2");
+    let server2 = BoundHubServer::bind("127.0.0.1", 0, build_router(Arc::clone(&state2)), None)
+        .await
+        .expect("bind hub #2");
+    let hub2_addr = server2.local_addr();
+    let hub2_shutdown = CancellationToken::new();
+    let sweeper2 = state2.lock.spawn_expiry_sweeper(hub2_shutdown.clone());
+    let hub2_task = {
+        let s = hub2_shutdown.clone();
+        tokio::spawn(async move {
+            let _ = server2.serve_until(s).await;
+        })
+    };
+    *upstream_addr.write().await = hub2_addr;
+
+    // 3. Wait for MCP's background WS to reconnect to Hub #2 with a NEW `dnx_c_` token
+    //    (happens within ~250ms, well below the 1.2s HTTP timeout on the held 1st attempt).
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let McpSessionState::Connected(active) = client.session_rx.borrow().clone() {
+                if active.conn_token.expose() != initial_token {
+                    break;
+                }
+            }
+            client.session_rx.changed().await.expect("session watch");
+        }
+    })
+    .await
+    .expect("MCP WS reconnected to Hub #2 with fresh dnx_c_ token");
+
+    // 4. Release the held stale-token 1st `stage="published"` into Hub #2 -> Hub #2 returns REAL
+    //    401 `ERR_UNAUTHORIZED` -> MCP MUST retry with the fresh token and receive 200 OK!
+    release_first_pub.notify_waiters();
+    let ok_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !saw_real_200.load(Ordering::SeqCst) && tokio::time::Instant::now() < ok_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        saw_real_401.load(Ordering::SeqCst),
+        "test must exercise real HTTP 401 from restarted Hub #2 on stale pre-restart dnx_c_ token"
+    );
+    assert!(
+        saw_real_200.load(Ordering::SeqCst),
+        "PublishFinalizerPool MUST retry with fresh WS dnx_c_ token after stale-token 401 and reach 200 OK (hits={})",
+        pub_hits.load(Ordering::SeqCst)
+    );
+
+    // 5. Advance Hub #2 clock past the 5s boot publishing grace (6s) and verify the lock survives
+    //    with its original `lease_id` because `Published(2)` cleared `publish_grace_until`!
+    clock.shift_ms(6_000);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let locks = client
+        .call_tool(json!("r69-list"), "list_locks", json!({}))
+        .await;
+    assert!(
+        locks["result"]["structuredContent"]["locks"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|l| {
+                l["resource_name"] == "r69-r1-restart"
+                    && l["owner_worker_id"] == "mcp-r69-r1-w"
+                    && l["lease_id"].as_u64() == Some(lease_id)
+            })),
+        "published lock recovered after hub restart MUST survive past 5s boot grace: {locks}"
+    );
+
+    client.close_stdin_and_join().await;
+    proxy_task.abort();
+    hub2_shutdown.cancel();
+    let _ = sweeper2.await;
+    let _ = hub2_task.await;
+    drop(state2);
+    drop(store2);
+    let _ = std::fs::remove_dir_all(&data_dir);
 }

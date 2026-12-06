@@ -23,7 +23,7 @@ use crate::McpToolRegistry;
 use crate::client::{
     BOUNDED_WAIT_TIMEOUT_MARGIN, DEFAULT_REST_TIMEOUT, HubRestClient, validate_path_segment,
 };
-use crate::session::McpSessionHandle;
+use crate::session::{McpSessionHandle, McpSessionState};
 
 const MAX_POST_BODY_BYTES: usize = 256 * 1024;
 const MAX_SLUG_BYTES: usize = 64;
@@ -560,6 +560,10 @@ struct PublishEntry {
     drain_woken: bool,
     cancel: CancellationToken,
     lease_deadline: Option<tokio::time::Instant>,
+    /// Last `dnx_c_` token that received HTTP 401 while still reported as active (`REQ-069 R1`):
+    /// a second consecutive 401 on the exact same still-active token terminates as authoritative
+    /// auth rejection, whereas a token replaced after hub restart / WS reconnect keeps retrying.
+    last_unauthorized_token: Option<SecretToken>,
 }
 
 /// Session-scoped coordinator for ALL post-newline `stage = published` finalizations — from the
@@ -659,6 +663,9 @@ impl PublishFinalizerPool {
                         });
                     }
                     existing.pending.request_id = pending.request_id.clone();
+                    if existing.pending.conn_token.expose() != pending.conn_token.expose() {
+                        existing.last_unauthorized_token = None;
+                    }
                     existing.pending.conn_token = pending.conn_token.clone();
                     existing.pending.lease_deadline = existing.lease_deadline;
                     merged_into_live = true;
@@ -684,6 +691,7 @@ impl PublishFinalizerPool {
                     drain_woken,
                     cancel,
                     lease_deadline,
+                    last_unauthorized_token: None,
                 },
             );
             inner.fresh_queue.push_back(key);
@@ -761,9 +769,14 @@ impl PublishFinalizerPool {
                     return AttemptOutcome::DeadlineReached;
                 }
 
-                // Step 1: Resolve connection token (bounded by `lease_deadline` on retries, `REQ-065 R3`).
+                // Step 1: Resolve connection token (always prefer the latest live WS `dnx_c_`
+                // token when connected; bounded by `lease_deadline` on retries, `REQ-065 R3`,
+                // `REQ-069 R1`).
                 let conn_token = if attempt == 0 {
-                    fallback_token
+                    match session.current_state() {
+                        McpSessionState::Connected(active) => active.conn_token,
+                        _ => fallback_token,
+                    }
                 } else {
                     let wait_budget = ready_timeout.min(Duration::from_secs(2));
                     let bounded_wait =
@@ -781,7 +794,17 @@ impl PublishFinalizerPool {
                         }
                         res = session.wait_for_conn_token(bounded_wait, &wait_cancel) => res,
                     };
-                    wait_res.unwrap_or(fallback_token)
+                    match wait_res {
+                        Ok(tok) => tok,
+                        Err(_) => match session.current_state() {
+                            McpSessionState::Fatal(_) | McpSessionState::Stopped => {
+                                return AttemptOutcome::Finished;
+                            }
+                            McpSessionState::Connecting | McpSessionState::Connected(_) => {
+                                return AttemptOutcome::TransientFailure;
+                            }
+                        },
+                    }
                 };
 
                 // Step 2: Re-check cancellation and latest `lease_deadline` right before starting
@@ -842,15 +865,42 @@ impl PublishFinalizerPool {
                             error = %err.message,
                             "hub lock publish finalization attempt failed"
                         );
-                        if matches!(
-                            err.code,
-                            ErrorCode::ErrValidation
-                                | ErrorCode::ErrUnauthorized
-                                | ErrorCode::ErrHumanPrivilegeRequired
-                        ) {
-                            AttemptOutcome::Finished
-                        } else {
-                            AttemptOutcome::TransientFailure
+                        match err.code {
+                            ErrorCode::ErrValidation | ErrorCode::ErrHumanPrivilegeRequired => {
+                                AttemptOutcome::Finished
+                            }
+                            ErrorCode::ErrUnauthorized => match session.current_state() {
+                                McpSessionState::Fatal(_) | McpSessionState::Stopped => {
+                                    AttemptOutcome::Finished
+                                }
+                                McpSessionState::Connecting => {
+                                    // Hub restart / WS reconnect in progress: release slot and
+                                    // retry once the session obtains a fresh `dnx_c_` token
+                                    // (`REQ-069 R1`).
+                                    AttemptOutcome::TransientFailure
+                                }
+                                McpSessionState::Connected(active) => {
+                                    if active.conn_token.expose() != conn_token.expose() {
+                                        // Stale pre-restart/pre-reconnect token was already
+                                        // superseded by a fresh WS `dnx_c_` token (`REQ-069 R1`).
+                                        AttemptOutcome::TransientFailure
+                                    } else if pool.confirm_same_token_unauthorized(
+                                        &key,
+                                        task_id,
+                                        &conn_token,
+                                    ) {
+                                        // Exact same still-active `dnx_c_` token rejected twice:
+                                        // authoritative permanent auth failure.
+                                        AttemptOutcome::Finished
+                                    } else {
+                                        // First 401 on the currently reported token: allow one
+                                        // backoff retry in case hub restart disconnect has not
+                                        // transitioned `session` to `Connecting`/`Connected(new)` yet.
+                                        AttemptOutcome::TransientFailure
+                                    }
+                                }
+                            },
+                            _ => AttemptOutcome::TransientFailure,
                         }
                     }
                 }
@@ -1037,6 +1087,35 @@ impl PublishFinalizerPool {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(entry) = inner.entries.get_mut(key).filter(|e| e.task_id == task_id) {
             entry.drain_woken = true;
+        }
+    }
+
+    /// Records a 401 rejection on the currently active `conn_token` (`REQ-069 R1`).
+    /// Returns `true` when the exact same token was already rejected once on this entry
+    /// (confirming an authoritative auth rejection), or `false` on the first 401 (allowing one
+    /// retry in case a hub restart has not yet transitioned the background WS session state).
+    fn confirm_same_token_unauthorized(
+        &self,
+        key: &(String, u64),
+        task_id: u64,
+        conn_token: &SecretToken,
+    ) -> bool {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = inner.entries.get_mut(key).filter(|e| e.task_id == task_id) else {
+            return true;
+        };
+        if entry
+            .last_unauthorized_token
+            .as_ref()
+            .is_some_and(|prev| prev.expose() == conn_token.expose())
+        {
+            true
+        } else {
+            entry.last_unauthorized_token = Some(conn_token.clone());
+            false
         }
     }
 
@@ -2338,6 +2417,7 @@ mod tests {
                     drain_woken: false,
                     cancel: stop_token.child_token(),
                     lease_deadline: Some(deadline),
+                    last_unauthorized_token: None,
                 },
             );
             inner.fresh_queue.push_back(key);
@@ -2364,6 +2444,7 @@ mod tests {
                     drain_woken: false,
                     cancel: stop_token.child_token(),
                     lease_deadline: Some(deadline),
+                    last_unauthorized_token: None,
                 },
             );
             inner.retry_queue.push_back(key);
@@ -2398,5 +2479,71 @@ mod tests {
             ],
             "weighted fair scheduler MUST guarantee a retry_queue slot after every 3 fresh_queue dispatches"
         );
+    }
+
+    #[tokio::test]
+    async fn req069_r1_authoritative_same_token_401_terminates_without_infinite_retry() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock 401 server");
+        let addr = listener.local_addr().expect("mock addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_i = Arc::clone(&hits_c);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    hits_i.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"error":{"code":"ERR_UNAUTHORIZED","message":"rejected"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let rest = Arc::new(
+            HubRestClient::try_new(&format!("http://{addr}"), true, None, None)
+                .expect("rest client"),
+        );
+        let same_tok = SecretToken::from("dnx_c_same_rejected".to_owned());
+        let session = Arc::new(McpSessionHandle::for_test_connected(same_tok.clone()));
+        let pool = Arc::new(PublishFinalizerPool::default());
+        let stop_token = CancellationToken::new();
+
+        pool.submit(
+            Arc::clone(&rest),
+            Arc::clone(&session),
+            Duration::from_secs(2),
+            PendingLockAcquisition {
+                resource: "res-r69-401".to_owned(),
+                request_id: "req-r69-401".to_owned(),
+                conn_token: same_tok,
+                acquired_lease_id: Some(77),
+                lease_deadline: Some(tokio::time::Instant::now() + Duration::from_secs(300)),
+                fallback_expires_at: None,
+            },
+            stop_token,
+        );
+
+        pool.wait_until_drained(Duration::from_secs(3)).await;
+        assert!(
+            pool.inner.lock().unwrap().entries.is_empty(),
+            "repeated 401 on the exact same active token must terminate cleanly"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "same-token 401 must allow at most 1 grace retry before authoritative termination"
+        );
+        server_task.abort();
     }
 }
