@@ -1943,29 +1943,33 @@ async fn write_ndjson_line_staged<W: AsyncWrite + Unpin>(
     }
 
     // Stage 2: Submit the single terminating `\n` byte and wait for OS write completion.
+    // Poll completion FIRST (`biased`) so an already-finished OS write whose completion signal
+    // raced with `force_stop` or `write_deadline` is NEVER misclassified as stalled (`REQ-068 R1`).
     let newline_step = tokio::select! {
         biased;
-        () = force_stop.cancelled() => return StagedWriteOutcome::NewlineWriteStalled,
-        () = sleep_until_opt(write_deadline), if write_deadline.is_some() => {
-            return StagedWriteOutcome::NewlineWriteStalled;
-        }
-        res = writer.write(b"\n") => res,
+        res = writer.write(b"\n") => Some(res),
+        () = force_stop.cancelled() => None,
+        () = sleep_until_opt(write_deadline), if write_deadline.is_some() => None,
     };
-    match newline_step {
+    let Some(newline_res) = newline_step else {
+        return StagedWriteOutcome::NewlineWriteStalled;
+    };
+    match newline_res {
         Ok(1) => {}
         _ => return StagedWriteOutcome::NotVisible,
     }
 
     // Stage 3: Complete NDJSON line (body + `\n`) has been written by the OS pipe write and is
-    // visible to the host (`REQ-059 R2`, `REQ-065 R1`). Any subsequent flush failure or
-    // cancellation MUST NOT be treated as undelivered!
+    // visible to the host (`REQ-059 R2`, `REQ-065 R1`, `REQ-068 R1`). Poll `flush()` FIRST so a
+    // ready flush succeeds cleanly; any subsequent interruption still reports
+    // `VisibleButFlushFailed` and NEVER rolls back or skips finalization!
     let flush_res = tokio::select! {
         biased;
+        res = writer.flush() => res,
         () = force_stop.cancelled() => Err(std::io::Error::new(
             std::io::ErrorKind::Interrupted,
             "stdout flush interrupted after complete line became visible",
         )),
-        res = writer.flush() => res,
     };
     match flush_res {
         Ok(()) => StagedWriteOutcome::Flushed,
@@ -2572,14 +2576,28 @@ async fn deliver_frame_authoritative(
         () = shutdown.cancelled() => {
             match slot.try_abort_if_queued() {
                 (FrameState::Finished, Some(finish)) => {
-                    writer_force_stop.cancel();
+                    if !matches!(finish, FrameFinish::Written | FrameFinish::NotVisible) {
+                        writer_force_stop.cancel();
+                    }
                     map_finish_to_decision(finish, cancel_tokens, shutdown)
                 }
                 _ => {
-                    writer_force_stop.cancel();
-                    match tokio::time::timeout(Duration::from_millis(200), &mut done_rx).await {
+                    // Writer already claimed this frame and may have completed writing `\n` to OS
+                    // stdout right before stdin EOF arrived (`REQ-068 R1`): wait up to
+                    // `wait_deadline` (bounded by both `STDOUT_DELIVER_TIMEOUT` and
+                    // `lock_write_deadline`, i.e., 200ms before hub expiry) BEFORE cancelling
+                    // `writer_force_stop` so a completed `\n` write is always observed as
+                    // `Written` and finalized while truly stalled newlines still abort before expiry.
+                    match tokio::time::timeout_at(wait_deadline, &mut done_rx).await {
                         Ok(Ok(finish)) => map_finish_to_decision(finish, cancel_tokens, shutdown),
-                        _ => DeliveryDecision::Aborted,
+                        Ok(Err(_)) => DeliveryDecision::Aborted,
+                        Err(_) => {
+                            writer_force_stop.cancel();
+                            match tokio::time::timeout(Duration::from_millis(200), &mut done_rx).await {
+                                Ok(Ok(finish)) => map_finish_to_decision(finish, cancel_tokens, shutdown),
+                                _ => DeliveryDecision::Aborted,
+                            }
+                        }
                     }
                 }
             }
@@ -2691,5 +2709,83 @@ mod tests {
             !writer.buf.contains(&b'\n'),
             "terminating newline MUST never be written after lock_deadline expires"
         );
+    }
+
+    struct SimultaneousNewlineAndCancelWriter {
+        buf: Vec<u8>,
+        entered_newline: Option<oneshot::Sender<()>>,
+        ready_rx: Option<oneshot::Receiver<()>>,
+    }
+
+    impl AsyncWrite for SimultaneousNewlineAndCancelWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            src: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            use std::future::Future;
+
+            if src == b"\n" {
+                if let Some(tx) = self.entered_newline.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.ready_rx.as_mut() {
+                    match Pin::new(rx).poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(_) => {
+                            self.ready_rx = None;
+                        }
+                    }
+                }
+                self.buf.extend_from_slice(src);
+                return Poll::Ready(Ok(1));
+            }
+            self.buf.extend_from_slice(src);
+            Poll::Ready(Ok(src.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn req068_r1_staged_write_prefers_ready_newline_completion_over_force_stop() {
+        let force_stop = CancellationToken::new();
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let mut writer = SimultaneousNewlineAndCancelWriter {
+            buf: Vec::new(),
+            entered_newline: Some(entered_tx),
+            ready_rx: Some(ready_rx),
+        };
+        let force_stop_c = force_stop.clone();
+        let driver = tokio::spawn(async move {
+            let _ = entered_rx.await;
+            // Make BOTH newline write completion AND `force_stop` cancellation ready BEFORE the
+            // writer task is polled again (`REQ-068 R1`).
+            let _ = ready_tx.send(());
+            force_stop_c.cancel();
+        });
+        let outcome = write_ndjson_line_staged(
+            &mut writer,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"status":"acquired"}}"#,
+            Some(tokio::time::Instant::now() + Duration::from_secs(5)),
+            &force_stop,
+        )
+        .await;
+        let _ = driver.await;
+        assert!(
+            matches!(
+                outcome,
+                StagedWriteOutcome::Flushed | StagedWriteOutcome::VisibleButFlushFailed
+            ),
+            "ready newline completion MUST win over simultaneous force_stop cancellation rather than returning NewlineWriteStalled"
+        );
+        assert!(writer.buf.ends_with(b"\n"));
     }
 }

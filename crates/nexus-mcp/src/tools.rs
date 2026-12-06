@@ -2302,4 +2302,101 @@ mod tests {
 
         server_task.abort();
     }
+
+    #[test]
+    fn req068_r2_weighted_fair_scheduler_dispatches_retry_every_three_fresh_under_saturation() {
+        // Deterministic scheduler-level regression (`REQ-066 R2`, `REQ-068 R2`):
+        // Saturates all 64 worker slots, queues BOTH `fresh_queue` (12 items) and `retry_queue`
+        // (4 items) simultaneously, then frees one slot at a time and calls production
+        // `pop_ready_up_to_cap_locked`, asserting exact 3:1 fresh-to-retry dispatch order.
+        let now = tokio::time::Instant::now();
+        let deadline = now + Duration::from_secs(300);
+        let stop_token = CancellationToken::new();
+        let mut inner = PublishFinalizerInner {
+            running_count: MAX_CONCURRENT_PUBLISH_WORKERS,
+            ..PublishFinalizerInner::default()
+        };
+
+        for idx in 0..12_u64 {
+            let key = (format!("fresh-{idx:02}"), 100 + idx);
+            inner.next_task_id += 1;
+            let tid = inner.next_task_id;
+            inner.entries.insert(
+                key.clone(),
+                PublishEntry {
+                    task_id: tid,
+                    pending: PendingLockAcquisition {
+                        resource: key.0.clone(),
+                        request_id: format!("req-fresh-{idx:02}"),
+                        conn_token: SecretToken::from("dnx_c_test".to_owned()),
+                        acquired_lease_id: Some(key.1),
+                        lease_deadline: Some(deadline),
+                        fallback_expires_at: None,
+                    },
+                    state: PublishEntryState::Ready,
+                    attempt: 0,
+                    drain_woken: false,
+                    cancel: stop_token.child_token(),
+                    lease_deadline: Some(deadline),
+                },
+            );
+            inner.fresh_queue.push_back(key);
+        }
+
+        for idx in 0..4_u64 {
+            let key = (format!("retry-{idx:02}"), 200 + idx);
+            inner.next_task_id += 1;
+            let tid = inner.next_task_id;
+            inner.entries.insert(
+                key.clone(),
+                PublishEntry {
+                    task_id: tid,
+                    pending: PendingLockAcquisition {
+                        resource: key.0.clone(),
+                        request_id: format!("req-retry-{idx:02}"),
+                        conn_token: SecretToken::from("dnx_c_test".to_owned()),
+                        acquired_lease_id: Some(key.1),
+                        lease_deadline: Some(deadline),
+                        fallback_expires_at: None,
+                    },
+                    state: PublishEntryState::Ready,
+                    attempt: 1,
+                    drain_woken: false,
+                    cancel: stop_token.child_token(),
+                    lease_deadline: Some(deadline),
+                },
+            );
+            inner.retry_queue.push_back(key);
+        }
+
+        // While all 64 slots remain occupied, scheduler must dispatch nothing.
+        assert!(pop_ready_up_to_cap_locked(&mut inner, now, &stop_token).is_empty());
+        assert_eq!(inner.fresh_queue.len(), 12);
+        assert_eq!(inner.retry_queue.len(), 4);
+
+        // Free 1 slot at a time while both queues hold live entries -> MUST follow exact 3:1 order!
+        let mut dispatched_kinds = Vec::with_capacity(16);
+        for _ in 0..16 {
+            inner.running_count = MAX_CONCURRENT_PUBLISH_WORKERS - 1;
+            let plans = pop_ready_up_to_cap_locked(&mut inner, now, &stop_token);
+            assert_eq!(plans.len(), 1);
+            let ((res, _), _, attempt, _) = &plans[0];
+            if res.starts_with("retry-") {
+                assert_eq!(*attempt, 1);
+                dispatched_kinds.push("retry");
+            } else {
+                assert_eq!(*attempt, 0);
+                dispatched_kinds.push("fresh");
+            }
+        }
+
+        assert_eq!(
+            dispatched_kinds,
+            vec![
+                "fresh", "fresh", "fresh", "retry", "fresh", "fresh", "fresh", "retry", "fresh",
+                "fresh", "fresh", "retry", "fresh", "fresh", "fresh", "retry",
+            ],
+            "weighted fair scheduler MUST guarantee a retry_queue slot after every 3 fresh_queue dispatches"
+        );
+    }
 }
