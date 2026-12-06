@@ -513,9 +513,10 @@ pub(crate) async fn confirm_many_locks_strict(
     }
 }
 
-/// Maximum concurrent in-flight `stage = published` finalization HTTP workers per MCP session
-/// (`REQ-063 R3`, `REQ-064 R1`). Additional already-published leases are preserved in a FIFO
-/// pending queue rather than dropped so no emitted lease loses finalization responsibility.
+/// Maximum concurrent in-flight `stage = published` finalization HTTP attempts per MCP session
+/// (`REQ-063 R3`, `REQ-064 R1`, `REQ-065 R2`). The cap applies strictly to individual active HTTP
+/// attempts (never backoff sleep intervals), so retrying leases release their slot immediately
+/// after a transient failure and never starve newly published healthy leases.
 const MAX_CONCURRENT_PUBLISH_WORKERS: usize = 64;
 
 /// Bounded capacity of the per-session tombstone set recording `(resource, lease_id)` pairs
@@ -524,8 +525,25 @@ const MAX_SUPERSEDED_LEASE_TOMBSTONES: usize = 4_096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PublishEntryState {
-    Queued,
-    Running,
+    /// Queued in `fresh_queue` or `retry_queue`, ready for the next free attempt slot.
+    Ready,
+    /// Executing a single HTTP `stage = published` attempt (occupies 1 concurrency slot).
+    InFlight,
+    /// Waiting for its backoff timer to fire (occupies 0 concurrency slots, `REQ-065 R2`).
+    BackingOff,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttemptOutcome {
+    /// Confirmed (`Ok(_)`) or permanent auth/validation failure: remove entry.
+    Finished,
+    /// Cancelled explicitly (`release_lock`/`renew_lock`/shutdown): remove entry.
+    Cancelled,
+    /// Transient transport/5xx error: release slot and back off unless expired/cancelled.
+    TransientFailure,
+    /// Monotonic `lease_deadline` elapsed during wait or HTTP I/O: re-check latest deadline
+    /// (in case overlapping re-acquisition extended it) before removing or rescheduling (`REQ-065 R3`).
+    DeadlineReached,
 }
 
 #[derive(Debug)]
@@ -533,27 +551,31 @@ struct PublishEntry {
     task_id: u64,
     pending: PendingLockAcquisition,
     state: PublishEntryState,
+    attempt: usize,
+    drain_woken: bool,
     cancel: CancellationToken,
     lease_deadline: Option<tokio::time::Instant>,
 }
 
 /// Session-scoped coordinator for ALL post-newline `stage = published` finalizations — from the
-/// very first attempt through bounded-concurrency retries and clean-shutdown draining
-/// (`REQ-063 R1/R3`, `REQ-064 R1/R2/R4`).
+/// very first attempt through per-attempt bounded-concurrency retries and clean-shutdown draining
+/// (`REQ-063 R1/R3`, `REQ-064 R1/R2/R4`, `REQ-065 R2/R3`).
 ///
 /// Guarantees:
-/// 1. **Zero dropped responsibilities (`REQ-064 R1`):** Execution concurrency is capped at
-///    [`MAX_CONCURRENT_PUBLISH_WORKERS`] (`64`), while every additional already-published lease is
-///    preserved in an in-order pending queue and drained before WS teardown.
+/// 1. **Per-attempt concurrency cap & zero starvation (`REQ-064 R1`, `REQ-065 R2`):** At most
+///    [`MAX_CONCURRENT_PUBLISH_WORKERS`] (`64`) HTTP attempts run simultaneously. Transient
+///    failures immediately release their slot while backing off, and fresh (`attempt == 0`) leases
+///    are scheduled ahead of retrying leases so 64 failing leases never starve a healthy 65th lock.
 /// 2. **Per-lease deduplication (`REQ-063 R3`):** At most one entry exists per
 ///    `(resource, lease_id)`; overlapping reacquisitions extend its monotonic `lease_deadline` and
-///    refresh `request_id`/`conn_token` without spawning a second worker.
+///    refresh `request_id`/`conn_token` without spawning a duplicate attempt.
 /// 3. **Immediate & late-registration cancellation (`REQ-064 R4`):** Explicit `release_lock` or
-///    `renew_lock` records `(resource, lease_id)` in `superseded_leases` AND cancels any active or
-///    queued entry immediately — including an in-flight first attempt — so no late retry can ever
-///    start after release or renew.
-/// 4. **Single monotonic clock basis (`REQ-064 R2`):** Automatic stop uses the exact same
-///    hub-derived monotonic `lease_deadline` as the pre-publish and stdout guards.
+///    `renew_lock` records `(resource, lease_id)` in `superseded_leases` AND cancels any ready,
+///    backing-off, or in-flight entry immediately.
+/// 4. **End-to-end monotonic clock enforcement (`REQ-064 R2`, `REQ-065 R3`):** Backoff sleep,
+///    reconnect token wait, and the HTTP request itself are all bounded by the same hub-derived
+///    monotonic `lease_deadline`, re-checked immediately before starting HTTP I/O and upon
+///    overlapping deadline extensions.
 #[derive(Debug, Default)]
 pub(crate) struct PublishFinalizerPool {
     inner: StdMutex<PublishFinalizerInner>,
@@ -566,16 +588,22 @@ pub(crate) struct PublishFinalizerPool {
 struct PublishFinalizerInner {
     next_task_id: u64,
     entries: HashMap<(String, u64), PublishEntry>,
-    pending_queue: VecDeque<(String, u64)>,
+    /// Priority queue for brand-new (`attempt == 0`) published leases (`REQ-065 R2`).
+    fresh_queue: VecDeque<(String, u64)>,
+    /// Fair FIFO round-robin queue for retrying (`attempt >= 1`) leases (`REQ-065 R2`).
+    retry_queue: VecDeque<(String, u64)>,
+    /// Number of active `PublishEntryState::InFlight` single-attempt tasks (`<= 64`).
     running_count: usize,
     superseded_leases: HashSet<(String, u64)>,
     superseded_order: VecDeque<(String, u64)>,
 }
 
+type SpawnAttemptPlan = ((String, u64), u64, usize, CancellationToken);
+
 impl PublishFinalizerPool {
     /// Registers an already-visible lease for immediate `stage = published` finalization and
-    /// bounded-concurrency retrying until confirmed, rejected, released/renewed, expired, or
-    /// session shutdown.
+    /// per-attempt bounded-concurrency retrying until confirmed, rejected, released/renewed,
+    /// expired, or session shutdown.
     pub(crate) fn submit(
         self: &Arc<Self>,
         rest: Arc<HubRestClient>,
@@ -626,34 +654,34 @@ impl PublishFinalizerPool {
             let tid = inner.next_task_id;
             let cancel = stop_token.child_token();
             let lease_deadline = pending.lease_deadline;
+            let drain_woken = self.draining.load(Ordering::SeqCst);
             inner.entries.insert(
                 key.clone(),
                 PublishEntry {
                     task_id: tid,
                     pending,
-                    state: PublishEntryState::Queued,
+                    state: PublishEntryState::Ready,
+                    attempt: 0,
+                    drain_woken,
                     cancel,
                     lease_deadline,
                 },
             );
-            inner.pending_queue.push_back(key);
+            inner.fresh_queue.push_back(key);
 
-            if inner.running_count < MAX_CONCURRENT_PUBLISH_WORKERS {
-                pop_next_queued_for_spawn_locked(&mut inner, now)
-            } else {
-                None
-            }
+            pop_ready_up_to_cap_locked(&mut inner, now, &stop_token)
         };
 
-        if let Some((spawn_key, task_id, entry_cancel)) = to_spawn {
-            self.spawn_worker(
+        for (spawn_key, task_id, attempt, entry_cancel) in to_spawn {
+            self.spawn_attempt(
                 spawn_key,
                 task_id,
+                attempt,
                 entry_cancel,
-                rest,
-                session,
+                Arc::clone(&rest),
+                Arc::clone(&session),
                 ready_timeout,
-                stop_token,
+                stop_token.clone(),
             );
         }
     }
@@ -679,11 +707,15 @@ impl PublishFinalizerPool {
         }
     }
 
+    /// Executes exactly ONE `stage = published` attempt (occupying 1 slot only for the duration of
+    /// this attempt) and enforces the hub-derived monotonic `lease_deadline` across reconnect token
+    /// waiting and the HTTP round-trip itself (`REQ-065 R2/R3`).
     #[allow(clippy::too_many_arguments)]
-    fn spawn_worker(
+    fn spawn_attempt(
         self: &Arc<Self>,
         key: (String, u64),
         task_id: u64,
+        attempt: usize,
         entry_cancel: CancellationToken,
         rest: Arc<HubRestClient>,
         session: Arc<McpSessionHandle>,
@@ -694,81 +726,94 @@ impl PublishFinalizerPool {
         let lease_id = key.1;
         let resource = key.0.clone();
         tokio::spawn(async move {
-            let mut attempt: usize = 0;
-            let mut drain_woken = pool.draining.load(Ordering::SeqCst);
-
-            loop {
+            let outcome = async {
                 if entry_cancel.is_cancelled() {
-                    break;
+                    return AttemptOutcome::Cancelled;
                 }
-                let Some((mut last_request_id, mut last_conn_token, current_deadline)) =
+                let Some((_, fallback_token, initial_deadline)) =
                     pool.snapshot_entry(&key, task_id)
                 else {
-                    break;
+                    return AttemptOutcome::Cancelled;
                 };
-                if current_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
-                    break;
+                let now = tokio::time::Instant::now();
+                let initial_remaining =
+                    initial_deadline.map(|dl| dl.saturating_duration_since(now));
+                if initial_remaining.is_some_and(|rem| rem.is_zero()) {
+                    return AttemptOutcome::DeadlineReached;
                 }
 
-                if attempt > 0 {
-                    let backoff = match attempt {
-                        1 => Duration::from_millis(100),
-                        2 => Duration::from_millis(200),
-                        3 => Duration::from_millis(250),
-                        4 => Duration::from_millis(500),
-                        _ => Duration::from_millis(1_000),
-                    };
-                    let drain_notified = pool.drain_wake.notified();
-                    tokio::select! {
-                        biased;
-                        () = entry_cancel.cancelled() => break,
-                        () = sleep_until_opt(current_deadline), if current_deadline.is_some() => break,
-                        () = drain_notified, if !drain_woken => {
-                            drain_woken = true;
-                        }
-                        () = tokio::time::sleep(backoff) => {}
-                    }
-                    if entry_cancel.is_cancelled() {
-                        break;
-                    }
-                    let Some((req_id, tok, current_deadline)) = pool.snapshot_entry(&key, task_id)
-                    else {
-                        break;
-                    };
-                    last_request_id = req_id;
-                    last_conn_token = tok;
-                    if current_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
-                        break;
-                    }
-                }
-
+                // Step 1: Resolve connection token (bounded by `lease_deadline` on retries, `REQ-065 R3`).
                 let conn_token = if attempt == 0 {
-                    last_conn_token.clone()
+                    fallback_token
                 } else {
-                    session
-                        .wait_for_conn_token(
-                            ready_timeout.min(Duration::from_secs(2)),
-                            &entry_cancel,
-                        )
-                        .await
-                        .unwrap_or_else(|_| last_conn_token.clone())
+                    let wait_budget = ready_timeout.min(Duration::from_secs(2));
+                    let bounded_wait =
+                        initial_remaining.map_or(wait_budget, |rem| wait_budget.min(rem));
+                    let wait_cancel = entry_cancel.child_token();
+                    let wait_res = tokio::select! {
+                        biased;
+                        () = entry_cancel.cancelled() => {
+                            wait_cancel.cancel();
+                            return AttemptOutcome::Cancelled;
+                        }
+                        () = sleep_until_opt(initial_deadline), if initial_deadline.is_some() => {
+                            wait_cancel.cancel();
+                            return AttemptOutcome::DeadlineReached;
+                        }
+                        res = session.wait_for_conn_token(bounded_wait, &wait_cancel) => res,
+                    };
+                    wait_res.unwrap_or(fallback_token)
                 };
+
+                // Step 2: Re-check cancellation and latest `lease_deadline` right before starting
+                // HTTP I/O (`REQ-065 R3`).
+                if entry_cancel.is_cancelled() {
+                    return AttemptOutcome::Cancelled;
+                }
+                let Some((request_id, _, current_deadline)) = pool.snapshot_entry(&key, task_id)
+                else {
+                    return AttemptOutcome::Cancelled;
+                };
+                let now_http = tokio::time::Instant::now();
+                let http_remaining =
+                    current_deadline.map(|dl| dl.saturating_duration_since(now_http));
+                if http_remaining.is_some_and(|rem| rem.is_zero()) {
+                    return AttemptOutcome::DeadlineReached;
+                }
+                let http_timeout = http_remaining.map_or(CONFIRM_ATTEMPT_TIMEOUT, |rem| {
+                    CONFIRM_ATTEMPT_TIMEOUT.min(rem)
+                });
+
+                // Step 3: Execute the single HTTP confirmation bounded by BOTH `entry_cancel` AND
+                // `current_deadline` so stalled responses release their slot on deadline (`REQ-065 R3`).
                 let req = ConfirmLockDeliveryRequest {
                     lease_id,
-                    request_id: Some(last_request_id.clone()),
+                    request_id: Some(request_id),
                     stage: ConfirmLockStage::Published,
                 };
-                match rest
-                    .post_json::<ConfirmLockDeliveryRequest, ConfirmLockDeliveryResponse>(
-                        &["api", "v1", "locks", &resource, "confirm"],
+                let confirm_segments = ["api", "v1", "locks", resource.as_str(), "confirm"];
+                let http_cancel = entry_cancel.child_token();
+                let http_res = tokio::select! {
+                    biased;
+                    () = entry_cancel.cancelled() => {
+                        http_cancel.cancel();
+                        return AttemptOutcome::Cancelled;
+                    }
+                    () = sleep_until_opt(current_deadline), if current_deadline.is_some() => {
+                        http_cancel.cancel();
+                        return AttemptOutcome::DeadlineReached;
+                    }
+                    res = rest.post_json::<ConfirmLockDeliveryRequest, ConfirmLockDeliveryResponse>(
+                        &confirm_segments,
                         &req,
                         &conn_token,
-                        CONFIRM_ATTEMPT_TIMEOUT,
-                        &entry_cancel,
-                    )
-                    .await
-                {
-                    Ok(_) => break,
+                        http_timeout,
+                        &http_cancel,
+                    ) => res,
+                };
+
+                match http_res {
+                    Ok(_) => AttemptOutcome::Finished,
                     Err(err) => {
                         tracing::warn!(
                             resource = %resource,
@@ -784,20 +829,98 @@ impl PublishFinalizerPool {
                                 | ErrorCode::ErrUnauthorized
                                 | ErrorCode::ErrHumanPrivilegeRequired
                         ) {
-                            break;
+                            AttemptOutcome::Finished
+                        } else {
+                            AttemptOutcome::TransientFailure
                         }
-                        attempt = attempt.saturating_add(1);
                     }
                 }
             }
+            .await;
 
-            pool.finish_worker(&key, task_id, &rest, &session, ready_timeout, &stop_token);
+            pool.finish_attempt(
+                &key,
+                task_id,
+                outcome,
+                &rest,
+                &session,
+                ready_timeout,
+                &stop_token,
+            );
         });
     }
 
-    /// Cancels and removes any active or queued `stage = published` finalization for
-    /// `(resource, lease_id)` AND records a session tombstone so any late post-write submission
-    /// cannot start retries after explicit `release_lock` or `renew_lock` (`REQ-063 R3`,
+    /// Schedules a lightweight, zero-slot backoff wake for a `BackingOff` entry (`REQ-065 R2/R3`).
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_retry_wake(
+        self: &Arc<Self>,
+        key: (String, u64),
+        task_id: u64,
+        backoff: Duration,
+        entry_cancel: CancellationToken,
+        rest: Arc<HubRestClient>,
+        session: Arc<McpSessionHandle>,
+        ready_timeout: Duration,
+        stop_token: CancellationToken,
+    ) {
+        let pool = Arc::clone(self);
+        tokio::spawn(async move {
+            let next_retry_at = tokio::time::Instant::now() + backoff;
+            loop {
+                if entry_cancel.is_cancelled() || stop_token.is_cancelled() {
+                    pool.remove_backing_off_entry(&key, task_id);
+                    return;
+                }
+                let Some((current_deadline, already_drain_woken)) =
+                    pool.snapshot_backoff_entry(&key, task_id)
+                else {
+                    return;
+                };
+                let now = tokio::time::Instant::now();
+                if current_deadline.is_some_and(|dl| now >= dl) {
+                    pool.remove_backing_off_entry(&key, task_id);
+                    return;
+                }
+                if now >= next_retry_at {
+                    break;
+                }
+
+                let drain_notified = pool.drain_wake.notified();
+                let woke_by_drain = tokio::select! {
+                    biased;
+                    () = entry_cancel.cancelled() => {
+                        pool.remove_backing_off_entry(&key, task_id);
+                        return;
+                    }
+                    () = sleep_until_opt(current_deadline), if current_deadline.is_some() => {
+                        // Re-check latest deadline in case overlapping re-acquisition extended it
+                        // (`REQ-065 R3`).
+                        continue;
+                    }
+                    () = drain_notified, if !already_drain_woken => true,
+                    () = tokio::time::sleep_until(next_retry_at) => false,
+                };
+                if woke_by_drain {
+                    pool.mark_drain_woken(&key, task_id);
+                    break;
+                }
+                break;
+            }
+
+            pool.promote_backoff_to_ready(
+                &key,
+                task_id,
+                &rest,
+                &session,
+                ready_timeout,
+                &stop_token,
+            );
+        });
+    }
+
+    /// Cancels and removes any ready, backing-off, or in-flight `stage = published` finalization
+    /// for `(resource, lease_id)` AND records a session tombstone so any late post-write
+    /// submission cannot start retries after explicit `release_lock` or `renew_lock` (`REQ-063 R3`,
     /// `REQ-064 R4`).
     pub(crate) fn cancel_lease(&self, resource: &str, lease_id: u64) {
         let key = (resource.to_owned(), lease_id);
@@ -821,8 +944,9 @@ impl PublishFinalizerPool {
         }
     }
 
-    /// Waits up to `timeout` for ALL active AND queued `stage = published` finalizations to
-    /// complete before tearing down the hub WS session on shutdown (`REQ-063 R1`, `REQ-064 R1`).
+    /// Waits up to `timeout` for ALL ready, backing-off, AND in-flight `stage = published`
+    /// finalizations to complete before tearing down the hub WS session on shutdown (`REQ-063 R1`,
+    /// `REQ-064 R1`, `REQ-065 R2`).
     pub(crate) async fn wait_until_drained(&self, timeout: Duration) {
         self.draining.store(true, Ordering::SeqCst);
         self.drain_wake.notify_waiters();
@@ -871,7 +995,52 @@ impl PublishFinalizerPool {
             })
     }
 
-    fn finish_worker(
+    fn snapshot_backoff_entry(
+        &self,
+        key: &(String, u64),
+        task_id: u64,
+    ) -> Option<(Option<tokio::time::Instant>, bool)> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner
+            .entries
+            .get(key)
+            .filter(|e| e.task_id == task_id && e.state == PublishEntryState::BackingOff)
+            .map(|e| (e.lease_deadline, e.drain_woken))
+    }
+
+    fn mark_drain_woken(&self, key: &(String, u64), task_id: u64) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = inner.entries.get_mut(key).filter(|e| e.task_id == task_id) {
+            entry.drain_woken = true;
+        }
+    }
+
+    fn remove_backing_off_entry(&self, key: &(String, u64), task_id: u64) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let matches = inner
+            .entries
+            .get(key)
+            .is_some_and(|e| e.task_id == task_id && e.state == PublishEntryState::BackingOff);
+        if matches {
+            if let Some(entry) = inner.entries.remove(key) {
+                entry.cancel.cancel();
+            }
+            if inner.entries.is_empty() && inner.running_count == 0 {
+                self.drained_notify.notify_waiters();
+            }
+        }
+    }
+
+    fn promote_backoff_to_ready(
         self: &Arc<Self>,
         key: &(String, u64),
         task_id: u64,
@@ -880,35 +1049,142 @@ impl PublishFinalizerPool {
         ready_timeout: Duration,
         stop_token: &CancellationToken,
     ) {
-        let next_to_spawn = {
+        let to_spawn =
+            {
+                let mut inner = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let now = tokio::time::Instant::now();
+                prune_expired_locked(&mut inner, now);
+
+                let should_requeue = inner.entries.get(key).is_some_and(|e| {
+                    e.task_id == task_id
+                        && e.state == PublishEntryState::BackingOff
+                        && !e.cancel.is_cancelled()
+                        && !stop_token.is_cancelled()
+                        && !e.lease_deadline.is_some_and(|dl| now >= dl)
+                });
+
+                if should_requeue {
+                    if let Some(entry) = inner.entries.get_mut(key) {
+                        entry.state = PublishEntryState::Ready;
+                    }
+                    inner.retry_queue.push_back(key.clone());
+                } else if inner.entries.get(key).is_some_and(|e| {
+                    e.task_id == task_id && e.state == PublishEntryState::BackingOff
+                }) {
+                    if let Some(entry) = inner.entries.remove(key) {
+                        entry.cancel.cancel();
+                    }
+                }
+
+                let spawns = pop_ready_up_to_cap_locked(&mut inner, now, stop_token);
+                if inner.entries.is_empty() && inner.running_count == 0 {
+                    self.drained_notify.notify_waiters();
+                }
+                spawns
+            };
+
+        for (spawn_key, spawn_tid, spawn_attempt, spawn_cancel) in to_spawn {
+            self.spawn_attempt(
+                spawn_key,
+                spawn_tid,
+                spawn_attempt,
+                spawn_cancel,
+                Arc::clone(rest),
+                Arc::clone(session),
+                ready_timeout,
+                stop_token.clone(),
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_attempt(
+        self: &Arc<Self>,
+        key: &(String, u64),
+        task_id: u64,
+        outcome: AttemptOutcome,
+        rest: &Arc<HubRestClient>,
+        session: &Arc<McpSessionHandle>,
+        ready_timeout: Duration,
+        stop_token: &CancellationToken,
+    ) {
+        let (schedule_backoff, to_spawn) = {
             let mut inner = self
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             inner.running_count = inner.running_count.saturating_sub(1);
-            if inner.entries.get(key).is_some_and(|e| e.task_id == task_id) {
-                inner.entries.remove(key);
-            }
             let now = tokio::time::Instant::now();
+            let mut backoff_plan: Option<(Duration, CancellationToken)> = None;
+
+            let matches = inner.entries.get(key).is_some_and(|e| e.task_id == task_id);
+            if matches {
+                match outcome {
+                    AttemptOutcome::Finished | AttemptOutcome::Cancelled => {
+                        if let Some(entry) = inner.entries.remove(key) {
+                            entry.cancel.cancel();
+                        }
+                    }
+                    AttemptOutcome::TransientFailure | AttemptOutcome::DeadlineReached => {
+                        // Always re-check the LATEST `lease_deadline` under the lock so an
+                        // overlapping re-acquisition that extended the lease is respected
+                        // (`REQ-065 R3`).
+                        let still_valid = inner.entries.get(key).is_some_and(|e| {
+                            !e.cancel.is_cancelled()
+                                && !stop_token.is_cancelled()
+                                && !e.lease_deadline.is_some_and(|dl| now >= dl)
+                        });
+                        if !still_valid {
+                            if let Some(entry) = inner.entries.remove(key) {
+                                entry.cancel.cancel();
+                            }
+                        } else if matches!(outcome, AttemptOutcome::DeadlineReached) {
+                            // Extended after old deadline fired: re-queue immediately without
+                            // burning a backoff interval (`REQ-065 R3`).
+                            if let Some(entry) = inner.entries.get_mut(key) {
+                                entry.state = PublishEntryState::Ready;
+                            }
+                            inner.retry_queue.push_back(key.clone());
+                        } else if let Some(entry) = inner.entries.get_mut(key) {
+                            entry.attempt = entry.attempt.saturating_add(1);
+                            entry.state = PublishEntryState::BackingOff;
+                            let backoff = publish_retry_backoff(entry.attempt);
+                            backoff_plan = Some((backoff, entry.cancel.clone()));
+                        }
+                    }
+                }
+            }
+
             prune_expired_locked(&mut inner, now);
-            let next = if !stop_token.is_cancelled()
-                && inner.running_count < MAX_CONCURRENT_PUBLISH_WORKERS
-            {
-                pop_next_queued_for_spawn_locked(&mut inner, now)
-            } else {
-                None
-            };
+            let spawns = pop_ready_up_to_cap_locked(&mut inner, now, stop_token);
             if inner.entries.is_empty() && inner.running_count == 0 {
                 self.drained_notify.notify_waiters();
             }
-            next
+            (backoff_plan, spawns)
         };
 
-        if let Some((next_key, next_tid, next_cancel)) = next_to_spawn {
-            self.spawn_worker(
-                next_key,
-                next_tid,
-                next_cancel,
+        if let Some((backoff, entry_cancel)) = schedule_backoff {
+            self.schedule_retry_wake(
+                key.clone(),
+                task_id,
+                backoff,
+                entry_cancel,
+                Arc::clone(rest),
+                Arc::clone(session),
+                ready_timeout,
+                stop_token.clone(),
+            );
+        }
+
+        for (spawn_key, spawn_tid, spawn_attempt, spawn_cancel) in to_spawn {
+            self.spawn_attempt(
+                spawn_key,
+                spawn_tid,
+                spawn_attempt,
+                spawn_cancel,
                 Arc::clone(rest),
                 Arc::clone(session),
                 ready_timeout,
@@ -918,29 +1194,51 @@ impl PublishFinalizerPool {
     }
 }
 
+fn publish_retry_backoff(attempt: usize) -> Duration {
+    match attempt {
+        1 => Duration::from_millis(100),
+        2 => Duration::from_millis(200),
+        3 => Duration::from_millis(250),
+        4 => Duration::from_millis(500),
+        _ => Duration::from_millis(1_000),
+    }
+}
+
 fn prune_expired_locked(inner: &mut PublishFinalizerInner, now: tokio::time::Instant) {
-    let mut expired_queued = Vec::new();
+    let mut expired_non_inflight = Vec::new();
     for (key, entry) in &inner.entries {
         if entry.lease_deadline.is_some_and(|dl| now >= dl) {
             entry.cancel.cancel();
-            if entry.state == PublishEntryState::Queued {
-                expired_queued.push(key.clone());
+            if entry.state != PublishEntryState::InFlight {
+                expired_non_inflight.push(key.clone());
             }
         }
     }
-    for key in expired_queued {
+    for key in expired_non_inflight {
         inner.entries.remove(&key);
     }
 }
 
-fn pop_next_queued_for_spawn_locked(
+fn pop_ready_up_to_cap_locked(
     inner: &mut PublishFinalizerInner,
     now: tokio::time::Instant,
-) -> Option<((String, u64), u64, CancellationToken)> {
-    while let Some(next_key) = inner.pending_queue.pop_front() {
+    stop_token: &CancellationToken,
+) -> Vec<SpawnAttemptPlan> {
+    let mut plans = Vec::new();
+    if stop_token.is_cancelled() {
+        return plans;
+    }
+    while inner.running_count < MAX_CONCURRENT_PUBLISH_WORKERS {
+        let next_key = inner
+            .fresh_queue
+            .pop_front()
+            .or_else(|| inner.retry_queue.pop_front());
+        let Some(next_key) = next_key else {
+            break;
+        };
         let should_drop = match inner.entries.get(&next_key) {
             None => true,
-            Some(entry) if entry.state != PublishEntryState::Queued => false,
+            Some(entry) if entry.state != PublishEntryState::Ready => false,
             Some(entry)
                 if entry.cancel.is_cancelled()
                     || entry.lease_deadline.is_some_and(|dl| now >= dl) =>
@@ -951,7 +1249,7 @@ fn pop_next_queued_for_spawn_locked(
         };
         if should_drop {
             if let Some(entry) = inner.entries.get(&next_key) {
-                if entry.state == PublishEntryState::Queued {
+                if entry.state == PublishEntryState::Ready {
                     entry.cancel.cancel();
                     inner.entries.remove(&next_key);
                 }
@@ -959,15 +1257,15 @@ fn pop_next_queued_for_spawn_locked(
             continue;
         }
         if let Some(entry) = inner.entries.get_mut(&next_key) {
-            if entry.state != PublishEntryState::Queued {
+            if entry.state != PublishEntryState::Ready {
                 continue;
             }
-            entry.state = PublishEntryState::Running;
+            entry.state = PublishEntryState::InFlight;
             inner.running_count = inner.running_count.saturating_add(1);
-            return Some((next_key, entry.task_id, entry.cancel.clone()));
+            plans.push((next_key, entry.task_id, entry.attempt, entry.cancel.clone()));
         }
     }
-    None
+    plans
 }
 
 async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {

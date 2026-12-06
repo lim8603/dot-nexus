@@ -7092,3 +7092,505 @@ async fn mcp_req064_r4_release_or_renew_during_initial_published_confirm_blocks_
     proxy_task.abort();
     hub.shutdown().await;
 }
+
+#[tokio::test]
+async fn mcp_req065_r2_64_failing_locks_do_not_starve_65th_healthy_lock_finalization() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let hub = TestHub::start_with_publishing_grace(false, 1).await;
+    let hub_addr = hub.addr;
+
+    let healthy_65_confirmed = Arc::new(AtomicBool::new(false));
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind proxy");
+    let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+
+    let healthy_c = Arc::clone(&healthy_65_confirmed);
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut client_stream, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            let healthy_i = Arc::clone(&healthy_c);
+            tokio::spawn(async move {
+                let mut head = Vec::with_capacity(2048);
+                let mut byte = [0u8; 1];
+                while head.len() < 16 * 1024 {
+                    match client_stream.read(&mut byte).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {
+                            head.push(byte[0]);
+                            if head.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let head_str = String::from_utf8_lossy(&head);
+                let first_line = head_str.lines().next().unwrap_or("");
+                let content_len: usize = head_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.eq_ignore_ascii_case("content-length") {
+                            v.trim().parse().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                let is_ws = head_str
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("upgrade: websocket"));
+                let mut req_body = Vec::new();
+                if !is_ws && content_len > 0 {
+                    req_body.resize(content_len, 0);
+                    if client_stream.read_exact(&mut req_body).await.is_err() {
+                        return;
+                    }
+                }
+                let body_str = String::from_utf8_lossy(&req_body);
+
+                let published_resource = first_line
+                    .strip_prefix("POST /api/v1/locks/")
+                    .and_then(|rest| rest.split_once("/confirm"))
+                    .map(|(res, _)| res.to_owned())
+                    .filter(|_| body_str.contains("\"published\""));
+
+                // Permanently return 503 for the first 64 resources (`r65-r2-00`..`r65-r2-63`),
+                // while forwarding ONLY the 65th resource (`r65-r2-64`) cleanly to the hub!
+                if let Some(ref res) = published_resource {
+                    if res != "r65-r2-64" {
+                        let _ = client_stream
+                            .write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        let _ = client_stream.shutdown().await;
+                        return;
+                    }
+                }
+
+                let Ok(mut upstream) = tokio::net::TcpStream::connect(hub_addr).await else {
+                    return;
+                };
+                let forwarded_head: Vec<u8> = if is_ws {
+                    head.clone()
+                } else {
+                    let mut out = String::new();
+                    for line in head_str.split("\r\n") {
+                        if line.is_empty() || line.to_ascii_lowercase().starts_with("connection:") {
+                            continue;
+                        }
+                        out.push_str(line);
+                        out.push_str("\r\n");
+                    }
+                    out.push_str("Connection: close\r\n\r\n");
+                    out.into_bytes()
+                };
+                if upstream.write_all(&forwarded_head).await.is_err() {
+                    return;
+                }
+                if !req_body.is_empty() && upstream.write_all(&req_body).await.is_err() {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream).await;
+                if published_resource.as_deref() == Some("r65-r2-64") {
+                    healthy_i.store(true, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+
+    let proxy_url = format!("http://{proxy_addr}");
+    let mut cfg_waiter = McpServerConfig::with_defaults(hub.base_url(), "mcp-r65-r2-waiter");
+    cfg_waiter.worker_token = Some(hub.worker_token.clone());
+    let mut waiter = McpClientHarness::spawn(cfg_waiter).await;
+    waiter.wait_connected().await;
+
+    let mut cfg = McpServerConfig::with_defaults(proxy_url, "mcp-r65-r2-worker");
+    cfg.worker_token = Some(hub.worker_token.clone());
+    let mut client = McpClientHarness::spawn(cfg).await;
+    client.wait_connected().await;
+
+    // Acquire 64 permanently-failing resources, then acquire the 65th healthy resource and
+    // immediately close stdin (`REQ-065 R2` exact repro).
+    let mut lease_65 = 0_u64;
+    for i in 0..65_usize {
+        let res = format!("r65-r2-{i:02}");
+        let acq = client
+            .call_tool(
+                json!(format!("r65-r2-{i}")),
+                "acquire_lock",
+                json!({ "resource": res, "ttl_sec": 300, "wait_timeout_sec": 0 }),
+            )
+            .await;
+        assert_eq!(acq["result"]["structuredContent"]["status"], "acquired");
+        if i == 64 {
+            lease_65 = acq["result"]["structuredContent"]["lock"]["lease_id"]
+                .as_u64()
+                .expect("lease_65");
+        }
+    }
+
+    // Immediately close stdin while all 64 earlier locks are STILL permanently failing 503.
+    client.close_stdin_and_join().await;
+    assert!(
+        healthy_65_confirmed.load(Ordering::SeqCst),
+        "65th healthy lock MUST complete stage=published without being starved by 64 failing locks"
+    );
+
+    // Queue waiter on the 65th lock and wait past 1s disconnect grace -> MUST stay owned!
+    let q = waiter
+        .call_tool(
+            json!("wq-r65-65"),
+            "acquire_lock",
+            json!({ "resource": "r65-r2-64", "wait_timeout_sec": 0 }),
+        )
+        .await;
+    assert_eq!(q["result"]["structuredContent"]["status"], "queued");
+
+    tokio::time::sleep(Duration::from_millis(2_200)).await;
+    let locks = waiter
+        .call_tool(json!("list-r65-65"), "list_locks", json!({}))
+        .await;
+    assert!(
+        locks["result"]["structuredContent"]["locks"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|l| {
+                l["resource_name"] == "r65-r2-64"
+                    && l["owner_worker_id"] == "mcp-r65-r2-worker"
+                    && l["lease_id"].as_u64() == Some(lease_65)
+            })),
+        "65th healthy lock MUST keep its original lease_id after disconnect past grace: {locks}"
+    );
+
+    waiter.close_stdin_and_join().await;
+    proxy_task.abort();
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_req065_r3_finalizer_enforces_monotonic_deadline_across_reconnect_and_inflight_http() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    // --- Case A: First `stage="published"` hits 503 and WS reconnect is delayed past the lease's
+    //     monotonic deadline (~600ms). Once WS recovers after expiry, ZERO follow-up published
+    //     confirm requests may be sent (`REQ-065 R3`).
+    {
+        let clock = Arc::new(OffsetClock::new(0));
+        let hub =
+            TestHub::start_with_clock_and_grace(false, 5, Arc::clone(&clock) as Arc<dyn Clock>)
+                .await;
+        let hub_addr = hub.addr;
+
+        let pub_hits = Arc::new(AtomicUsize::new(0));
+        let shifted = Arc::new(AtomicBool::new(false));
+        let drop_ws = Arc::new(tokio::sync::Notify::new());
+        let block_ws_reconnect = Arc::new(AtomicBool::new(false));
+        let allow_ws_reconnect = Arc::new(tokio::sync::Notify::new());
+
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+
+        let clock_c = Arc::clone(&clock);
+        let hits_c = Arc::clone(&pub_hits);
+        let shifted_c = Arc::clone(&shifted);
+        let drop_ws_c = Arc::clone(&drop_ws);
+        let block_ws_c = Arc::clone(&block_ws_reconnect);
+        let allow_ws_c = Arc::clone(&allow_ws_reconnect);
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut client_stream, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                let clock_i = Arc::clone(&clock_c);
+                let hits_i = Arc::clone(&hits_c);
+                let shifted_i = Arc::clone(&shifted_c);
+                let drop_ws_i = Arc::clone(&drop_ws_c);
+                let block_ws_i = Arc::clone(&block_ws_c);
+                let allow_ws_i = Arc::clone(&allow_ws_c);
+                tokio::spawn(async move {
+                    let mut head = Vec::with_capacity(2048);
+                    let mut byte = [0u8; 1];
+                    while head.len() < 16 * 1024 {
+                        match client_stream.read(&mut byte).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {
+                                head.push(byte[0]);
+                                if head.ends_with(b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let head_str = String::from_utf8_lossy(&head);
+                    let first_line = head_str.lines().next().unwrap_or("");
+                    let content_len: usize = head_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.eq_ignore_ascii_case("content-length") {
+                                v.trim().parse().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    let is_ws = head_str
+                        .lines()
+                        .any(|l| l.to_ascii_lowercase().starts_with("upgrade: websocket"));
+                    let mut req_body = Vec::new();
+                    if !is_ws && content_len > 0 {
+                        req_body.resize(content_len, 0);
+                        if client_stream.read_exact(&mut req_body).await.is_err() {
+                            return;
+                        }
+                    }
+                    let body_str = String::from_utf8_lossy(&req_body);
+
+                    if is_ws && block_ws_i.load(Ordering::SeqCst) {
+                        let _ = tokio::time::timeout(Duration::from_secs(5), allow_ws_i.notified())
+                            .await;
+                    }
+
+                    if first_line.starts_with("POST /api/v1/locks/r65-r3-reconn/confirm")
+                        && body_str.contains("\"publishing\"")
+                        && !shifted_i.swap(true, Ordering::SeqCst)
+                    {
+                        // Leave ~600ms monotonic lease deadline (> 500ms pre-check).
+                        clock_i.shift_ms(9_400);
+                    }
+                    if first_line.starts_with("POST /api/v1/locks/r65-r3-reconn/confirm")
+                        && body_str.contains("\"published\"")
+                    {
+                        let n = hits_i.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            block_ws_i.store(true, Ordering::SeqCst);
+                            drop_ws_i.notify_waiters();
+                        }
+                        let _ = client_stream
+                            .write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        let _ = client_stream.shutdown().await;
+                        return;
+                    }
+
+                    let Ok(mut upstream) = tokio::net::TcpStream::connect(hub_addr).await else {
+                        return;
+                    };
+                    let forwarded_head: Vec<u8> = if is_ws {
+                        head.clone()
+                    } else {
+                        let mut out = String::new();
+                        for line in head_str.split("\r\n") {
+                            if line.is_empty()
+                                || line.to_ascii_lowercase().starts_with("connection:")
+                            {
+                                continue;
+                            }
+                            out.push_str(line);
+                            out.push_str("\r\n");
+                        }
+                        out.push_str("Connection: close\r\n\r\n");
+                        out.into_bytes()
+                    };
+                    if upstream.write_all(&forwarded_head).await.is_err() {
+                        return;
+                    }
+                    if !req_body.is_empty() && upstream.write_all(&req_body).await.is_err() {
+                        return;
+                    }
+                    if is_ws {
+                        tokio::select! {
+                            _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream) => {}
+                            () = drop_ws_i.notified() => {
+                                let _ = client_stream.shutdown().await;
+                                let _ = upstream.shutdown().await;
+                            }
+                        }
+                    } else {
+                        let _ =
+                            tokio::io::copy_bidirectional(&mut client_stream, &mut upstream).await;
+                    }
+                });
+            }
+        });
+
+        let mut cfg =
+            McpServerConfig::with_defaults(format!("http://{proxy_addr}"), "mcp-r65-r3-reconn");
+        cfg.worker_token = Some(hub.worker_token.clone());
+        let mut client = McpClientHarness::spawn(cfg).await;
+        client.wait_connected().await;
+
+        let acq = client
+            .call_tool(
+                json!("r3-reconn-acq"),
+                "acquire_lock",
+                json!({ "resource": "r65-r3-reconn", "ttl_sec": 10, "wait_timeout_sec": 0 }),
+            )
+            .await;
+        assert_eq!(acq["result"]["structuredContent"]["status"], "acquired");
+
+        // Wait past the ~600ms monotonic lease deadline while WS reconnect is paused, then restore WS.
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        block_ws_reconnect.store(false, Ordering::SeqCst);
+        allow_ws_reconnect.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        assert_eq!(
+            pub_hits.load(Ordering::SeqCst),
+            1,
+            "expired finalizer MUST NOT send a second stage=published request after late WS reconnect"
+        );
+
+        client.close_stdin_and_join().await;
+        proxy_task.abort();
+        hub.shutdown().await;
+    }
+
+    // --- Case B: First `stage="published"` HTTP response stalls indefinitely past the ~600ms
+    //     monotonic deadline -> request MUST abort on deadline (well before the 1.2s HTTP timeout
+    //     and 3s shutdown drain cap) so the slot is immediately released (`REQ-065 R3`).
+    {
+        let clock = Arc::new(OffsetClock::new(0));
+        let hub =
+            TestHub::start_with_clock_and_grace(false, 5, Arc::clone(&clock) as Arc<dyn Clock>)
+                .await;
+        let hub_addr = hub.addr;
+        let shifted = Arc::new(AtomicBool::new(false));
+        let stall_started = Arc::new(tokio::sync::Notify::new());
+
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        let clock_c = Arc::clone(&clock);
+        let shifted_c = Arc::clone(&shifted);
+        let stall_c = Arc::clone(&stall_started);
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut client_stream, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                let clock_i = Arc::clone(&clock_c);
+                let shifted_i = Arc::clone(&shifted_c);
+                let stall_i = Arc::clone(&stall_c);
+                tokio::spawn(async move {
+                    let mut head = Vec::with_capacity(2048);
+                    let mut byte = [0u8; 1];
+                    while head.len() < 16 * 1024 {
+                        match client_stream.read(&mut byte).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {
+                                head.push(byte[0]);
+                                if head.ends_with(b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let head_str = String::from_utf8_lossy(&head);
+                    let first_line = head_str.lines().next().unwrap_or("");
+                    let content_len: usize = head_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.eq_ignore_ascii_case("content-length") {
+                                v.trim().parse().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    let is_ws = head_str
+                        .lines()
+                        .any(|l| l.to_ascii_lowercase().starts_with("upgrade: websocket"));
+                    let mut req_body = Vec::new();
+                    if !is_ws && content_len > 0 {
+                        req_body.resize(content_len, 0);
+                        if client_stream.read_exact(&mut req_body).await.is_err() {
+                            return;
+                        }
+                    }
+                    let body_str = String::from_utf8_lossy(&req_body);
+
+                    if first_line.starts_with("POST /api/v1/locks/r65-r3-hang/confirm")
+                        && body_str.contains("\"publishing\"")
+                        && !shifted_i.swap(true, Ordering::SeqCst)
+                    {
+                        clock_i.shift_ms(9_400);
+                    }
+                    if first_line.starts_with("POST /api/v1/locks/r65-r3-hang/confirm")
+                        && body_str.contains("\"published\"")
+                    {
+                        stall_i.notify_waiters();
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        return;
+                    }
+
+                    let Ok(mut upstream) = tokio::net::TcpStream::connect(hub_addr).await else {
+                        return;
+                    };
+                    let forwarded_head: Vec<u8> = if is_ws {
+                        head.clone()
+                    } else {
+                        let mut out = String::new();
+                        for line in head_str.split("\r\n") {
+                            if line.is_empty()
+                                || line.to_ascii_lowercase().starts_with("connection:")
+                            {
+                                continue;
+                            }
+                            out.push_str(line);
+                            out.push_str("\r\n");
+                        }
+                        out.push_str("Connection: close\r\n\r\n");
+                        out.into_bytes()
+                    };
+                    if upstream.write_all(&forwarded_head).await.is_err() {
+                        return;
+                    }
+                    if !req_body.is_empty() && upstream.write_all(&req_body).await.is_err() {
+                        return;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream).await;
+                });
+            }
+        });
+
+        let mut cfg =
+            McpServerConfig::with_defaults(format!("http://{proxy_addr}"), "mcp-r65-r3-hang");
+        cfg.worker_token = Some(hub.worker_token.clone());
+        let mut client = McpClientHarness::spawn(cfg).await;
+        client.wait_connected().await;
+
+        let acq = client
+            .call_tool(
+                json!("r3-hang-acq"),
+                "acquire_lock",
+                json!({ "resource": "r65-r3-hang", "ttl_sec": 10, "wait_timeout_sec": 0 }),
+            )
+            .await;
+        assert_eq!(acq["result"]["structuredContent"]["status"], "acquired");
+        tokio::time::timeout(Duration::from_secs(5), stall_started.notified())
+            .await
+            .expect("stalled published HTTP arrived");
+
+        let t0 = tokio::time::Instant::now();
+        client.close_stdin_and_join().await;
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1_050),
+            "in-flight published HTTP MUST cancel on monotonic lease_deadline (~600ms) rather than holding slot until 1.2s/3s timeout (elapsed={elapsed:?})"
+        );
+
+        proxy_task.abort();
+        hub.shutdown().await;
+    }
+}

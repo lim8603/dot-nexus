@@ -496,11 +496,10 @@ fn main() -> ExitCode {
     let outcome = rt.block_on(execute(cli.command));
 
     if is_mcp {
-        // `tokio::io::stdout()` executes OS writes on Tokio's blocking pool (`REQ-057 R3`).
-        // `McpServer::serve_io` has already rolled back undelivered locks and closed the hub WS
-        // session before returning; bound runtime shutdown so a stalled OS stdout pipe cannot
-        // hold the CLI process open indefinitely.
-        rt.shutdown_timeout(Duration::from_millis(500));
+        // `McpServer::run_stdio` writes to stdout on a dedicated OS thread outside Tokio's
+        // blocking pool (`REQ-065 R1`) and completes rollback/WS teardown before returning; keep
+        // runtime shutdown tightly bounded so a stalled pipe exits promptly before hub expiry.
+        rt.shutdown_timeout(Duration::from_millis(50));
     } else {
         drop(rt);
     }

@@ -58,6 +58,10 @@ const PUBLISH_FINALIZE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Minimum remaining lock TTL required right before publishing an `acquired` response to stdout
 /// (`REQ-063 R2`): leases expiring within this window fail closed with `ERR_STALE_LEASE`.
 const PUBLISH_MIN_REMAINING_TTL: Duration = Duration::from_millis(500);
+/// Safety cutoff subtracted from `min_lock_deadline` for the stdout write loop (`REQ-065 R1`):
+/// aborting stalled writes at least `200ms` before hub expiry ensures the MCP process finishes
+/// rollback/WS teardown and exits before the hub expires the lease and promotes the head waiter.
+const PUBLISH_WRITE_CUTOFF_BEFORE_EXPIRY: Duration = Duration::from_millis(200);
 /// Freshness window for pre-publish confirmation inside multi-item batches (`REQ-062 R2`,
 /// `REQ-063 R2`): if another batch element's cancellation/rollback/retry delays publication beyond
 /// this window, stale leases are re-verified on the hub right before enqueuing to `writer_task`.
@@ -83,6 +87,10 @@ enum FrameFinish {
     /// Written INCLUDING `\n` (visible to host!), then `flush()` failed or timed out ->
     /// MUST NOT release/roll back locks; terminate session (`REQ-059 R2`).
     VisibleFlushFailed,
+    /// Body was written and the terminating `\n` 1-byte OS write stalled past deadline (`REQ-065 R1`):
+    /// visibility is ambiguous, so do NOT roll back and do NOT promote to `Published (2)` — keep
+    /// `Publishing (1)` and terminate immediately so hub grace/expiry cleans up if unread.
+    AmbiguousNewlineStalled,
     /// Dropped BEFORE writing any byte because an acquired lease's TTL expired while queued
     /// (`REQ-063 R2`); session remains alive and caller emits `ERR_STALE_LEASE`.
     ExpiredBeforeWrite,
@@ -269,6 +277,10 @@ enum DeliveryDecision {
     /// Written INCLUDING `\n` (visible to host!), then `flush()` failed or timed out ->
     /// preserve locks (do NOT roll back) and terminate session (`REQ-059 R2`).
     VisibleFlushFailed,
+    /// Body was written and the terminating `\n` 1-byte OS write stalled past deadline (`REQ-065 R1`):
+    /// keep `Publishing (1)` (neither roll back nor promote to `Published (2)`) and terminate
+    /// immediately before hub expiry.
+    AmbiguousNewlineStalled,
     /// Dropped before write start because an acquired lease expired while queued (`REQ-063 R2`).
     ExpiredBeforeWrite,
     /// Cancelled before `writer_task` claimed the frame; 0 bytes written; session stays alive.
@@ -394,8 +406,13 @@ impl McpServer {
     }
 
     /// Runs the MCP server on process `stdin` / `stdout` until EOF or `shutdown` cancellation.
+    ///
+    /// Uses [`SyncStdoutWriter`] instead of `tokio::io::stdout()` so `poll_write` only reports
+    /// completion after the underlying OS pipe write actually finishes and a stalled stdout pipe
+    /// never holds Tokio's blocking pool open at process exit (`REQ-065 R1`).
     pub async fn run_stdio(&self, shutdown: CancellationToken) -> Result<(), DomainError> {
-        self.serve_io(tokio::io::stdin(), tokio::io::stdout(), shutdown, None)
+        let stdout = SyncStdoutWriter::spawn()?;
+        self.serve_io(tokio::io::stdin(), stdout, shutdown, None)
             .await
     }
 
@@ -473,10 +490,14 @@ impl McpServer {
                     continue;
                 }
 
+                let write_deadline = msg.min_lock_deadline.map(|dl| {
+                    dl.checked_sub(PUBLISH_WRITE_CUTOFF_BEFORE_EXPIRY)
+                        .unwrap_or_else(tokio::time::Instant::now)
+                });
                 match write_ndjson_line_staged(
                     &mut writer,
                     &msg.line,
-                    msg.min_lock_deadline,
+                    write_deadline,
                     &writer_stop_clone,
                 )
                 .await
@@ -490,15 +511,30 @@ impl McpServer {
                         }
                     }
                     StagedWriteOutcome::VisibleButFlushFailed => {
-                        // Complete NDJSON line (including `\n`) was already handed to `writer` and
-                        // pre-confirmed on the hub (`delivery_confirmed = 1`): mark delivered so
-                        // the lease is NEVER rolled back, then terminate the broken stdout session
-                        // (`REQ-059 R2`).
+                        // Complete NDJSON line (including `\n`) was already written to OS stdout
+                        // and pre-confirmed on the hub (`delivery_confirmed = 1`): mark delivered
+                        // so the lease is NEVER rolled back, then terminate the broken stdout
+                        // session (`REQ-059 R2`).
                         for (resource, lease_id) in &msg.acquired_locks {
                             writer_ledger.mark_delivered(resource, *lease_id);
                         }
                         if let Some(slot) = &msg.slot {
                             slot.finish(FrameFinish::VisibleFlushFailed);
+                        }
+                        writer_stop_clone.cancel();
+                        writer_shutdown.cancel();
+                        failed_or_stopped = true;
+                        break;
+                    }
+                    StagedWriteOutcome::NewlineWriteStalled => {
+                        // The 1-byte terminating `\n` write stalled in OS I/O past deadline
+                        // (`REQ-065 R1`): do NOT roll back (may be read right before exit) and do
+                        // NOT promote to `Published (2)`; tear down immediately before hub expiry.
+                        for (resource, lease_id) in &msg.acquired_locks {
+                            writer_ledger.mark_delivered(resource, *lease_id);
+                        }
+                        if let Some(slot) = &msg.slot {
+                            slot.finish(FrameFinish::AmbiguousNewlineStalled);
                         }
                         writer_stop_clone.cancel();
                         writer_shutdown.cancel();
@@ -881,6 +917,14 @@ impl McpServer {
                                                 );
                                             }
                                         }
+                                        ctx.writer_force_stop.cancel();
+                                        ctx.server_shutdown.cancel();
+                                    }
+                                    DeliveryDecision::AmbiguousNewlineStalled => {
+                                        // Terminating `\n` OS write stalled past deadline
+                                        // (`REQ-065 R1`): leave lease in `Publishing (1)` (neither
+                                        // roll back nor promote to `Published (2)`) and terminate
+                                        // immediately before hub expiry.
                                         ctx.writer_force_stop.cancel();
                                         ctx.server_shutdown.cancel();
                                     }
@@ -1485,6 +1529,15 @@ impl McpServer {
                                             ctx.server_shutdown.cancel();
                                             break;
                                         }
+                                        DeliveryDecision::AmbiguousNewlineStalled => {
+                                            // Terminating `\n` OS write stalled past deadline
+                                            // (`REQ-065 R1`): keep `Publishing (1)` (neither roll
+                                            // back nor promote to `Published (2)`) and terminate
+                                            // immediately before hub expiry.
+                                            ctx.writer_force_stop.cancel();
+                                            ctx.server_shutdown.cancel();
+                                            break;
+                                        }
                                         DeliveryDecision::ExpiredBeforeWrite => {
                                             // Writer dropped the frame with 0 bytes because a lease
                                             // expired while queued: re-loop to downgrade expired
@@ -1632,7 +1685,193 @@ enum ReadLineOutcome {
 enum StagedWriteOutcome {
     Flushed,
     VisibleButFlushFailed,
+    NewlineWriteStalled,
     NotVisible,
+}
+
+enum StdoutOp {
+    Write {
+        bytes: Vec<u8>,
+        reply: oneshot::Sender<std::io::Result<usize>>,
+    },
+    Flush {
+        reply: oneshot::Sender<std::io::Result<()>>,
+    },
+}
+
+/// Safe dedicated-OS-thread stdout writer whose `poll_write` resolves ONLY after the underlying
+/// synchronous OS pipe write finishes (`REQ-065 R1`).
+struct SyncStdoutWriter {
+    tx: Option<std::sync::mpsc::SyncSender<StdoutOp>>,
+    in_flight_write: Option<oneshot::Receiver<std::io::Result<usize>>>,
+    in_flight_flush: Option<oneshot::Receiver<std::io::Result<()>>>,
+}
+
+impl SyncStdoutWriter {
+    fn spawn() -> Result<Self, DomainError> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<StdoutOp>(1);
+        std::thread::Builder::new()
+            .name("dot-nexus-mcp-stdout".to_owned())
+            .spawn(move || {
+                let mut out = std::io::stdout().lock();
+                while let Ok(op) = rx.recv() {
+                    match op {
+                        StdoutOp::Write { bytes, reply } => {
+                            // `std::io::stdout()` wraps a `LineWriter`; flush immediately so
+                            // Stage 1 (`body` without `\n`) hits the real OS pipe BEFORE Stage 2
+                            // (`b"\n"`) is ever submitted (`REQ-065 R1`).
+                            let res = std::io::Write::write_all(&mut out, &bytes)
+                                .and_then(|()| std::io::Write::flush(&mut out))
+                                .map(|()| bytes.len());
+                            let _ = reply.send(res);
+                        }
+                        StdoutOp::Flush { reply } => {
+                            let res = std::io::Write::flush(&mut out);
+                            let _ = reply.send(res);
+                        }
+                    }
+                }
+            })
+            .map_err(|err| {
+                DomainError::new(
+                    ErrorCode::ErrInternal,
+                    format!("Failed to spawn MCP stdout writer thread: {err}"),
+                )
+            })?;
+        Ok(Self {
+            tx: Some(tx),
+            in_flight_write: None,
+            in_flight_flush: None,
+        })
+    }
+}
+
+impl AsyncWrite for SyncStdoutWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::future::Future;
+        use std::task::Poll;
+
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if self.in_flight_write.is_none() {
+            let Some(tx) = self.tx.as_ref() else {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "MCP stdout writer closed",
+                )));
+            };
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx
+                .try_send(StdoutOp::Write {
+                    bytes: buf.to_vec(),
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "MCP stdout writer thread busy or disconnected",
+                )));
+            }
+            self.in_flight_write = Some(reply_rx);
+        }
+
+        let rx = self
+            .in_flight_write
+            .as_mut()
+            .expect("in_flight_write initialized above");
+        match std::pin::Pin::new(rx).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(res)) => {
+                self.in_flight_write = None;
+                Poll::Ready(res)
+            }
+            Poll::Ready(Err(_)) => {
+                self.in_flight_write = None;
+                Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "MCP stdout writer thread exited",
+                )))
+            }
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::future::Future;
+        use std::task::Poll;
+
+        if let Some(rx) = self.in_flight_write.as_mut() {
+            match std::pin::Pin::new(rx).poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(Ok(_))) => {
+                    self.in_flight_write = None;
+                }
+                Poll::Ready(Ok(Err(err))) => {
+                    self.in_flight_write = None;
+                    return Poll::Ready(Err(err));
+                }
+                Poll::Ready(Err(_)) => {
+                    self.in_flight_write = None;
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "MCP stdout writer thread exited",
+                    )));
+                }
+            }
+        }
+
+        if self.in_flight_flush.is_none() {
+            let Some(tx) = self.tx.as_ref() else {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "MCP stdout writer closed",
+                )));
+            };
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx.try_send(StdoutOp::Flush { reply: reply_tx }).is_err() {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "MCP stdout writer thread busy or disconnected",
+                )));
+            }
+            self.in_flight_flush = Some(reply_rx);
+        }
+
+        let rx = self
+            .in_flight_flush
+            .as_mut()
+            .expect("in_flight_flush initialized above");
+        match std::pin::Pin::new(rx).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(res)) => {
+                self.in_flight_flush = None;
+                Poll::Ready(res)
+            }
+            Poll::Ready(Err(_)) => {
+                self.in_flight_flush = None;
+                Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "MCP stdout writer thread exited",
+                )))
+            }
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.tx.take();
+        std::task::Poll::Ready(Ok(()))
+    }
 }
 
 async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
@@ -1645,27 +1884,25 @@ async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
 async fn write_ndjson_line_staged<W: AsyncWrite + Unpin>(
     writer: &mut W,
     line: &str,
-    lock_deadline: Option<tokio::time::Instant>,
+    write_deadline: Option<tokio::time::Instant>,
     force_stop: &CancellationToken,
 ) -> StagedWriteOutcome {
-    let mut framed = Vec::with_capacity(line.len() + 1);
-    framed.extend_from_slice(line.as_bytes());
-    framed.push(b'\n');
-
+    // Stage 1: Write the JSON body WITHOUT `\n` first (`REQ-065 R1`). When a real OS pipe is full,
+    // blocking happens here BEFORE the terminating `\n` is ever submitted to the OS thread, so
+    // aborting on `write_deadline` guarantees the success line can NEVER be completed later!
+    let body = line.as_bytes();
     let mut written = 0_usize;
-    while written < framed.len() {
-        // Bound every write step up to and including the terminating `\n` by `lock_deadline`
-        // (`REQ-064 R3`): once the lease expires, NEVER finish emitting `\n`!
-        if lock_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+    while written < body.len() {
+        if write_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
             return StagedWriteOutcome::NotVisible;
         }
         let step = tokio::select! {
             biased;
             () = force_stop.cancelled() => return StagedWriteOutcome::NotVisible,
-            () = sleep_until_opt(lock_deadline), if lock_deadline.is_some() => {
+            () = sleep_until_opt(write_deadline), if write_deadline.is_some() => {
                 return StagedWriteOutcome::NotVisible;
             }
-            res = writer.write(&framed[written..]) => res,
+            res = writer.write(&body[written..]) => res,
         };
         match step {
             Ok(0) | Err(_) => return StagedWriteOutcome::NotVisible,
@@ -1673,9 +1910,30 @@ async fn write_ndjson_line_staged<W: AsyncWrite + Unpin>(
         }
     }
 
-    // Complete NDJSON line (body + `\n`) is now handed to `writer` and visible to the host
-    // (`REQ-059 R2`). Any subsequent flush failure or cancellation MUST NOT be treated as
-    // undelivered!
+    // Re-verify deadline & cancellation right before submitting the 1-byte terminating `\n`.
+    if force_stop.is_cancelled()
+        || write_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl)
+    {
+        return StagedWriteOutcome::NotVisible;
+    }
+
+    // Stage 2: Submit the single terminating `\n` byte and wait for OS write completion.
+    let newline_step = tokio::select! {
+        biased;
+        () = force_stop.cancelled() => return StagedWriteOutcome::NewlineWriteStalled,
+        () = sleep_until_opt(write_deadline), if write_deadline.is_some() => {
+            return StagedWriteOutcome::NewlineWriteStalled;
+        }
+        res = writer.write(b"\n") => res,
+    };
+    match newline_step {
+        Ok(1) => {}
+        _ => return StagedWriteOutcome::NotVisible,
+    }
+
+    // Stage 3: Complete NDJSON line (body + `\n`) has been written by the OS pipe write and is
+    // visible to the host (`REQ-059 R2`, `REQ-065 R1`). Any subsequent flush failure or
+    // cancellation MUST NOT be treated as undelivered!
     let flush_res = tokio::select! {
         biased;
         () = force_stop.cancelled() => Err(std::io::Error::new(
@@ -2185,6 +2443,7 @@ fn map_finish_to_decision(
     match finish {
         FrameFinish::Written => DeliveryDecision::Written,
         FrameFinish::VisibleFlushFailed => DeliveryDecision::VisibleFlushFailed,
+        FrameFinish::AmbiguousNewlineStalled => DeliveryDecision::AmbiguousNewlineStalled,
         FrameFinish::ExpiredBeforeWrite => DeliveryDecision::ExpiredBeforeWrite,
         FrameFinish::NotVisible => {
             if !shutdown.is_cancelled() && cancel_tokens.iter().any(CancellationToken::is_cancelled)
@@ -2224,7 +2483,11 @@ async fn deliver_frame_authoritative(
     let delivery_deadline = now + STDOUT_DELIVER_TIMEOUT;
     let enqueue_lock_deadline =
         min_lock_deadline.map(|dl| dl.checked_sub(PUBLISH_MIN_REMAINING_TTL).unwrap_or(now));
-    let wait_deadline = match min_lock_deadline {
+    let lock_write_deadline = min_lock_deadline.map(|dl| {
+        dl.checked_sub(PUBLISH_WRITE_CUTOFF_BEFORE_EXPIRY)
+            .unwrap_or(now)
+    });
+    let wait_deadline = match lock_write_deadline {
         Some(dl) => delivery_deadline.min(dl),
         None => delivery_deadline,
     };
