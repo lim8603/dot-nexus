@@ -208,6 +208,25 @@ impl McpSessionHandle {
             let _ = handle.await;
         }
     }
+
+    /// Test-only helper creating an immediately-connected session handle backed by a static
+    /// `dnx_c_` connection token so unit tests can exercise production `PublishFinalizerPool`
+    /// paths directly against a mock HTTP server (`REQ-067 R3`).
+    #[cfg(test)]
+    pub(crate) fn for_test_connected(conn_token: SecretToken) -> Self {
+        let (_state_tx, state_rx) = watch::channel(McpSessionState::Connected(ActiveMcpSession {
+            connection_id: "test-conn".to_owned(),
+            conn_epoch: 1,
+            conn_token,
+            active_generation: 1,
+            last_promoted_lock: None,
+        }));
+        Self {
+            state_rx,
+            shutdown: CancellationToken::new(),
+            task: None,
+        }
+    }
 }
 
 impl Drop for McpSessionHandle {

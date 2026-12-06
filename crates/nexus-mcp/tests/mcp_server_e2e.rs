@@ -7604,6 +7604,9 @@ async fn mcp_req066_r2_fresh_queue_flood_does_not_starve_healthy_retry_during_sh
 
     let target_pub_hits = Arc::new(AtomicUsize::new(0));
     let target_confirmed = Arc::new(AtomicBool::new(false));
+    let target_first_arrived = Arc::new(tokio::sync::Notify::new());
+    let release_target_first_503 = Arc::new(tokio::sync::Notify::new());
+    let fresh_in_flight_started = Arc::new(AtomicUsize::new(0));
     let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind proxy");
@@ -7611,6 +7614,9 @@ async fn mcp_req066_r2_fresh_queue_flood_does_not_starve_healthy_retry_during_sh
 
     let target_hits_c = Arc::clone(&target_pub_hits);
     let target_conf_c = Arc::clone(&target_confirmed);
+    let target_first_arr_c = Arc::clone(&target_first_arrived);
+    let release_target_c = Arc::clone(&release_target_first_503);
+    let fresh_started_c = Arc::clone(&fresh_in_flight_started);
     let proxy_task = tokio::spawn(async move {
         loop {
             let Ok((mut client_stream, _)) = proxy_listener.accept().await else {
@@ -7618,6 +7624,9 @@ async fn mcp_req066_r2_fresh_queue_flood_does_not_starve_healthy_retry_during_sh
             };
             let target_hits_i = Arc::clone(&target_hits_c);
             let target_conf_i = Arc::clone(&target_conf_c);
+            let target_first_arr_i = Arc::clone(&target_first_arr_c);
+            let release_target_i = Arc::clone(&release_target_c);
+            let fresh_started_i = Arc::clone(&fresh_started_c);
             tokio::spawn(async move {
                 let mut head = Vec::with_capacity(2048);
                 let mut byte = [0u8; 1];
@@ -7664,8 +7673,14 @@ async fn mcp_req066_r2_fresh_queue_flood_does_not_starve_healthy_retry_during_sh
                     && first_line.contains("/confirm")
                     && body_str.contains("\"published\"");
 
-                // Fail ONLY the first `stage="published"` of `r66-r2-target` with 503; retry succeeds immediately.
+                // Hold `r66-r2-target`'s 1st `stage="published"` in proxy until all 260 slow
+                // fresh locks have saturated all 64 worker slots + `fresh_queue` (`REQ-067 R3`),
+                // then return 503 so `r66-r2-target` enters `retry_queue` strictly UNDER saturation.
                 if is_target_pub && target_hits_i.fetch_add(1, Ordering::SeqCst) == 0 {
+                    target_first_arr_i.notify_waiters();
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(10), release_target_i.notified())
+                            .await;
                     let _ = client_stream
                         .write_all(
                             b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -7676,6 +7691,7 @@ async fn mcp_req066_r2_fresh_queue_flood_does_not_starve_healthy_retry_during_sh
                 }
                 // Delay every fresh flood lock's `stage="published"` by 1s (> 4s total for 260 items at cap 64).
                 if is_fresh_pub {
+                    fresh_started_i.fetch_add(1, Ordering::SeqCst);
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
 
@@ -7721,7 +7737,7 @@ async fn mcp_req066_r2_fresh_queue_flood_does_not_starve_healthy_retry_during_sh
     let mut client = McpClientHarness::spawn(cfg).await;
     client.wait_connected().await;
 
-    // 1. Acquire `r66-r2-target`: its 1st `published` fails 503 and enters 100ms backoff.
+    // 1. Acquire `r66-r2-target` and hold its 1st `published` attempt in proxy (1/64 slots used).
     let acq_t = client
         .call_tool(
             json!("r66-t"),
@@ -7733,9 +7749,13 @@ async fn mcp_req066_r2_fresh_queue_flood_does_not_starve_healthy_retry_during_sh
     let target_lease = acq_t["result"]["structuredContent"]["lock"]["lease_id"]
         .as_u64()
         .expect("target_lease");
+    tokio::time::timeout(Duration::from_secs(5), target_first_arrived.notified())
+        .await
+        .expect("target 1st published attempt arrived");
 
-    // 2. Flood 260 slow (1s each) fresh locks via batches so `fresh_queue` holds > 256 items
-    //    exceeding the 3s drain window while `r66-r2-target` awaits retry in `retry_queue`!
+    // 2. Flood 260 slow (1s each) fresh locks via batches while `r66-r2-target`'s 1st attempt is
+    //    still held, forcing all 63 remaining slots to saturate and ~197 items to queue in
+    //    `fresh_queue` BEFORE `r66-r2-target` ever fails and enters `retry_queue` (`REQ-067 R3`).
     for batch_idx in 0..5_usize {
         let mut reqs = Vec::with_capacity(52);
         for k in 0..52_usize {
@@ -7759,8 +7779,29 @@ async fn mcp_req066_r2_fresh_queue_flood_does_not_starve_healthy_retry_during_sh
         assert_eq!(resp.as_array().expect("batch").len(), 52);
     }
 
-    // 3. Immediately close stdin while >256 fresh items are still pending -> weighted fair
-    //    scheduling MUST dispatch `r66-r2-target`'s retry within the 3s drain window!
+    let sat_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while fresh_in_flight_started.load(Ordering::SeqCst) < 63
+        && tokio::time::Instant::now() < sat_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        fresh_in_flight_started.load(Ordering::SeqCst) >= 63,
+        "all 63 remaining publish slots must be saturated by fresh flood (started={})",
+        fresh_in_flight_started.load(Ordering::SeqCst)
+    );
+    assert!(
+        !target_confirmed.load(Ordering::SeqCst),
+        "target MUST NOT be confirmed yet before releasing its 1st 503 under saturation"
+    );
+
+    // 3. Release `r66-r2-target`'s 1st 503 now while `fresh_queue` holds ~197 slow items, wait
+    //    150ms so its 100ms backoff expires into `retry_queue`, then immediately close stdin!
+    release_target_first_503.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // 4. Close stdin while >130 slow fresh items remain queued -> weighted fair scheduling MUST
+    //    dispatch `r66-r2-target`'s retry within the 3s drain window!
     client.close_stdin_and_join().await;
     assert!(
         target_confirmed.load(Ordering::SeqCst),
@@ -7768,7 +7809,7 @@ async fn mcp_req066_r2_fresh_queue_flood_does_not_starve_healthy_retry_during_sh
         target_pub_hits.load(Ordering::SeqCst)
     );
 
-    // 4. Queue waiter on `r66-r2-target` and wait past 1s disconnect grace -> MUST stay owned!
+    // 5. Queue waiter on `r66-r2-target` and wait past 1s disconnect grace -> MUST stay owned!
     let q = waiter
         .call_tool(
             json!("wq-r66-t"),
@@ -8031,6 +8072,297 @@ async fn mcp_req066_r3_overlapping_reacquire_replaces_expired_inflight_entry_and
                     && l["lease_id"].as_u64() == Some(lease_id)
             })),
         "extended same-lease re-acquisition must survive disconnect past grace: {locks}"
+    );
+
+    waiter.close_stdin_and_join().await;
+    proxy_task.abort();
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_req067_r2_non_lock_stalled_newline_preserves_published_lock_drain() {
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicBool;
+    use std::task::{Context, Poll};
+    use tokio::io::AsyncWrite;
+
+    /// Custom stdout writer that forwards Lock A cleanly, accepts the full JSON body of the
+    /// subsequent plain non-lock response (`r67-r2-nonlock`), and permanently stalls ONLY on its
+    /// terminating `b"\n"` so `write_ndjson_line_staged` returns `NewlineWriteStalled` for a
+    /// non-lock frame (`REQ-067 R2`).
+    struct StallNonLockNewlineWriter {
+        inner: DuplexStream,
+        saw_nonlock_body: bool,
+        stalled_notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl AsyncWrite for StallNonLockNewlineWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if self.saw_nonlock_body && buf == b"\n" {
+                self.stalled_notify.notify_waiters();
+                return Poll::Pending;
+            }
+            if std::str::from_utf8(buf).is_ok_and(|s| s.contains("\"r67-r2-nonlock\"")) {
+                self.saw_nonlock_body = true;
+            }
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    let hub = TestHub::start_with_publishing_grace(false, 1).await;
+    let hub_addr = hub.addr;
+
+    let allow_lock_a_publish = Arc::new(AtomicBool::new(false));
+    let lock_a_confirmed = Arc::new(AtomicBool::new(false));
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind proxy");
+    let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+
+    let allow_c = Arc::clone(&allow_lock_a_publish);
+    let conf_c = Arc::clone(&lock_a_confirmed);
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut client_stream, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            let allow_i = Arc::clone(&allow_c);
+            let conf_i = Arc::clone(&conf_c);
+            tokio::spawn(async move {
+                let mut head = Vec::with_capacity(2048);
+                let mut byte = [0u8; 1];
+                while head.len() < 16 * 1024 {
+                    match client_stream.read(&mut byte).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {
+                            head.push(byte[0]);
+                            if head.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let head_str = String::from_utf8_lossy(&head);
+                let first_line = head_str.lines().next().unwrap_or("");
+                let content_len: usize = head_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.eq_ignore_ascii_case("content-length") {
+                            v.trim().parse().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                let is_ws = head_str
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("upgrade: websocket"));
+                let mut req_body = Vec::new();
+                if !is_ws && content_len > 0 {
+                    req_body.resize(content_len, 0);
+                    if client_stream.read_exact(&mut req_body).await.is_err() {
+                        return;
+                    }
+                }
+                let body_str = String::from_utf8_lossy(&req_body);
+
+                let is_lock_a_pub = first_line
+                    .starts_with("POST /api/v1/locks/r67-r2-lock-a/confirm")
+                    && body_str.contains("\"published\"");
+
+                if is_lock_a_pub && !allow_i.load(Ordering::SeqCst) {
+                    let _ = client_stream
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = client_stream.shutdown().await;
+                    return;
+                }
+
+                let Ok(mut upstream) = tokio::net::TcpStream::connect(hub_addr).await else {
+                    return;
+                };
+                let forwarded_head: Vec<u8> = if is_ws {
+                    head.clone()
+                } else {
+                    let mut out = String::new();
+                    for line in head_str.split("\r\n") {
+                        if line.is_empty() || line.to_ascii_lowercase().starts_with("connection:") {
+                            continue;
+                        }
+                        out.push_str(line);
+                        out.push_str("\r\n");
+                    }
+                    out.push_str("Connection: close\r\n\r\n");
+                    out.into_bytes()
+                };
+                if upstream.write_all(&forwarded_head).await.is_err() {
+                    return;
+                }
+                if !req_body.is_empty() && upstream.write_all(&req_body).await.is_err() {
+                    return;
+                }
+                if is_lock_a_pub {
+                    let mut resp_buf = Vec::new();
+                    if upstream.read_to_end(&mut resp_buf).await.is_ok() {
+                        if resp_buf.starts_with(b"HTTP/1.1 200")
+                            || resp_buf.starts_with(b"HTTP/1.0 200")
+                        {
+                            conf_i.store(true, Ordering::SeqCst);
+                        }
+                        let _ = client_stream.write_all(&resp_buf).await;
+                        let _ = client_stream.shutdown().await;
+                    }
+                } else {
+                    let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream).await;
+                }
+            });
+        }
+    });
+
+    let mut cfg_waiter = McpServerConfig::with_defaults(hub.base_url(), "mcp-r67-r2-waiter");
+    cfg_waiter.worker_token = Some(hub.worker_token.clone());
+    let mut waiter = McpClientHarness::spawn(cfg_waiter).await;
+    waiter.wait_connected().await;
+
+    let mut cfg =
+        McpServerConfig::with_defaults(format!("http://{proxy_addr}"), "mcp-r67-r2-worker");
+    cfg.worker_token = Some(hub.worker_token.clone());
+    let server = McpServer::try_new(cfg).expect("valid cfg");
+
+    let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+    let (server_w_raw, client_r_raw) = tokio::io::duplex(64 * 1024);
+    let nonlock_newline_stalled = Arc::new(tokio::sync::Notify::new());
+    let server_w = StallNonLockNewlineWriter {
+        inner: server_w_raw,
+        saw_nonlock_body: false,
+        stalled_notify: Arc::clone(&nonlock_newline_stalled),
+    };
+    let mut client_r = BufReader::new(client_r_raw);
+    let (obs_tx, obs_rx) = oneshot::channel();
+    let shutdown = CancellationToken::new();
+    let s_shutdown = shutdown.clone();
+    let server_task = tokio::spawn(async move {
+        server
+            .serve_io(server_r, server_w, s_shutdown, Some(obs_tx))
+            .await
+    });
+
+    let mut session_rx = obs_rx.await.expect("session observer");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !session_rx.borrow().is_connected() {
+            session_rx.changed().await.expect("session watch");
+        }
+    })
+    .await
+    .expect("worker connected");
+
+    // 1. Acquire Lock A (`r67-r2-lock-a`) cleanly; its `stage="published"` stays 503 for now.
+    let acq_req = json!({
+        "jsonrpc": "2.0",
+        "id": "r67-r2-acq",
+        "method": "tools/call",
+        "params": {
+            "name": "acquire_lock",
+            "arguments": { "resource": "r67-r2-lock-a", "ttl_sec": 300, "wait_timeout_sec": 0 }
+        }
+    });
+    client_w
+        .write_all(format!("{acq_req}\n").as_bytes())
+        .await
+        .expect("write acq");
+    client_w.flush().await.expect("flush acq");
+
+    let mut line = String::new();
+    let n = tokio::time::timeout(Duration::from_secs(5), client_r.read_line(&mut line))
+        .await
+        .expect("read acq timeout")
+        .expect("read acq");
+    assert!(n > 0);
+    let acq_resp: Value = serde_json::from_str(line.trim()).expect("acq json");
+    assert_eq!(
+        acq_resp["result"]["structuredContent"]["status"],
+        "acquired"
+    );
+    let lock_a_lease = acq_resp["result"]["structuredContent"]["lock"]["lease_id"]
+        .as_u64()
+        .expect("lock_a_lease");
+
+    // 2. Call plain non-lock `list_rooms` whose JSON body writes cleanly and ONLY `\n` stalls.
+    let nonlock_req = json!({
+        "jsonrpc": "2.0",
+        "id": "r67-r2-nonlock",
+        "method": "tools/call",
+        "params": { "name": "list_rooms", "arguments": {} }
+    });
+    client_w
+        .write_all(format!("{nonlock_req}\n").as_bytes())
+        .await
+        .expect("write nonlock");
+    client_w.flush().await.expect("flush nonlock");
+
+    tokio::time::timeout(Duration::from_secs(5), nonlock_newline_stalled.notified())
+        .await
+        .expect("non-lock newline stall must trigger");
+
+    // 3. Wait 750ms (past the 500ms `STDOUT_DELIVER_TIMEOUT` that trips `NewlineWriteStalled` for
+    //    the non-lock response!) BEFORE allowing Lock A's `stage="published"` to succeed.
+    //    Because `r67-r2-nonlock` carries no lock deadline, `serve_io` MUST NOT set emergency
+    //    `stalled_newline_abort` and MUST preserve the 3s drain window for Lock A (`REQ-067 R2`)!
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    allow_lock_a_publish.store(true, Ordering::SeqCst);
+
+    let srv_res = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("server should finish after draining Lock A")
+        .expect("join server");
+    srv_res.expect("clean server exit");
+
+    assert!(
+        lock_a_confirmed.load(Ordering::SeqCst),
+        "non-lock NewlineWriteStalled MUST preserve the 3s finalization drain for previously published Lock A"
+    );
+
+    // 4. Queue waiter on `r67-r2-lock-a` and wait past 1s disconnect grace -> original lease MUST survive!
+    let q = waiter
+        .call_tool(
+            json!("wq-r67-r2"),
+            "acquire_lock",
+            json!({ "resource": "r67-r2-lock-a", "wait_timeout_sec": 0 }),
+        )
+        .await;
+    assert_eq!(q["result"]["structuredContent"]["status"], "queued");
+
+    tokio::time::sleep(Duration::from_millis(2_200)).await;
+    let locks = waiter
+        .call_tool(json!("list-r67-r2"), "list_locks", json!({}))
+        .await;
+    assert!(
+        locks["result"]["structuredContent"]["locks"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|l| {
+                l["resource_name"] == "r67-r2-lock-a"
+                    && l["owner_worker_id"] == "mcp-r67-r2-worker"
+                    && l["lease_id"].as_u64() == Some(lock_a_lease)
+            })),
+        "previously published Lock A must survive disconnect grace after non-lock newline stall: {locks}"
     );
 
     waiter.close_stdin_and_join().await;

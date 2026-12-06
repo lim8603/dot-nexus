@@ -2083,50 +2083,165 @@ async fn execute_acquire_lock_with_request_id(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
     async fn req066_r3_cancelled_inflight_entry_is_replaced_not_merged_and_survives_old_finish() {
+        // Real production-path regression (`REQ-066 R3`, `REQ-067 R3`):
+        // Exercises actual `PublishFinalizerPool::submit`, `prune_expired_locked`,
+        // `spawn_attempt`, `finish_attempt`, and `wait_until_drained` against a local mock HTTP
+        // server.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock confirm server");
+        let addr = listener.local_addr().expect("mock addr");
+
+        let old_arrived = Arc::new(tokio::sync::Notify::new());
+        let release_old = Arc::new(tokio::sync::Notify::new());
+        let old_hits = Arc::new(AtomicUsize::new(0));
+        let new_hits = Arc::new(AtomicUsize::new(0));
+        let new_confirmed = Arc::new(AtomicBool::new(false));
+
+        let old_arr_c = Arc::clone(&old_arrived);
+        let rel_old_c = Arc::clone(&release_old);
+        let old_hits_c = Arc::clone(&old_hits);
+        let new_hits_c = Arc::clone(&new_hits);
+        let new_conf_c = Arc::clone(&new_confirmed);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let old_arr_i = Arc::clone(&old_arr_c);
+                let rel_old_i = Arc::clone(&rel_old_c);
+                let old_hits_i = Arc::clone(&old_hits_c);
+                let new_hits_i = Arc::clone(&new_hits_c);
+                let new_conf_i = Arc::clone(&new_conf_c);
+                tokio::spawn(async move {
+                    let mut head = Vec::with_capacity(1024);
+                    let mut byte = [0u8; 1];
+                    while head.len() < 8192 {
+                        match stream.read(&mut byte).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {
+                                head.push(byte[0]);
+                                if head.ends_with(b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let head_str = String::from_utf8_lossy(&head);
+                    let content_len: usize = head_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.eq_ignore_ascii_case("content-length") {
+                                v.trim().parse().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    let mut body = vec![0u8; content_len];
+                    if content_len > 0 && stream.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let body_str = String::from_utf8_lossy(&body);
+
+                    if body_str.contains("\"req-old\"") {
+                        old_hits_i.fetch_add(1, Ordering::SeqCst);
+                        old_arr_i.notify_waiters();
+                        let _ = tokio::time::timeout(Duration::from_secs(5), rel_old_i.notified())
+                            .await;
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        let _ = stream.shutdown().await;
+                        return;
+                    }
+
+                    if body_str.contains("\"req-new\"") {
+                        new_hits_i.fetch_add(1, Ordering::SeqCst);
+                        let resp_body = r#"{"confirmed":true,"remaining_ttl_ms":300000}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        if stream.write_all(resp.as_bytes()).await.is_ok() {
+                            new_conf_i.store(true, Ordering::SeqCst);
+                        }
+                        let _ = stream.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        let rest = Arc::new(
+            HubRestClient::try_new(&format!("http://{addr}"), true, None, None)
+                .expect("rest client"),
+        );
+        let session = Arc::new(McpSessionHandle::for_test_connected(SecretToken::from(
+            "dnx_c_test".to_owned(),
+        )));
         let pool = Arc::new(PublishFinalizerPool::default());
+        let stop_token = CancellationToken::new();
         let key = ("res-r66-r3".to_owned(), 42_u64);
+
+        // 1. Submit the first acquisition through the real production `pool.submit` and wait until
+        //    its spawned worker is actively `InFlight` against the mock HTTP server.
         let now = tokio::time::Instant::now();
-        let old_cancel = CancellationToken::new();
         let old_pending = PendingLockAcquisition {
             resource: key.0.clone(),
             request_id: "req-old".to_owned(),
             conn_token: SecretToken::from("dnx_c_old".to_owned()),
             acquired_lease_id: Some(key.1),
-            lease_deadline: Some(now.checked_sub(Duration::from_millis(5)).unwrap_or(now)),
+            lease_deadline: Some(now + Duration::from_secs(5)),
             fallback_expires_at: None,
         };
+        pool.submit(
+            Arc::clone(&rest),
+            Arc::clone(&session),
+            Duration::from_secs(2),
+            old_pending,
+            stop_token.clone(),
+        );
+        tokio::time::timeout(Duration::from_secs(5), old_arrived.notified())
+            .await
+            .expect("req-old must reach mock confirm server and enter InFlight");
 
-        // 1. Seed an expired `InFlight` entry and trigger `prune_expired_locked` so its cancel
-        //    token is already cancelled while the old worker has not finished yet.
-        {
+        // 2. Expire the in-flight `req-old` entry and invoke production `prune_expired_locked`,
+        //    leaving the cancelled `InFlight` entry (`task_id == 1`) in `entries` before the
+        //    retiring worker runs `finish_attempt`.
+        let old_task_id = {
             let mut inner = pool.inner.lock().unwrap();
-            inner.next_task_id = 1;
-            inner.running_count = 1;
-            inner.entries.insert(
-                key.clone(),
-                PublishEntry {
-                    task_id: 1,
-                    pending: old_pending,
-                    state: PublishEntryState::InFlight,
-                    attempt: 0,
-                    drain_woken: false,
-                    cancel: old_cancel.clone(),
-                    lease_deadline: Some(now.checked_sub(Duration::from_millis(5)).unwrap_or(now)),
-                },
-            );
-            prune_expired_locked(&mut inner, now);
+            let entry = inner
+                .entries
+                .get_mut(&key)
+                .expect("req-old entry must exist");
+            assert_eq!(entry.state, PublishEntryState::InFlight);
+            let expired = tokio::time::Instant::now()
+                .checked_sub(Duration::from_millis(5))
+                .unwrap_or_else(tokio::time::Instant::now);
+            entry.lease_deadline = Some(expired);
+            entry.pending.lease_deadline = Some(expired);
+            let tid = entry.task_id;
+            prune_expired_locked(&mut inner, tokio::time::Instant::now());
             assert!(
                 inner.entries.get(&key).unwrap().cancel.is_cancelled(),
-                "old InFlight entry must be cancelled by prune_expired_locked"
+                "prune_expired_locked must cancel expired InFlight entry"
             );
-        }
+            tid
+        };
 
-        // 2. Simulate the exact replacement logic when a re-acquisition arrives with a fresh
-        //    300s deadline while the cancelled old entry is still in `entries`.
-        let new_deadline = now + Duration::from_secs(300);
+        // 3. Immediately (without yielding to the retiring worker yet) call production
+        //    `pool.submit` for the newly re-acquired lease (`req-new`, 300s TTL): it MUST replace
+        //    the cancelled entry with a fresh `task_id` and non-cancelled token rather than
+        //    merging into the dead entry.
+        let new_deadline = tokio::time::Instant::now() + Duration::from_secs(300);
         let new_pending = PendingLockAcquisition {
             resource: key.0.clone(),
             request_id: "req-new".to_owned(),
@@ -2135,51 +2250,56 @@ mod tests {
             lease_deadline: Some(new_deadline),
             fallback_expires_at: None,
         };
-        let stop_token = CancellationToken::new();
-        {
-            let mut inner = pool.inner.lock().unwrap();
-            let mut merged_into_live = false;
-            if let Some(existing) = inner.entries.get_mut(&key) {
-                if !existing.cancel.is_cancelled() {
-                    merged_into_live = true;
-                }
-            }
-            assert!(
-                !merged_into_live,
-                "cancelled InFlight entry MUST NOT absorb the new publication"
-            );
-            prune_expired_locked(&mut inner, now);
-            inner.next_task_id += 1;
-            let tid = inner.next_task_id;
-            inner.entries.insert(
-                key.clone(),
-                PublishEntry {
-                    task_id: tid,
-                    pending: new_pending,
-                    state: PublishEntryState::Ready,
-                    attempt: 0,
-                    drain_woken: false,
-                    cancel: stop_token.child_token(),
-                    lease_deadline: Some(new_deadline),
-                },
-            );
-            inner.fresh_queue.push_back(key.clone());
-        }
+        pool.submit(
+            Arc::clone(&rest),
+            Arc::clone(&session),
+            Duration::from_secs(2),
+            new_pending,
+            stop_token.clone(),
+        );
 
-        // 3. Old worker exits with `Cancelled` for `task_id == 1` -> MUST NOT remove `task_id == 2`!
         {
-            let mut inner = pool.inner.lock().unwrap();
-            inner.running_count = inner.running_count.saturating_sub(1);
-            let matches = inner.entries.get(&key).is_some_and(|e| e.task_id == 1);
-            assert!(!matches, "old task_id must not match replacement entry");
+            let inner = pool.inner.lock().unwrap();
             let replacement = inner
                 .entries
                 .get(&key)
-                .expect("replacement entry must survive");
-            assert_eq!(replacement.task_id, 2);
-            assert!(!replacement.cancel.is_cancelled());
+                .expect("replacement entry must exist immediately after submit");
+            assert_ne!(
+                replacement.task_id, old_task_id,
+                "cancelled InFlight entry MUST be replaced with a new task_id"
+            );
+            assert!(
+                !replacement.cancel.is_cancelled(),
+                "replacement entry MUST have a fresh live cancel token"
+            );
             assert_eq!(replacement.pending.request_id, "req-new");
             assert_eq!(replacement.lease_deadline, Some(new_deadline));
         }
+
+        // 4. Release the stalled `req-old` HTTP handler so the retiring worker executes real
+        //    `finish_attempt(old_task_id, Cancelled)` concurrently while `req-new` executes its
+        //    real HTTP finalization and drains cleanly.
+        release_old.notify_waiters();
+        pool.wait_until_drained(Duration::from_secs(5)).await;
+
+        assert!(
+            old_hits.load(Ordering::SeqCst) >= 1,
+            "req-old must have executed its first attempt"
+        );
+        assert_eq!(
+            new_hits.load(Ordering::SeqCst),
+            1,
+            "replacement req-new MUST execute its own published confirmation via production pool"
+        );
+        assert!(
+            new_confirmed.load(Ordering::SeqCst),
+            "replacement req-new MUST complete 200 OK finalization and survive old worker finish_attempt"
+        );
+        assert!(
+            pool.inner.lock().unwrap().entries.is_empty(),
+            "pool entries must be empty after clean drain"
+        );
+
+        server_task.abort();
     }
 }

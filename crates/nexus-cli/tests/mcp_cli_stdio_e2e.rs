@@ -571,9 +571,13 @@ async fn real_cli_mcp_expired_lock_never_completes_success_line_after_stalled_st
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 
-#[tokio::test]
-async fn real_cli_mcp_stalled_newline_exits_before_expiry_even_while_other_lock_drains() {
-    let data_dir = std::env::temp_dir().join(format!("dot-nexus-cli-mcp-r66-r1-{}", new_uuid_v7()));
+async fn run_real_cli_stalled_newline_case(close_stdin_before_cutoff: bool) {
+    let tag = if close_stdin_before_cutoff {
+        "r67-r1-eof"
+    } else {
+        "r66-r1"
+    };
+    let data_dir = std::env::temp_dir().join(format!("dot-nexus-cli-mcp-{tag}-{}", new_uuid_v7()));
     let store = Arc::new(HubStore::in_memory().expect("in-memory store"));
     let clock = Arc::new(FixedClock::now_fixed_millis_123());
     let events = Arc::new(RecordingEventPublisher::new());
@@ -644,7 +648,8 @@ async fn real_cli_mcp_stalled_newline_exits_before_expiry_even_while_other_lock_
 
     // Proxy:
     // 1. Permanently returns 503 for `cli-r66-drain-a` `stage="published"` so the normal 3-second
-    //    shutdown drain would stay busy if emergency newline abort did not bypass it (`REQ-066 R1`).
+    //    shutdown drain would stay busy if emergency newline abort did not bypass it (`REQ-066 R1`,
+    //    `REQ-067 R1`).
     // 2. Pauses `cli-r66-targt` `confirm(publishing)` until the test queues the waiter, then shifts
     //    hub clock to leave ~550ms TTL.
     let confirm_arrived = Arc::new(tokio::sync::Notify::new());
@@ -776,7 +781,7 @@ async fn real_cli_mcp_stalled_newline_exits_before_expiry_even_while_other_lock_
             .expect("spawn dot-nexus mcp"),
     );
 
-    let mut child_stdin = child.0.stdin.take().expect("child stdin");
+    let mut child_stdin = Some(child.0.stdin.take().expect("child stdin"));
     let child_stdout = child.0.stdout.take().expect("child stdout");
     let mut stdout_reader = BufReader::new(child_stdout);
 
@@ -795,11 +800,11 @@ async fn real_cli_mcp_stalled_newline_exits_before_expiry_even_while_other_lock_
     // 1. Measure exact ping response overhead (bytes excluding `id` content) and verify readiness.
     let init_id = "cli-r66-init";
     writeln!(
-        child_stdin,
+        child_stdin.as_mut().unwrap(),
         r#"{{"jsonrpc":"2.0","id":"{init_id}","method":"ping"}}"#
     )
     .expect("write ping");
-    child_stdin.flush().expect("flush ping");
+    child_stdin.as_mut().unwrap().flush().expect("flush ping");
     let (r, init_line) = read_line_nonblocking(stdout_reader).await;
     stdout_reader = r;
     assert!(init_line.contains(init_id));
@@ -808,11 +813,15 @@ async fn real_cli_mcp_stalled_newline_exits_before_expiry_even_while_other_lock_
     // 2. Acquire `cli-r66-drain-a` whose `stage="published"` stays permanently 503 so normal
     //    shutdown would wait the full 3s drain window.
     writeln!(
-        child_stdin,
+        child_stdin.as_mut().unwrap(),
         r#"{{"jsonrpc":"2.0","id":"r66-drain-a","method":"tools/call","params":{{"name":"acquire_lock","arguments":{{"resource":"cli-r66-drain-a","ttl_sec":300,"wait_timeout_sec":0}}}}}}"#
     )
     .expect("write drain-a");
-    child_stdin.flush().expect("flush drain-a");
+    child_stdin
+        .as_mut()
+        .unwrap()
+        .flush()
+        .expect("flush drain-a");
     let (r, drain_line) = read_line_nonblocking(stdout_reader).await;
     stdout_reader = r;
     assert!(
@@ -824,11 +833,11 @@ async fn real_cli_mcp_stalled_newline_exits_before_expiry_even_while_other_lock_
     //    using an equal-length resource (`cli-r66-probe`, 13 bytes == `cli-r66-targt`, 13 bytes) and
     //    equal-length request id (`r66-req-0001` vs `r66-req-0002`), then release it.
     writeln!(
-        child_stdin,
+        child_stdin.as_mut().unwrap(),
         r#"{{"jsonrpc":"2.0","id":"r66-req-0001","method":"tools/call","params":{{"name":"acquire_lock","arguments":{{"resource":"cli-r66-probe","ttl_sec":10,"wait_timeout_sec":0}}}}}}"#
     )
     .expect("write probe");
-    child_stdin.flush().expect("flush probe");
+    child_stdin.as_mut().unwrap().flush().expect("flush probe");
     let (r, probe_line) = read_line_nonblocking(stdout_reader).await;
     stdout_reader = r;
     assert!(probe_line.contains("cli-r66-probe"));
@@ -843,11 +852,15 @@ async fn real_cli_mcp_stalled_newline_exits_before_expiry_even_while_other_lock_
         .map(|l| l.lease_id)
         .expect("probe lease");
     writeln!(
-        child_stdin,
+        child_stdin.as_mut().unwrap(),
         r#"{{"jsonrpc":"2.0","id":"r66-rel-prob","method":"tools/call","params":{{"name":"release_lock","arguments":{{"resource":"cli-r66-probe","lease_id":{probe_lease}}}}}}}"#
     )
     .expect("write release probe");
-    child_stdin.flush().expect("flush release probe");
+    child_stdin
+        .as_mut()
+        .unwrap()
+        .flush()
+        .expect("flush release probe");
     let (r, rel_line) = read_line_nonblocking(stdout_reader).await;
     stdout_reader = r;
     assert!(rel_line.contains("r66-rel-prob"));
@@ -877,24 +890,28 @@ async fn real_cli_mcp_stalled_newline_exits_before_expiry_even_while_other_lock_
         let id = format!("{prefix}{pad}");
         assert_eq!(id.len() + ping_overhead, frame_len);
         writeln!(
-            child_stdin,
+            child_stdin.as_mut().unwrap(),
             r#"{{"jsonrpc":"2.0","id":"{id}","method":"ping"}}"#
         )
         .expect("write fill ping");
         remaining_fill -= frame_len;
         fill_idx += 1;
     }
-    child_stdin.flush().expect("flush fill pings");
+    child_stdin
+        .as_mut()
+        .unwrap()
+        .flush()
+        .expect("flush fill pings");
     tokio::time::sleep(Duration::from_millis(120)).await;
 
     // 5. Issue `cli-r66-targt` (`lease_id` = 3, same 1-digit width as `probe_lease` = 2), queue
     //    `cli-r66-waiter`, then release `confirm(publishing)` with ~550ms TTL remaining.
     writeln!(
-        child_stdin,
+        child_stdin.as_mut().unwrap(),
         r#"{{"jsonrpc":"2.0","id":"r66-req-0002","method":"tools/call","params":{{"name":"acquire_lock","arguments":{{"resource":"cli-r66-targt","ttl_sec":10,"wait_timeout_sec":0}}}}}}"#
     )
     .expect("write target");
-    child_stdin.flush().expect("flush target");
+    child_stdin.as_mut().unwrap().flush().expect("flush target");
 
     tokio::time::timeout(Duration::from_secs(10), confirm_arrived.notified())
         .await
@@ -921,11 +938,26 @@ async fn real_cli_mcp_stalled_newline_exits_before_expiry_even_while_other_lock_
         .expect("waiter enqueues");
     assert!(matches!(wq, AcquireLockResponse::Queued { .. }));
 
+    // 6. Release `confirm(publishing)` AND spawn an independent hub-clock expiry timer at +550ms
+    //    (NOT waiting for child exit, `REQ-067 R1`). When `close_stdin_before_cutoff` is true,
+    //    send stdin EOF at +120ms (after the JSON body fills the pipe and `\n` stalls, but well
+    //    before the 350ms write-cutoff) so `serve_io` enters shutdown BEFORE the stall signal.
     let t_release = Instant::now();
     confirm_release.notify_waiters();
 
-    // 6. Wait until `cli-r66-r1-mcp` exits BEFORE the 3s drain of `cli-r66-drain-a` and while
-    //    `cli-r66-waiter` is promoted on hub expiry!
+    let clock_expiry = Arc::clone(&clock);
+    let expiry_timer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        clock_expiry.advance_ms(600);
+    });
+
+    if close_stdin_before_cutoff {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        drop(child_stdin.take());
+    }
+
+    // Wait until `cli-r66-r1-mcp` exits STRICTLY BEFORE the independent +550ms hub expiry (and
+    // therefore bypassing the 3-second drain of `cli-r66-drain-a`).
     let exit_deadline = Instant::now() + Duration::from_secs(2);
     let mut exited = None;
     while Instant::now() < exit_deadline {
@@ -933,17 +965,16 @@ async fn real_cli_mcp_stalled_newline_exits_before_expiry_even_while_other_lock_
             exited = Some(status);
             break;
         }
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let exit_elapsed = t_release.elapsed();
     assert!(
-        exited.is_some(),
-        "CLI with stalled 1-byte newline MUST bypass 3s drain and exit promptly (elapsed={exit_elapsed:?})"
+        exited.is_some() && exit_elapsed < Duration::from_millis(550),
+        "CLI with stalled 1-byte newline (eof_first={close_stdin_before_cutoff}) MUST bypass 3s drain and exit strictly before +550ms hub expiry (exited={exited:?}, elapsed={exit_elapsed:?})"
     );
 
-    // Advance the deterministic hub clock past the remaining 550ms TTL so the hub expires
-    // `cli-r66-targt` and promotes `cli-r66-waiter`.
-    clock.advance_ms(600);
+    // Wait for the independent +550ms hub clock timer to expire the lease and promote the waiter.
+    let _ = expiry_timer.await;
     let promoted_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut waiter_promoted = false;
     while tokio::time::Instant::now() < promoted_deadline {
@@ -998,4 +1029,14 @@ async fn real_cli_mcp_stalled_newline_exits_before_expiry_even_while_other_lock_
     let _ = sweeper_task.await;
     let _ = hub_task.await;
     let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn real_cli_mcp_stalled_newline_exits_before_expiry_even_while_other_lock_drains() {
+    run_real_cli_stalled_newline_case(false).await;
+}
+
+#[tokio::test]
+async fn real_cli_mcp_eof_during_stalled_newline_exits_before_expiry_and_other_drain() {
+    run_real_cli_stalled_newline_case(true).await;
 }
