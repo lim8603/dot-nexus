@@ -736,11 +736,16 @@ pub struct ConfirmLockDeliveryRequest {
     pub stage: ConfirmLockStage,
 }
 
-/// Response body for `POST /api/v1/locks/{resource}/confirm` (`REQ-058 R1/R3`).
+/// Response body for `POST /api/v1/locks/{resource}/confirm` (`REQ-058 R1/R3`, `REQ-064 R2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfirmLockDeliveryResponse {
     /// `true` if the active owner lease matched `lease_id` and is now confirmed delivered.
     pub confirmed: bool,
+    /// Authoritative remaining lease TTL in milliseconds computed on the hub clock at
+    /// confirmation time (`REQ-064 R2`), enabling MCP clients on skewed wall clocks to bound
+    /// publication and finalization deadlines with a local monotonic clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_ttl_ms: Option<u64>,
 }
 
 /// Pinned skill metadata DTO (`FR-017`).

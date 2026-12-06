@@ -5,5 +5,5 @@
 pub mod clock;
 pub mod event_publisher;
 
-pub use clock::{Clock, FixedClock, SystemClock};
+pub use clock::{Clock, FixedClock, OffsetClock, SystemClock};
 pub use event_publisher::{BroadcastEventPublisher, EventPublisher, RecordingEventPublisher};

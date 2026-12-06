@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use nexus_agent::daemon::validate_worker_id;
 use nexus_agent::tls::build_worker_ws_url;
@@ -27,10 +27,9 @@ use crate::session::{
     DEFAULT_WS_PONG_TIMEOUT, McpSessionConfig, McpSessionHandle, McpSessionState,
 };
 use crate::tools::{
-    BatchConfirmOutcome, ConfirmOutcome, FinalizePublishOutcome, LockDeliveryLedger,
-    PendingLockAcquisition, PublishFinalizerPool, ToolExecError, build_v0_1_base_registry,
+    BatchConfirmOutcome, ConfirmOutcome, LockDeliveryLedger, PendingLockAcquisition,
+    PublishFinalizerPool, ToolExecError, build_v0_1_base_registry,
     confirm_delivered_lock_acquisition, confirm_many_locks_strict, execute_validated_tool_call,
-    finalize_many_published_locks, finalize_published_lock_acquisition,
     parse_and_validate_tool_call, rollback_many_pending_locks, rollback_pending_lock_acquisition,
 };
 
@@ -171,7 +170,7 @@ struct OutMessage {
     slot: Option<Arc<FrameDeliverySlot>>,
     in_flight_entries: Vec<(JsonRpcId, CancellationToken)>,
     acquired_locks: Vec<(String, u64)>,
-    min_lock_expires_at: Option<SystemTime>,
+    min_lock_deadline: Option<tokio::time::Instant>,
 }
 
 impl OutMessage {
@@ -181,21 +180,21 @@ impl OutMessage {
             slot: None,
             in_flight_entries: Vec::new(),
             acquired_locks: Vec::new(),
-            min_lock_expires_at: None,
+            min_lock_deadline: None,
         }
     }
 
-    /// Atomically checks cancellation of all associated `in_flight_entries`, lease TTL expiry
-    /// (`REQ-063 R2`), unregisters them, and transitions `slot` from `Queued -> Writing`. Returns
-    /// `false` if already aborted, cancelled, or expired prior to write start (`REQ-058 R2`,
-    /// `REQ-060 R3`, `REQ-063 R2`).
+    /// Atomically checks cancellation of all associated `in_flight_entries`, sufficient remaining
+    /// lease TTL (`REQ-063 R2`, `REQ-064 R2/R3`), unregisters them, and transitions `slot` from
+    /// `Queued -> Writing`. Returns `false` if already aborted, cancelled, or below the publish
+    /// TTL margin prior to write start (`REQ-058 R2`, `REQ-060 R3`, `REQ-063 R2`, `REQ-064 R3`).
     fn claim_for_writing(
         &self,
         in_flight: &Arc<Mutex<HashMap<JsonRpcId, CancellationToken>>>,
     ) -> bool {
-        let lease_expired = self
-            .min_lock_expires_at
-            .is_some_and(|exp| SystemTime::now() >= exp);
+        let lease_expired = self.min_lock_deadline.is_some_and(|dl| {
+            dl.saturating_duration_since(tokio::time::Instant::now()) <= PUBLISH_MIN_REMAINING_TTL
+        });
         if !self.in_flight_entries.is_empty() {
             let mut map = in_flight
                 .lock()
@@ -474,7 +473,14 @@ impl McpServer {
                     continue;
                 }
 
-                match write_ndjson_line_staged(&mut writer, &msg.line, &writer_stop_clone).await {
+                match write_ndjson_line_staged(
+                    &mut writer,
+                    &msg.line,
+                    msg.min_lock_deadline,
+                    &writer_stop_clone,
+                )
+                .await
+                {
                     StagedWriteOutcome::Flushed => {
                         for (resource, lease_id) in &msg.acquired_locks {
                             writer_ledger.mark_delivered(resource, *lease_id);
@@ -646,7 +652,7 @@ impl McpServer {
 
                             request_tasks.spawn(async move {
                                 let _permit = permit;
-                                let (resp, pending_lock) =
+                                let (resp, mut pending_lock) =
                                     handle_tools_call(req, &ctx, &req_cancel).await;
 
                                 if req_cancel.is_cancelled() {
@@ -667,10 +673,11 @@ impl McpServer {
                                 }
 
                                 // Pre-publish hub confirmation OUTSIDE `writer_task` (`REQ-059 R3`,
-                                // `REQ-060 R1/R2/R3`): confirms `delivery_confirmed = 1` with
-                                // `request_id` attribution without stalling stdout for other calls.
+                                // `REQ-060 R1/R2/R3`, `REQ-064 R2`): confirms `delivery_confirmed = 1`
+                                // with `request_id` attribution and captures the hub-authoritative
+                                // monotonic `lease_deadline` without stalling stdout for other calls.
                                 let mut confirm_attempted = false;
-                                if let Some(pending) = pending_lock.as_ref() {
+                                if let Some(pending) = pending_lock.as_mut() {
                                     if pending.acquired_lease_id.is_some() {
                                         confirm_attempted = true;
                                         match confirm_delivered_lock_acquisition(
@@ -680,7 +687,8 @@ impl McpServer {
                                         )
                                         .await
                                         {
-                                            ConfirmOutcome::Confirmed => {
+                                            ConfirmOutcome::Confirmed { lease_deadline } => {
+                                                pending.lease_deadline = lease_deadline;
                                                 if req_cancel.is_cancelled() {
                                                     unregister_in_flight(&in_flight_clone, &req_id);
                                                     let confirmed =
@@ -824,15 +832,15 @@ impl McpServer {
                                     })
                                     .into_iter()
                                     .collect();
-                                let min_lock_expires_at =
-                                    pending_lock.as_ref().and_then(|p| p.expires_at);
+                                let min_lock_deadline =
+                                    pending_lock.as_ref().and_then(|p| p.lease_deadline);
 
                                 let decision = deliver_frame_authoritative(
                                     &out_tx_clone,
                                     encoded,
                                     vec![(req_id.clone(), req_cancel.clone())],
                                     acquired_locks,
-                                    min_lock_expires_at,
+                                    min_lock_deadline,
                                     std::slice::from_ref(&req_cancel),
                                     &ctx.writer_force_stop,
                                     &ctx.server_shutdown,
@@ -841,20 +849,13 @@ impl McpServer {
 
                                 match decision {
                                     DeliveryDecision::Written => {
-                                        // Promote `Publishing (1) -> Published (2)` outside
-                                        // `writer_task` so the lease survives WS disconnects and
-                                        // restarts until TTL expiry (`REQ-061 R1/R2`, `REQ-062 R1`,
-                                        // `REQ-063 R1/R3`).
+                                        // Promote `Publishing (1) -> Published (2)` through the
+                                        // unified `PublishFinalizerPool` from the very first attempt
+                                        // (`REQ-061 R1/R2`, `REQ-062 R1`, `REQ-063 R1/R3`,
+                                        // `REQ-064 R1/R4`).
                                         if let Some(pending) = pending_lock {
-                                            if pending.acquired_lease_id.is_some()
-                                                && finalize_published_lock_acquisition(
-                                                    &ctx.rest, &pending,
-                                                )
-                                                .await
-                                                    == FinalizePublishOutcome::TransientError
-                                                && !ctx.session_shutdown.is_cancelled()
-                                            {
-                                                ctx.finalizers.ensure_retry(
+                                            if pending.acquired_lease_id.is_some() {
+                                                ctx.finalizers.submit(
                                                     Arc::clone(&ctx.rest),
                                                     Arc::clone(&ctx.session),
                                                     ctx.ready_timeout,
@@ -866,19 +867,12 @@ impl McpServer {
                                     }
                                     DeliveryDecision::VisibleFlushFailed => {
                                         // Complete NDJSON line (including `\n`) is already visible
-                                        // to host: promote to `Published (2)` (and enqueue retry
-                                        // before WS teardown on transient 5xx, `REQ-063 R1`),
-                                        // NEVER roll back (`REQ-059 R2`, `REQ-061 R2`).
+                                        // to host: submit to `PublishFinalizerPool` so shutdown
+                                        // drains `Published (2)` before WS teardown (`REQ-063 R1`,
+                                        // `REQ-064 R1/R4`), NEVER roll back (`REQ-059 R2`).
                                         if let Some(pending) = pending_lock {
-                                            if pending.acquired_lease_id.is_some()
-                                                && finalize_published_lock_acquisition(
-                                                    &ctx.rest, &pending,
-                                                )
-                                                .await
-                                                    == FinalizePublishOutcome::TransientError
-                                                && !ctx.session_shutdown.is_cancelled()
-                                            {
-                                                ctx.finalizers.ensure_retry(
+                                            if pending.acquired_lease_id.is_some() {
+                                                ctx.finalizers.submit(
                                                     Arc::clone(&ctx.rest),
                                                     Arc::clone(&ctx.session),
                                                     ctx.ready_timeout,
@@ -1226,14 +1220,19 @@ impl McpServer {
                                         match confirm_many_locks_strict(&ctx.rest, &to_confirm)
                                             .await
                                         {
-                                            BatchConfirmOutcome::AllConfirmed(timestamps) => {
+                                            BatchConfirmOutcome::AllConfirmed(stamps) => {
                                                 for item in &mut active_tools {
-                                                    if let Some(ts) = item
-                                                        .pending_lock
-                                                        .as_ref()
-                                                        .and_then(|p| timestamps.get(&p.request_id))
+                                                    if let Some(pending) =
+                                                        item.pending_lock.as_mut()
                                                     {
-                                                        item.confirmed_at = Some(*ts);
+                                                        if let Some(stamp) =
+                                                            stamps.get(&pending.request_id)
+                                                        {
+                                                            item.confirmed_at =
+                                                                Some(stamp.confirmed_at);
+                                                            pending.lease_deadline =
+                                                                stamp.lease_deadline;
+                                                        }
                                                     }
                                                 }
                                                 if active_tools
@@ -1425,9 +1424,9 @@ impl McpServer {
                                             p.acquired_lease_id.map(|lid| (p.resource.clone(), lid))
                                         })
                                         .collect();
-                                    let min_lock_expires_at = active_tools
+                                    let min_lock_deadline = active_tools
                                         .iter()
-                                        .filter_map(|t| t.pending_lock.as_ref()?.expires_at)
+                                        .filter_map(|t| t.pending_lock.as_ref()?.lease_deadline)
                                         .min();
 
                                     let decision = deliver_frame_authoritative(
@@ -1435,7 +1434,7 @@ impl McpServer {
                                         encoded,
                                         in_flight_entries,
                                         acquired_locks,
-                                        min_lock_expires_at,
+                                        min_lock_deadline,
                                         &cancel_tokens,
                                         &ctx.writer_force_stop,
                                         &ctx.server_shutdown,
@@ -1451,30 +1450,22 @@ impl McpServer {
                                                     .filter(|p| p.acquired_lease_id.is_some())
                                                     .collect();
                                             if !published_locks.is_empty() {
-                                                let transient = finalize_many_published_locks(
+                                                ctx.finalizers.submit_many(
                                                     &ctx.rest,
+                                                    &ctx.session,
+                                                    ctx.ready_timeout,
                                                     published_locks,
-                                                )
-                                                .await;
-                                                if !ctx.session_shutdown.is_cancelled() {
-                                                    for pending in transient {
-                                                        ctx.finalizers.ensure_retry(
-                                                            Arc::clone(&ctx.rest),
-                                                            Arc::clone(&ctx.session),
-                                                            ctx.ready_timeout,
-                                                            pending,
-                                                            ctx.session_shutdown.clone(),
-                                                        );
-                                                    }
-                                                }
+                                                    &ctx.session_shutdown,
+                                                );
                                             }
                                             break;
                                         }
                                         DeliveryDecision::VisibleFlushFailed => {
                                             // Complete NDJSON line (including `\n`) is visible to
-                                            // host: promote all acquired leases to `Published (2)`
-                                            // (and enqueue shutdown-drained retries on transient
-                                            // 5xx, `REQ-063 R1`), NEVER release/roll back (`REQ-059 R2`).
+                                            // host: submit all acquired leases to the unified
+                                            // `PublishFinalizerPool` so shutdown drains `Published (2)`
+                                            // before WS teardown (`REQ-063 R1`, `REQ-064 R1/R4`),
+                                            // NEVER release/roll back (`REQ-059 R2`).
                                             let published_locks: Vec<PendingLockAcquisition> =
                                                 active_tools
                                                     .into_iter()
@@ -1482,22 +1473,13 @@ impl McpServer {
                                                     .filter(|p| p.acquired_lease_id.is_some())
                                                     .collect();
                                             if !published_locks.is_empty() {
-                                                let transient = finalize_many_published_locks(
+                                                ctx.finalizers.submit_many(
                                                     &ctx.rest,
+                                                    &ctx.session,
+                                                    ctx.ready_timeout,
                                                     published_locks,
-                                                )
-                                                .await;
-                                                if !ctx.session_shutdown.is_cancelled() {
-                                                    for pending in transient {
-                                                        ctx.finalizers.ensure_retry(
-                                                            Arc::clone(&ctx.rest),
-                                                            Arc::clone(&ctx.session),
-                                                            ctx.ready_timeout,
-                                                            pending,
-                                                            ctx.session_shutdown.clone(),
-                                                        );
-                                                    }
-                                                }
+                                                    &ctx.session_shutdown,
+                                                );
                                             }
                                             ctx.writer_force_stop.cancel();
                                             ctx.server_shutdown.cancel();
@@ -1626,10 +1608,8 @@ struct ToolDispatchContext {
 
 fn lock_ttl_insufficient(pending: &PendingLockAcquisition) -> bool {
     pending.acquired_lease_id.is_some()
-        && pending.expires_at.is_some_and(|exp| {
-            exp.duration_since(SystemTime::now())
-                .unwrap_or(Duration::ZERO)
-                <= PUBLISH_MIN_REMAINING_TTL
+        && pending.lease_deadline.is_some_and(|dl| {
+            dl.saturating_duration_since(tokio::time::Instant::now()) <= PUBLISH_MIN_REMAINING_TTL
         })
 }
 
@@ -1655,9 +1635,17 @@ enum StagedWriteOutcome {
     NotVisible,
 }
 
+async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(dl) => tokio::time::sleep_until(dl).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 async fn write_ndjson_line_staged<W: AsyncWrite + Unpin>(
     writer: &mut W,
     line: &str,
+    lock_deadline: Option<tokio::time::Instant>,
     force_stop: &CancellationToken,
 ) -> StagedWriteOutcome {
     let mut framed = Vec::with_capacity(line.len() + 1);
@@ -1666,9 +1654,17 @@ async fn write_ndjson_line_staged<W: AsyncWrite + Unpin>(
 
     let mut written = 0_usize;
     while written < framed.len() {
+        // Bound every write step up to and including the terminating `\n` by `lock_deadline`
+        // (`REQ-064 R3`): once the lease expires, NEVER finish emitting `\n`!
+        if lock_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+            return StagedWriteOutcome::NotVisible;
+        }
         let step = tokio::select! {
             biased;
             () = force_stop.cancelled() => return StagedWriteOutcome::NotVisible,
+            () = sleep_until_opt(lock_deadline), if lock_deadline.is_some() => {
+                return StagedWriteOutcome::NotVisible;
+            }
             res = writer.write(&framed[written..]) => res,
         };
         match step {
@@ -2203,25 +2199,43 @@ fn map_finish_to_decision(
 
 /// Enqueues a response frame with a shared [`FrameDeliverySlot`] so the pure-stdout `writer_task`
 /// and the caller always reach the exact same single decision (`REQ-058 R2`, `REQ-059 R2`,
-/// `REQ-060 R3`, `REQ-063 R2`).
+/// `REQ-060 R3`, `REQ-063 R2`, `REQ-064 R2/R3`).
+///
+/// A single `delivery_deadline` (bounded further by `min_lock_deadline`) governs the entire span
+/// from queue insertion through terminating `\n` publication.
 #[allow(clippy::too_many_arguments)]
 async fn deliver_frame_authoritative(
     tx: &mpsc::Sender<OutMessage>,
     encoded: String,
     in_flight_entries: Vec<(JsonRpcId, CancellationToken)>,
     acquired_locks: Vec<(String, u64)>,
-    min_lock_expires_at: Option<SystemTime>,
+    min_lock_deadline: Option<tokio::time::Instant>,
     cancel_tokens: &[CancellationToken],
     writer_force_stop: &CancellationToken,
     shutdown: &CancellationToken,
 ) -> DeliveryDecision {
+    let now = tokio::time::Instant::now();
+    if min_lock_deadline
+        .is_some_and(|dl| dl.saturating_duration_since(now) <= PUBLISH_MIN_REMAINING_TTL)
+    {
+        return DeliveryDecision::ExpiredBeforeWrite;
+    }
+
+    let delivery_deadline = now + STDOUT_DELIVER_TIMEOUT;
+    let enqueue_lock_deadline =
+        min_lock_deadline.map(|dl| dl.checked_sub(PUBLISH_MIN_REMAINING_TTL).unwrap_or(now));
+    let wait_deadline = match min_lock_deadline {
+        Some(dl) => delivery_deadline.min(dl),
+        None => delivery_deadline,
+    };
+
     let (slot, mut done_rx) = FrameDeliverySlot::new();
     let msg = OutMessage {
         line: encoded,
         slot: Some(Arc::clone(&slot)),
         in_flight_entries,
         acquired_locks,
-        min_lock_expires_at,
+        min_lock_deadline,
     };
 
     let enqueued = match tx.try_send(msg) {
@@ -2229,6 +2243,8 @@ async fn deliver_frame_authoritative(
         Err(mpsc::error::TrySendError::Closed(_)) => false,
         Err(mpsc::error::TrySendError::Full(msg)) => {
             let send_fut = tx.send(msg);
+            let lock_enqueue_tighter =
+                enqueue_lock_deadline.is_some_and(|dl| dl < delivery_deadline);
             tokio::select! {
                 biased;
                 () = shutdown.cancelled() => return DeliveryDecision::Aborted,
@@ -2239,9 +2255,11 @@ async fn deliver_frame_authoritative(
                         DeliveryDecision::CancelledBeforeWrite
                     };
                 }
-                res = tokio::time::timeout(STDOUT_DELIVER_TIMEOUT, send_fut) => {
-                    res.is_ok_and(|r| r.is_ok())
+                () = sleep_until_opt(enqueue_lock_deadline), if lock_enqueue_tighter => {
+                    return DeliveryDecision::ExpiredBeforeWrite;
                 }
+                () = tokio::time::sleep_until(delivery_deadline) => false,
+                res = send_fut => res.is_ok(),
             }
         }
     };
@@ -2284,8 +2302,9 @@ async fn deliver_frame_authoritative(
                     map_finish_to_decision(finish, cancel_tokens, shutdown)
                 }
                 _ => {
-                    // Writer already began writing this frame; wait for its single authoritative decision.
-                    match tokio::time::timeout(STDOUT_DELIVER_TIMEOUT, &mut done_rx).await {
+                    // Writer already began writing this frame; wait for its single authoritative
+                    // decision within the same bounded `wait_deadline` (`REQ-064 R3`).
+                    match tokio::time::timeout_at(wait_deadline, &mut done_rx).await {
                         Ok(Ok(finish)) => map_finish_to_decision(finish, cancel_tokens, shutdown),
                         Ok(Err(_)) => DeliveryDecision::Aborted,
                         Err(_) => {
@@ -2300,7 +2319,7 @@ async fn deliver_frame_authoritative(
                 }
             }
         }
-        () = tokio::time::sleep(STDOUT_DELIVER_TIMEOUT) => {
+        () = tokio::time::sleep_until(wait_deadline) => {
             match slot.try_abort_if_queued() {
                 (FrameState::Finished, Some(finish)) => {
                     if !matches!(finish, FrameFinish::Written) {
@@ -2311,7 +2330,7 @@ async fn deliver_frame_authoritative(
                 }
                 _ => {
                     tracing::warn!(
-                        "MCP stdout writer failed to flush response within timeout; terminating session"
+                        "MCP stdout writer failed to flush response within deadline; terminating session"
                     );
                     writer_force_stop.cancel();
                     shutdown.cancel();
@@ -2322,5 +2341,67 @@ async fn deliver_frame_authoritative(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use super::*;
+
+    struct PartialThenStallWriter {
+        buf: Vec<u8>,
+        max_first_chunk: usize,
+        stalled: bool,
+    }
+
+    impl AsyncWrite for PartialThenStallWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            src: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if !self.stalled {
+                let n = src.len().min(self.max_first_chunk);
+                self.buf.extend_from_slice(&src[..n]);
+                self.stalled = true;
+                return Poll::Ready(Ok(n));
+            }
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn staged_write_aborts_before_newline_when_lock_deadline_expires_mid_frame() {
+        let mut writer = PartialThenStallWriter {
+            buf: Vec::new(),
+            max_first_chunk: 8,
+            stalled: false,
+        };
+        let force_stop = CancellationToken::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(60);
+        let outcome = write_ndjson_line_staged(
+            &mut writer,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"status":"acquired"}}"#,
+            Some(deadline),
+            &force_stop,
+        )
+        .await;
+        assert!(matches!(outcome, StagedWriteOutcome::NotVisible));
+        assert_eq!(writer.buf.len(), 8);
+        assert!(
+            !writer.buf.contains(&b'\n'),
+            "terminating newline MUST never be written after lock_deadline expires"
+        );
     }
 }

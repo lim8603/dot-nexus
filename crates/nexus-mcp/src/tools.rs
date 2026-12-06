@@ -1,7 +1,8 @@
 //! `v0.1` base 10 MCP tool definitions, input validation, and Hub REST dispatch
 //! (`interface_contract.md` §4, `ADR-004`, `BR-007`, `TASK-011`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime};
 
@@ -152,14 +153,19 @@ impl LockDeliveryLedger {
 }
 
 /// Identifies an `acquire_lock` call whose response has not yet been confirmed written to stdio
-/// (`REQ-057 R1/R2`, `REQ-058 R1/R3`, `REQ-063 R2/R3`).
+/// (`REQ-057 R1/R2`, `REQ-058 R1/R3`, `REQ-063 R2/R3`, `REQ-064 R2`).
 #[derive(Debug, Clone)]
 pub(crate) struct PendingLockAcquisition {
     pub(crate) resource: String,
     pub(crate) request_id: String,
     pub(crate) conn_token: SecretToken,
     pub(crate) acquired_lease_id: Option<u64>,
-    pub(crate) expires_at: Option<SystemTime>,
+    /// Conservative local monotonic deadline derived from the hub's authoritative
+    /// `remaining_ttl_ms` on `POST /confirm` (`attempt_started + remaining_ttl_ms`, `REQ-064 R2`).
+    pub(crate) lease_deadline: Option<tokio::time::Instant>,
+    /// Fallback wall-clock expiration from `ResourceLockDto` used ONLY when a legacy/mock confirm
+    /// response omits `remaining_ttl_ms`.
+    pub(crate) fallback_expires_at: Option<SystemTime>,
 }
 
 /// Atomically rolls back any hub lock waiter or unpublished lease attributed to `pending`
@@ -317,11 +323,15 @@ async fn delete_lock_wait_with_retries(
     false
 }
 
-/// Authoritative outcome of pre-publish hub delivery confirmation (`REQ-059 R3`, `REQ-060 R1/R3`).
+/// Authoritative outcome of pre-publish hub delivery confirmation (`REQ-059 R3`, `REQ-060 R1/R3`,
+/// `REQ-064 R2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConfirmOutcome {
-    /// Hub returned HTTP 200 with `confirmed: true` (or no lease needed confirmation).
-    Confirmed,
+    /// Hub returned HTTP 200 with `confirmed: true` (or no lease needed confirmation), carrying
+    /// the conservative local monotonic deadline derived from hub `remaining_ttl_ms`.
+    Confirmed {
+        lease_deadline: Option<tokio::time::Instant>,
+    },
     /// Caller's cancellation token fired while waiting for confirmation.
     Cancelled,
     /// Hub returned HTTP 200 with `confirmed: false` (lease no longer active/owned).
@@ -330,13 +340,21 @@ pub(crate) enum ConfirmOutcome {
     TransportError,
 }
 
+/// Per-lease confirmation timestamps returned by [`confirm_many_locks_strict`] (`REQ-063 R2`,
+/// `REQ-064 R2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConfirmedLeaseStamp {
+    pub(crate) confirmed_at: tokio::time::Instant,
+    pub(crate) lease_deadline: Option<tokio::time::Instant>,
+}
+
 /// Aggregated outcome of confirming all acquired leases in a batch frame outside `writer_task`
-/// (`REQ-059 R3`, `REQ-060 R1/R3`, `REQ-062 R2`, `REQ-063 R2`).
+/// (`REQ-059 R3`, `REQ-060 R1/R3`, `REQ-062 R2`, `REQ-063 R2`, `REQ-064 R2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BatchConfirmOutcome {
     /// Every requested lease in the batch was confirmed (`confirmed: true`) on the hub, carrying
-    /// the exact monotonic instant each individual lease completed confirmation.
-    AllConfirmed(HashMap<String, tokio::time::Instant>),
+    /// the exact monotonic instant and conservative lease deadline for each individual lease.
+    AllConfirmed(HashMap<String, ConfirmedLeaseStamp>),
     /// At least one item was cancelled before/during confirm (no transport error).
     SomeCancelled,
     /// One or more leases returned `confirmed: false` (identified by `request_id`).
@@ -346,16 +364,19 @@ pub(crate) enum BatchConfirmOutcome {
 }
 
 /// Pre-publish hub confirmation (`stage = publishing`, `POST /api/v1/locks/{resource}/confirm`,
-/// `REQ-058 R1/R3`, `REQ-059 R3`, `REQ-060 R1/R2/R3`, `REQ-061 R1/R2`): transitions the lease
-/// into bounded `Publishing` (`delivery_state = 1`) while keeping `request_id` in
-/// `lock_request_refs` and verifying `resp.confirmed == true`.
+/// `REQ-058 R1/R3`, `REQ-059 R3`, `REQ-060 R1/R2/R3`, `REQ-061 R1/R2`, `REQ-064 R2`): transitions
+/// the lease into bounded `Publishing` (`delivery_state = 1`) while keeping `request_id` in
+/// `lock_request_refs`, verifying `resp.confirmed == true`, and computing a local monotonic
+/// deadline from the hub's authoritative `remaining_ttl_ms`.
 pub(crate) async fn confirm_delivered_lock_acquisition(
     rest: &HubRestClient,
     pending: &PendingLockAcquisition,
     req_cancel: &CancellationToken,
 ) -> ConfirmOutcome {
     let Some(lease_id) = pending.acquired_lease_id else {
-        return ConfirmOutcome::Confirmed;
+        return ConfirmOutcome::Confirmed {
+            lease_deadline: None,
+        };
     };
     if req_cancel.is_cancelled() {
         return ConfirmOutcome::Cancelled;
@@ -366,6 +387,7 @@ pub(crate) async fn confirm_delivered_lock_acquisition(
         stage: ConfirmLockStage::Publishing,
     };
     for attempt in 1..=CONFIRM_MAX_ATTEMPTS {
+        let attempt_started = tokio::time::Instant::now();
         let res = rest
             .post_json::<ConfirmLockDeliveryRequest, ConfirmLockDeliveryResponse>(
                 &["api", "v1", "locks", &pending.resource, "confirm"],
@@ -379,7 +401,18 @@ pub(crate) async fn confirm_delivered_lock_acquisition(
             return ConfirmOutcome::Cancelled;
         }
         match res {
-            Ok(resp) if resp.confirmed => return ConfirmOutcome::Confirmed,
+            Ok(resp) if resp.confirmed => {
+                let lease_deadline = match resp.remaining_ttl_ms {
+                    Some(ms) => Some(attempt_started + Duration::from_millis(ms)),
+                    None => pending.fallback_expires_at.map(|wall| {
+                        let rem = wall
+                            .duration_since(SystemTime::now())
+                            .unwrap_or(Duration::ZERO);
+                        tokio::time::Instant::now() + rem
+                    }),
+                };
+                return ConfirmOutcome::Confirmed { lease_deadline };
+            }
             Ok(_) => {
                 tracing::warn!(
                     resource = %pending.resource,
@@ -421,7 +454,8 @@ pub(crate) async fn confirm_delivered_lock_acquisition(
 }
 
 /// Confirms all unconfirmed acquired leases in a batch concurrently inside the batch task
-/// (`REQ-059 R3`, `REQ-060 R1/R3`) so slow hub confirms never stall `writer_task` for other calls.
+/// (`REQ-059 R3`, `REQ-060 R1/R3`, `REQ-064 R2`) so slow hub confirms never stall `writer_task`
+/// for other calls.
 pub(crate) async fn confirm_many_locks_strict(
     rest: &HubRestClient,
     items: &[(PendingLockAcquisition, CancellationToken)],
@@ -447,8 +481,14 @@ pub(crate) async fn confirm_many_locks_strict(
     let mut had_transport_error = false;
     while let Some(joined) = set.join_next().await {
         match joined {
-            Ok((rid, ConfirmOutcome::Confirmed, completed_at)) => {
-                confirmed.insert(rid, completed_at);
+            Ok((rid, ConfirmOutcome::Confirmed { lease_deadline }, completed_at)) => {
+                confirmed.insert(
+                    rid,
+                    ConfirmedLeaseStamp {
+                        confirmed_at: completed_at,
+                        lease_deadline,
+                    },
+                );
             }
             Ok((_, ConfirmOutcome::Cancelled, _)) => {
                 had_cancelled = true;
@@ -473,109 +513,70 @@ pub(crate) async fn confirm_many_locks_strict(
     }
 }
 
-/// Outcome of post-newline `stage = published` finalization (`REQ-062 R1`).
+/// Maximum concurrent in-flight `stage = published` finalization HTTP workers per MCP session
+/// (`REQ-063 R3`, `REQ-064 R1`). Additional already-published leases are preserved in a FIFO
+/// pending queue rather than dropped so no emitted lease loses finalization responsibility.
+const MAX_CONCURRENT_PUBLISH_WORKERS: usize = 64;
+
+/// Bounded capacity of the per-session tombstone set recording `(resource, lease_id)` pairs
+/// already finalized via explicit `release_lock` or `renew_lock` (`REQ-064 R4`).
+const MAX_SUPERSEDED_LEASE_TOMBSTONES: usize = 4_096;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FinalizePublishOutcome {
-    /// Hub confirmed `delivery_state = 2` (`Published`).
-    Confirmed,
-    /// Hub authoritatively returned `confirmed: false` or permanent auth/validation rejection.
-    Rejected,
-    /// Transient transport/5xx failure after fast retries; caller should keep retrying while the
-    /// live WS session remains open.
-    TransientError,
+enum PublishEntryState {
+    Queued,
+    Running,
 }
-
-/// Post-newline publication finalization (`stage = published`, `delivery_state = 2`,
-/// `REQ-061 R1/R2`, `REQ-062 R1`) executed outside `writer_task` with an uncancelled token so an
-/// immediate client EOF after receiving the success line still promotes the lease to permanent
-/// `Published`.
-pub(crate) async fn finalize_published_lock_acquisition(
-    rest: &HubRestClient,
-    pending: &PendingLockAcquisition,
-) -> FinalizePublishOutcome {
-    let Some(lease_id) = pending.acquired_lease_id else {
-        return FinalizePublishOutcome::Confirmed;
-    };
-    let no_cancel = CancellationToken::new();
-    let req = ConfirmLockDeliveryRequest {
-        lease_id,
-        request_id: Some(pending.request_id.clone()),
-        stage: ConfirmLockStage::Published,
-    };
-    for attempt in 1..=CONFIRM_MAX_ATTEMPTS {
-        let res = rest
-            .post_json::<ConfirmLockDeliveryRequest, ConfirmLockDeliveryResponse>(
-                &["api", "v1", "locks", &pending.resource, "confirm"],
-                &req,
-                &pending.conn_token,
-                CONFIRM_ATTEMPT_TIMEOUT,
-                &no_cancel,
-            )
-            .await;
-        match res {
-            Ok(resp) if resp.confirmed => return FinalizePublishOutcome::Confirmed,
-            Ok(_) => return FinalizePublishOutcome::Rejected,
-            Err(err) => {
-                tracing::warn!(
-                    resource = %pending.resource,
-                    lease_id,
-                    attempt,
-                    error_code = %err.code.as_str(),
-                    error = %err.message,
-                    "hub lock publish finalization attempt failed"
-                );
-                if matches!(
-                    err.code,
-                    ErrorCode::ErrValidation
-                        | ErrorCode::ErrUnauthorized
-                        | ErrorCode::ErrHumanPrivilegeRequired
-                ) {
-                    return FinalizePublishOutcome::Rejected;
-                }
-                if attempt < CONFIRM_MAX_ATTEMPTS {
-                    tokio::time::sleep(ROLLBACK_RETRY_BASE_BACKOFF * attempt as u32).await;
-                }
-            }
-        }
-    }
-    FinalizePublishOutcome::TransientError
-}
-
-/// Maximum concurrent deduplicated background `stage = published` finalization tasks per MCP
-/// session (`REQ-063 R3`).
-const MAX_CONCURRENT_PUBLISH_RETRIES: usize = 64;
 
 #[derive(Debug)]
-struct PublishRetryEntry {
+struct PublishEntry {
     task_id: u64,
+    pending: PendingLockAcquisition,
+    state: PublishEntryState,
     cancel: CancellationToken,
-    expires_at: Option<SystemTime>,
+    lease_deadline: Option<tokio::time::Instant>,
 }
 
-/// Session-scoped registry of active background `stage = published` retry tasks (`REQ-063 R1/R3`).
+/// Session-scoped coordinator for ALL post-newline `stage = published` finalizations — from the
+/// very first attempt through bounded-concurrency retries and clean-shutdown draining
+/// (`REQ-063 R1/R3`, `REQ-064 R1/R2/R4`).
 ///
 /// Guarantees:
-/// 1. At most ONE active retry task per `(resource, lease_id)` (deduplicated on reacquisition).
-/// 2. Immediate cancellation when the lease is explicitly released or renewed (`release_lock` /
-///    `renew_lock`), and automatic stop once the lease's `expires_at` passes.
-/// 3. Clean-shutdown draining (`wait_until_drained`) BEFORE tearing down the hub WS session so
-///    transient 503 bursts finish finalizing `Published (2)` even on immediate stdin EOF.
+/// 1. **Zero dropped responsibilities (`REQ-064 R1`):** Execution concurrency is capped at
+///    [`MAX_CONCURRENT_PUBLISH_WORKERS`] (`64`), while every additional already-published lease is
+///    preserved in an in-order pending queue and drained before WS teardown.
+/// 2. **Per-lease deduplication (`REQ-063 R3`):** At most one entry exists per
+///    `(resource, lease_id)`; overlapping reacquisitions extend its monotonic `lease_deadline` and
+///    refresh `request_id`/`conn_token` without spawning a second worker.
+/// 3. **Immediate & late-registration cancellation (`REQ-064 R4`):** Explicit `release_lock` or
+///    `renew_lock` records `(resource, lease_id)` in `superseded_leases` AND cancels any active or
+///    queued entry immediately — including an in-flight first attempt — so no late retry can ever
+///    start after release or renew.
+/// 4. **Single monotonic clock basis (`REQ-064 R2`):** Automatic stop uses the exact same
+///    hub-derived monotonic `lease_deadline` as the pre-publish and stdout guards.
 #[derive(Debug, Default)]
 pub(crate) struct PublishFinalizerPool {
     inner: StdMutex<PublishFinalizerInner>,
     drained_notify: tokio::sync::Notify,
+    drain_wake: tokio::sync::Notify,
+    draining: AtomicBool,
 }
 
 #[derive(Debug, Default)]
 struct PublishFinalizerInner {
     next_task_id: u64,
-    active: HashMap<(String, u64), PublishRetryEntry>,
+    entries: HashMap<(String, u64), PublishEntry>,
+    pending_queue: VecDeque<(String, u64)>,
+    running_count: usize,
+    superseded_leases: HashSet<(String, u64)>,
+    superseded_order: VecDeque<(String, u64)>,
 }
 
 impl PublishFinalizerPool {
-    /// Ensures a single deduplicated background retry task is running for `pending`'s
-    /// `(resource, lease_id)` until confirmed, rejected, released/renewed, expired, or stopped.
-    pub(crate) fn ensure_retry(
+    /// Registers an already-visible lease for immediate `stage = published` finalization and
+    /// bounded-concurrency retrying until confirmed, rejected, released/renewed, expired, or
+    /// session shutdown.
+    pub(crate) fn submit(
         self: &Arc<Self>,
         rest: Arc<HubRestClient>,
         session: Arc<McpSessionHandle>,
@@ -586,94 +587,180 @@ impl PublishFinalizerPool {
         let Some(lease_id) = pending.acquired_lease_id else {
             return;
         };
-        if let Some(exp) = pending.expires_at {
-            if SystemTime::now() >= exp {
-                return;
-            }
+        if stop_token.is_cancelled() {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        if pending.lease_deadline.is_some_and(|dl| now >= dl) {
+            return;
         }
 
         let key = (pending.resource.clone(), lease_id);
-        let (task_id, entry_cancel) = {
+        let to_spawn = {
             let mut inner = self
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // Prune any already-expired entries before checking cap.
-            let now = SystemTime::now();
-            inner.active.retain(|_, entry| {
-                let expired = entry.expires_at.is_some_and(|exp| now >= exp);
-                if expired {
-                    entry.cancel.cancel();
-                }
-                !expired
-            });
+            prune_expired_locked(&mut inner, now);
 
-            if let Some(existing) = inner.active.get_mut(&key) {
-                if let Some(new_exp) = pending.expires_at {
-                    existing.expires_at = Some(match existing.expires_at {
-                        Some(old_exp) => old_exp.max(new_exp),
-                        None => new_exp,
+            // Never start or re-register finalization for a lease already released or promoted to
+            // `Published (2)` via `renew_lock` (`REQ-064 R4`).
+            if inner.superseded_leases.contains(&key) {
+                return;
+            }
+
+            if let Some(existing) = inner.entries.get_mut(&key) {
+                if let Some(new_dl) = pending.lease_deadline {
+                    existing.lease_deadline = Some(match existing.lease_deadline {
+                        Some(old_dl) => old_dl.max(new_dl),
+                        None => new_dl,
                     });
                 }
+                existing.pending.request_id = pending.request_id;
+                existing.pending.conn_token = pending.conn_token;
+                existing.pending.lease_deadline = existing.lease_deadline;
                 return;
             }
-            if inner.active.len() >= MAX_CONCURRENT_PUBLISH_RETRIES {
-                tracing::warn!(
-                    resource = %pending.resource,
-                    lease_id,
-                    cap = MAX_CONCURRENT_PUBLISH_RETRIES,
-                    "background publish finalizer pool reached capacity; skipping extra task"
-                );
-                return;
-            }
+
             inner.next_task_id = inner.next_task_id.wrapping_add(1);
             let tid = inner.next_task_id;
             let cancel = stop_token.child_token();
-            inner.active.insert(
+            let lease_deadline = pending.lease_deadline;
+            inner.entries.insert(
                 key.clone(),
-                PublishRetryEntry {
+                PublishEntry {
                     task_id: tid,
-                    cancel: cancel.clone(),
-                    expires_at: pending.expires_at,
+                    pending,
+                    state: PublishEntryState::Queued,
+                    cancel,
+                    lease_deadline,
                 },
             );
-            (tid, cancel)
+            inner.pending_queue.push_back(key);
+
+            if inner.running_count < MAX_CONCURRENT_PUBLISH_WORKERS {
+                pop_next_queued_for_spawn_locked(&mut inner, now)
+            } else {
+                None
+            }
         };
 
+        if let Some((spawn_key, task_id, entry_cancel)) = to_spawn {
+            self.spawn_worker(
+                spawn_key,
+                task_id,
+                entry_cancel,
+                rest,
+                session,
+                ready_timeout,
+                stop_token,
+            );
+        }
+    }
+
+    /// Registers a batch of already-visible leases for bounded-concurrency `stage = published`
+    /// finalization.
+    pub(crate) fn submit_many(
+        self: &Arc<Self>,
+        rest: &Arc<HubRestClient>,
+        session: &Arc<McpSessionHandle>,
+        ready_timeout: Duration,
+        pendings: Vec<PendingLockAcquisition>,
+        stop_token: &CancellationToken,
+    ) {
+        for pending in pendings {
+            self.submit(
+                Arc::clone(rest),
+                Arc::clone(session),
+                ready_timeout,
+                pending,
+                stop_token.clone(),
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_worker(
+        self: &Arc<Self>,
+        key: (String, u64),
+        task_id: u64,
+        entry_cancel: CancellationToken,
+        rest: Arc<HubRestClient>,
+        session: Arc<McpSessionHandle>,
+        ready_timeout: Duration,
+        stop_token: CancellationToken,
+    ) {
         let pool = Arc::clone(self);
+        let lease_id = key.1;
+        let resource = key.0.clone();
         tokio::spawn(async move {
-            let mut backoff = Duration::from_millis(250);
-            let max_backoff = Duration::from_millis(1_000);
+            let mut attempt: usize = 0;
+            let mut drain_woken = pool.draining.load(Ordering::SeqCst);
+
             loop {
-                let current_expires = pool.entry_expires_at(&key, task_id);
-                if current_expires.is_some_and(|exp| SystemTime::now() >= exp) {
-                    break;
-                }
-                tokio::select! {
-                    biased;
-                    () = entry_cancel.cancelled() => break,
-                    () = tokio::time::sleep(backoff) => {}
-                }
                 if entry_cancel.is_cancelled() {
                     break;
                 }
-                let current_expires = pool.entry_expires_at(&key, task_id);
-                if current_expires.is_some_and(|exp| SystemTime::now() >= exp) {
+                let Some((mut last_request_id, mut last_conn_token, current_deadline)) =
+                    pool.snapshot_entry(&key, task_id)
+                else {
+                    break;
+                };
+                if current_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
                     break;
                 }
 
-                let conn_token = session
-                    .wait_for_conn_token(ready_timeout.min(Duration::from_secs(2)), &entry_cancel)
-                    .await
-                    .unwrap_or_else(|_| pending.conn_token.clone());
+                if attempt > 0 {
+                    let backoff = match attempt {
+                        1 => Duration::from_millis(100),
+                        2 => Duration::from_millis(200),
+                        3 => Duration::from_millis(250),
+                        4 => Duration::from_millis(500),
+                        _ => Duration::from_millis(1_000),
+                    };
+                    let drain_notified = pool.drain_wake.notified();
+                    tokio::select! {
+                        biased;
+                        () = entry_cancel.cancelled() => break,
+                        () = sleep_until_opt(current_deadline), if current_deadline.is_some() => break,
+                        () = drain_notified, if !drain_woken => {
+                            drain_woken = true;
+                        }
+                        () = tokio::time::sleep(backoff) => {}
+                    }
+                    if entry_cancel.is_cancelled() {
+                        break;
+                    }
+                    let Some((req_id, tok, current_deadline)) = pool.snapshot_entry(&key, task_id)
+                    else {
+                        break;
+                    };
+                    last_request_id = req_id;
+                    last_conn_token = tok;
+                    if current_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+                        break;
+                    }
+                }
+
+                let conn_token = if attempt == 0 {
+                    last_conn_token.clone()
+                } else {
+                    session
+                        .wait_for_conn_token(
+                            ready_timeout.min(Duration::from_secs(2)),
+                            &entry_cancel,
+                        )
+                        .await
+                        .unwrap_or_else(|_| last_conn_token.clone())
+                };
                 let req = ConfirmLockDeliveryRequest {
                     lease_id,
-                    request_id: Some(pending.request_id.clone()),
+                    request_id: Some(last_request_id.clone()),
                     stage: ConfirmLockStage::Published,
                 };
                 match rest
                     .post_json::<ConfirmLockDeliveryRequest, ConfirmLockDeliveryResponse>(
-                        &["api", "v1", "locks", &pending.resource, "confirm"],
+                        &["api", "v1", "locks", &resource, "confirm"],
                         &req,
                         &conn_token,
                         CONFIRM_ATTEMPT_TIMEOUT,
@@ -683,6 +770,14 @@ impl PublishFinalizerPool {
                 {
                     Ok(_) => break,
                     Err(err) => {
+                        tracing::warn!(
+                            resource = %resource,
+                            lease_id,
+                            attempt = attempt + 1,
+                            error_code = %err.code.as_str(),
+                            error = %err.message,
+                            "hub lock publish finalization attempt failed"
+                        );
                         if matches!(
                             err.code,
                             ErrorCode::ErrValidation
@@ -691,41 +786,56 @@ impl PublishFinalizerPool {
                         ) {
                             break;
                         }
-                        backoff = (backoff * 2).min(max_backoff);
+                        attempt = attempt.saturating_add(1);
                     }
                 }
             }
-            pool.finish_entry(&key, task_id);
+
+            pool.finish_worker(&key, task_id, &rest, &session, ready_timeout, &stop_token);
         });
     }
 
-    /// Cancels and removes any active background retry for `(resource, lease_id)` (called on
-    /// explicit `release_lock` or `renew_lock`, `REQ-063 R3`).
+    /// Cancels and removes any active or queued `stage = published` finalization for
+    /// `(resource, lease_id)` AND records a session tombstone so any late post-write submission
+    /// cannot start retries after explicit `release_lock` or `renew_lock` (`REQ-063 R3`,
+    /// `REQ-064 R4`).
     pub(crate) fn cancel_lease(&self, resource: &str, lease_id: u64) {
+        let key = (resource.to_owned(), lease_id);
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = inner.active.remove(&(resource.to_owned(), lease_id)) {
+        if inner.superseded_leases.insert(key.clone()) {
+            inner.superseded_order.push_back(key.clone());
+            while inner.superseded_order.len() > MAX_SUPERSEDED_LEASE_TOMBSTONES {
+                if let Some(evicted) = inner.superseded_order.pop_front() {
+                    inner.superseded_leases.remove(&evicted);
+                }
+            }
+        }
+        if let Some(entry) = inner.entries.remove(&key) {
             entry.cancel.cancel();
-            if inner.active.is_empty() {
+            if inner.entries.is_empty() && inner.running_count == 0 {
                 self.drained_notify.notify_waiters();
             }
         }
     }
 
-    /// Waits up to `timeout` for all active background `stage = published` retries to complete
-    /// before tearing down the hub WS session on shutdown (`REQ-063 R1`).
+    /// Waits up to `timeout` for ALL active AND queued `stage = published` finalizations to
+    /// complete before tearing down the hub WS session on shutdown (`REQ-063 R1`, `REQ-064 R1`).
     pub(crate) async fn wait_until_drained(&self, timeout: Duration) {
+        self.draining.store(true, Ordering::SeqCst);
+        self.drain_wake.notify_waiters();
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let notified = self.drained_notify.notified();
             {
-                let inner = self
+                let mut inner = self
                     .inner
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if inner.active.is_empty() {
+                prune_expired_locked(&mut inner, tokio::time::Instant::now());
+                if inner.entries.is_empty() && inner.running_count == 0 {
                     return;
                 }
             }
@@ -739,57 +849,132 @@ impl PublishFinalizerPool {
         }
     }
 
-    fn entry_expires_at(&self, key: &(String, u64), task_id: u64) -> Option<SystemTime> {
+    fn snapshot_entry(
+        &self,
+        key: &(String, u64),
+        task_id: u64,
+    ) -> Option<(String, SecretToken, Option<tokio::time::Instant>)> {
         let inner = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         inner
-            .active
+            .entries
             .get(key)
             .filter(|e| e.task_id == task_id)
-            .and_then(|e| e.expires_at)
+            .map(|e| {
+                (
+                    e.pending.request_id.clone(),
+                    e.pending.conn_token.clone(),
+                    e.lease_deadline,
+                )
+            })
     }
 
-    fn finish_entry(&self, key: &(String, u64), task_id: u64) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let matches = inner.active.get(key).is_some_and(|e| e.task_id == task_id);
-        if matches {
-            inner.active.remove(key);
-            if inner.active.is_empty() {
+    fn finish_worker(
+        self: &Arc<Self>,
+        key: &(String, u64),
+        task_id: u64,
+        rest: &Arc<HubRestClient>,
+        session: &Arc<McpSessionHandle>,
+        ready_timeout: Duration,
+        stop_token: &CancellationToken,
+    ) {
+        let next_to_spawn = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.running_count = inner.running_count.saturating_sub(1);
+            if inner.entries.get(key).is_some_and(|e| e.task_id == task_id) {
+                inner.entries.remove(key);
+            }
+            let now = tokio::time::Instant::now();
+            prune_expired_locked(&mut inner, now);
+            let next = if !stop_token.is_cancelled()
+                && inner.running_count < MAX_CONCURRENT_PUBLISH_WORKERS
+            {
+                pop_next_queued_for_spawn_locked(&mut inner, now)
+            } else {
+                None
+            };
+            if inner.entries.is_empty() && inner.running_count == 0 {
                 self.drained_notify.notify_waiters();
             }
+            next
+        };
+
+        if let Some((next_key, next_tid, next_cancel)) = next_to_spawn {
+            self.spawn_worker(
+                next_key,
+                next_tid,
+                next_cancel,
+                Arc::clone(rest),
+                Arc::clone(session),
+                ready_timeout,
+                stop_token.clone(),
+            );
         }
     }
 }
 
-/// Finalizes all published acquired leases in a batch concurrently outside `writer_task`
-/// (`REQ-061 R1/R2`, `REQ-062 R1`), returning any leases that hit transient transport/5xx errors
-/// so the caller can continue retrying them while the session remains live.
-pub(crate) async fn finalize_many_published_locks(
-    rest: &HubRestClient,
-    pendings: Vec<PendingLockAcquisition>,
-) -> Vec<PendingLockAcquisition> {
-    let mut set: JoinSet<(PendingLockAcquisition, FinalizePublishOutcome)> = JoinSet::new();
-    for pending in pendings {
-        if pending.acquired_lease_id.is_some() {
-            let rest_i = rest.clone();
-            set.spawn(async move {
-                let outcome = finalize_published_lock_acquisition(&rest_i, &pending).await;
-                (pending, outcome)
-            });
+fn prune_expired_locked(inner: &mut PublishFinalizerInner, now: tokio::time::Instant) {
+    let mut expired_queued = Vec::new();
+    for (key, entry) in &inner.entries {
+        if entry.lease_deadline.is_some_and(|dl| now >= dl) {
+            entry.cancel.cancel();
+            if entry.state == PublishEntryState::Queued {
+                expired_queued.push(key.clone());
+            }
         }
     }
-    let mut transient_failures = Vec::new();
-    while let Some(joined) = set.join_next().await {
-        if let Ok((pending, FinalizePublishOutcome::TransientError)) = joined {
-            transient_failures.push(pending);
+    for key in expired_queued {
+        inner.entries.remove(&key);
+    }
+}
+
+fn pop_next_queued_for_spawn_locked(
+    inner: &mut PublishFinalizerInner,
+    now: tokio::time::Instant,
+) -> Option<((String, u64), u64, CancellationToken)> {
+    while let Some(next_key) = inner.pending_queue.pop_front() {
+        let should_drop = match inner.entries.get(&next_key) {
+            None => true,
+            Some(entry) if entry.state != PublishEntryState::Queued => false,
+            Some(entry)
+                if entry.cancel.is_cancelled()
+                    || entry.lease_deadline.is_some_and(|dl| now >= dl) =>
+            {
+                true
+            }
+            Some(_) => false,
+        };
+        if should_drop {
+            if let Some(entry) = inner.entries.get(&next_key) {
+                if entry.state == PublishEntryState::Queued {
+                    entry.cancel.cancel();
+                    inner.entries.remove(&next_key);
+                }
+            }
+            continue;
+        }
+        if let Some(entry) = inner.entries.get_mut(&next_key) {
+            if entry.state != PublishEntryState::Queued {
+                continue;
+            }
+            entry.state = PublishEntryState::Running;
+            inner.running_count = inner.running_count.saturating_add(1);
+            return Some((next_key, entry.task_id, entry.cancel.clone()));
         }
     }
-    transient_failures
+    None
+}
+
+async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(dl) => tokio::time::sleep_until(dl).await,
+        None => std::future::pending::<()>().await,
+    }
 }
 
 /// Outcome classification for executing a registered MCP tool.
@@ -1495,7 +1680,8 @@ async fn execute_acquire_lock_with_request_id(
         request_id: request_id.clone(),
         conn_token: conn_token.clone(),
         acquired_lease_id: None,
-        expires_at: None,
+        lease_deadline: None,
+        fallback_expires_at: None,
     };
     let req = AcquireLockRequest {
         reason: args.reason,
@@ -1553,7 +1739,7 @@ async fn execute_acquire_lock_with_request_id(
 
     if let AcquireLockResponse::Acquired { ref lock } = resp {
         pending.acquired_lease_id = Some(lock.lease_id);
-        pending.expires_at = Some(SystemTime::from(lock.expires_at));
+        pending.fallback_expires_at = Some(SystemTime::from(lock.expires_at));
         ledger.register_acquired(&resource, lock.lease_id, &pending.request_id);
     }
 

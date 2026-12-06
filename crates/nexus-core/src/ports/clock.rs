@@ -1,6 +1,7 @@
 //! `Clock` port for deterministic TTL, deadline, cooldown, and debounce testing (`ADR-001`).
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use chrono::{DateTime, Duration, Utc};
 
@@ -49,6 +50,34 @@ impl Clock for FixedClock {
             .lock()
             .map(|guard| *guard)
             .unwrap_or_else(|poisoned| *poisoned.into_inner())
+    }
+}
+
+/// Real-time wall clock shifted by a dynamically adjustable millisecond offset for skew and
+/// fast-forward TTL integration tests (`REQ-064 R2/R3`).
+#[derive(Debug, Default)]
+pub struct OffsetClock {
+    offset_ms: AtomicI64,
+}
+
+impl OffsetClock {
+    /// Creates an offset clock starting at `Utc::now() + offset_ms`.
+    #[must_use]
+    pub const fn new(offset_ms: i64) -> Self {
+        Self {
+            offset_ms: AtomicI64::new(offset_ms),
+        }
+    }
+
+    /// Shifts the current clock offset by `delta_ms` milliseconds.
+    pub fn shift_ms(&self, delta_ms: i64) {
+        self.offset_ms.fetch_add(delta_ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for OffsetClock {
+    fn now_utc(&self) -> DateTime<Utc> {
+        Utc::now() + Duration::milliseconds(self.offset_ms.load(Ordering::SeqCst))
     }
 }
 

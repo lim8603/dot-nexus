@@ -1617,24 +1617,30 @@ impl LockService {
                                 return Ok(BusinessCheck::Rejected(err));
                             }
 
-                            let existing_row: Option<(i64, Option<String>)> = tx
+                            let existing_row: Option<(i64, Option<String>, String)> = tx
                                 .query_row(
-                                    "SELECT delivery_state, acquired_request_id
+                                    "SELECT delivery_state, acquired_request_id, expires_at
                                      FROM locks
                                      WHERE resource_name = ?1
                                        AND owner_worker_id = ?2
                                        AND lease_id = ?3",
                                     params![resource_owned, worker_id_owned, lease_i64],
-                                    |r| Ok((r.get(0)?, r.get(1)?)),
+                                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                                 )
                                 .optional()
                                 .map_err(map_sqlite_err)?;
 
-                            let Some((cur_state, _acquired_rid)) = existing_row else {
+                            let Some((cur_state, _acquired_rid, expires_at_str)) = existing_row
+                            else {
                                 return Ok(BusinessCheck::Allowed(ConfirmLockDeliveryResponse {
                                     confirmed: false,
+                                    remaining_ttl_ms: None,
                                 }));
                             };
+                            let expires_at = parse_utc_ts(&expires_at_str)?;
+                            let remaining_ttl_ms =
+                                u64::try_from((expires_at - now).num_milliseconds().max(0))
+                                    .unwrap_or(0);
 
                             match stage {
                                 ConfirmLockStage::Publishing => {
@@ -1662,7 +1668,10 @@ impl LockService {
                                             .unwrap_or(false);
                                         if is_cancelled {
                                             return Ok(BusinessCheck::Allowed(
-                                                ConfirmLockDeliveryResponse { confirmed: false },
+                                                ConfirmLockDeliveryResponse {
+                                                    confirmed: false,
+                                                    remaining_ttl_ms: None,
+                                                },
                                             ));
                                         }
                                         // For non-Published leases, require an active ref in
@@ -1686,6 +1695,7 @@ impl LockService {
                                                 return Ok(BusinessCheck::Allowed(
                                                     ConfirmLockDeliveryResponse {
                                                         confirmed: false,
+                                                        remaining_ttl_ms: None,
                                                     },
                                                 ));
                                             }
@@ -1746,6 +1756,7 @@ impl LockService {
 
                             Ok(BusinessCheck::Allowed(ConfirmLockDeliveryResponse {
                                 confirmed: true,
+                                remaining_ttl_ms: Some(remaining_ttl_ms),
                             }))
                         })()? {
                             BusinessCheck::Allowed(resp) => Ok(resp),
