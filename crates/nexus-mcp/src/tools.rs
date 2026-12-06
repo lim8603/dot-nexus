@@ -23,7 +23,7 @@ use crate::McpToolRegistry;
 use crate::client::{
     BOUNDED_WAIT_TIMEOUT_MARGIN, DEFAULT_REST_TIMEOUT, HubRestClient, validate_path_segment,
 };
-use crate::session::{McpSessionHandle, McpSessionState};
+use crate::session::{FreshTokenWait, McpSessionHandle, McpSessionState};
 
 const MAX_POST_BODY_BYTES: usize = 256 * 1024;
 const MAX_SLUG_BYTES: usize = 64;
@@ -528,6 +528,12 @@ const MAX_CONSECUTIVE_FRESH_BEFORE_RETRY: usize = 3;
 /// already finalized via explicit `release_lock` or `renew_lock` (`REQ-064 R4`).
 const MAX_SUPERSEDED_LEASE_TOMBSTONES: usize = 4_096;
 
+/// Bounded wait window for a 401-rejected `dnx_c_` token to be replaced by a WS reconnect before
+/// terminating an unchanged-token rejection as permanent (`REQ-070 R1`). When a live WS loop is
+/// active, `notify_token_unauthorized` drops a half-open socket into `Connecting` immediately so
+/// hub-restart recovery continues across the entire 5-second boot grace (up to `lease_deadline`).
+const SAME_TOKEN_UNAUTHORIZED_MAX_WAIT: Duration = Duration::from_millis(1_500);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PublishEntryState {
     /// Queued in `fresh_queue` or `retry_queue`, ready for the next free attempt slot.
@@ -560,10 +566,11 @@ struct PublishEntry {
     drain_woken: bool,
     cancel: CancellationToken,
     lease_deadline: Option<tokio::time::Instant>,
-    /// Last `dnx_c_` token that received HTTP 401 while still reported as active (`REQ-069 R1`):
-    /// a second consecutive 401 on the exact same still-active token terminates as authoritative
-    /// auth rejection, whereas a token replaced after hub restart / WS reconnect keeps retrying.
+    /// Last `dnx_c_` token that received HTTP 401 on this entry (`REQ-069 R1`, `REQ-070 R1`):
+    /// retries wait for a fresh token instead of immediately hammering the hub with the same
+    /// rejected token, while an unchanged token terminates after `SAME_TOKEN_UNAUTHORIZED_MAX_WAIT`.
     last_unauthorized_token: Option<SecretToken>,
+    last_unauthorized_since: Option<tokio::time::Instant>,
 }
 
 /// Session-scoped coordinator for ALL post-newline `stage = published` finalizations — from the
@@ -665,6 +672,7 @@ impl PublishFinalizerPool {
                     existing.pending.request_id = pending.request_id.clone();
                     if existing.pending.conn_token.expose() != pending.conn_token.expose() {
                         existing.last_unauthorized_token = None;
+                        existing.last_unauthorized_since = None;
                     }
                     existing.pending.conn_token = pending.conn_token.clone();
                     existing.pending.lease_deadline = existing.lease_deadline;
@@ -692,6 +700,7 @@ impl PublishFinalizerPool {
                     cancel,
                     lease_deadline,
                     last_unauthorized_token: None,
+                    last_unauthorized_since: None,
                 },
             );
             inner.fresh_queue.push_back(key);
@@ -770,9 +779,56 @@ impl PublishFinalizerPool {
                 }
 
                 // Step 1: Resolve connection token (always prefer the latest live WS `dnx_c_`
-                // token when connected; bounded by `lease_deadline` on retries, `REQ-065 R3`,
-                // `REQ-069 R1`).
-                let conn_token = if attempt == 0 {
+                // token when connected; if a previous attempt received 401 on `stale_tok`, wait
+                // for token replacement / WS reconnect instead of immediately resending the same
+                // rejected token, `REQ-065 R3`, `REQ-069 R1`, `REQ-070 R1`).
+                let conn_token = if let Some((stale_tok, stale_since)) =
+                    pool.snapshot_unauthorized_token(&key, task_id)
+                {
+                    let wait_budget = ready_timeout.min(Duration::from_secs(2));
+                    let remaining_same_wait =
+                        SAME_TOKEN_UNAUTHORIZED_MAX_WAIT.saturating_sub(stale_since.elapsed());
+                    let bounded_wait = initial_remaining
+                        .map_or(wait_budget, |rem| wait_budget.min(rem))
+                        .min(remaining_same_wait.max(Duration::from_millis(50)));
+                    let wait_cancel = entry_cancel.child_token();
+                    let wait_outcome = tokio::select! {
+                        biased;
+                        () = entry_cancel.cancelled() => {
+                            wait_cancel.cancel();
+                            return AttemptOutcome::Cancelled;
+                        }
+                        () = sleep_until_opt(initial_deadline), if initial_deadline.is_some() => {
+                            wait_cancel.cancel();
+                            return AttemptOutcome::DeadlineReached;
+                        }
+                        res = session.wait_for_fresh_conn_token_after(
+                            &stale_tok,
+                            bounded_wait,
+                            &wait_cancel,
+                        ) => res,
+                    };
+                    match wait_outcome {
+                        FreshTokenWait::Fresh(tok) => {
+                            pool.clear_unauthorized_token(&key, task_id);
+                            tok
+                        }
+                        FreshTokenWait::ConnectingTimeout => {
+                            // Background WS already transitioned to `Connecting` (e.g. hub
+                            // restart in progress): release slot and retry within `lease_deadline`.
+                            return AttemptOutcome::TransientFailure;
+                        }
+                        FreshTokenWait::UnchangedTimeout => {
+                            if stale_since.elapsed() >= SAME_TOKEN_UNAUTHORIZED_MAX_WAIT {
+                                return AttemptOutcome::Finished;
+                            }
+                            session.notify_token_unauthorized(&stale_tok);
+                            return AttemptOutcome::TransientFailure;
+                        }
+                        FreshTokenWait::FatalOrStopped => return AttemptOutcome::Finished,
+                        FreshTokenWait::Cancelled => return AttemptOutcome::Cancelled,
+                    }
+                } else if attempt == 0 {
                     match session.current_state() {
                         McpSessionState::Connected(active) => active.conn_token,
                         _ => fallback_token,
@@ -869,37 +925,38 @@ impl PublishFinalizerPool {
                             ErrorCode::ErrValidation | ErrorCode::ErrHumanPrivilegeRequired => {
                                 AttemptOutcome::Finished
                             }
-                            ErrorCode::ErrUnauthorized => match session.current_state() {
-                                McpSessionState::Fatal(_) | McpSessionState::Stopped => {
-                                    AttemptOutcome::Finished
-                                }
-                                McpSessionState::Connecting => {
-                                    // Hub restart / WS reconnect in progress: release slot and
-                                    // retry once the session obtains a fresh `dnx_c_` token
-                                    // (`REQ-069 R1`).
-                                    AttemptOutcome::TransientFailure
-                                }
-                                McpSessionState::Connected(active) => {
-                                    if active.conn_token.expose() != conn_token.expose() {
-                                        // Stale pre-restart/pre-reconnect token was already
-                                        // superseded by a fresh WS `dnx_c_` token (`REQ-069 R1`).
-                                        AttemptOutcome::TransientFailure
-                                    } else if pool.confirm_same_token_unauthorized(
-                                        &key,
-                                        task_id,
-                                        &conn_token,
-                                    ) {
-                                        // Exact same still-active `dnx_c_` token rejected twice:
-                                        // authoritative permanent auth failure.
+                            ErrorCode::ErrUnauthorized => {
+                                // Prompt the background WS loop to drop a half-open pre-restart
+                                // socket immediately if it still holds `conn_token` (`REQ-070 R1`).
+                                session.notify_token_unauthorized(&conn_token);
+                                match session.current_state() {
+                                    McpSessionState::Fatal(_) | McpSessionState::Stopped => {
                                         AttemptOutcome::Finished
-                                    } else {
-                                        // First 401 on the currently reported token: allow one
-                                        // backoff retry in case hub restart disconnect has not
-                                        // transitioned `session` to `Connecting`/`Connected(new)` yet.
+                                    }
+                                    McpSessionState::Connecting => {
+                                        pool.record_unauthorized_token(&key, task_id, &conn_token);
                                         AttemptOutcome::TransientFailure
                                     }
+                                    McpSessionState::Connected(active) => {
+                                        if active.conn_token.expose() != conn_token.expose() {
+                                            // Already superseded by a fresh WS `dnx_c_` token.
+                                            pool.clear_unauthorized_token(&key, task_id);
+                                            AttemptOutcome::TransientFailure
+                                        } else {
+                                            // Record the rejected token so the next attempt waits
+                                            // for WS reconnect / token replacement (up to
+                                            // `SAME_TOKEN_UNAUTHORIZED_MAX_WAIT`) rather than
+                                            // immediately dropping on stale `Connected` state.
+                                            pool.record_unauthorized_token(
+                                                &key,
+                                                task_id,
+                                                &conn_token,
+                                            );
+                                            AttemptOutcome::TransientFailure
+                                        }
+                                    }
                                 }
-                            },
+                            }
                             _ => AttemptOutcome::TransientFailure,
                         }
                     }
@@ -1090,32 +1147,57 @@ impl PublishFinalizerPool {
         }
     }
 
-    /// Records a 401 rejection on the currently active `conn_token` (`REQ-069 R1`).
-    /// Returns `true` when the exact same token was already rejected once on this entry
-    /// (confirming an authoritative auth rejection), or `false` on the first 401 (allowing one
-    /// retry in case a hub restart has not yet transitioned the background WS session state).
-    fn confirm_same_token_unauthorized(
+    fn snapshot_unauthorized_token(
+        &self,
+        key: &(String, u64),
+        task_id: u64,
+    ) -> Option<(SecretToken, tokio::time::Instant)> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner
+            .entries
+            .get(key)
+            .filter(|e| e.task_id == task_id)
+            .and_then(|e| {
+                Some((
+                    e.last_unauthorized_token.clone()?,
+                    e.last_unauthorized_since?,
+                ))
+            })
+    }
+
+    fn record_unauthorized_token(
         &self,
         key: &(String, u64),
         task_id: u64,
         conn_token: &SecretToken,
-    ) -> bool {
+    ) {
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(entry) = inner.entries.get_mut(key).filter(|e| e.task_id == task_id) else {
-            return true;
-        };
-        if entry
-            .last_unauthorized_token
-            .as_ref()
-            .is_some_and(|prev| prev.expose() == conn_token.expose())
-        {
-            true
-        } else {
-            entry.last_unauthorized_token = Some(conn_token.clone());
-            false
+        if let Some(entry) = inner.entries.get_mut(key).filter(|e| e.task_id == task_id) {
+            let same = entry
+                .last_unauthorized_token
+                .as_ref()
+                .is_some_and(|prev| prev.expose() == conn_token.expose());
+            if !same {
+                entry.last_unauthorized_token = Some(conn_token.clone());
+                entry.last_unauthorized_since = Some(tokio::time::Instant::now());
+            }
+        }
+    }
+
+    fn clear_unauthorized_token(&self, key: &(String, u64), task_id: u64) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = inner.entries.get_mut(key).filter(|e| e.task_id == task_id) {
+            entry.last_unauthorized_token = None;
+            entry.last_unauthorized_since = None;
         }
     }
 
@@ -2418,6 +2500,7 @@ mod tests {
                     cancel: stop_token.child_token(),
                     lease_deadline: Some(deadline),
                     last_unauthorized_token: None,
+                    last_unauthorized_since: None,
                 },
             );
             inner.fresh_queue.push_back(key);
@@ -2445,6 +2528,7 @@ mod tests {
                     cancel: stop_token.child_token(),
                     lease_deadline: Some(deadline),
                     last_unauthorized_token: None,
+                    last_unauthorized_since: None,
                 },
             );
             inner.retry_queue.push_back(key);
@@ -2534,15 +2618,21 @@ mod tests {
             stop_token,
         );
 
-        pool.wait_until_drained(Duration::from_secs(3)).await;
+        let t0 = tokio::time::Instant::now();
+        pool.wait_until_drained(Duration::from_secs(4)).await;
+        let elapsed = t0.elapsed();
         assert!(
             pool.inner.lock().unwrap().entries.is_empty(),
-            "repeated 401 on the exact same active token must terminate cleanly"
+            "unchanged-token 401 without session token replacement must terminate cleanly after bounded wait (elapsed={elapsed:?})"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(1_300) && elapsed < Duration::from_secs(3),
+            "unchanged-token 401 must wait the bounded SAME_TOKEN_UNAUTHORIZED_MAX_WAIT window before terminating (elapsed={elapsed:?})"
         );
         assert_eq!(
             hits.load(Ordering::SeqCst),
-            2,
-            "same-token 401 must allow at most 1 grace retry before authoritative termination"
+            1,
+            "same-token 401 must wait for token replacement rather than hammering the hub with duplicate stale-token requests"
         );
         server_task.abort();
     }

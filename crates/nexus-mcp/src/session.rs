@@ -107,8 +107,27 @@ pub(crate) struct McpSessionConfig {
 #[derive(Debug)]
 pub struct McpSessionHandle {
     state_rx: watch::Receiver<McpSessionState>,
+    revalidate_tx: watch::Sender<Option<SecretToken>>,
     shutdown: CancellationToken,
     task: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    _test_state_tx: Option<watch::Sender<McpSessionState>>,
+}
+
+/// Outcome of waiting for the background WS session to replace a 401-rejected `dnx_c_` token
+/// (`REQ-070 R1`).
+#[derive(Debug, Clone)]
+pub(crate) enum FreshTokenWait {
+    /// Background WS registered a new `dnx_c_` token distinct from `stale_token`.
+    Fresh(SecretToken),
+    /// Wait window elapsed while the background WS is actively reconnecting (`Connecting`).
+    ConnectingTimeout,
+    /// Wait window elapsed while the session still reported the exact same `stale_token`.
+    UnchangedTimeout,
+    /// Session terminated fatally (`Close 4001`/auth/conflict) or stopped on shutdown.
+    FatalOrStopped,
+    /// Caller's cancellation token fired.
+    Cancelled,
 }
 
 impl McpSessionHandle {
@@ -121,15 +140,19 @@ impl McpSessionHandle {
         let _ = build_ws_tls_connector(cfg.tls_ca.as_deref(), cfg.tls_pin.as_deref())?;
 
         let (state_tx, state_rx) = watch::channel(McpSessionState::Connecting);
+        let (revalidate_tx, revalidate_rx) = watch::channel(None);
         let task_shutdown = shutdown.clone();
         let task = tokio::spawn(async move {
-            run_session_loop(cfg, state_tx, task_shutdown).await;
+            run_session_loop(cfg, state_tx, revalidate_rx, task_shutdown).await;
         });
 
         Ok(Self {
             state_rx,
+            revalidate_tx,
             shutdown,
             task: Some(task),
+            #[cfg(test)]
+            _test_state_tx: None,
         })
     }
 
@@ -200,6 +223,68 @@ impl McpSessionHandle {
         }
     }
 
+    /// Notifies the background WS loop that `stale_token` was rejected with HTTP `401` by hub
+    /// REST (`REQ-070 R1`). If the currently active WS session still holds that exact token (e.g.,
+    /// a half-open pre-restart socket that has not observed TCP FIN/RST yet), the session closes
+    /// immediately and re-registers to obtain a fresh `dnx_c_` token (or observe `Fatal`). Late
+    /// notifications for an already-replaced token are ignored so reconnect storms cannot occur.
+    pub(crate) fn notify_token_unauthorized(&self, stale_token: &SecretToken) {
+        let _ = self.revalidate_tx.send(Some(stale_token.clone()));
+    }
+
+    /// Waits up to `timeout` for the background WS session to register a `dnx_c_` token distinct
+    /// from `stale_token` (or transition to `Fatal`/`Stopped`), enabling `PublishFinalizerPool`
+    /// to survive REST-vs-WS disconnect detection lag after hub restart without hammering the
+    /// hub with repeated stale-token 401s (`REQ-070 R1`).
+    pub(crate) async fn wait_for_fresh_conn_token_after(
+        &self,
+        stale_token: &SecretToken,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> FreshTokenWait {
+        let mut rx = self.state_rx.clone();
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        loop {
+            match rx.borrow_and_update().clone() {
+                McpSessionState::Connected(active)
+                    if active.conn_token.expose() != stale_token.expose() =>
+                {
+                    return FreshTokenWait::Fresh(active.conn_token);
+                }
+                McpSessionState::Fatal(_) | McpSessionState::Stopped => {
+                    return FreshTokenWait::FatalOrStopped;
+                }
+                McpSessionState::Connecting | McpSessionState::Connected(_) => {}
+            }
+
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return FreshTokenWait::Cancelled,
+                () = self.shutdown.cancelled() => return FreshTokenWait::FatalOrStopped,
+                () = tokio::time::sleep_until(deadline) => {
+                    return match rx.borrow().clone() {
+                        McpSessionState::Connected(active)
+                            if active.conn_token.expose() != stale_token.expose() =>
+                        {
+                            FreshTokenWait::Fresh(active.conn_token)
+                        }
+                        McpSessionState::Fatal(_) | McpSessionState::Stopped => {
+                            FreshTokenWait::FatalOrStopped
+                        }
+                        McpSessionState::Connecting => FreshTokenWait::ConnectingTimeout,
+                        McpSessionState::Connected(_) => FreshTokenWait::UnchangedTimeout,
+                    };
+                }
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return FreshTokenWait::FatalOrStopped;
+                    }
+                }
+            }
+        }
+    }
+
     /// Cancels the background session task and awaits clean WS close so the hub immediately
     /// releases any orphaned FIFO lock waiters.
     pub async fn close(mut self) {
@@ -214,17 +299,20 @@ impl McpSessionHandle {
     /// paths directly against a mock HTTP server (`REQ-067 R3`).
     #[cfg(test)]
     pub(crate) fn for_test_connected(conn_token: SecretToken) -> Self {
-        let (_state_tx, state_rx) = watch::channel(McpSessionState::Connected(ActiveMcpSession {
+        let (state_tx, state_rx) = watch::channel(McpSessionState::Connected(ActiveMcpSession {
             connection_id: "test-conn".to_owned(),
             conn_epoch: 1,
             conn_token,
             active_generation: 1,
             last_promoted_lock: None,
         }));
+        let (revalidate_tx, _revalidate_rx) = watch::channel(None);
         Self {
             state_rx,
+            revalidate_tx,
             shutdown: CancellationToken::new(),
             task: None,
+            _test_state_tx: Some(state_tx),
         }
     }
 }
@@ -254,6 +342,7 @@ enum ConnectedLoopOutcome {
 async fn run_session_loop(
     cfg: McpSessionConfig,
     state_tx: watch::Sender<McpSessionState>,
+    mut revalidate_rx: watch::Receiver<Option<SecretToken>>,
     shutdown: CancellationToken,
 ) {
     let instance_id = new_uuid_v7();
@@ -314,9 +403,15 @@ async fn run_session_loop(
                 );
                 let _ = state_tx.send(McpSessionState::Connected(active.clone()));
 
-                let loop_outcome =
-                    run_connected_session(&mut stream, &cfg, &mut active, &state_tx, &shutdown)
-                        .await;
+                let loop_outcome = run_connected_session(
+                    &mut stream,
+                    &cfg,
+                    &mut active,
+                    &state_tx,
+                    &mut revalidate_rx,
+                    &shutdown,
+                )
+                .await;
 
                 match loop_outcome {
                     ConnectedLoopOutcome::Shutdown => {
@@ -523,6 +618,7 @@ async fn run_connected_session(
     cfg: &McpSessionConfig,
     active: &mut ActiveMcpSession,
     state_tx: &watch::Sender<McpSessionState>,
+    revalidate_rx: &mut watch::Receiver<Option<SecretToken>>,
     shutdown: &CancellationToken,
 ) -> ConnectedLoopOutcome {
     let mut ping_interval = tokio::time::interval(cfg.ws_ping_interval);
@@ -533,12 +629,27 @@ async fn run_connected_session(
     heartbeat_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat_interval.tick().await;
 
+    // Discard any stale revalidation signal from a previous connection generation (`REQ-070 R1`).
+    let _ = revalidate_rx.borrow_and_update();
+
     let mut last_activity = tokio::time::Instant::now();
 
     loop {
         tokio::select! {
             biased;
             () = shutdown.cancelled() => return ConnectedLoopOutcome::Shutdown,
+            Ok(()) = revalidate_rx.changed() => {
+                let matches_active = revalidate_rx
+                    .borrow_and_update()
+                    .as_ref()
+                    .is_some_and(|tok| tok.expose() == active.conn_token.expose());
+                if matches_active {
+                    return ConnectedLoopOutcome::Disconnected(
+                        "hub REST rejected active conn_token with 401; forcing immediate WS reconnect"
+                            .to_owned(),
+                    );
+                }
+            }
             _ = ping_interval.tick() => {
                 if last_activity.elapsed() >= cfg.ws_pong_timeout {
                     return ConnectedLoopOutcome::Disconnected("WS pong timeout".to_owned());
