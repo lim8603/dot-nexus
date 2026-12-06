@@ -9406,3 +9406,192 @@ async fn mcp_req070_r1_hub_restart_401_before_ws_disconnect_triggers_reconnect_a
     drop(store2);
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+#[tokio::test]
+async fn mcp_req071_r2_persistent_rest_401_bounds_ws_reconnects_and_preserves_other_tools() {
+    // Persistent REST 401 regression (`REQ-071 R2`):
+    // Proxy forwards ALL real WS registrations (so every reconnect succeeds and issues a brand-new
+    // `dnx_c_` token) and all normal tools cleanly, while ALWAYS returning HTTP 401
+    // `ERR_UNAUTHORIZED` for `r71-r2-bad401`'s `stage="published"` even on newly rotated tokens!
+    // Verifies:
+    // 1. `PublishFinalizerPool` caps auth-recovery rotations to `MAX_UNAUTHORIZED_RECOVERIES_PER_ENTRY`
+    //    (2), so total `r71-r2-bad401` published attempts stop at `3` (`T1`, `T2`, `T3`) and total
+    //    WS upgrades stop at `3` (initial + 2 recoveries — NOT looping until 300s TTL!).
+    // 2. The shared WS session stabilizes on `T3` without further disconnects and serves subsequent
+    //    normal tools (`list_rooms`) and healthy locks (`r71-r2-healthy`) cleanly on that same
+    //    connection without triggering any extra WS reconnect!
+    let hub = TestHub::start(false).await;
+    let hub_addr = hub.addr;
+
+    let ws_upgrades = Arc::new(AtomicUsize::new(0));
+    let bad_pub_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind proxy");
+    let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+
+    let ws_c = Arc::clone(&ws_upgrades);
+    let bad_c = Arc::clone(&bad_pub_hits);
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut client_stream, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            let ws_i = Arc::clone(&ws_c);
+            let bad_i = Arc::clone(&bad_c);
+            tokio::spawn(async move {
+                let mut head = Vec::with_capacity(2048);
+                let mut byte = [0u8; 1];
+                while head.len() < 16 * 1024 {
+                    match client_stream.read(&mut byte).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {
+                            head.push(byte[0]);
+                            if head.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let head_str = String::from_utf8_lossy(&head);
+                let first_line = head_str.lines().next().unwrap_or("");
+                let content_len: usize = head_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.eq_ignore_ascii_case("content-length") {
+                            v.trim().parse().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                let is_ws = head_str
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("upgrade: websocket"));
+                if is_ws {
+                    ws_i.fetch_add(1, Ordering::SeqCst);
+                }
+                let mut req_body = Vec::new();
+                if !is_ws && content_len > 0 {
+                    req_body.resize(content_len, 0);
+                    if client_stream.read_exact(&mut req_body).await.is_err() {
+                        return;
+                    }
+                }
+                let body_str = String::from_utf8_lossy(&req_body);
+
+                let is_bad_pub = first_line.starts_with("POST /api/v1/locks/r71-r2-bad401/confirm")
+                    && body_str.contains("\"published\"");
+                if is_bad_pub {
+                    bad_i.fetch_add(1, Ordering::SeqCst);
+                    let resp_body =
+                        r#"{"error":{"code":"ERR_UNAUTHORIZED","message":"persistent 401"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = client_stream.write_all(resp.as_bytes()).await;
+                    let _ = client_stream.shutdown().await;
+                    return;
+                }
+
+                let Ok(mut upstream) = tokio::net::TcpStream::connect(hub_addr).await else {
+                    return;
+                };
+                let forwarded_head: Vec<u8> = if is_ws {
+                    head.clone()
+                } else {
+                    let mut out = String::new();
+                    for line in head_str.split("\r\n") {
+                        if line.is_empty() || line.to_ascii_lowercase().starts_with("connection:") {
+                            continue;
+                        }
+                        out.push_str(line);
+                        out.push_str("\r\n");
+                    }
+                    out.push_str("Connection: close\r\n\r\n");
+                    out.into_bytes()
+                };
+                if upstream.write_all(&forwarded_head).await.is_err() {
+                    return;
+                }
+                if !req_body.is_empty() && upstream.write_all(&req_body).await.is_err() {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream).await;
+            });
+        }
+    });
+
+    let mut cfg = McpServerConfig::with_defaults(format!("http://{proxy_addr}"), "mcp-r71-r2-w");
+    cfg.worker_token = Some(hub.worker_token.clone());
+    let mut client = McpClientHarness::spawn(cfg).await;
+    client.wait_connected().await;
+
+    // 1. Acquire `r71-r2-bad401` (long 300s TTL) whose `stage="published"` ALWAYS returns 401.
+    let acq_bad = client
+        .call_tool(
+            json!("r71-bad"),
+            "acquire_lock",
+            json!({ "resource": "r71-r2-bad401", "ttl_sec": 300, "wait_timeout_sec": 0 }),
+        )
+        .await;
+    assert_eq!(acq_bad["result"]["structuredContent"]["status"], "acquired");
+
+    // 2. Wait until the bounded 2 recovery rotations complete (3 total `published` attempts: T1,
+    //    T2, T3), then wait an extra 700ms and assert NO further attempts or WS reconnects occur!
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while bad_pub_hits.load(Ordering::SeqCst) < 3 && tokio::time::Instant::now() < wait_deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(700)).await;
+
+    let hits_after_settle = bad_pub_hits.load(Ordering::SeqCst);
+    let ws_after_settle = ws_upgrades.load(Ordering::SeqCst);
+    assert_eq!(
+        hits_after_settle, 3,
+        "persistent REST 401 MUST stop after initial attempt + 2 bounded recoveries (got {hits_after_settle})"
+    );
+    assert_eq!(
+        ws_after_settle, 3,
+        "persistent REST 401 MUST cap shared WS reconnects at 2 recoveries (3 total upgrades, got {ws_after_settle})"
+    );
+
+    // 3. Verify the shared WS session stayed connected on its final token and serves other tools
+    //    and healthy locks cleanly with ZERO additional WS reconnects!
+    let settled_token = match client.session_rx.borrow().clone() {
+        McpSessionState::Connected(active) => active.conn_token.expose().to_owned(),
+        other => panic!("shared WS session must remain Connected after cap, got {other:?}"),
+    };
+
+    let rooms = client
+        .call_tool(json!("r71-rooms"), "list_rooms", json!({}))
+        .await;
+    assert_eq!(rooms["result"]["isError"], false);
+
+    let acq_ok = client
+        .call_tool(
+            json!("r71-healthy"),
+            "acquire_lock",
+            json!({ "resource": "r71-r2-healthy", "ttl_sec": 300, "wait_timeout_sec": 0 }),
+        )
+        .await;
+    assert_eq!(acq_ok["result"]["structuredContent"]["status"], "acquired");
+
+    assert_eq!(
+        ws_upgrades.load(Ordering::SeqCst),
+        ws_after_settle,
+        "normal tools and healthy locks must reuse the preserved shared WS session with 0 extra reconnects"
+    );
+    match client.session_rx.borrow().clone() {
+        McpSessionState::Connected(active) => {
+            assert_eq!(active.conn_token.expose(), settled_token);
+        }
+        other => panic!("expected preserved Connected session, got {other:?}"),
+    }
+
+    client.close_stdin_and_join().await;
+    proxy_task.abort();
+    hub.shutdown().await;
+}

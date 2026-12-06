@@ -534,6 +534,11 @@ const MAX_SUPERSEDED_LEASE_TOMBSTONES: usize = 4_096;
 /// hub-restart recovery continues across the entire 5-second boot grace (up to `lease_deadline`).
 const SAME_TOKEN_UNAUTHORIZED_MAX_WAIT: Duration = Duration::from_millis(1_500);
 
+/// Maximum lifetime authentication-recovery rotations allowed per `PublishEntry` (`REQ-071 R2`):
+/// covers single (and even back-to-back) hub restarts while preventing a permanently-401 lock
+/// entry from repeatedly cycling the shared WS session and disrupting other tools or locks.
+const MAX_UNAUTHORIZED_RECOVERIES_PER_ENTRY: usize = 2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PublishEntryState {
     /// Queued in `fresh_queue` or `retry_queue`, ready for the next free attempt slot.
@@ -571,6 +576,10 @@ struct PublishEntry {
     /// rejected token, while an unchanged token terminates after `SAME_TOKEN_UNAUTHORIZED_MAX_WAIT`.
     last_unauthorized_token: Option<SecretToken>,
     last_unauthorized_since: Option<tokio::time::Instant>,
+    /// Lifetime count of HTTP 401 auth-recovery cycles consumed by this entry across token
+    /// generations (`REQ-071 R2`): capped at [`MAX_UNAUTHORIZED_RECOVERIES_PER_ENTRY`] so a
+    /// persistent REST 401 never repeatedly tears down the shared WS session.
+    unauthorized_recoveries: usize,
 }
 
 /// Session-scoped coordinator for ALL post-newline `stage = published` finalizations — from the
@@ -701,6 +710,7 @@ impl PublishFinalizerPool {
                     lease_deadline,
                     last_unauthorized_token: None,
                     last_unauthorized_since: None,
+                    unauthorized_recoveries: 0,
                 },
             );
             inner.fresh_queue.push_back(key);
@@ -925,38 +935,68 @@ impl PublishFinalizerPool {
                             ErrorCode::ErrValidation | ErrorCode::ErrHumanPrivilegeRequired => {
                                 AttemptOutcome::Finished
                             }
-                            ErrorCode::ErrUnauthorized => {
-                                // Prompt the background WS loop to drop a half-open pre-restart
-                                // socket immediately if it still holds `conn_token` (`REQ-070 R1`).
-                                session.notify_token_unauthorized(&conn_token);
-                                match session.current_state() {
-                                    McpSessionState::Fatal(_) | McpSessionState::Stopped => {
+                            ErrorCode::ErrUnauthorized => match session.current_state() {
+                                McpSessionState::Fatal(_) | McpSessionState::Stopped => {
+                                    AttemptOutcome::Finished
+                                }
+                                McpSessionState::Connecting => {
+                                    if pool.begin_unauthorized_recovery(
+                                        &key,
+                                        task_id,
+                                        &conn_token,
+                                        true,
+                                    ) {
+                                        AttemptOutcome::TransientFailure
+                                    } else {
+                                        tracing::error!(
+                                            resource = %resource,
+                                            lease_id,
+                                            "publish finalization exhausted unauthorized recovery budget; stopping retries"
+                                        );
                                         AttemptOutcome::Finished
                                     }
-                                    McpSessionState::Connecting => {
-                                        pool.record_unauthorized_token(&key, task_id, &conn_token);
-                                        AttemptOutcome::TransientFailure
-                                    }
-                                    McpSessionState::Connected(active) => {
-                                        if active.conn_token.expose() != conn_token.expose() {
-                                            // Already superseded by a fresh WS `dnx_c_` token.
-                                            pool.clear_unauthorized_token(&key, task_id);
+                                }
+                                McpSessionState::Connected(active) => {
+                                    if active.conn_token.expose() != conn_token.expose() {
+                                        // Already superseded by a fresh WS `dnx_c_` token: retry
+                                        // without triggering another WS reconnect, bounded by the
+                                        // per-entry lifetime recovery budget (`REQ-071 R2`).
+                                        if pool.begin_unauthorized_recovery(
+                                            &key,
+                                            task_id,
+                                            &conn_token,
+                                            false,
+                                        ) {
                                             AttemptOutcome::TransientFailure
                                         } else {
-                                            // Record the rejected token so the next attempt waits
-                                            // for WS reconnect / token replacement (up to
-                                            // `SAME_TOKEN_UNAUTHORIZED_MAX_WAIT`) rather than
-                                            // immediately dropping on stale `Connected` state.
-                                            pool.record_unauthorized_token(
-                                                &key,
-                                                task_id,
-                                                &conn_token,
+                                            tracing::error!(
+                                                resource = %resource,
+                                                lease_id,
+                                                "publish finalization exhausted unauthorized recovery budget across token rotations; stopping retries"
                                             );
-                                            AttemptOutcome::TransientFailure
+                                            AttemptOutcome::Finished
                                         }
+                                    } else if pool.begin_unauthorized_recovery(
+                                        &key,
+                                        task_id,
+                                        &conn_token,
+                                        true,
+                                    ) {
+                                        // Prompt the background WS loop to drop a half-open
+                                        // pre-restart socket immediately (`REQ-070 R1`, `REQ-071 R1/R2`)
+                                        // ONLY while this entry still has auth-recovery budget.
+                                        session.notify_token_unauthorized(&conn_token);
+                                        AttemptOutcome::TransientFailure
+                                    } else {
+                                        tracing::error!(
+                                            resource = %resource,
+                                            lease_id,
+                                            "publish finalization exhausted unauthorized recovery budget; preserving shared WS session and stopping retries"
+                                        );
+                                        AttemptOutcome::Finished
                                     }
                                 }
-                            }
+                            },
                             _ => AttemptOutcome::TransientFailure,
                         }
                     }
@@ -1168,17 +1208,28 @@ impl PublishFinalizerPool {
             })
     }
 
-    fn record_unauthorized_token(
+    /// Consumes one lifetime auth-recovery budget unit for this entry (`REQ-070 R1`, `REQ-071 R2`).
+    /// Returns `false` once [`MAX_UNAUTHORIZED_RECOVERIES_PER_ENTRY`] is exhausted so persistent
+    /// REST 401s stop retrying and NEVER keep cycling the shared WS session.
+    fn begin_unauthorized_recovery(
         &self,
         key: &(String, u64),
         task_id: u64,
         conn_token: &SecretToken,
-    ) {
+        wait_for_rotation: bool,
+    ) -> bool {
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = inner.entries.get_mut(key).filter(|e| e.task_id == task_id) {
+        let Some(entry) = inner.entries.get_mut(key).filter(|e| e.task_id == task_id) else {
+            return false;
+        };
+        if entry.unauthorized_recoveries >= MAX_UNAUTHORIZED_RECOVERIES_PER_ENTRY {
+            return false;
+        }
+        entry.unauthorized_recoveries = entry.unauthorized_recoveries.saturating_add(1);
+        if wait_for_rotation {
             let same = entry
                 .last_unauthorized_token
                 .as_ref()
@@ -1187,7 +1238,11 @@ impl PublishFinalizerPool {
                 entry.last_unauthorized_token = Some(conn_token.clone());
                 entry.last_unauthorized_since = Some(tokio::time::Instant::now());
             }
+        } else {
+            entry.last_unauthorized_token = None;
+            entry.last_unauthorized_since = None;
         }
+        true
     }
 
     fn clear_unauthorized_token(&self, key: &(String, u64), task_id: u64) {
@@ -2501,6 +2556,7 @@ mod tests {
                     lease_deadline: Some(deadline),
                     last_unauthorized_token: None,
                     last_unauthorized_since: None,
+                    unauthorized_recoveries: 0,
                 },
             );
             inner.fresh_queue.push_back(key);
@@ -2529,6 +2585,7 @@ mod tests {
                     lease_deadline: Some(deadline),
                     last_unauthorized_token: None,
                     last_unauthorized_since: None,
+                    unauthorized_recoveries: 0,
                 },
             );
             inner.retry_queue.push_back(key);

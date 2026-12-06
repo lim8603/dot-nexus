@@ -14,7 +14,7 @@
 
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use nexus_agent::tls::build_ws_tls_connector;
 use nexus_protocol::ws::{
     WorkerClientFrame, WorkerHeartbeatPayload, WorkerRegisterPayload, WorkerRegisteredPayload,
@@ -613,14 +613,17 @@ async fn connect_and_register(
     }
 }
 
-async fn run_connected_session(
-    ws_stream: &mut WorkerWsStream,
+async fn run_connected_session<S>(
+    ws_stream: &mut S,
     cfg: &McpSessionConfig,
     active: &mut ActiveMcpSession,
     state_tx: &watch::Sender<McpSessionState>,
     revalidate_rx: &mut watch::Receiver<Option<SecretToken>>,
     shutdown: &CancellationToken,
-) -> ConnectedLoopOutcome {
+) -> ConnectedLoopOutcome
+where
+    S: Sink<WsMessage, Error = WsError> + Stream<Item = Result<WsMessage, WsError>> + Unpin,
+{
     let mut ping_interval = tokio::time::interval(cfg.ws_ping_interval);
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping_interval.tick().await;
@@ -629,8 +632,19 @@ async fn run_connected_session(
     heartbeat_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat_interval.tick().await;
 
-    // Discard any stale revalidation signal from a previous connection generation (`REQ-070 R1`).
-    let _ = revalidate_rx.borrow_and_update();
+    // Inspect any pending revalidation signal on loop entry: discard stale signals from an older
+    // token generation, but immediately reconnect if the ALREADY-published `active.conn_token`
+    // was rejected with 401 right before entering this loop (`REQ-070 R1`, `REQ-071 R1`).
+    if revalidate_rx
+        .borrow_and_update()
+        .as_ref()
+        .is_some_and(|tok| tok.expose() == active.conn_token.expose())
+    {
+        return ConnectedLoopOutcome::Disconnected(
+            "hub REST rejected active conn_token with 401 before session loop entered; reconnecting"
+                .to_owned(),
+        );
+    }
 
     let mut last_activity = tokio::time::Instant::now();
 
@@ -654,14 +668,26 @@ async fn run_connected_session(
                 if last_activity.elapsed() >= cfg.ws_pong_timeout {
                     return ConnectedLoopOutcome::Disconnected("WS pong timeout".to_owned());
                 }
-                if !tokio::time::timeout(
-                    WS_WRITE_TIMEOUT,
-                    ws_stream.send(WsMessage::Ping(Vec::new().into())),
+                match send_ws_msg_interruptible(
+                    ws_stream,
+                    WsMessage::Ping(Vec::new().into()),
+                    &active.conn_token,
+                    revalidate_rx,
+                    shutdown,
                 )
                 .await
-                .is_ok_and(|r| r.is_ok())
                 {
-                    return ConnectedLoopOutcome::Disconnected("WS ping send failed".to_owned());
+                    WsSendOutcome::Sent => {}
+                    WsSendOutcome::Shutdown => return ConnectedLoopOutcome::Shutdown,
+                    WsSendOutcome::RevalidateDisconnect => {
+                        return ConnectedLoopOutcome::Disconnected(
+                            "hub REST rejected active conn_token with 401 during WS ping write; forcing immediate reconnect"
+                                .to_owned(),
+                        );
+                    }
+                    WsSendOutcome::Failed => {
+                        return ConnectedLoopOutcome::Disconnected("WS ping send failed".to_owned());
+                    }
                 }
             }
             _ = heartbeat_interval.tick() => {
@@ -676,8 +702,28 @@ async fn run_connected_session(
                 let Ok(encoded) = serde_json::to_string(&hb) else {
                     return ConnectedLoopOutcome::Disconnected("heartbeat serialize error".to_owned());
                 };
-                if !send_text_with_timeout(ws_stream, encoded).await {
-                    return ConnectedLoopOutcome::Disconnected("worker.heartbeat send failed".to_owned());
+                match send_ws_msg_interruptible(
+                    ws_stream,
+                    WsMessage::Text(encoded.into()),
+                    &active.conn_token,
+                    revalidate_rx,
+                    shutdown,
+                )
+                .await
+                {
+                    WsSendOutcome::Sent => {}
+                    WsSendOutcome::Shutdown => return ConnectedLoopOutcome::Shutdown,
+                    WsSendOutcome::RevalidateDisconnect => {
+                        return ConnectedLoopOutcome::Disconnected(
+                            "hub REST rejected active conn_token with 401 during heartbeat write; forcing immediate reconnect"
+                                .to_owned(),
+                        );
+                    }
+                    WsSendOutcome::Failed => {
+                        return ConnectedLoopOutcome::Disconnected(
+                            "worker.heartbeat send failed".to_owned(),
+                        );
+                    }
                 }
             }
             incoming = ws_stream.next() => match incoming {
@@ -686,14 +732,26 @@ async fn run_connected_session(
                 }
                 Some(Ok(WsMessage::Ping(payload))) => {
                     last_activity = tokio::time::Instant::now();
-                    if !tokio::time::timeout(
-                        WS_WRITE_TIMEOUT,
-                        ws_stream.send(WsMessage::Pong(payload)),
+                    match send_ws_msg_interruptible(
+                        ws_stream,
+                        WsMessage::Pong(payload),
+                        &active.conn_token,
+                        revalidate_rx,
+                        shutdown,
                     )
                     .await
-                    .is_ok_and(|r| r.is_ok())
                     {
-                        return ConnectedLoopOutcome::Disconnected("WS pong send failed".to_owned());
+                        WsSendOutcome::Sent => {}
+                        WsSendOutcome::Shutdown => return ConnectedLoopOutcome::Shutdown,
+                        WsSendOutcome::RevalidateDisconnect => {
+                            return ConnectedLoopOutcome::Disconnected(
+                                "hub REST rejected active conn_token with 401 during WS pong write; forcing immediate reconnect"
+                                    .to_owned(),
+                            );
+                        }
+                        WsSendOutcome::Failed => {
+                            return ConnectedLoopOutcome::Disconnected("WS pong send failed".to_owned());
+                        }
                     }
                 }
                 Some(Ok(WsMessage::Text(text))) => {
@@ -762,6 +820,56 @@ async fn run_connected_session(
     }
 }
 
+enum WsSendOutcome {
+    Sent,
+    Shutdown,
+    RevalidateDisconnect,
+    Failed,
+}
+
+/// Sends a WebSocket frame bounded by `WS_WRITE_TIMEOUT` while continuing to monitor BOTH
+/// `shutdown` and `revalidate_rx` (`REQ-071 R1`) so a stalled 5-second Ping/Pong/Heartbeat write
+/// on a half-open socket can NEVER delay a 401-triggered reconnect beyond `1.5s`.
+async fn send_ws_msg_interruptible<S>(
+    ws_stream: &mut S,
+    msg: WsMessage,
+    active_token: &SecretToken,
+    revalidate_rx: &mut watch::Receiver<Option<SecretToken>>,
+    shutdown: &CancellationToken,
+) -> WsSendOutcome
+where
+    S: Sink<WsMessage, Error = WsError> + Unpin,
+{
+    let send_fut = ws_stream.send(msg);
+    tokio::pin!(send_fut);
+    let timeout = tokio::time::sleep(WS_WRITE_TIMEOUT);
+    tokio::pin!(timeout);
+
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return WsSendOutcome::Shutdown,
+            Ok(()) = revalidate_rx.changed() => {
+                let matches_active = revalidate_rx
+                    .borrow_and_update()
+                    .as_ref()
+                    .is_some_and(|tok| tok.expose() == active_token.expose());
+                if matches_active {
+                    return WsSendOutcome::RevalidateDisconnect;
+                }
+            }
+            () = &mut timeout => return WsSendOutcome::Failed,
+            res = &mut send_fut => {
+                return if res.is_ok() {
+                    WsSendOutcome::Sent
+                } else {
+                    WsSendOutcome::Failed
+                };
+            }
+        }
+    }
+}
+
 async fn send_text_with_timeout(ws_stream: &mut WorkerWsStream, text: String) -> bool {
     tokio::time::timeout(
         WS_WRITE_TIMEOUT,
@@ -788,4 +896,132 @@ fn resolve_host_name() -> String {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "localhost".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+
+    use super::*;
+
+    /// Mock WS stream whose `poll_flush` stalls permanently once a Ping/Heartbeat write starts
+    /// (modeling a half-open socket blocked inside `WS_WRITE_TIMEOUT = 5s`, `REQ-071 R1`).
+    struct StalledWriteWsStream {
+        write_started: Arc<tokio::sync::Notify>,
+        started_notified: bool,
+    }
+
+    impl Stream for StalledWriteWsStream {
+        type Item = Result<WsMessage, WsError>;
+
+        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Pending
+        }
+    }
+
+    impl Sink<WsMessage> for StalledWriteWsStream {
+        type Error = WsError;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, _item: WsMessage) -> Result<(), Self::Error> {
+            if !self.started_notified {
+                self.started_notified = true;
+                self.write_started.notify_waiters();
+            }
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Pending
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn req071_r1_active_token_401_interrupts_stalled_ws_write_and_ignores_stale_token() {
+        let write_started = Arc::new(tokio::sync::Notify::new());
+        let mut stream = StalledWriteWsStream {
+            write_started: Arc::clone(&write_started),
+            started_notified: false,
+        };
+        let cfg = McpSessionConfig {
+            ws_url: "ws://127.0.0.1:0/ws/worker".to_owned(),
+            worker_id: "test-r71-r1".to_owned(),
+            display_name: "Test R71 R1".to_owned(),
+            worker_token: None,
+            tls_ca: None,
+            tls_pin: None,
+            ws_ping_interval: Duration::from_millis(20),
+            ws_pong_timeout: Duration::from_secs(15),
+            heartbeat_interval: Duration::from_secs(30),
+        };
+        let active_tok = SecretToken::from("dnx_c_active_gen".to_owned());
+        let mut active = ActiveMcpSession {
+            connection_id: "conn-r71".to_owned(),
+            conn_epoch: 2,
+            conn_token: active_tok.clone(),
+            active_generation: 1,
+            last_promoted_lock: None,
+        };
+        let (state_tx, _state_rx) = watch::channel(McpSessionState::Connected(active.clone()));
+        let (revalidate_tx, mut revalidate_rx) = watch::channel(None);
+        let shutdown = CancellationToken::new();
+
+        let task_shutdown = shutdown.clone();
+        let loop_task = tokio::spawn(async move {
+            run_connected_session(
+                &mut stream,
+                &cfg,
+                &mut active,
+                &state_tx,
+                &mut revalidate_rx,
+                &task_shutdown,
+            )
+            .await
+        });
+
+        // 1. Wait until `run_connected_session` is blocked INSIDE the 5-second WS Ping write.
+        tokio::time::timeout(Duration::from_secs(2), write_started.notified())
+            .await
+            .expect("WS ping write must start and stall");
+
+        // 2. Send a stale-generation token notification -> MUST be ignored while write remains active.
+        let _ = revalidate_tx.send(Some(SecretToken::from("dnx_c_older_gen".to_owned())));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !loop_task.is_finished(),
+            "stale-generation 401 notification MUST NOT interrupt an active WS write"
+        );
+
+        // 3. Send the CURRENT active token 401 notification -> MUST interrupt the stalled 5s WS
+        //    write immediately (<< 1.5s SAME_TOKEN_UNAUTHORIZED_MAX_WAIT) and return Disconnected!
+        let t0 = tokio::time::Instant::now();
+        let _ = revalidate_tx.send(Some(active_tok));
+        let outcome = tokio::time::timeout(Duration::from_millis(250), loop_task)
+            .await
+            .expect("active-token 401 MUST interrupt stalled 5s WS write promptly")
+            .expect("join run_connected_session");
+        let elapsed = t0.elapsed();
+        assert!(
+            matches!(outcome, ConnectedLoopOutcome::Disconnected(_)),
+            "expected Disconnected outcome on active-token 401 during stalled write (elapsed={elapsed:?})"
+        );
+    }
 }
