@@ -18,8 +18,8 @@
 | 협업 실행 모드 | solo |
 | 현재 Phase | Build |
 | 활성 Intent | `INT-001` |
-| 활성 Milestone | `MS-3` (`v0.1` 에이전트 진행 중 — `TASK-009` `Done`, `TASK-010` `Done`, `TASK-011` `Review` `REQ-067`) |
-| 활성 Task | `TASK-011` (`Review` — `REQ-066` R1~R3 전수 해소 `4862a64`, 양 feature Rust 240/240 통과 · `REQ-067` 재검증 발행) |
+| 활성 Milestone | `MS-3` (`v0.1` 에이전트 진행 중 — `TASK-009` `Done`, `TASK-010` `Done`, `TASK-011` `Review` `REQ-068`) |
+| 활성 Task | `TASK-011` (`Review` — `REQ-067` R1~R3 전수 해소 `94cdc06`, 양 feature Rust 242/242 통과 · `REQ-068` 재검증 발행) |
 | 상태 | Green |
 | 대화 언어 | 한국어 |
 | 작업 문서 언어 | 한국어 |
@@ -29,7 +29,7 @@
 | 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-12-05_002.md` |
 
 ### 한 줄 상태
-- **`MS-3` `TASK-011` (`dot-nexus mcp` stdio 서버 + 내부 WS 하트비트 + `v0.1` 기본 10종 MCP 툴) `REQ-066` R1~R3(Major 3 · Minor 0) 전수 해소(`4862a64`, 양 feature `fmt`/`clippy --locked` 경고 0건 · Rust 240/240 통과 · 회귀 +4) → 리뷰 세션(`cf934919-3d27-4dbb-9583-48829c302875`)으로 `REQ-067` 재검증 요청 진행 중.**
+- **`MS-3` `TASK-011` (`dot-nexus mcp` stdio 서버 + 내부 WS 하트비트 + `v0.1` 기본 10종 MCP 툴) `REQ-067` R1~R3(Major 2 · Minor 1) 전수 해소(`94cdc06`, 양 feature `fmt`/`clippy --locked` 경고 0건 · Rust 242/242 통과 · 회귀 +2 및 기존 2건 강화) → 리뷰 세션(`cf934919-3d27-4dbb-9583-48829c302875`)으로 `REQ-068` 재검증 요청 진행 중.**
 
 ### 현재 작업 스트림
 - **`MS-2` (`v0.1` 조율) 완료:** `TASK-006`(공유 자원 락 · Fencing Token · FIFO 원자 승격 · 복구 엔진) `Done` → `TASK-007`(동적 지휘자 · 마크다운 멘션 파서 · 방 턴 예산 · Kill Switch/Resume · `DispatchFence`/`WorkerOutboundGate` · `dot-nexus admin` CLI) `Done` → `TASK-008`(Web UI 좌측 락/FIFO 패널 · 상단 지휘자/턴예산/Kill Switch 바 · 우측 워커 기본 패널 연동 · WAL 단일 스냅샷 · `v6`/`v7` 리비전 순서 보장) `Done` (`REQ-046`). 다음 스트림: **`MS-3` (`v0.1` 에이전트 — `TASK-009`~`TASK-012`)**.
@@ -41,13 +41,13 @@
 
 | Task ID | 제목 | 담당 | 상태 | 마지막 갱신일 | 다음 액션 |
 |---|---|---|---|---|---|
-| `TASK-011` | `dot-nexus mcp` stdio JSON-RPC 2.0 서버 + 내부 WS 하트비트 + `v0.1` 기본 10종 MCP 툴(Bounded Wait + `lease_id`) 구현 | AI | Review | 2026-12-06 | `REQ-067` 재검증 결과(`Sage`, 리뷰 세션 `cf934919-3d27-4dbb-9583-48829c302875`) 수신·반입(`review.py pull`) 및 사인오프 확정 → 다음 `TASK-012`(2단계 원자적 컨텍스트 핸드오프) |
+| `TASK-011` | `dot-nexus mcp` stdio JSON-RPC 2.0 서버 + 내부 WS 하트비트 + `v0.1` 기본 10종 MCP 툴(Bounded Wait + `lease_id`) 구현 | AI | Review | 2026-12-06 | `REQ-068` 재검증 결과(`Sage`, 리뷰 세션 `cf934919-3d27-4dbb-9583-48829c302875`) 수신·반입(`review.py pull`) 및 사인오프 확정 → 다음 `TASK-012`(2단계 원자적 컨텍스트 핸드오프) |
 
 ---
 
 ## 다음 시작점
 
-1. **`MS-3` `TASK-011` (`dot-nexus mcp` stdio 서버 + 기본 10종 MCP 툴) `REQ-067` 재검증 수렴:** `REQ-066` 보류 지적 R1~R3(Major 3 · Minor 0)를 `4862a64` 및 `ADR-004`/`interface_contract.md` 동기화에서 전수 해소하고 회귀 4종(실제 CLI 개행 정체 1 + `nexus-mcp` 단위 1 + `mcp_server_e2e` 2)을 추가했다(양 feature `fmt`/`clippy --locked` 경고 0건 · Rust **240/240** 통과). `Sage` 리뷰 세션(`cf934919-3d27-4dbb-9583-48829c302875`)의 재검증 보고서 수신 후 `review.py pull`로 반입·처리해 `TASK-011`을 `Done` 확정하고 `TASK-012`(2단계 원자적 컨텍스트 핸드오프)로 이어간다.
+1. **`MS-3` `TASK-011` (`dot-nexus mcp` stdio 서버 + 기본 10종 MCP 툴) `REQ-068` 재검증 수렴:** `REQ-067` 보류 지적 R1~R3(Major 2 · Minor 1)를 `94cdc06` 및 `ADR-004`/`interface_contract.md` 동기화에서 전수 해소하고 회귀 2종 추가(실제 CLI EOF 선행 개행 정체 1 + 비-락 개행 정체 드레인 보존 1) 및 기존 2종 강화(실제 `PublishFinalizerPool` 교체 단위 + 260개 포화 강제 공정성)를 마쳤다(양 feature `fmt`/`clippy --locked` 경고 0건 · Rust **242/242** 통과). `Sage` 리뷰 세션(`cf934919-3d27-4dbb-9583-48829c302875`)의 재검증 보고서 수신 후 `review.py pull`로 반입·처리해 `TASK-011`을 `Done` 확정하고 `TASK-012`(2단계 원자적 컨텍스트 핸드오프)로 이어간다.
 2. **리뷰 왕복 자동화(Orca):** `REQ-NNN` 커밋·푸시 후 `orca.exe agent list --json`으로 `dot-nexus-review`(`sage/reviews`) 세션을 찾아 `orca.exe orchestration send --to "orca_session_id:<id>" --type question --body-file <파일>`로 직접 리뷰를 요청하고 응답 수신 후 `review.py pull`로 반입한다. (현재 활성 리뷰어 세션: `cf934919-3d27-4dbb-9583-48829c302875`, 기존 `3079bbed-4ec1-4523-aa37-f9a8065dfc44`는 마감됨)
 
 ### 이번 작업에서 다음에 읽을 문서
