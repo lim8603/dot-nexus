@@ -18,18 +18,18 @@
 | 협업 실행 모드 | solo |
 | 현재 Phase | Build |
 | 활성 Intent | `INT-001` |
-| 활성 Milestone | `MS-3` (`v0.1` 에이전트 진행 중 — `TASK-009` `Done`, `TASK-010` `Done`, `TASK-011` `Done`, 다음 `TASK-012`) |
-| 활성 Task | `TASK-012` 착수 대기 (`TASK-011` `REQ-072` 통과 권고 0/0/1 · 기준점 `2ace692` 전진 · Minor R1 보완 `0c11d8f` · 양 feature Rust 251/251 통과 `Done` 확정) |
+| 활성 Milestone | `MS-3` (`v0.1` 에이전트 진행 중 — `TASK-009` `Done`, `TASK-010` `Done`, `TASK-011` `Done`, `TASK-012` `Review` 대기) |
+| 활성 Task | `TASK-012` 구현·자체 검증 완료(양 feature Rust 264/264 · Web 29/29 · `fmt`/`clippy --locked` 경고 0건) — 커밋·푸시 및 `REQ-073` 독립 리뷰 발행 대기 |
 | 상태 | Green |
 | 대화 언어 | 한국어 |
 | 작업 문서 언어 | 한국어 |
 | 공식 산출물 문서 언어 | 영어 (소스코드·주석 영어) |
-| 마지막 갱신일 | 2026-12-06 |
+| 마지막 갱신일 | 2026-12-07 |
 | 마지막 갱신자 | AI |
 | 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-12-05_002.md` |
 
 ### 한 줄 상태
-- **`MS-3` `TASK-011` (`dot-nexus mcp` stdio 서버 + 내부 WS 하트비트 + `v0.1` 기본 10종 MCP 툴) `REQ-072` 통과 권고(Critical 0 · Major 0 · Minor 1 · 기준점 `2ace692` 전진) 수락 + Minor R1 보완(`0c11d8f`, 양 feature `fmt`/`clippy --locked` 경고 0건 · Rust 251/251 통과)으로 `Done` 확정 → 다음 `TASK-012`(2단계 원자적 컨텍스트 핸드오프) 착수 대기.**
+- **`MS-3` 마지막 작업 `TASK-012`(2단계 원자적 컨텍스트 핸드오프) 구현 및 자체 검증 완료(양 feature `fmt`/`clippy --locked` 경고 0건 · Rust 264/264 · Web Vitest 29/29 · `web/dist/` 53.20 kB gzip) → 커밋·푸시 및 `REQ-073` 독립 리뷰 발행 대기.**
 
 ### 현재 작업 스트림
 - **`MS-2` (`v0.1` 조율) 완료:** `TASK-006`(공유 자원 락 · Fencing Token · FIFO 원자 승격 · 복구 엔진) `Done` → `TASK-007`(동적 지휘자 · 마크다운 멘션 파서 · 방 턴 예산 · Kill Switch/Resume · `DispatchFence`/`WorkerOutboundGate` · `dot-nexus admin` CLI) `Done` → `TASK-008`(Web UI 좌측 락/FIFO 패널 · 상단 지휘자/턴예산/Kill Switch 바 · 우측 워커 기본 패널 연동 · WAL 단일 스냅샷 · `v6`/`v7` 리비전 순서 보장) `Done` (`REQ-046`). 다음 스트림: **`MS-3` (`v0.1` 에이전트 — `TASK-009`~`TASK-012`)**.
@@ -42,14 +42,14 @@
 | Task ID | 제목 | 담당 | 상태 | 마지막 갱신일 | 다음 액션 |
 |---|---|---|---|---|---|
 | `TASK-011` | `dot-nexus mcp` stdio JSON-RPC 2.0 서버 + 내부 WS 하트비트 + `v0.1` 기본 10종 MCP 툴(Bounded Wait + `lease_id`) 구현 | AI | Done | 2026-12-06 | `REQ-072` 사인오프(0/0/1 · 기준점 `2ace692` 전진) + Minor R1 보완(`0c11d8f`) 완료 — 다음 `TASK-012` 착수 |
-| `TASK-012` | 2단계 원자적 컨텍스트 핸드오프(`generation` 귀속 · `turn_count_in_gen` 초기화 · ACK 멱등 재응답 · `.cowork/` 연계) 구현 | AI | Planned | 2026-12-06 | `ADR-005`·`interface_contract.md` 기준 구현 및 구 세대 지연 완료 격리(`R4`)·커밋 전/후 크래시 복구·Web UI 원클릭 버튼 연동 검증 |
+| `TASK-012` | 2단계 원자적 컨텍스트 핸드오프(`generation` 귀속 · `turn_count_in_gen` 초기화 · ACK 멱등 재응답 · `.cowork/` 연계) 구현 | AI | Review | 2026-12-07 | 구현·자체 검증 완료(Rust 264/264 · Web 29/29 · 양 feature `fmt`/`clippy` 경고 0건) — 분리 커밋·푸시 및 `REQ-073` 독립 리뷰 발행 대기 |
 
 ---
 
 ## 다음 시작점
 
-1. **`MS-3` 마지막 작업 `TASK-012` (2단계 원자적 컨텍스트 핸드오프) 착수:** `TASK-011` (`dot-nexus mcp`)이 `REQ-072` 통과 권고(0/0/1 · 기준점 `2ace692` 전진) + Minor R1 보완(`0c11d8f`, 양 feature `fmt`/`clippy --locked` 경고 0건 · Rust **251/251** 통과)으로 `Done` 확정되었다. 이제 `ADR-005`와 `interface_contract.md` 기준으로 `TASK-012`(`generation` 귀속 · `turn_count_in_gen` 초기화 · ACK 멱등 재응답 · `.cowork/` 연계 · 구 세대 지연 완료 격리 `R4` · Web UI 원클릭 버튼 연동)를 구현해 `MS-3`를 마무리한다.
-2. **리뷰 왕복 자동화(Orca):** `REQ-NNN` 커밋·푸시 후 `orca.exe agent list --json`으로 `dot-nexus-review`(`sage/reviews`) 세션을 찾아 `orca.exe orchestration send --to "orca_session_id:<id>" --type question --body-file <파일>`로 직접 리뷰를 요청하고 응답 수신 후 `review.py pull`로 반입한다. (현재 활성 리뷰어 세션: `cf934919-3d27-4dbb-9583-48829c302875`, 기존 `3079bbed-4ec1-4523-aa37-f9a8065dfc44`는 마감됨)
+1. **`TASK-012` 분리 커밋·푸시 및 `REQ-073` 독립 리뷰 발행:** `TASK-012` 구현과 전체 검증(양 feature `fmt`/`clippy --locked` 경고 0건 · Rust **264/264** · Web Vitest **29/29** · `web/dist/` **53.20 kB gzip**)이 완료되었다. Human 승인 후 소스 코드와 `.cowork/` 문서를 분리 커밋·푸시하고 `REQ-073`을 발행해 독립 리뷰어(`Sage`) 검증을 거쳐 `MS-3`를 마무리한다.
+2. **리뷰 왕복 자동화(Orca):** `REQ-NNN` 커밋·푸시 후 `orca.exe agent list --json`으로 `dot-nexus-review`(`sage/reviews`) 세션을 찾아 `orca.exe orchestration send --to "orca_session_id:<id>" --type question --body-file <파일>`로 직접 리뷰를 요청하고 응답 수신 후 `review.py pull`로 반입한다. (현재 활성 리뷰어 세션: `56a32398-aaeb-42bf-869c-ba112e199ba1`, 기존 `cf934919-3d27-4dbb-9583-48829c302875`는 마감됨)
 
 ### 이번 작업에서 다음에 읽을 문서
 
@@ -137,6 +137,7 @@
 
 | 파일 | 변경 요약 | 관련 작업 |
 |---|---|---|
+| `crates/nexus-protocol/src/{types.rs,ws.rs}`, `crates/nexus-core/src/{domain/model.rs,infra/{fs.rs,store.rs},service/{auth.rs,dispatch.rs,handoff.rs,room.rs},state.rs,transport/{http.rs,ws.rs}}`, `crates/nexus-core/tests/context_handoff_protocol.rs`, `crates/nexus-agent/src/{daemon.rs,handoff.rs,lib.rs}`, `crates/nexus-agent/tests/context_handoff_e2e.rs`, `crates/nexus-cli/src/main.rs`, `web/src/{types.ts,lib/{api.ts,guardrails.ts,__tests__/coordination_panels.test.ts},state/store.ts,components/WorkersPanel.tsx}`, `web/dist/*`, `interface_contract.md` | `TASK-012` **구현·자체 검증 완료 (`Review` 대기)**: `POST /api/v1/workers/{worker_id}/handoff`(Human \| Room Leader Worker · `mcp_only` 409 수동 요약 힌트 · `Busy` 예약/`Idle` 즉시 `WorkerOutboundGate` FIFO 발송), `.nexus/handoffs/<worker_id>/<handoff_id>.md` `open_dir_nofollow` 임시파일→`sync_all`→원자 rename(롤백 정리 포함), Phase 1 5개 섹션 요약·`.cowork/` 조건부 감지 연계·방 최근 30건+직전 스냅샷 폴백, Phase 2 새 세션(`session_handle=None`) 부트스트랩 + 단일 `BEGIN IMMEDIATE` CAS 세대 전환(`#N→#N+1` · `context_pct=0` · `turn_count_in_gen=0` · `handoff_requested=0` · 시스템 공지·`announced_at` 확정 · 멱등 ACK 재응답), 커밋 전 크래시 재접속 `pending_handoff.summary_md` 복구, 부팅 복구 `announced_handoffs` 멱등 보정, 구 세대 지연 완료·하트비트 격리(`R4`), 임계치 자동 핸드오프(`80%`/`20턴`) + 보유 락 TTL 자동 연장, Web UI 원클릭 `Handoff` 버튼 + `/handoff @worker-id` 명령 + `handoff.updated` WS 반영, 양 feature `fmt`/`clippy --locked` 경고 0건 · **Rust 264/264** · **Web Vitest 29/29** · `web/dist/` **53.20 kB gzip** | `MS-3` · `TASK-012` (`Review`) |
 | `crates/nexus-mcp/src/{client.rs,lib.rs,server.rs,session.rs,tools.rs}`, `crates/nexus-mcp/tests/mcp_server_e2e.rs`, `crates/nexus-cli/{src/main.rs,tests/mcp_cli_stdio_e2e.rs}`, `crates/nexus-core/src/{ports/clock.rs,service/lock.rs,infra/store.rs}`, `ADR-004`, `interface_contract.md` | `TASK-011` **`Done`** (`REQ-072` 통과 권고 0/0/1 · 기준점 `2ace692` 전진 · Minor R1 즉시 보완 `0c11d8f`; `REQ-056`~`072` 전수 해소): `dot-nexus mcp` stdio JSON-RPC 2.0 서버 + 내부 `WS /ws/worker` 하트비트 + `v0.1` 기본 10종 MCP 툴(Bounded Wait + `lease_id`), 3단계 전달 확인(`Pending(0)/Publishing(1)/Published(2)` + `remaining_ttl_ms` 단조 기한), 전용 OS 스레드 `SyncStdoutWriter` 2단계 쓰기 + 락 보유 프레임 한정 실시간 `stalled_newline_abort` + 완료 통지 우선 채택·EOF 대기, `PublishFinalizerPool`(개별 시도 64 cap · 3:1 가중 공정 · 취소 엔트리 교체 · 401 시 `TokenRevalidateSignal` 유한 버퍼 32 + `send_ws_msg_interruptible` 즉시 반열림 재연결 · 엔트리당 인증 복구 상한 2회), 양 feature `fmt`/`clippy --locked` 경고 0건 · **Rust 251/251 통과** | `MS-3` · `TASK-011` (`Done`) |
 | `Cargo.toml`, `Cargo.lock`, `crates/nexus-agent/{Cargo.toml,src/{adapter.rs,lib.rs,daemon.rs,process.rs,adapters/{mod.rs,claude_code.rs,codex.rs,gemini.rs,openai_compatible.rs,generic_command.rs}},tests/agent_adapters.rs}`, `crates/nexus-cli/src/main.rs`, `interface_contract.md` | `TASK-010` **`Done`** (`REQ-055` 통과 권고 0/0/1 · 기준점 `a86442b` 전진 · Minor 1 보완 `fb6bc9a`): `process.rs`(Clean Env · `validate_and_canonicalize_worktree` · `ManagedChildGuard`) + 5종 어댑터(`ClaudeCode`/`Codex`/`Gemini`/`OpenAiCompatible`/`GenericCommand` + 6종 OS 읽기 전용 프로브) + 2단계 대기 세션 커밋/하트비트 지표 보존, 양 feature **Rust 189/189 통과** · `fmt`/`clippy --locked` 경고 0건 | `MS-3` · `TASK-010` (`Done`) |
 | `Cargo.lock`, `crates/nexus-protocol/src/{types.rs,ws.rs}`, `crates/nexus-core/src/{domain/model.rs,service/{auth.rs,dispatch.rs,mod.rs,room.rs,worker.rs},state.rs,transport/{http.rs,ws.rs}}`, `crates/nexus-core/tests/worker_ws_protocol.rs`, `crates/nexus-agent/{Cargo.toml,src/{daemon.rs,lib.rs,tls.rs,tombstone.rs},tests/worker_daemon_lifecycle.rs}`, `crates/nexus-cli/src/main.rs`, `interface_contract.md` | `TASK-009` **`Done`** (`REQ-051` 통과 권고 0/0/1 · 기준점 `858bb02` 전진 · Minor 1 즉시 보완 `ee22e49`; `REQ-047`~`050` 전수 해소): 허브 `WS /ws/worker` + `GET /api/v1/workers` + `WorkerService`(단일 `DispatchFence.read() -> WorkerOutboundGate -> HubStore` 등록·채널 연결 및 단일 슬롯 대기열 수거 `drain_next_queued_run`·오프라인 재접속 수거, 워커 UPSERT·중복 충돌 `409`/인수 티켓·`dnx_c_`·`rebound_runs`/`acknowledged_runs`(확정 상태 포함)/`acknowledged_run_ids`/`cancelled_run_ids`/`unknown_run_ids`·고아 `running` 정리, `run.acked` 커밋 확인·동일 연결 멱등성·256 KiB 초과/비유한 지표 결과 승인 실패 마감·`error.details.{run_id, retryable}`, 하트비트 `turn_count_in_gen = MAX(...)` 비역행, `4002` 포화 백프레셔 단절 vs `4001` 자격 폐기 분리, `R4` 세대 보호, `R7` 취소 완료 거부, `MessageStreamDelta` 중계·`ambient` 스트림 억제, `LockPromoted` 전달, 실패 요약 시스템 메시지) + `AgentDaemon`(WS/WSS `--tls-ca`/`--tls-pin` 서명·체인 검증, 비루프백 평문 차단, 어댑터 비유한 컨텍스트 지표·256 KiB 사전 검증, `in_flight_adapter_runs` 실제 종료 슬롯 분리·델타 큐/무제한 종료 채널 분리·`dropped_delta_count` 관측·`JoinHandle` 감독 태스크·`pending_dispatches` 직렬화, `run.acked`/`acknowledged_runs` 확인 전 결과·ID 보존 및 `Succeeded` 확정 전용 세션·지표 반영 + 재연결 `active_session_handle` 동기화·구 호환 ID 전용 확인 시 캐시 지표 초기화 + 라이브 소켓 확인 시한 백오프 재전송·확정 거절 정리·상한 초과 재연결 재조정, `5..=120s` `disconnect_grace` CLI/데몬 범위 검증 및 데드맨 취소, `1024/10m` `cancelled_run_ids` 툼스톤, `dot-nexus agent` CLI 배선, `up`/`hub` `StdoutLock` 데드락 수정), 양 feature **Rust 150/150 통과** · `fmt`/`clippy --locked` 경고 0건 · 최신 릴리즈 인증 `idle` 실측 유휴 RSS **10.20 MB**(Private **2.03 MB** `<= 20 MB`) | `MS-3` · `TASK-009` (`Done`) |
