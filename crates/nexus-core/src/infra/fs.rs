@@ -306,6 +306,202 @@ impl NexusDataDir {
         ensure_opened_file_non_link(&file)?;
         Ok(Some(file))
     }
+
+    /// Computes and validates the canonical relative summary path
+    /// `handoffs/<worker_id>/<handoff_id>.md` (`ADR-005`, `data_model.md` §3).
+    pub fn canonical_handoff_rel_path(
+        worker_id: &str,
+        handoff_id: &str,
+    ) -> Result<String, DomainError> {
+        Self::validate_single_segment(worker_id, "worker_id")?;
+        Self::validate_single_segment(handoff_id, "handoff_id")?;
+        if handoff_id.len() > 128 {
+            return Err(DomainError::validation(
+                "handoff_id exceeds maximum length of 128 bytes.",
+            ));
+        }
+        Ok(format!("handoffs/{worker_id}/{handoff_id}.md"))
+    }
+
+    /// Validates that a caller-supplied `summary_rel_path` matches the exact canonical path
+    /// `handoffs/<worker_id>/<handoff_id>.md` with zero path traversal.
+    pub fn validate_handoff_rel_path(
+        worker_id: &str,
+        handoff_id: &str,
+        summary_rel_path: &str,
+    ) -> Result<String, DomainError> {
+        let canonical = Self::canonical_handoff_rel_path(worker_id, handoff_id)?;
+        let normalized = summary_rel_path
+            .strip_prefix(".nexus/")
+            .unwrap_or(summary_rel_path);
+        if normalized != canonical {
+            return Err(DomainError::new(
+                ErrorCode::ErrPathTraversal,
+                format!("summary_rel_path must match '{canonical}'."),
+            ));
+        }
+        Ok(canonical)
+    }
+
+    /// Atomically persists a Phase 1 handoff summary markdown document under
+    /// `<root>/handoffs/<worker_id>/<handoff_id>.md` using `open_dir_nofollow`, temp file +
+    /// `sync_all` + handle-relative `rename` (`ADR-005`, `NFR-005`).
+    pub fn write_handoff_summary_atomic(
+        &self,
+        worker_id: &str,
+        handoff_id: &str,
+        summary_md: &str,
+        max_bytes: usize,
+    ) -> Result<String, DomainError> {
+        let canonical = Self::canonical_handoff_rel_path(worker_id, handoff_id)?;
+        if summary_md.len() > max_bytes {
+            return Err(DomainError::validation(format!(
+                "Handoff summary exceeds maximum size of {max_bytes} bytes."
+            )));
+        }
+        if summary_md.trim().is_empty() {
+            return Err(DomainError::validation(
+                "Handoff summary markdown cannot be empty.",
+            ));
+        }
+
+        std::fs::create_dir_all(&self.root).map_err(map_cap_dir_error)?;
+        ensure_dir_not_link(&self.root)?;
+        let Some(root_handle) = open_root_dir_handle(&self.root)? else {
+            return Err(DomainError::new(
+                ErrorCode::ErrInternal,
+                "Hub data directory disappeared while preparing handoff directory.",
+            ));
+        };
+
+        match root_handle.create_dir("handoffs") {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(map_cap_dir_error(err)),
+        }
+        let Some(handoffs_handle) = open_child_dir_no_link(&root_handle, "handoffs")? else {
+            return Err(DomainError::new(
+                ErrorCode::ErrInternal,
+                "Hub handoffs directory disappeared immediately after creation.",
+            ));
+        };
+
+        match handoffs_handle.create_dir(worker_id) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(map_cap_dir_error(err)),
+        }
+        let Some(worker_handle) = open_child_dir_no_link(&handoffs_handle, worker_id)? else {
+            return Err(DomainError::new(
+                ErrorCode::ErrInternal,
+                "Worker handoffs directory disappeared immediately after creation.",
+            ));
+        };
+
+        let file_name = format!("{handoff_id}.md");
+        match worker_handle.symlink_metadata(&file_name) {
+            Ok(meta) => {
+                if !meta.is_file() || meta.file_type().is_symlink() {
+                    return Err(DomainError::new(
+                        ErrorCode::ErrPathTraversal,
+                        "Handoff summary destination is not a regular file.",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(map_cap_dir_error(err)),
+        }
+
+        let tmp_name = format!(".{handoff_id}.{}.tmp", new_uuid_v7());
+        let mut file = Self::create_attachment_temp_file(&worker_handle, &tmp_name)?;
+        if let Err(err) = file
+            .write_all(summary_md.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            drop(file);
+            let _ = worker_handle.remove_file(&tmp_name);
+            return Err(map_cap_dir_error(err));
+        }
+        drop(file);
+
+        if let Err(err) = worker_handle.rename(&tmp_name, &worker_handle, &file_name) {
+            let _ = worker_handle.remove_file(&tmp_name);
+            return Err(map_cap_dir_error(err));
+        }
+
+        Ok(canonical)
+    }
+
+    /// Reads an existing handoff summary (`handoffs/<worker_id>/<handoff_id>.md`) via
+    /// capability handles (`open_dir_nofollow` + `FollowSymlinks::No` + regular non-link check).
+    pub fn read_handoff_summary_no_link(
+        &self,
+        worker_id: &str,
+        handoff_id: &str,
+        max_bytes: usize,
+    ) -> Result<Option<String>, DomainError> {
+        Self::canonical_handoff_rel_path(worker_id, handoff_id)?;
+
+        let Some(root_handle) = open_root_dir_handle(&self.root)? else {
+            return Ok(None);
+        };
+        let Some(handoffs_handle) = open_child_dir_no_link(&root_handle, "handoffs")? else {
+            return Ok(None);
+        };
+        let Some(worker_handle) = open_child_dir_no_link(&handoffs_handle, worker_id)? else {
+            return Ok(None);
+        };
+
+        let file_name = format!("{handoff_id}.md");
+        let mut opts = CapOpenOptions::new();
+        opts.read(true).follow(FollowSymlinks::No);
+        let file = match worker_handle.open_with(&file_name, &opts) {
+            Ok(f) => f.into_std(),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(map_cap_dir_error(err)),
+        };
+
+        ensure_opened_file_non_link(&file)?;
+        let mut buf = Vec::new();
+        let limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+        file.take(limit)
+            .read_to_end(&mut buf)
+            .map_err(map_cap_dir_error)?;
+        if buf.len() > max_bytes {
+            return Err(DomainError::validation(format!(
+                "Persisted handoff summary exceeds maximum size of {max_bytes} bytes."
+            )));
+        }
+        let text = String::from_utf8(buf).map_err(|_| {
+            DomainError::validation("Persisted handoff summary is not valid UTF-8.")
+        })?;
+        Ok(Some(text))
+    }
+
+    /// Best-effort capability-handle-bound removal of a newly written handoff summary file
+    /// when its companion SQLite Phase 1 registration transaction rolls back (`ADR-005`).
+    pub fn delete_handoff_summary_no_link(
+        &self,
+        worker_id: &str,
+        handoff_id: &str,
+    ) -> Result<(), DomainError> {
+        Self::canonical_handoff_rel_path(worker_id, handoff_id)?;
+        let Some(root_handle) = open_root_dir_handle(&self.root)? else {
+            return Ok(());
+        };
+        let Some(handoffs_handle) = open_child_dir_no_link(&root_handle, "handoffs")? else {
+            return Ok(());
+        };
+        let Some(worker_handle) = open_child_dir_no_link(&handoffs_handle, worker_id)? else {
+            return Ok(());
+        };
+        let file_name = format!("{handoff_id}.md");
+        match worker_handle.remove_file(&file_name) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(map_cap_dir_error(err)),
+        }
+    }
 }
 
 /// Opens a data directory root as a capability handle, returning `Ok(None)` if it does not exist.

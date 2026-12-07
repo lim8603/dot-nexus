@@ -23,6 +23,8 @@ import type {
   SetRoomBudgetRequest,
   SetRoomLeaderRequest,
   TransferLeaderRequest,
+  TriggerHandoffRequest,
+  TriggerHandoffResponse,
   UpdateHumanRequest,
   WorkerKickResponse,
 } from "../types";
@@ -30,12 +32,19 @@ import type {
 export class ApiClientError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly details?: Record<string, unknown>;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    details?: Record<string, unknown>,
+  ) {
     super(message);
     this.name = "ApiClientError";
     this.status = status;
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -47,6 +56,9 @@ async function parseErrorResponse(res: Response): Promise<ApiClientError> {
         res.status,
         body.error.code,
         body.error.message || res.statusText,
+        body.error.details && typeof body.error.details === "object"
+          ? (body.error.details as Record<string, unknown>)
+          : undefined,
       );
     }
   } catch {
@@ -365,5 +377,18 @@ export function adminKickWorker(workerId: string): Promise<WorkerKickResponse> {
   return requestJson<WorkerKickResponse>(
     `/api/v1/admin/workers/${encodeURIComponent(workerId)}/kick`,
     { method: "POST" },
+  );
+}
+
+export function triggerWorkerHandoff(
+  workerId: string,
+  req: TriggerHandoffRequest = {},
+): Promise<TriggerHandoffResponse> {
+  return requestJson<TriggerHandoffResponse>(
+    `/api/v1/workers/${encodeURIComponent(workerId)}/handoff`,
+    {
+      method: "POST",
+      body: JSON.stringify(req),
+    },
   );
 }

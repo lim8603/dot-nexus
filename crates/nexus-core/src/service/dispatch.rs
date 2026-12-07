@@ -1327,31 +1327,50 @@ impl DispatchService {
                     move |tx| -> Result<NextTxResult, DomainError> {
                         let now_str = format_utc_ts(clock_tx.now_utc());
 
-                        // 1. Confirm worker is online on the exact attached `connection_id`.
-                        let worker_db_conn: Option<(String, Option<String>)> = tx
+                        // 1. Confirm worker is online on the exact attached `connection_id` and
+                        //    fetch authoritative `active_generation` + `handoff_requested`.
+                        let worker_db_conn: Option<(String, Option<String>, i64, i64)> = tx
                             .query_row(
-                                "SELECT status, connection_id FROM workers WHERE worker_id = ?1",
+                                "SELECT status, connection_id, active_generation, handoff_requested
+                                 FROM workers
+                                 WHERE worker_id = ?1",
                                 params![worker_id_owned],
-                                |r| Ok((r.get(0)?, r.get(1)?)),
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                             )
                             .optional()
                             .map_err(map_sqlite_err)?;
 
-                        let is_live = matches!(
-                            worker_db_conn,
-                            Some((ref w_status, Some(ref db_cid)))
-                                if w_status != "offline" && db_cid == &attached_conn_id
-                        );
-                        if !is_live {
-                            return Ok(NextTxResult {
-                                outcome: NextStep::NotConnected,
-                                cancelled_ids: Vec::new(),
-                                run_updates: Vec::new(),
-                                worker_summary: None,
-                            });
-                        }
+                        let (active_gen, handoff_requested) = match worker_db_conn {
+                            Some((ref w_status, Some(ref db_cid), active_gen_i, handoff_req_i))
+                                if w_status != "offline" && db_cid == &attached_conn_id =>
+                            {
+                                (
+                                    u64::try_from(active_gen_i).unwrap_or(1).max(1),
+                                    handoff_req_i != 0,
+                                )
+                            }
+                            _ => {
+                                return Ok(NextTxResult {
+                                    outcome: NextStep::NotConnected,
+                                    cancelled_ids: Vec::new(),
+                                    run_updates: Vec::new(),
+                                    worker_summary: None,
+                                });
+                            }
+                        };
 
-                        // 2. Busy guard: never start a second run concurrently for the same worker.
+                        // 2. Busy / handoff guard: never start a second run concurrently or
+                        //    preempt a scheduled/pending two-phase context handoff (`ADR-005`).
+                        let has_pending_handoff: bool = tx
+                            .query_row(
+                                "SELECT EXISTS(
+                                     SELECT 1 FROM handoffs
+                                     WHERE worker_id = ?1 AND status = 'pending'
+                                 )",
+                                params![worker_id_owned],
+                                |r| r.get::<_, i64>(0).map(|v| v != 0),
+                            )
+                            .map_err(map_sqlite_err)?;
                         let has_running: bool = tx
                             .query_row(
                                 "SELECT EXISTS(
@@ -1362,7 +1381,7 @@ impl DispatchService {
                                 |r| r.get::<_, i64>(0).map(|v| v != 0),
                             )
                             .map_err(map_sqlite_err)?;
-                        if has_running {
+                        if has_running || handoff_requested || has_pending_handoff {
                             return Ok(NextTxResult {
                                 outcome: NextStep::Busy,
                                 cancelled_ids: Vec::new(),
@@ -1451,20 +1470,30 @@ impl DispatchService {
                                 continue;
                             }
 
-                            let payload = if let Some(builder) = build_opt.take() {
+                            let mut payload = if let Some(builder) = build_opt.take() {
                                 builder(tx, &cand_run_id)?
                             } else {
                                 unreachable!("builder consumed once upon first eligible run")
                             };
+                            // Bind the queued run to the worker's authoritative `active_generation`
+                            // at actual dispatch start so queued runs draining after a handoff
+                            // belong to generation `#N+1` (`ADR-005`, `R4`).
+                            payload.generation = active_gen;
 
                             let updated = tx
                                 .execute(
                                     "UPDATE worker_runs
                                      SET status = 'running',
                                          connection_id = ?1,
-                                         started_at = ?2
-                                     WHERE run_id = ?3 AND status = 'queued'",
-                                    params![attached_conn_id, now_str, cand_run_id],
+                                         generation = ?2,
+                                         started_at = ?3
+                                     WHERE run_id = ?4 AND status = 'queued'",
+                                    params![
+                                        attached_conn_id,
+                                        i64::try_from(active_gen).unwrap_or(1),
+                                        now_str,
+                                        cand_run_id
+                                    ],
                                 )
                                 .map_err(map_sqlite_err)?;
                             if updated != 1 {
@@ -1552,6 +1581,26 @@ impl DispatchService {
                 ),
             )
         })?
+    }
+
+    /// Enqueues a non-dispatch worker control frame (such as `handoff.trigger`) onto the worker's
+    /// active single-FIFO `WorkerOutboundGate` when the attached `connection_id` matches
+    /// `expected_connection_id` (`ADR-005`, `TASK-012`). Returns `Ok(true)` if enqueued, `Ok(false)`
+    /// if the connection changed, closed, or saturated.
+    pub async fn enqueue_worker_frame(
+        &self,
+        worker_id: &str,
+        expected_connection_id: &str,
+        frame: WorkerServerFrame,
+    ) -> Result<bool, DomainError> {
+        let _fence_read = self.dispatch_fence.read().await;
+        let gate_arc = self.gates.gate_for(worker_id);
+        let mut gate = gate_arc.lock().await;
+        gate.harvest_dead_outbound();
+        if gate.active_connection_id() != Some(expected_connection_id) {
+            return Ok(false);
+        }
+        Ok(gate.try_send_request(frame) == GateSendOutcome::Sent)
     }
 
     /// Cancels a single queued or running worker execution (`timeout` or `thread_cancelled`)

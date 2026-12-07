@@ -19,10 +19,14 @@ import {
   logoutSession,
   postMessage,
   transferRoomLeader,
+  triggerWorkerHandoff,
   uploadRoomFile,
   type ListMessagesOptions,
 } from "../lib/api";
-import { appendWorkerMentionToDraft } from "../lib/guardrails";
+import {
+  appendWorkerMentionToDraft,
+  parseHandoffSlashCommand,
+} from "../lib/guardrails";
 import { UiWsClient, type SessionProbeResult, type WsConnectionState } from "../lib/ws";
 import type {
   AttachmentDto,
@@ -43,6 +47,8 @@ import type {
   RoomSummary,
   SetRoomLeaderRequest,
   TransferLeaderRequest,
+  TriggerHandoffRequest,
+  TriggerHandoffResponse,
   UiServerFrame,
   WorkerKickResponse,
   WorkerSummary,
@@ -360,6 +366,9 @@ export const timelines = signal<Record<string, RoomTimelineState>>({});
 export const composers = signal<Record<string, RoomComposerState>>({});
 export const humansOnline = signal<HumanPresenceDto[]>([]);
 export const workers = signal<WorkerSummary[]>([]);
+export const workerHandoffStates = signal<
+  Record<string, { handoff_id: string; status: string }>
+>({});
 export const locks = signal<ResourceLockDto[]>([]);
 export const waiters = signal<LockWaiterDto[]>([]);
 export const killSwitch = signal<KillSwitchStateDto>({ global: false, rooms: [], revision: 0 });
@@ -514,6 +523,7 @@ function clearSessionSignals(notice: string | null): void {
   globalError.value = null;
   actionNotice.value = null;
   pendingControlAction.value = null;
+  workerHandoffStates.value = {};
   adminUsersModalOpen.value = false;
   sessionNotice.value = notice;
 }
@@ -659,6 +669,7 @@ export function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void 
           })
         : snap.rooms;
       workers.value = snap.workers;
+      workerHandoffStates.value = {};
       applyLockSnapshot(snap.locks, snap.waiters, snap.lock_revision, "ws");
       for (const r of snap.rooms) {
         roomSyncVersion.set(r.room_id, (roomSyncVersion.get(r.room_id) ?? 0) + 1);
@@ -736,6 +747,22 @@ export function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void 
     }
     case "kill_switch.updated": {
       applyKillSwitchState(frame.payload as KillSwitchStateDto);
+      break;
+    }
+    case "handoff.updated": {
+      const p = frame.payload as { worker_id: string; handoff_id: string; status: string };
+      const next = { ...workerHandoffStates.value };
+      if (p.status === "scheduled" || p.status === "pending") {
+        next[p.worker_id] = { handoff_id: p.handoff_id, status: p.status };
+      } else {
+        delete next[p.worker_id];
+        if (p.status === "completed") {
+          actionNotice.value = `Context handoff completed for @${p.worker_id}.`;
+        } else if (p.status === "failed") {
+          globalError.value = `Context handoff failed for @${p.worker_id}.`;
+        }
+      }
+      workerHandoffStates.value = next;
       break;
     }
     case "resync.required": {
@@ -1140,6 +1167,22 @@ export async function sendComposerMessage(
   const attIds = current.stagedAttachments.map((a) => a.attachment_id);
   if (!body.trim() && attIds.length === 0) return;
 
+  // Support `/handoff @worker-id [note]` directly in the room composer (`ADR-005`, `US-006 AC-1`).
+  if (attIds.length === 0) {
+    const handoffCmd = parseHandoffSlashCommand(body);
+    if (handoffCmd !== null) {
+      const res = await triggerWorkerHandoffAction(handoffCmd.workerId, {
+        trigger_kind: "manual",
+        note: handoffCmd.note,
+        room_id: roomId,
+      });
+      if (res !== null) {
+        composers.value = clearSentComposerStateForRoom(composers.value, roomId, []);
+      }
+      return;
+    }
+  }
+
   const startAuthGen = authGeneration;
   updateComposer(roomId, (prev) => ({ ...prev, sending: true, error: null }));
   try {
@@ -1493,6 +1536,60 @@ export async function kickWorkerAction(
     actionNotice.value = `Disconnected @${workerId} (epoch #${res.conn_epoch}).`;
     return res;
   } catch (err) {
+    handleApiFailure(err, startAuthGen);
+    return null;
+  } finally {
+    if (authGeneration === startAuthGen && pendingControlAction.value === actionKey) {
+      pendingControlAction.value = null;
+    }
+  }
+}
+
+export async function triggerWorkerHandoffAction(
+  workerId: string,
+  req: TriggerHandoffRequest = {},
+  triggerFn: typeof triggerWorkerHandoff = triggerWorkerHandoff,
+): Promise<TriggerHandoffResponse | null> {
+  if (me.value === null) return null;
+  const actionKey = `handoff:${workerId}`;
+  if (pendingControlAction.value !== null) return null;
+
+  const startAuthGen = authGeneration;
+  const startWorkerVer = workerSyncVersion.get(workerId) ?? 0;
+  pendingControlAction.value = actionKey;
+  globalError.value = null;
+  actionNotice.value = null;
+  try {
+    const payload: TriggerHandoffRequest = {
+      trigger_kind: req.trigger_kind ?? "manual",
+      ...(req.note ? { note: req.note } : {}),
+      room_id: req.room_id ?? activeRoomId.value,
+    };
+    const res = await triggerFn(workerId, payload);
+    if (authGeneration !== startAuthGen || me.value === null) return null;
+    workerHandoffStates.value = {
+      ...workerHandoffStates.value,
+      [workerId]: { handoff_id: res.handoff_id, status: res.status },
+    };
+    if ((workerSyncVersion.get(workerId) ?? 0) === startWorkerVer) {
+      workers.value = workers.value.map((w) =>
+        w.worker_id === workerId ? { ...w, handoff_requested: true } : w,
+      );
+    }
+    actionNotice.value =
+      res.status === "scheduled"
+        ? `Scheduled context handoff for @${workerId} (gen #${res.from_generation}) after current turn.`
+        : `Started context handoff for @${workerId} (gen #${res.from_generation} → #${res.from_generation + 1}).`;
+    return res;
+  } catch (err) {
+    if (
+      err instanceof ApiClientError &&
+      err.code === "ERR_HANDOFF_CONFLICT" &&
+      typeof err.details?.manual_summary_prompt === "string"
+    ) {
+      globalError.value = `${err.message} ${err.details.manual_summary_prompt}`;
+      return null;
+    }
     handleApiFailure(err, startAuthGen);
     return null;
   } finally {

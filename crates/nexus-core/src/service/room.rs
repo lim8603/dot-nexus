@@ -2429,7 +2429,7 @@ pub(crate) fn query_all_workers(
         .prepare(
             "SELECT worker_id, display_name, mode, adapter_kind, model_id,
                     supports_readonly_plan, status, active_generation,
-                    context_pct, context_metric_kind, host_name
+                    context_pct, context_metric_kind, host_name, handoff_requested
              FROM workers
              ORDER BY worker_id ASC",
         )
@@ -2475,6 +2475,7 @@ pub(crate) fn query_all_workers(
                 context_metric_kind: ctx_kind,
                 host_name: r.get(10)?,
                 skills: Vec::new(),
+                handoff_requested: r.get::<_, i64>(11)? != 0,
             })
         })
         .map_err(map_sqlite_err)?;
@@ -2513,7 +2514,7 @@ pub(crate) fn query_worker_by_id(
         .query_row(
             "SELECT worker_id, display_name, mode, adapter_kind, model_id,
                     supports_readonly_plan, status, active_generation,
-                    context_pct, context_metric_kind, host_name
+                    context_pct, context_metric_kind, host_name, handoff_requested
              FROM workers
              WHERE worker_id = ?1",
             params![worker_id],
@@ -2556,6 +2557,7 @@ pub(crate) fn query_worker_by_id(
                     context_metric_kind: ctx_kind,
                     host_name: r.get(10)?,
                     skills: Vec::new(),
+                    handoff_requested: r.get::<_, i64>(11)? != 0,
                 })
             },
         )

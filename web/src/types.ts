@@ -149,6 +149,21 @@ export interface WorkerSummary {
   context_metric_kind: ContextMetricKind | null;
   host_name: string;
   skills: string[];
+  handoff_requested?: boolean;
+}
+
+export type HandoffTriggerKind = "manual" | "boundary" | "threshold";
+
+export interface TriggerHandoffRequest {
+  trigger_kind?: HandoffTriggerKind;
+  note?: string;
+  room_id?: string;
+}
+
+export interface TriggerHandoffResponse {
+  handoff_id: string;
+  status: "scheduled" | "pending" | string;
+  from_generation: number;
 }
 
 export interface ResourceLockDto {
@@ -252,6 +267,10 @@ export type UiServerFrame =
       payload: { locks: ResourceLockDto[]; waiters: LockWaiterDto[] };
     }
   | { type: "kill_switch.updated"; payload: KillSwitchStateDto }
+  | {
+      type: "handoff.updated";
+      payload: { worker_id: string; handoff_id: string; status: string };
+    }
   | {
       type: "resync.required";
       payload: { skipped_events: number; reason: string };

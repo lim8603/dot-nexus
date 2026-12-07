@@ -1,9 +1,98 @@
-//! Two-phase atomic context handoff service (`ADR-005`, `TASK-012`).
+//! Two-phase atomic context handoff service (`ADR-005`, `FR-009`, `US-006`, `TASK-012`).
+//!
+//! Coordinates:
+//! - `POST /api/v1/workers/{worker_id}/handoff` (`Human | Room Leader Worker`, `mcp_only` 409 hint,
+//!   `Busy` scheduling vs `Idle` immediate `handoff.trigger` delivery via `WorkerOutboundGate`),
+//! - Phase 1 durable persistence (`.nexus/handoffs/<worker_id>/<handoff_id>.md` atomic write +
+//!   SQLite `handoffs(status = 'pending')`),
+//! - Phase 2 atomic generation transition (`#N -> #N+1`, `active_session_handle`, `context_pct = 0`,
+//!   `turn_count_in_gen = 0`, `handoff_requested = 0`, single room system announcement +
+//!   `announced_at` in one `BEGIN IMMEDIATE` transaction),
+//! - Phase 3 idempotent `handoff.commit` ACK replay without duplicate transitions or announcements.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
-use crate::infra::store::HubStore;
+use nexus_protocol::ws::WorkerServerFrame;
+use nexus_protocol::{
+    DomainError, ErrorCode, HandoffTriggerKind, MessageDto, TriggerHandoffRequest,
+    TriggerHandoffResponse, WorkerSummary, new_uuid_v7,
+};
+use rusqlite::{OptionalExtension, params};
+
+use crate::domain::auth::validate_worker_id;
+use crate::domain::model::{ActorContext, DEFAULT_ROOM_ID, DomainEvent, MAX_MESSAGE_BYTES};
+use crate::infra::fs::NexusDataDir;
+use crate::infra::store::{HubStore, format_utc_ts};
 use crate::ports::{Clock, EventPublisher};
+use crate::service::dispatch::DispatchService;
+use crate::service::room::{
+    insert_room_system_event_in_tx, query_messages_page, query_worker_by_id,
+    verify_active_worker_connection_in_tx,
+};
+use crate::service::worker::WorkerSessionIdentity;
+
+/// Maximum UTF-8 byte length for an optional handoff trigger note.
+const MAX_HANDOFF_NOTE_BYTES: usize = 2048;
+
+/// Maximum UTF-8 byte length for a backend `new_session_handle`.
+const MAX_SESSION_HANDLE_BYTES: usize = 512;
+
+/// Maximum UTF-8 byte length for a handoff failure diagnostic.
+const MAX_HANDOFF_ERROR_BYTES: usize = 2048;
+
+/// Maximum number of recent room messages attached to `handoff.trigger` for fallback & bootstrap
+/// (`ADR-005` Phase 1).
+const HANDOFF_RECENT_CONTEXT_LIMIT: i64 = 30;
+
+/// Manual structured summary prompt returned in `409 ERR_HANDOFF_CONFLICT` details when a caller
+/// attempts `/handoff` on an `mcp_only` worker whose LLM session lifecycle is not daemon-managed
+/// (`ADR-005` §4, `interface_contract.md` §2.5).
+pub const MANUAL_HANDOFF_SUMMARY_PROMPT: &str = "\
+This worker runs in `mcp_only` mode (session lifecycle is managed by your IDE/CLI host, not `dot-nexus agent`). \
+To hand off context manually, ask your active session to summarize its state using the 5 required sections:\n\
+## Goal\n\
+## Confirmed Decisions\n\
+## Changed Files & State\n\
+## Open Tasks\n\
+## Next Action\n\
+Then open a fresh host session and paste the summary as your opening context.";
+
+/// In-memory metadata for a scheduled or in-flight handoff trigger.
+#[derive(Debug, Clone)]
+struct ScheduledHandoff {
+    handoff_id: String,
+    trigger_kind: HandoffTriggerKind,
+    note: Option<String>,
+    room_id: String,
+    from_generation: u64,
+    /// Connection ID to which `handoff.trigger` has already been dispatched, or `None` while
+    /// deferred behind an active `Busy` run.
+    dispatched_connection_id: Option<String>,
+}
+
+/// Result returned by [`HandoffService::handle_phase1_saved`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Phase1SavedOutcome {
+    /// Handoff identifier.
+    pub handoff_id: String,
+    /// Source generation `#N`.
+    pub from_generation: u64,
+    /// Canonical relative summary path (`handoffs/<worker_id>/<handoff_id>.md`).
+    pub summary_rel_path: String,
+}
+
+/// Result returned by [`HandoffService::handle_commit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoffCommitOutcome {
+    /// Handoff identifier.
+    pub handoff_id: String,
+    /// New authoritative active generation `#N+1`.
+    pub active_generation: u64,
+    /// `true` when this commit was an idempotent ACK replay of an already-completed handoff.
+    pub was_idempotent: bool,
+}
 
 /// Service coordinating `#N -> #N+1` generation handoffs and idempotent commit acknowledgements.
 #[derive(Clone)]
@@ -11,20 +100,28 @@ pub struct HandoffService {
     store: Arc<HubStore>,
     clock: Arc<dyn Clock>,
     events: Arc<dyn EventPublisher>,
+    dispatch: DispatchService,
+    data_dir: NexusDataDir,
+    scheduled: Arc<Mutex<HashMap<String, ScheduledHandoff>>>,
 }
 
 impl HandoffService {
-    /// Creates a new `HandoffService`.
+    /// Creates a new `HandoffService` wired to `HubStore`, ports, `DispatchService`, and `.nexus/`.
     #[must_use]
     pub fn new(
         store: Arc<HubStore>,
         clock: Arc<dyn Clock>,
         events: Arc<dyn EventPublisher>,
+        dispatch: DispatchService,
+        data_dir: impl Into<PathBuf>,
     ) -> Self {
         Self {
             store,
             clock,
             events,
+            dispatch,
+            data_dir: NexusDataDir::new(data_dir),
+            scheduled: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -45,4 +142,1447 @@ impl HandoffService {
     pub fn events(&self) -> &Arc<dyn EventPublisher> {
         &self.events
     }
+
+    /// Handles `POST /api/v1/workers/{worker_id}/handoff` (`interface_contract.md` §2.5, `ADR-005`).
+    ///
+    /// Authorization: any authenticated Human (`Admin` | `Member`) or a connected Worker that
+    /// currently holds Room Leader status (`403 ERR_NOT_LEADER` otherwise).
+    ///
+    /// - Rejects `mcp_only` workers with `409 ERR_HANDOFF_CONFLICT` + manual summary prompt hint.
+    /// - Rejects offline workers or workers with an existing scheduled/pending handoff with `409`.
+    /// - Schedules `handoff_requested = 1` when `Busy` (`status = "scheduled"`), or immediately
+    ///   dispatches `handoff.trigger` via `WorkerOutboundGate` when `Idle` (`status = "pending"`).
+    pub async fn trigger_handoff(
+        &self,
+        actor: &ActorContext,
+        worker_id: &str,
+        req: TriggerHandoffRequest,
+    ) -> Result<TriggerHandoffResponse, DomainError> {
+        validate_worker_id(worker_id)?;
+        let note = normalize_optional_text(req.note, MAX_HANDOFF_NOTE_BYTES, "note")?;
+        let requested_room_id = req
+            .room_id
+            .map(|r| r.trim().to_owned())
+            .filter(|r| !r.is_empty());
+
+        let actor_owned = actor.clone();
+        let worker_id_owned = worker_id.to_owned();
+        let trigger_kind = req.trigger_kind;
+        let note_tx = note.clone();
+        let handoff_id = new_uuid_v7();
+        let handoff_id_tx = handoff_id.clone();
+        let clock_tx = Arc::clone(&self.clock);
+        let events_post = Arc::clone(&self.events);
+        let scheduled_post = Arc::clone(&self.scheduled);
+
+        struct ImmediateTriggerData {
+            connection_id: String,
+            recent_context: Vec<serde_json::Value>,
+            previous_handoff_id: Option<String>,
+        }
+        struct TriggerCommit {
+            handoff_id: String,
+            worker_id: String,
+            room_id: String,
+            from_generation: u64,
+            status_label: String,
+            worker_summary: Option<WorkerSummary>,
+            immediate: Option<ImmediateTriggerData>,
+        }
+
+        let commit = self
+            .store
+            .write_with_post_commit(
+                move |tx| -> Result<TriggerCommit, DomainError> {
+                    let now_str = format_utc_ts(clock_tx.now_utc());
+
+                    // 1. Verify caller authorization & resolve target room.
+                    let resolved_room_id = match &actor_owned {
+                        ActorContext::Human { .. } => {
+                            if let Some(ref rid) = requested_room_id {
+                                let exists: bool = tx
+                                    .query_row(
+                                        "SELECT EXISTS(SELECT 1 FROM rooms WHERE room_id = ?1)",
+                                        params![rid],
+                                        |r| r.get::<_, i64>(0).map(|v| v != 0),
+                                    )
+                                    .map_err(map_sqlite_err)?;
+                                if !exists {
+                                    return Err(DomainError::not_found(format!(
+                                        "Room '{rid}' was not found."
+                                    )));
+                                }
+                                rid.clone()
+                            } else {
+                                DEFAULT_ROOM_ID.to_owned()
+                            }
+                        }
+                        ActorContext::Worker {
+                            worker_id: caller_wid,
+                            connection_id,
+                            conn_epoch,
+                        } => {
+                            verify_active_worker_connection_in_tx(
+                                tx,
+                                caller_wid,
+                                connection_id,
+                                *conn_epoch,
+                            )?;
+                            if let Some(ref rid) = requested_room_id {
+                                let leader: Option<(String, Option<String>)> = tx
+                                    .query_row(
+                                        "SELECT leader_type, leader_id
+                                         FROM rooms
+                                         WHERE room_id = ?1",
+                                        params![rid],
+                                        |r| Ok((r.get(0)?, r.get(1)?)),
+                                    )
+                                    .optional()
+                                    .map_err(map_sqlite_err)?;
+                                let Some((ltype, lid)) = leader else {
+                                    return Err(DomainError::not_found(format!(
+                                        "Room '{rid}' was not found."
+                                    )));
+                                };
+                                if ltype != "worker" || lid.as_deref() != Some(caller_wid.as_str())
+                                {
+                                    return Err(DomainError::new(
+                                        ErrorCode::ErrNotLeader,
+                                        format!(
+                                            "Only a Human or the current leader of room '{rid}' can trigger handoff."
+                                        ),
+                                    ));
+                                }
+                                rid.clone()
+                            } else {
+                                let led_room: Option<String> = tx
+                                    .query_row(
+                                        "SELECT room_id
+                                         FROM rooms
+                                         WHERE leader_type = 'worker' AND leader_id = ?1
+                                         ORDER BY CASE WHEN room_id = ?2 THEN 0 ELSE 1 END, room_id ASC
+                                         LIMIT 1",
+                                        params![caller_wid, DEFAULT_ROOM_ID],
+                                        |r| r.get(0),
+                                    )
+                                    .optional()
+                                    .map_err(map_sqlite_err)?;
+                                led_room.ok_or_else(|| {
+                                    DomainError::new(
+                                        ErrorCode::ErrNotLeader,
+                                        "Only a Human or an active Room Leader worker can trigger handoff.",
+                                    )
+                                })?
+                            }
+                        }
+                    };
+
+                    // 2. Inspect target worker state.
+                    struct TargetWorkerRow {
+                        mode: String,
+                        status: String,
+                        connection_id: Option<String>,
+                        active_generation: u64,
+                        handoff_requested: bool,
+                    }
+                    let target: Option<TargetWorkerRow> = tx
+                        .query_row(
+                            "SELECT mode, status, connection_id, active_generation, handoff_requested
+                             FROM workers
+                             WHERE worker_id = ?1",
+                            params![worker_id_owned],
+                            |r| {
+                                let gen_i: i64 = r.get(3)?;
+                                Ok(TargetWorkerRow {
+                                    mode: r.get(0)?,
+                                    status: r.get(1)?,
+                                    connection_id: r.get(2)?,
+                                    active_generation: u64::try_from(gen_i).unwrap_or(1).max(1),
+                                    handoff_requested: r.get::<_, i64>(4)? != 0,
+                                })
+                            },
+                        )
+                        .optional()
+                        .map_err(map_sqlite_err)?;
+
+                    let Some(target) = target else {
+                        return Err(DomainError::not_found(format!(
+                            "Worker '@{worker_id_owned}' was not found."
+                        )));
+                    };
+
+                    if target.mode == "mcp_only" {
+                        return Err(DomainError::with_details(
+                            ErrorCode::ErrHandoffConflict,
+                            format!(
+                                "Worker '@{worker_id_owned}' runs in mcp_only mode and does not support daemon-managed context handoff."
+                            ),
+                            serde_json::json!({
+                                "worker_id": worker_id_owned,
+                                "worker_mode": "mcp_only",
+                                "manual_summary_prompt": MANUAL_HANDOFF_SUMMARY_PROMPT,
+                            }),
+                        ));
+                    }
+
+                    let Some(active_conn_id) = target
+                        .connection_id
+                        .filter(|_| target.status != "offline")
+                    else {
+                        return Err(DomainError::new(
+                            ErrorCode::ErrHandoffConflict,
+                            format!(
+                                "Worker '@{worker_id_owned}' is offline; cannot initiate context handoff."
+                            ),
+                        ));
+                    };
+
+                    let has_pending: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(
+                                 SELECT 1 FROM handoffs
+                                 WHERE worker_id = ?1 AND status = 'pending'
+                             )",
+                            params![worker_id_owned],
+                            |r| r.get::<_, i64>(0).map(|v| v != 0),
+                        )
+                        .map_err(map_sqlite_err)?;
+                    if has_pending || target.handoff_requested {
+                        return Err(DomainError::new(
+                            ErrorCode::ErrHandoffConflict,
+                            format!(
+                                "A context handoff is already scheduled or pending for '@{worker_id_owned}'."
+                            ),
+                        ));
+                    }
+
+                    let running_count: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM worker_runs
+                             WHERE worker_id = ?1 AND status = 'running'",
+                            params![worker_id_owned],
+                            |r| r.get(0),
+                        )
+                        .map_err(map_sqlite_err)?;
+                    let is_busy = target.status == "busy" || running_count > 0;
+
+                    tx.execute(
+                        "UPDATE workers
+                         SET handoff_requested = 1,
+                             updated_at = ?1
+                         WHERE worker_id = ?2",
+                        params![now_str, worker_id_owned],
+                    )
+                    .map_err(map_sqlite_err)?;
+
+                    let (status_label, immediate) = if is_busy {
+                        ("scheduled".to_owned(), None)
+                    } else {
+                        let recent_context = load_recent_handoff_context_in_tx(
+                            tx,
+                            &resolved_room_id,
+                            &worker_id_owned,
+                        )?;
+                        let previous_handoff_id =
+                            query_latest_completed_handoff_id_in_tx(tx, &worker_id_owned)?;
+                        (
+                            "pending".to_owned(),
+                            Some(ImmediateTriggerData {
+                                connection_id: active_conn_id,
+                                recent_context,
+                                previous_handoff_id,
+                            }),
+                        )
+                    };
+
+                    let worker_summary = query_worker_by_id(tx, &worker_id_owned)?;
+
+                    Ok(TriggerCommit {
+                        handoff_id: handoff_id_tx,
+                        worker_id: worker_id_owned,
+                        room_id: resolved_room_id,
+                        from_generation: target.active_generation,
+                        status_label,
+                        worker_summary,
+                        immediate,
+                    })
+                },
+                move |commit| {
+                    {
+                        let mut map = scheduled_post
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        map.insert(
+                            commit.worker_id.clone(),
+                            ScheduledHandoff {
+                                handoff_id: commit.handoff_id.clone(),
+                                trigger_kind,
+                                note: note_tx.clone(),
+                                room_id: commit.room_id.clone(),
+                                from_generation: commit.from_generation,
+                                dispatched_connection_id: commit
+                                    .immediate
+                                    .as_ref()
+                                    .map(|imm| imm.connection_id.clone()),
+                            },
+                        );
+                    }
+                    if let Some(worker) = &commit.worker_summary {
+                        events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
+                    }
+                    events_post.publish(DomainEvent::HandoffUpdated {
+                        worker_id: commit.worker_id.clone(),
+                        handoff_id: commit.handoff_id.clone(),
+                        status: commit.status_label.clone(),
+                    });
+                },
+            )
+            .await?;
+
+        if let Some(imm) = commit.immediate {
+            let previous_summary_md = if let Some(prev_id) = imm.previous_handoff_id {
+                self.read_summary_async(&commit.worker_id, &prev_id).await
+            } else {
+                None
+            };
+            let frame = WorkerServerFrame::HandoffTrigger {
+                handoff_id: commit.handoff_id.clone(),
+                trigger_kind: trigger_kind.as_str().to_owned(),
+                from_generation: commit.from_generation,
+                note,
+                recent_context: imm.recent_context,
+                previous_summary_md,
+            };
+            let sent = self
+                .dispatch
+                .enqueue_worker_frame(&commit.worker_id, &imm.connection_id, frame)
+                .await?;
+            if !sent {
+                // Roll back the pre-Phase-1 flag so the worker is not wedged if the socket
+                // closed between SQLite commit and FIFO enqueue.
+                self.revert_unsent_trigger(
+                    &commit.worker_id,
+                    &commit.handoff_id,
+                    &imm.connection_id,
+                )
+                .await;
+                return Err(DomainError::new(
+                    ErrorCode::ErrHandoffConflict,
+                    format!(
+                        "Worker '@{}' disconnected or its outbound queue saturated before handoff.trigger could be delivered.",
+                        commit.worker_id
+                    ),
+                ));
+            }
+        }
+
+        Ok(TriggerHandoffResponse {
+            handoff_id: commit.handoff_id,
+            status: commit.status_label,
+            from_generation: commit.from_generation,
+        })
+    }
+
+    /// Dispatches a deferred (`Busy`-scheduled) `handoff.trigger` as soon as `worker_id` has zero
+    /// `running` executions and no persisted `pending` handoff yet (`ADR-005` §2).
+    ///
+    /// Returns `Ok(true)` when a `handoff.trigger` was enqueued onto the worker's outbound gate.
+    pub async fn dispatch_scheduled_if_idle(&self, worker_id: &str) -> Result<bool, DomainError> {
+        let worker_id_owned = worker_id.to_owned();
+        let scheduled_snapshot: Option<ScheduledHandoff> = {
+            let map = self
+                .scheduled
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.get(worker_id).cloned()
+        };
+
+        struct DeferredCandidate {
+            connection_id: String,
+            active_generation: u64,
+            recent_context: Vec<serde_json::Value>,
+            previous_handoff_id: Option<String>,
+        }
+
+        let room_for_context = scheduled_snapshot
+            .as_ref()
+            .map_or_else(|| DEFAULT_ROOM_ID.to_owned(), |s| s.room_id.clone());
+
+        let candidate: Option<DeferredCandidate> = self
+            .store
+            .read(move |conn| {
+                let row: Option<(String, Option<String>, i64, i64)> = conn
+                    .query_row(
+                        "SELECT status, connection_id, active_generation, handoff_requested
+                         FROM workers
+                         WHERE worker_id = ?1",
+                        params![worker_id_owned],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()
+                    .map_err(map_sqlite_err)?;
+
+                let Some((status, Some(conn_id), active_gen_i, handoff_req_i)) = row else {
+                    return Ok(None);
+                };
+                if status == "offline" || handoff_req_i == 0 {
+                    return Ok(None);
+                }
+
+                let has_running: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM worker_runs
+                             WHERE worker_id = ?1 AND status = 'running'
+                         )",
+                        params![worker_id_owned],
+                        |r| r.get::<_, i64>(0).map(|v| v != 0),
+                    )
+                    .map_err(map_sqlite_err)?;
+                if has_running {
+                    return Ok(None);
+                }
+
+                let has_pending: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM handoffs
+                             WHERE worker_id = ?1 AND status = 'pending'
+                         )",
+                        params![worker_id_owned],
+                        |r| r.get::<_, i64>(0).map(|v| v != 0),
+                    )
+                    .map_err(map_sqlite_err)?;
+                if has_pending {
+                    return Ok(None);
+                }
+
+                let recent_context =
+                    load_recent_handoff_context_in_tx(conn, &room_for_context, &worker_id_owned)?;
+                let previous_handoff_id =
+                    query_latest_completed_handoff_id_in_tx(conn, &worker_id_owned)?;
+
+                Ok(Some(DeferredCandidate {
+                    connection_id: conn_id,
+                    active_generation: u64::try_from(active_gen_i).unwrap_or(1).max(1),
+                    recent_context,
+                    previous_handoff_id,
+                }))
+            })
+            .await?;
+
+        let Some(cand) = candidate else {
+            return Ok(false);
+        };
+
+        // Atomically claim dispatch ownership for `(worker_id, connection_id)` so concurrent
+        // completion/event handlers never emit duplicate `handoff.trigger` frames.
+        let claimed = {
+            let mut map = self
+                .scheduled
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let entry = map
+                .entry(worker_id.to_owned())
+                .or_insert_with(|| ScheduledHandoff {
+                    handoff_id: new_uuid_v7(),
+                    trigger_kind: HandoffTriggerKind::Manual,
+                    note: None,
+                    room_id: DEFAULT_ROOM_ID.to_owned(),
+                    from_generation: cand.active_generation,
+                    dispatched_connection_id: None,
+                });
+            if entry.dispatched_connection_id.as_deref() == Some(cand.connection_id.as_str()) {
+                return Ok(false);
+            }
+            entry.from_generation = cand.active_generation;
+            entry.dispatched_connection_id = Some(cand.connection_id.clone());
+            entry.clone()
+        };
+
+        let previous_summary_md = if let Some(prev_id) = cand.previous_handoff_id {
+            self.read_summary_async(worker_id, &prev_id).await
+        } else {
+            None
+        };
+        let frame = WorkerServerFrame::HandoffTrigger {
+            handoff_id: claimed.handoff_id.clone(),
+            trigger_kind: claimed.trigger_kind.as_str().to_owned(),
+            from_generation: cand.active_generation,
+            note: claimed.note.clone(),
+            recent_context: cand.recent_context,
+            previous_summary_md,
+        };
+
+        let sent = self
+            .dispatch
+            .enqueue_worker_frame(worker_id, &cand.connection_id, frame)
+            .await?;
+        if !sent {
+            let mut map = self
+                .scheduled
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = map.get_mut(worker_id) {
+                if entry.handoff_id == claimed.handoff_id {
+                    entry.dispatched_connection_id = None;
+                }
+            }
+            return Ok(false);
+        }
+
+        self.events.publish(DomainEvent::HandoffUpdated {
+            worker_id: worker_id.to_owned(),
+            handoff_id: claimed.handoff_id,
+            status: "pending".to_owned(),
+        });
+        Ok(true)
+    }
+
+    /// Processes `handoff.phase1_saved` (`ADR-005` Phase 1, `interface_contract.md` §3.2):
+    /// - Verifies active `(connection_id, conn_epoch)` and canonical `summary_rel_path`.
+    /// - Atomically writes `summary_md` (when provided) to `.nexus/handoffs/<worker_id>/<handoff_id>.md`.
+    /// - Persists `handoffs(status = 'pending', from_generation = N, to_generation = N + 1)`
+    ///   idempotently in SQLite.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_phase1_saved(
+        &self,
+        session: &WorkerSessionIdentity,
+        handoff_id: String,
+        conn_epoch: u64,
+        from_generation: u64,
+        summary_rel_path: String,
+        cowork_linked: bool,
+        trigger_kind_override: Option<HandoffTriggerKind>,
+        summary_md: Option<String>,
+    ) -> Result<Phase1SavedOutcome, DomainError> {
+        if conn_epoch != session.conn_epoch {
+            return Err(DomainError::new(
+                ErrorCode::ErrStaleConnection,
+                "handoff.phase1_saved conn_epoch does not match the active worker connection.",
+            ));
+        }
+        let canonical_rel_path = NexusDataDir::validate_handoff_rel_path(
+            &session.worker_id,
+            &handoff_id,
+            &summary_rel_path,
+        )?;
+        if from_generation == 0 {
+            return Err(DomainError::validation(
+                "handoff.phase1_saved from_generation must be >= 1.",
+            ));
+        }
+
+        // Pre-check DB state before performing any disk write so stale or completed frames never
+        // overwrite an existing summary file.
+        let wid_pre = session.worker_id.clone();
+        let cid_pre = session.connection_id.clone();
+        let hid_pre = handoff_id.clone();
+        enum PreCheck {
+            Proceed,
+            AlreadyPending(String),
+        }
+        let precheck = self
+            .store
+            .read(move |conn| -> Result<PreCheck, DomainError> {
+                let worker_row: Option<(String, Option<String>, i64, i64)> = conn
+                    .query_row(
+                        "SELECT status, connection_id, conn_epoch, active_generation
+                         FROM workers
+                         WHERE worker_id = ?1",
+                        params![wid_pre],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()
+                    .map_err(map_sqlite_err)?;
+
+                let active_gen = match worker_row {
+                    Some((status, Some(db_cid), db_epoch, active_gen_i))
+                        if status != "offline"
+                            && db_cid == cid_pre
+                            && u64::try_from(db_epoch).ok() == Some(conn_epoch) =>
+                    {
+                        u64::try_from(active_gen_i).unwrap_or(1).max(1)
+                    }
+                    _ => {
+                        return Err(DomainError::new(
+                            ErrorCode::ErrStaleConnection,
+                            "Worker connection is no longer active.",
+                        ));
+                    }
+                };
+
+                let existing: Option<(String, String, i64, String)> = conn
+                    .query_row(
+                        "SELECT worker_id, status, from_generation, summary_rel_path
+                         FROM handoffs
+                         WHERE handoff_id = ?1",
+                        params![hid_pre],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()
+                    .map_err(map_sqlite_err)?;
+                if let Some((db_wid, db_status, db_from_gen, db_path)) = existing {
+                    if db_wid != wid_pre {
+                        return Err(DomainError::new(
+                            ErrorCode::ErrHandoffConflict,
+                            format!("Handoff '{hid_pre}' belongs to another worker."),
+                        ));
+                    }
+                    if db_status == "pending"
+                        && u64::try_from(db_from_gen).ok() == Some(from_generation)
+                        && active_gen == from_generation
+                    {
+                        return Ok(PreCheck::AlreadyPending(db_path));
+                    }
+                    return Err(DomainError::new(
+                        ErrorCode::ErrHandoffConflict,
+                        format!(
+                            "Handoff '{hid_pre}' is already in status '{db_status}' (from_generation={db_from_gen})."
+                        ),
+                    ));
+                }
+
+                if active_gen != from_generation {
+                    return Err(DomainError::new(
+                        ErrorCode::ErrHandoffConflict,
+                        format!(
+                            "Active generation for '@{wid_pre}' is #{active_gen}, not #{from_generation}."
+                        ),
+                    ));
+                }
+
+                Ok(PreCheck::Proceed)
+            })
+            .await?;
+
+        if let PreCheck::AlreadyPending(existing_path) = precheck {
+            return Ok(Phase1SavedOutcome {
+                handoff_id,
+                from_generation,
+                summary_rel_path: existing_path,
+            });
+        }
+
+        // Persist summary markdown atomically to `.nexus/handoffs/<worker_id>/<handoff_id>.md`
+        // BEFORE registering `status = 'pending'` in SQLite (`ADR-005` Phase 1).
+        let wrote_summary_file = if let Some(md) = summary_md {
+            let fs_dir = self.data_dir.clone();
+            let wid_fs = session.worker_id.clone();
+            let hid_fs = handoff_id.clone();
+            tokio::task::spawn_blocking(move || {
+                fs_dir.write_handoff_summary_atomic(&wid_fs, &hid_fs, &md, MAX_MESSAGE_BYTES)
+            })
+            .await
+            .map_err(|err| {
+                DomainError::new(
+                    ErrorCode::ErrInternal,
+                    format!("Handoff summary write task failed: {err}"),
+                )
+            })??;
+            true
+        } else {
+            false
+        };
+
+        let resolved_trigger_kind = {
+            let map = self
+                .scheduled
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.get(&session.worker_id)
+                .filter(|s| s.handoff_id == handoff_id)
+                .map(|s| s.trigger_kind)
+                .or(trigger_kind_override)
+                .unwrap_or(HandoffTriggerKind::Threshold)
+        };
+
+        let worker_id = session.worker_id.clone();
+        let connection_id = session.connection_id.clone();
+        let handoff_id_tx = handoff_id.clone();
+        let rel_path_tx = canonical_rel_path.clone();
+        let clock_tx = Arc::clone(&self.clock);
+        let events_post = Arc::clone(&self.events);
+
+        struct Phase1Commit {
+            worker_id: String,
+            outcome: Phase1SavedOutcome,
+            worker_summary: Option<WorkerSummary>,
+            emit_events: bool,
+        }
+
+        let tx_res = self
+            .store
+            .write_with_post_commit(
+                move |tx| -> Result<Phase1Commit, DomainError> {
+                    verify_active_worker_connection_in_tx(
+                        tx,
+                        &worker_id,
+                        &connection_id,
+                        conn_epoch,
+                    )?;
+                    let now_str = format_utc_ts(clock_tx.now_utc());
+
+                    let active_gen_i: i64 = tx
+                        .query_row(
+                            "SELECT active_generation FROM workers WHERE worker_id = ?1",
+                            params![worker_id],
+                            |r| r.get(0),
+                        )
+                        .map_err(map_sqlite_err)?;
+                    let active_gen = u64::try_from(active_gen_i).unwrap_or(1).max(1);
+
+                    // Idempotent re-check inside `BEGIN IMMEDIATE`.
+                    let existing: Option<(String, String, i64, String)> = tx
+                        .query_row(
+                            "SELECT worker_id, status, from_generation, summary_rel_path
+                             FROM handoffs
+                             WHERE handoff_id = ?1",
+                            params![handoff_id_tx],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        )
+                        .optional()
+                        .map_err(map_sqlite_err)?;
+                    if let Some((db_wid, db_status, db_from_gen, db_path)) = existing {
+                        if db_wid == worker_id
+                            && db_status == "pending"
+                            && u64::try_from(db_from_gen).ok() == Some(from_generation)
+                            && active_gen == from_generation
+                        {
+                            return Ok(Phase1Commit {
+                                worker_id,
+                                outcome: Phase1SavedOutcome {
+                                    handoff_id: handoff_id_tx,
+                                    from_generation,
+                                    summary_rel_path: db_path,
+                                },
+                                worker_summary: None,
+                                emit_events: false,
+                            });
+                        }
+                        return Err(DomainError::new(
+                            ErrorCode::ErrHandoffConflict,
+                            format!(
+                                "Handoff '{handoff_id_tx}' conflicts with existing status '{db_status}'."
+                            ),
+                        ));
+                    }
+
+                    if active_gen != from_generation {
+                        return Err(DomainError::new(
+                            ErrorCode::ErrHandoffConflict,
+                            format!(
+                                "Active generation for '@{worker_id}' is #{active_gen}, not #{from_generation}."
+                            ),
+                        ));
+                    }
+
+                    let other_pending: Option<String> = tx
+                        .query_row(
+                            "SELECT handoff_id FROM handoffs
+                             WHERE worker_id = ?1 AND status = 'pending'
+                             LIMIT 1",
+                            params![worker_id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(map_sqlite_err)?;
+                    if let Some(existing_id) = other_pending {
+                        return Err(DomainError::new(
+                            ErrorCode::ErrHandoffConflict,
+                            format!(
+                                "Worker '@{worker_id}' already has pending handoff '{existing_id}'."
+                            ),
+                        ));
+                    }
+
+                    let to_generation = from_generation.checked_add(1).ok_or_else(|| {
+                        DomainError::validation("Generation counter overflow.")
+                    })?;
+                    let from_gen_i = i64::try_from(from_generation).map_err(|_| {
+                        DomainError::validation("from_generation exceeds SQLite integer range.")
+                    })?;
+                    let to_gen_i = i64::try_from(to_generation).map_err(|_| {
+                        DomainError::validation("to_generation exceeds SQLite integer range.")
+                    })?;
+
+                    tx.execute(
+                        "INSERT INTO handoffs (
+                            handoff_id, worker_id, from_generation, to_generation,
+                            trigger_kind, status, summary_rel_path, cowork_linked,
+                            announced_at, error_message, created_at, updated_at
+                         ) VALUES (
+                            ?1, ?2, ?3, ?4,
+                            ?5, 'pending', ?6, ?7,
+                            NULL, NULL, ?8, ?8
+                         )",
+                        params![
+                            handoff_id_tx,
+                            worker_id,
+                            from_gen_i,
+                            to_gen_i,
+                            resolved_trigger_kind.as_str(),
+                            rel_path_tx,
+                            i64::from(cowork_linked),
+                            now_str
+                        ],
+                    )
+                    .map_err(map_handoff_write_err)?;
+
+                    tx.execute(
+                        "UPDATE workers
+                         SET handoff_requested = 1,
+                             last_heartbeat_at = ?1,
+                             updated_at = ?1
+                         WHERE worker_id = ?2",
+                        params![now_str, worker_id],
+                    )
+                    .map_err(map_sqlite_err)?;
+
+                    let worker_summary = query_worker_by_id(tx, &worker_id)?;
+
+                    Ok(Phase1Commit {
+                        worker_id,
+                        outcome: Phase1SavedOutcome {
+                            handoff_id: handoff_id_tx,
+                            from_generation,
+                            summary_rel_path: rel_path_tx,
+                        },
+                        worker_summary,
+                        emit_events: true,
+                    })
+                },
+                move |commit| {
+                    if commit.emit_events {
+                        if let Some(worker) = &commit.worker_summary {
+                            events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
+                        }
+                        events_post.publish(DomainEvent::HandoffUpdated {
+                            worker_id: commit.worker_id.clone(),
+                            handoff_id: commit.outcome.handoff_id.clone(),
+                            status: "pending".to_owned(),
+                        });
+                    }
+                },
+            )
+            .await;
+
+        let committed = match tx_res {
+            Ok(c) => c,
+            Err(err) => {
+                if wrote_summary_file {
+                    let fs_dir = self.data_dir.clone();
+                    let wid_fs = session.worker_id.clone();
+                    let hid_fs = handoff_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = fs_dir.delete_handoff_summary_no_link(&wid_fs, &hid_fs);
+                    })
+                    .await;
+                }
+                return Err(err);
+            }
+        };
+
+        Ok(committed.outcome)
+    }
+
+    /// Processes `handoff.commit` (`ADR-005` Phase 2 & 3, `interface_contract.md` §3.2):
+    /// - Atomically transitions `workers` (`active_generation = N+1`, `active_session_handle`,
+    ///   `context_pct = 0`, `turn_count_in_gen = 0`, `handoff_requested = 0`), inserts the room
+    ///   completion system message, and marks `handoffs.status = 'completed'` + `announced_at`
+    ///   within a single `BEGIN IMMEDIATE` transaction.
+    /// - Idempotently replies `HandoffCommitOutcome { was_idempotent: true }` with zero duplicate
+    ///   generation bump or duplicate room announcement if `handoff_id` is already `completed`.
+    pub async fn handle_commit(
+        &self,
+        session: &WorkerSessionIdentity,
+        handoff_id: String,
+        conn_epoch: u64,
+        from_generation: u64,
+        new_session_handle: Option<String>,
+    ) -> Result<HandoffCommitOutcome, DomainError> {
+        if conn_epoch != session.conn_epoch {
+            return Err(DomainError::new(
+                ErrorCode::ErrStaleConnection,
+                "handoff.commit conn_epoch does not match the active worker connection.",
+            ));
+        }
+        let normalized_handle = normalize_optional_text(
+            new_session_handle,
+            MAX_SESSION_HANDLE_BYTES,
+            "new_session_handle",
+        )?;
+
+        let preferred_room_id = {
+            let map = self
+                .scheduled
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.get(&session.worker_id)
+                .filter(|s| s.handoff_id == handoff_id)
+                .map_or_else(|| DEFAULT_ROOM_ID.to_owned(), |s| s.room_id.clone())
+        };
+
+        let worker_id = session.worker_id.clone();
+        let connection_id = session.connection_id.clone();
+        let handoff_id_tx = handoff_id.clone();
+        let clock_tx = Arc::clone(&self.clock);
+        let events_post = Arc::clone(&self.events);
+        let scheduled_post = Arc::clone(&self.scheduled);
+
+        struct CommitTxResult {
+            outcome: HandoffCommitOutcome,
+            worker_id: String,
+            system_message: Option<MessageDto>,
+            worker_summary: Option<WorkerSummary>,
+        }
+
+        let res = self
+            .store
+            .write_with_post_commit(
+                move |tx| -> Result<CommitTxResult, DomainError> {
+                    verify_active_worker_connection_in_tx(
+                        tx,
+                        &worker_id,
+                        &connection_id,
+                        conn_epoch,
+                    )?;
+                    let now = clock_tx.now_utc();
+                    let now_str = format_utc_ts(now);
+
+                    struct HandoffRow {
+                        worker_id: String,
+                        from_generation: u64,
+                        to_generation: u64,
+                        status: String,
+                        announced_at: Option<String>,
+                    }
+                    let row: Option<HandoffRow> = tx
+                        .query_row(
+                            "SELECT worker_id, from_generation, to_generation, status, announced_at
+                             FROM handoffs
+                             WHERE handoff_id = ?1",
+                            params![handoff_id_tx],
+                            |r| {
+                                let fg: i64 = r.get(1)?;
+                                let tg: i64 = r.get(2)?;
+                                Ok(HandoffRow {
+                                    worker_id: r.get(0)?,
+                                    from_generation: u64::try_from(fg).unwrap_or(1).max(1),
+                                    to_generation: u64::try_from(tg).unwrap_or(2).max(2),
+                                    status: r.get(3)?,
+                                    announced_at: r.get(4)?,
+                                })
+                            },
+                        )
+                        .optional()
+                        .map_err(map_sqlite_err)?;
+
+                    let Some(handoff) = row else {
+                        return Err(DomainError::not_found(format!(
+                            "Handoff '{handoff_id_tx}' was not found."
+                        )));
+                    };
+                    if handoff.worker_id != worker_id {
+                        return Err(DomainError::not_found(format!(
+                            "Handoff '{handoff_id_tx}' does not belong to '@{worker_id}'."
+                        )));
+                    }
+
+                    // Phase 3 idempotent ACK replay (`ADR-005`): if already committed for this
+                    // generation, return `handoff.committed` without bumping generation or
+                    // duplicating the announcement.
+                    if handoff.status == "completed" && handoff.from_generation == from_generation {
+                        let mut reconciled_msg = None;
+                        if handoff.announced_at.is_none() {
+                            let announce_room =
+                                resolve_announcement_room_in_tx(tx, &preferred_room_id)?;
+                            if let Some(room_id) = announce_room {
+                                let body = format!(
+                                    "@{worker_id} 핸드오프 완료 (세대 #{} → #{})",
+                                    handoff.from_generation, handoff.to_generation
+                                );
+                                reconciled_msg = Some(insert_room_system_event_in_tx(
+                                    tx, &room_id, &body, now, &now_str,
+                                )?);
+                            }
+                            tx.execute(
+                                "UPDATE handoffs
+                                 SET announced_at = ?1,
+                                     updated_at = ?1
+                                 WHERE handoff_id = ?2 AND announced_at IS NULL",
+                                params![now_str, handoff_id_tx],
+                            )
+                            .map_err(map_sqlite_err)?;
+                        }
+                        return Ok(CommitTxResult {
+                            outcome: HandoffCommitOutcome {
+                                handoff_id: handoff_id_tx,
+                                active_generation: handoff.to_generation,
+                                was_idempotent: true,
+                            },
+                            worker_id,
+                            system_message: reconciled_msg,
+                            worker_summary: None,
+                        });
+                    }
+
+                    if handoff.status != "pending" {
+                        return Err(DomainError::new(
+                            ErrorCode::ErrHandoffConflict,
+                            format!(
+                                "Handoff '{handoff_id_tx}' is in status '{}', not 'pending'.",
+                                handoff.status
+                            ),
+                        ));
+                    }
+                    if handoff.from_generation != from_generation {
+                        return Err(DomainError::new(
+                            ErrorCode::ErrHandoffConflict,
+                            format!(
+                                "Handoff '{handoff_id_tx}' expected from_generation #{}, got #{from_generation}.",
+                                handoff.from_generation
+                            ),
+                        ));
+                    }
+
+                    let from_gen_i = i64::try_from(handoff.from_generation).map_err(|_| {
+                        DomainError::validation("from_generation exceeds SQLite integer range.")
+                    })?;
+                    let to_gen_i = i64::try_from(handoff.to_generation).map_err(|_| {
+                        DomainError::validation("to_generation exceeds SQLite integer range.")
+                    })?;
+
+                    // Atomic CAS generation advance (`ADR-005` Phase 2).
+                    let updated_workers = tx
+                        .execute(
+                            "UPDATE workers
+                             SET active_generation = ?1,
+                                 active_session_handle = ?2,
+                                 context_pct = 0,
+                                 turn_count_in_gen = 0,
+                                 handoff_requested = 0,
+                                 status = CASE
+                                     WHEN EXISTS (
+                                         SELECT 1 FROM worker_runs
+                                         WHERE worker_id = ?3
+                                           AND connection_id = ?4
+                                           AND status = 'running'
+                                     ) THEN 'busy'
+                                     ELSE 'idle'
+                                 END,
+                                 last_heartbeat_at = ?5,
+                                 updated_at = ?5
+                             WHERE worker_id = ?3
+                               AND active_generation = ?6
+                               AND connection_id = ?4",
+                            params![
+                                to_gen_i,
+                                normalized_handle,
+                                worker_id,
+                                connection_id,
+                                now_str,
+                                from_gen_i
+                            ],
+                        )
+                        .map_err(map_sqlite_err)?;
+
+                    if updated_workers != 1 {
+                        return Err(DomainError::new(
+                            ErrorCode::ErrHandoffConflict,
+                            format!(
+                                "Concurrent generation change or connection mismatch prevented committing handoff '{handoff_id_tx}'."
+                            ),
+                        ));
+                    }
+
+                    let announce_room = resolve_announcement_room_in_tx(tx, &preferred_room_id)?;
+                    let system_message = if let Some(room_id) = announce_room {
+                        let sys_body = format!(
+                            "@{worker_id} 핸드오프 완료 (세대 #{} → #{})",
+                            handoff.from_generation, handoff.to_generation
+                        );
+                        Some(insert_room_system_event_in_tx(
+                            tx, &room_id, &sys_body, now, &now_str,
+                        )?)
+                    } else {
+                        None
+                    };
+
+                    let updated_handoff = tx
+                        .execute(
+                            "UPDATE handoffs
+                             SET status = 'completed',
+                                 announced_at = ?1,
+                                 error_message = NULL,
+                                 updated_at = ?1
+                             WHERE handoff_id = ?2 AND status = 'pending'",
+                            params![now_str, handoff_id_tx],
+                        )
+                        .map_err(map_handoff_write_err)?;
+                    if updated_handoff != 1 {
+                        return Err(DomainError::new(
+                            ErrorCode::ErrHandoffConflict,
+                            format!("Handoff '{handoff_id_tx}' was modified concurrently."),
+                        ));
+                    }
+
+                    let worker_summary = query_worker_by_id(tx, &worker_id)?;
+
+                    Ok(CommitTxResult {
+                        outcome: HandoffCommitOutcome {
+                            handoff_id: handoff_id_tx,
+                            active_generation: handoff.to_generation,
+                            was_idempotent: false,
+                        },
+                        worker_id,
+                        system_message,
+                        worker_summary,
+                    })
+                },
+                move |commit| {
+                    {
+                        let mut map = scheduled_post
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if map
+                            .get(&commit.worker_id)
+                            .is_some_and(|s| s.handoff_id == commit.outcome.handoff_id)
+                        {
+                            map.remove(&commit.worker_id);
+                        }
+                    }
+                    if let Some(msg) = &commit.system_message {
+                        events_post.publish(DomainEvent::MessagePosted(msg.clone()));
+                    }
+                    if let Some(worker) = &commit.worker_summary {
+                        events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
+                    }
+                    if !commit.outcome.was_idempotent {
+                        events_post.publish(DomainEvent::HandoffUpdated {
+                            worker_id: commit.worker_id.clone(),
+                            handoff_id: commit.outcome.handoff_id.clone(),
+                            status: "completed".to_owned(),
+                        });
+                    }
+                },
+            )
+            .await?;
+
+        Ok(res.outcome)
+    }
+
+    /// Processes `handoff.failed` when the daemon exhausts retries prior to commit, clearing
+    /// `handoff_requested` and recording the failure so queued runs can resume without wedging.
+    pub async fn handle_failed(
+        &self,
+        session: &WorkerSessionIdentity,
+        handoff_id: String,
+        conn_epoch: u64,
+        from_generation: u64,
+        error_message: String,
+    ) -> Result<(), DomainError> {
+        if conn_epoch != session.conn_epoch {
+            return Err(DomainError::new(
+                ErrorCode::ErrStaleConnection,
+                "handoff.failed conn_epoch does not match the active worker connection.",
+            ));
+        }
+        let err_clean = truncate_utf8_clean(error_message.trim(), MAX_HANDOFF_ERROR_BYTES);
+        let err_display = if err_clean.is_empty() {
+            "Context handoff failed before commit.".to_owned()
+        } else {
+            err_clean
+        };
+
+        let worker_id = session.worker_id.clone();
+        let connection_id = session.connection_id.clone();
+        let handoff_id_tx = handoff_id.clone();
+        let clock_tx = Arc::clone(&self.clock);
+        let events_post = Arc::clone(&self.events);
+        let scheduled_post = Arc::clone(&self.scheduled);
+
+        struct FailedTxResult {
+            worker_id: String,
+            handoff_id: String,
+            worker_summary: Option<WorkerSummary>,
+        }
+
+        self.store
+            .write_with_post_commit(
+                move |tx| -> Result<FailedTxResult, DomainError> {
+                    verify_active_worker_connection_in_tx(
+                        tx,
+                        &worker_id,
+                        &connection_id,
+                        conn_epoch,
+                    )?;
+                    let now_str = format_utc_ts(clock_tx.now_utc());
+
+                    let existing: Option<(String, String, i64)> = tx
+                        .query_row(
+                            "SELECT worker_id, status, from_generation
+                             FROM handoffs
+                             WHERE handoff_id = ?1",
+                            params![handoff_id_tx],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()
+                        .map_err(map_sqlite_err)?;
+
+                    if let Some((db_wid, db_status, db_from_gen)) = existing {
+                        if db_wid != worker_id {
+                            return Err(DomainError::not_found(format!(
+                                "Handoff '{handoff_id_tx}' does not belong to '@{worker_id}'."
+                            )));
+                        }
+                        if db_status == "completed" {
+                            return Err(DomainError::new(
+                                ErrorCode::ErrHandoffConflict,
+                                format!("Handoff '{handoff_id_tx}' is already completed."),
+                            ));
+                        }
+                        if u64::try_from(db_from_gen).ok() != Some(from_generation) {
+                            return Err(DomainError::new(
+                                ErrorCode::ErrHandoffConflict,
+                                format!("Handoff '{handoff_id_tx}' generation mismatch."),
+                            ));
+                        }
+                        if db_status == "pending" {
+                            tx.execute(
+                                "UPDATE handoffs
+                                 SET status = 'failed',
+                                     error_message = ?1,
+                                     updated_at = ?2
+                                 WHERE handoff_id = ?3 AND status = 'pending'",
+                                params![err_display, now_str, handoff_id_tx],
+                            )
+                            .map_err(map_sqlite_err)?;
+                        }
+                    }
+
+                    tx.execute(
+                        "UPDATE workers
+                         SET handoff_requested = 0,
+                             last_heartbeat_at = ?1,
+                             updated_at = ?1
+                         WHERE worker_id = ?2",
+                        params![now_str, worker_id],
+                    )
+                    .map_err(map_sqlite_err)?;
+
+                    let worker_summary = query_worker_by_id(tx, &worker_id)?;
+                    Ok(FailedTxResult {
+                        worker_id,
+                        handoff_id: handoff_id_tx,
+                        worker_summary,
+                    })
+                },
+                move |commit| {
+                    {
+                        let mut map = scheduled_post
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if map
+                            .get(&commit.worker_id)
+                            .is_some_and(|s| s.handoff_id == commit.handoff_id)
+                        {
+                            map.remove(&commit.worker_id);
+                        }
+                    }
+                    if let Some(worker) = &commit.worker_summary {
+                        events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
+                    }
+                    events_post.publish(DomainEvent::HandoffUpdated {
+                        worker_id: commit.worker_id.clone(),
+                        handoff_id: commit.handoff_id.clone(),
+                        status: "failed".to_owned(),
+                    });
+                },
+            )
+            .await?;
+
+        Ok(())
+    }
+
+    async fn read_summary_async(&self, worker_id: &str, handoff_id: &str) -> Option<String> {
+        let fs_dir = self.data_dir.clone();
+        let wid = worker_id.to_owned();
+        let hid = handoff_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            fs_dir.read_handoff_summary_no_link(&wid, &hid, MAX_MESSAGE_BYTES)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+    }
+
+    async fn revert_unsent_trigger(&self, worker_id: &str, handoff_id: &str, connection_id: &str) {
+        {
+            let mut map = self
+                .scheduled
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if map
+                .get(worker_id)
+                .is_some_and(|s| s.handoff_id == handoff_id)
+            {
+                map.remove(worker_id);
+            }
+        }
+        let wid = worker_id.to_owned();
+        let cid = connection_id.to_owned();
+        let clock_tx = Arc::clone(&self.clock);
+        let events_post = Arc::clone(&self.events);
+        let _ = self
+            .store
+            .write_with_post_commit(
+                move |tx| -> Result<Option<WorkerSummary>, DomainError> {
+                    let now_str = format_utc_ts(clock_tx.now_utc());
+                    tx.execute(
+                        "UPDATE workers
+                         SET handoff_requested = 0,
+                             updated_at = ?1
+                         WHERE worker_id = ?2
+                           AND (connection_id = ?3 OR connection_id IS NULL)
+                           AND NOT EXISTS (
+                               SELECT 1 FROM handoffs
+                               WHERE worker_id = ?2 AND status = 'pending'
+                           )",
+                        params![now_str, wid, cid],
+                    )
+                    .map_err(map_sqlite_err)?;
+                    query_worker_by_id(tx, &wid)
+                },
+                move |worker_summary| {
+                    if let Some(worker) = worker_summary {
+                        events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
+                    }
+                },
+            )
+            .await;
+    }
+}
+
+fn load_recent_handoff_context_in_tx(
+    conn: &rusqlite::Connection,
+    room_id: &str,
+    worker_id: &str,
+) -> Result<Vec<serde_json::Value>, DomainError> {
+    let target_room = match resolve_announcement_room_in_tx(conn, room_id)? {
+        Some(r) => r,
+        None => return Ok(Vec::new()),
+    };
+    let (recent_msgs, _) = query_messages_page(
+        conn,
+        &target_room,
+        None,
+        false,
+        None,
+        None,
+        HANDOFF_RECENT_CONTEXT_LIMIT,
+        false,
+        Some(worker_id),
+    )?;
+    Ok(recent_msgs
+        .into_iter()
+        .filter_map(|m| serde_json::to_value(m).ok())
+        .collect())
+}
+
+fn query_latest_completed_handoff_id_in_tx(
+    conn: &rusqlite::Connection,
+    worker_id: &str,
+) -> Result<Option<String>, DomainError> {
+    conn.query_row(
+        "SELECT handoff_id
+         FROM handoffs
+         WHERE worker_id = ?1 AND status = 'completed'
+         ORDER BY to_generation DESC, updated_at DESC
+         LIMIT 1",
+        params![worker_id],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(map_sqlite_err)
+}
+
+fn resolve_announcement_room_in_tx(
+    conn: &rusqlite::Connection,
+    preferred_room_id: &str,
+) -> Result<Option<String>, DomainError> {
+    let preferred_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM rooms WHERE room_id = ?1)",
+            params![preferred_room_id],
+            |r| r.get::<_, i64>(0).map(|v| v != 0),
+        )
+        .map_err(map_sqlite_err)?;
+    if preferred_exists {
+        return Ok(Some(preferred_room_id.to_owned()));
+    }
+    if preferred_room_id != DEFAULT_ROOM_ID {
+        let general_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM rooms WHERE room_id = ?1)",
+                params![DEFAULT_ROOM_ID],
+                |r| r.get::<_, i64>(0).map(|v| v != 0),
+            )
+            .map_err(map_sqlite_err)?;
+        if general_exists {
+            return Ok(Some(DEFAULT_ROOM_ID.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+fn normalize_optional_text(
+    input: Option<String>,
+    max_bytes: usize,
+    field_name: &str,
+) -> Result<Option<String>, DomainError> {
+    let Some(raw) = input else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > max_bytes {
+        return Err(DomainError::validation(format!(
+            "{field_name} exceeds maximum size of {max_bytes} bytes."
+        )));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn truncate_utf8_clean(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    input[..end].to_owned()
+}
+
+fn map_handoff_write_err(err: rusqlite::Error) -> DomainError {
+    if let rusqlite::Error::SqliteFailure(code, _) = &err {
+        if code.code == rusqlite::ErrorCode::ConstraintViolation {
+            return DomainError::new(
+                ErrorCode::ErrHandoffConflict,
+                format!("Handoff uniqueness or state constraint conflict: {err}"),
+            );
+        }
+    }
+    map_sqlite_err(err)
+}
+
+fn map_sqlite_err(err: rusqlite::Error) -> DomainError {
+    DomainError::new(
+        ErrorCode::ErrInternal,
+        format!("SQLite handoff operation failed: {err}"),
+    )
 }

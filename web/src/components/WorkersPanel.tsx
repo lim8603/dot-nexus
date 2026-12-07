@@ -10,6 +10,8 @@ import {
   rooms,
   setRoomLeaderAction,
   transferRoomLeaderAction,
+  triggerWorkerHandoffAction,
+  workerHandoffStates,
   workers,
 } from "../state/store";
 
@@ -91,6 +93,20 @@ export function WorkersPanel({ onMentionInserted }: WorkersPanelProps) {
               const isRoomLeader =
                 currentRoom?.leader_type === "worker" && currentRoom.leader_id === w.worker_id;
               const kickKey = `kick:${w.worker_id}`;
+              const handoffKey = `handoff:${w.worker_id}`;
+              const hs = workerHandoffStates.value[w.worker_id];
+              const isHandingOff =
+                Boolean(w.handoff_requested) ||
+                hs?.status === "scheduled" ||
+                hs?.status === "pending";
+              const handoffLabel =
+                pending === handoffKey
+                  ? "Starting..."
+                  : hs?.status === "scheduled"
+                    ? "Handoff Scheduled"
+                    : isHandingOff
+                      ? "Handing Off..."
+                      : "Handoff";
 
               return (
                 <li
@@ -102,6 +118,11 @@ export function WorkersPanel({ onMentionInserted }: WorkersPanelProps) {
                       <span class={`status-dot ${dotClass}`} />
                       <strong>@{w.worker_id}</strong>
                       {isRoomLeader && <span class="badge badge-warn">Leader</span>}
+                      {isHandingOff && (
+                        <span class="badge badge-accent">
+                          {hs?.status === "scheduled" ? "Handoff Queued" : "Handing Off"}
+                        </span>
+                      )}
                     </div>
                     <span
                       class={`badge ${
@@ -155,6 +176,27 @@ export function WorkersPanel({ onMentionInserted }: WorkersPanelProps) {
                     >
                       @Mention
                     </button>
+
+                    {w.status !== "offline" && (
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-xs"
+                        disabled={pending !== null || isHandingOff}
+                        onClick={() =>
+                          void triggerWorkerHandoffAction(w.worker_id, {
+                            trigger_kind: "manual",
+                            room_id: currentRoomId,
+                          })
+                        }
+                        title={
+                          w.mode === "mcp_only"
+                            ? `@${w.worker_id} is mcp_only (click for manual summary prompt)`
+                            : `Start two-phase context handoff for @${w.worker_id}`
+                        }
+                      >
+                        {handoffLabel}
+                      </button>
+                    )}
 
                     {isAdmin && currentRoom && !isRoomLeader && (
                       <button

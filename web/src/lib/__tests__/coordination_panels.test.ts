@@ -12,6 +12,7 @@ import {
   formatRoomLeader,
   getRoomKillSwitchFlags,
   isCurrentHumanLeader,
+  parseHandoffSlashCommand,
   sortWaitersFifo,
   sortWorkersForDisplay,
 } from "../guardrails";
@@ -39,7 +40,9 @@ import {
   signOut,
   transferRoomLeaderAction,
   triggerKillSwitchAction,
+  triggerWorkerHandoffAction,
   waiters,
+  workerHandoffStates,
   workers,
 } from "../../state/store";
 import type {
@@ -904,6 +907,103 @@ describe("TASK-008 UI panels jsdom rendering & RBAC enforcement", () => {
         false,
       );
       expect(waiters.value.map((w) => w.worker_id)).toEqual(["w-c"]);
+    } finally {
+      render(null, container);
+      container.remove();
+    }
+  });
+
+  it("parses /handoff slash commands cleanly and rejects ordinary messages (US-006 AC-1)", () => {
+    expect(parseHandoffSlashCommand("/handoff @claude-desk")).toEqual({
+      workerId: "claude-desk",
+    });
+    expect(parseHandoffSlashCommand("  /handoff @Codex_1 preserve lock state  ")).toEqual({
+      workerId: "codex_1",
+      note: "preserve lock state",
+    });
+    expect(parseHandoffSlashCommand("/handoff gemini-pro")).toEqual({
+      workerId: "gemini-pro",
+    });
+    expect(parseHandoffSlashCommand("/handoff")).toBeNull();
+    expect(parseHandoffSlashCommand("Please run /handoff @claude-desk later")).toBeNull();
+  });
+
+  it("renders one-click Handoff button, tracks handoff.updated WS lifecycle, and surfaces mcp_only 409 hint (US-006)", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    try {
+      me.value = ALICE;
+      rooms.value = [sampleRoom({ room_id: "general", name: "general" })];
+      activeRoomId.value = "general";
+      workers.value = [
+        sampleWorker({ worker_id: "w-claude", status: "idle", active_generation: 1 }),
+        sampleWorker({ worker_id: "w-mcp", mode: "mcp_only", status: "idle", active_generation: 1 }),
+        sampleWorker({ worker_id: "w-off", status: "offline", active_generation: 1 }),
+      ];
+      workerHandoffStates.value = {};
+
+      render(h(WorkersPanel, { onMentionInserted: vi.fn() }), container);
+      await flushMicrotasks();
+      const buttons = Array.from(container.querySelectorAll("button")).filter((b) =>
+        b.textContent?.includes("Handoff"),
+      );
+      // Shown for online workers (`w-claude`, `w-mcp`), hidden for offline worker (`w-off`).
+      expect(buttons).toHaveLength(2);
+      expect(buttons[0]?.disabled).toBe(false);
+
+      // 1. Triggering handoff marks worker as in-flight and disables duplicate click.
+      const res = await triggerWorkerHandoffAction(
+        "w-claude",
+        { trigger_kind: "manual", room_id: "general" },
+        async () => ({ handoff_id: "hf-1", status: "pending", from_generation: 1 }),
+      );
+      expect(res).toEqual({ handoff_id: "hf-1", status: "pending", from_generation: 1 });
+      expect(workerHandoffStates.value["w-claude"]).toEqual({
+        handoff_id: "hf-1",
+        status: "pending",
+      });
+      render(h(WorkersPanel, { onMentionInserted: vi.fn() }), container);
+      await flushMicrotasks();
+      expect(container.textContent).toContain("Handing Off");
+
+      // 2. WS `handoff.updated(completed)` + `worker.updated(gen #2, ctx 0%)` clears progress badge.
+      handleWsFrame(
+        {
+          type: "worker.updated",
+          payload: sampleWorker({
+            worker_id: "w-claude",
+            status: "idle",
+            active_generation: 2,
+            context_pct: 0,
+            handoff_requested: false,
+          }),
+        },
+        false,
+      );
+      handleWsFrame(
+        {
+          type: "handoff.updated",
+          payload: { worker_id: "w-claude", handoff_id: "hf-1", status: "completed" },
+        },
+        false,
+      );
+      expect(workerHandoffStates.value["w-claude"]).toBeUndefined();
+      expect(workers.value.find((w) => w.worker_id === "w-claude")?.active_generation).toBe(2);
+      expect(actionNotice.value).toContain("completed");
+
+      // 3. `mcp_only` 409 surfaces manual summary prompt hint cleanly.
+      const mcpRes = await triggerWorkerHandoffAction(
+        "w-mcp",
+        { trigger_kind: "manual" },
+        async () => {
+          throw new ApiClientError(409, "ERR_HANDOFF_CONFLICT", "mcp_only worker rejected", {
+            worker_mode: "mcp_only",
+            manual_summary_prompt: "Summarize with 5 required sections.",
+          });
+        },
+      );
+      expect(mcpRes).toBeNull();
+      expect(globalError.value).toContain("5 required sections");
     } finally {
       render(null, container);
       container.remove();

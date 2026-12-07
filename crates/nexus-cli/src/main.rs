@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use nexus_agent::{
-    AgentDaemon, AgentDaemonConfig, MAX_DISCONNECT_GRACE_SEC, MIN_DISCONNECT_GRACE_SEC,
+    AgentDaemon, AgentDaemonConfig, DEFAULT_HANDOFF_CONTEXT_THRESHOLD_PCT,
+    DEFAULT_HANDOFF_TURN_THRESHOLD, MAX_DISCONNECT_GRACE_SEC, MIN_DISCONNECT_GRACE_SEC,
 };
 use nexus_core::domain::auth::{DEFAULT_ADMIN_HUMAN_ID, is_loopback_host};
 use nexus_core::domain::media::DEFAULT_MAX_UPLOAD_BYTES;
@@ -219,6 +220,12 @@ struct AgentArgs {
     /// Optional directory for persisting `open-ai-compatible` session history JSON files.
     #[arg(long)]
     session_store_dir: Option<PathBuf>,
+    /// Automatic context handoff threshold percentage (`0` disables %-based auto-handoff, default `80`).
+    #[arg(long, default_value_t = DEFAULT_HANDOFF_CONTEXT_THRESHOLD_PCT)]
+    handoff_context_pct: f32,
+    /// Automatic context handoff turn threshold when exact % is unavailable (`0` disables turn-based auto-handoff, default `20`).
+    #[arg(long, default_value_t = DEFAULT_HANDOFF_TURN_THRESHOLD)]
+    handoff_turns: u32,
 }
 
 /// Top-level `dot-nexus admin` subcommand groups (`interface_contract.md` §6).
@@ -608,6 +615,8 @@ async fn execute(command: Command) -> Result<(), DomainError> {
                 api_key,
                 context_window,
                 session_store_dir,
+                handoff_context_pct,
+                handoff_turns,
             } = *args;
             let mut cfg =
                 AgentDaemonConfig::with_defaults(hub, worker_id, adapter.into(), worktree);
@@ -626,6 +635,8 @@ async fn execute(command: Command) -> Result<(), DomainError> {
             cfg.openai_api_key = api_key;
             cfg.context_window_tokens = context_window;
             cfg.session_store_dir = session_store_dir;
+            cfg.handoff_context_threshold_pct = handoff_context_pct;
+            cfg.handoff_turn_threshold = handoff_turns;
 
             let daemon = AgentDaemon::try_new(cfg)?;
             let shutdown = spawn_ctrl_c_shutdown();
@@ -714,6 +725,7 @@ async fn run_hub_server<W: Write>(
         || recovery.expired_locks > 0
         || recovery.orphaned_upload_files_removed > 0
         || recovery.orphaned_upload_files_pending > 0
+        || recovery.announced_handoffs > 0
     {
         tracing::info!(
             workers_offline = recovery.offlined_workers,
@@ -722,6 +734,7 @@ async fn run_hub_server<W: Write>(
             expired_locks = recovery.expired_locks,
             orphaned_uploads_removed = recovery.orphaned_upload_files_removed,
             orphaned_uploads_pending_retry = recovery.orphaned_upload_files_pending,
+            announced_handoffs = recovery.announced_handoffs,
             "completed SQLite boot recovery"
         );
     }

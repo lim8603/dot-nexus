@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 use crate::domain::model::{ActorContext, DomainEvent};
 use crate::service::auth::{AuthService, HumanWsRegistration, RouteAuthTier};
 use crate::service::dispatch::WorkerOutboundReceiver;
+use crate::service::handoff::HandoffService;
 use crate::service::worker::WorkerService;
 use crate::state::AppState;
 use crate::transport::http::{ApiError, extract_auth_headers};
@@ -327,20 +328,26 @@ async fn serve_worker_socket(
             event_res = recv_broadcast(&mut event_rx) => {
                 match event_res {
                     BroadcastStep::Event(DomainEvent::WorkerRunUpdated(run)) => {
-                        if session.mode == WorkerMode::Daemon
-                            && run.worker_id == session.worker_id
-                            && matches!(
-                                run.status,
-                                WorkerRunStatus::Queued
-                                    | WorkerRunStatus::Succeeded
-                                    | WorkerRunStatus::Failed
-                                    | WorkerRunStatus::Cancelled
-                            )
+                        if session.mode == WorkerMode::Daemon && run.worker_id == session.worker_id
                         {
-                            spawn_drain_next_queued_run(
-                                state.worker.clone(),
-                                session.worker_id.clone(),
-                            );
+                            match run.status {
+                                WorkerRunStatus::Queued => {
+                                    spawn_drain_next_queued_run(
+                                        state.worker.clone(),
+                                        session.worker_id.clone(),
+                                    );
+                                }
+                                WorkerRunStatus::Succeeded
+                                | WorkerRunStatus::Failed
+                                | WorkerRunStatus::Cancelled => {
+                                    spawn_handoff_or_drain(
+                                        state.handoff.clone(),
+                                        state.worker.clone(),
+                                        session.worker_id.clone(),
+                                    );
+                                }
+                                WorkerRunStatus::Running | WorkerRunStatus::BlockedBudget => {}
+                            }
                         }
                     }
                     BroadcastStep::Event(DomainEvent::LockPromoted {
@@ -388,6 +395,16 @@ async fn serve_worker_socket(
                         enum FrameAction {
                             None,
                             RunAcked(RunAckedPayload),
+                            HandoffPhase1Acked {
+                                handoff_id: String,
+                                from_generation: u64,
+                                summary_rel_path: String,
+                            },
+                            HandoffCommitted {
+                                handoff_id: String,
+                                active_generation: u64,
+                            },
+                            HandoffFailedAcked,
                         }
                         let res: Result<FrameAction, DomainError> =
                             match serde_json::from_str::<WorkerClientFrame>(&text) {
@@ -463,12 +480,79 @@ async fn serve_worker_socket(
                                         })
                                         .map_err(|err| attach_run_error_details(err, &rid))
                                 }
-                                Ok(
-                                    WorkerClientFrame::HandoffPhase1Saved { .. }
-                                    | WorkerClientFrame::HandoffCommit { .. },
-                                ) => Err(DomainError::feature_not_enabled(
-                                    "Two-phase context handoff WS frames are scheduled for TASK-012.",
-                                )),
+                                Ok(WorkerClientFrame::HandoffPhase1Saved {
+                                    handoff_id,
+                                    conn_epoch,
+                                    from_generation,
+                                    summary_rel_path,
+                                    cowork_linked,
+                                    trigger_kind,
+                                    summary_md,
+                                }) => {
+                                    let hid = handoff_id.clone();
+                                    state
+                                        .handoff
+                                        .handle_phase1_saved(
+                                            &session,
+                                            handoff_id,
+                                            conn_epoch,
+                                            from_generation,
+                                            summary_rel_path,
+                                            cowork_linked,
+                                            trigger_kind,
+                                            summary_md,
+                                        )
+                                        .await
+                                        .map(|out| FrameAction::HandoffPhase1Acked {
+                                            handoff_id: out.handoff_id,
+                                            from_generation: out.from_generation,
+                                            summary_rel_path: out.summary_rel_path,
+                                        })
+                                        .map_err(|err| attach_handoff_error_details(err, &hid))
+                                }
+                                Ok(WorkerClientFrame::HandoffCommit {
+                                    handoff_id,
+                                    conn_epoch,
+                                    from_generation,
+                                    new_session_handle,
+                                }) => {
+                                    let hid = handoff_id.clone();
+                                    state
+                                        .handoff
+                                        .handle_commit(
+                                            &session,
+                                            handoff_id,
+                                            conn_epoch,
+                                            from_generation,
+                                            new_session_handle,
+                                        )
+                                        .await
+                                        .map(|out| FrameAction::HandoffCommitted {
+                                            handoff_id: out.handoff_id,
+                                            active_generation: out.active_generation,
+                                        })
+                                        .map_err(|err| attach_handoff_error_details(err, &hid))
+                                }
+                                Ok(WorkerClientFrame::HandoffFailed {
+                                    handoff_id,
+                                    conn_epoch,
+                                    from_generation,
+                                    error_message,
+                                }) => {
+                                    let hid = handoff_id.clone();
+                                    state
+                                        .handoff
+                                        .handle_failed(
+                                            &session,
+                                            handoff_id,
+                                            conn_epoch,
+                                            from_generation,
+                                            error_message,
+                                        )
+                                        .await
+                                        .map(|()| FrameAction::HandoffFailedAcked)
+                                        .map_err(|err| attach_handoff_error_details(err, &hid))
+                                }
                                 Err(err) => Err(DomainError::validation(format!(
                                     "Invalid WS /ws/worker client frame: {err}"
                                 ))),
@@ -483,6 +567,51 @@ async fn serve_worker_socket(
                                         break;
                                     }
                                 }
+                                if session.mode == WorkerMode::Daemon {
+                                    spawn_handoff_or_drain(
+                                        state.handoff.clone(),
+                                        state.worker.clone(),
+                                        session.worker_id.clone(),
+                                    );
+                                }
+                            }
+                            Ok(FrameAction::HandoffPhase1Acked {
+                                handoff_id,
+                                from_generation,
+                                summary_rel_path,
+                            }) => {
+                                let frame = WorkerServerFrame::HandoffPhase1Acked {
+                                    handoff_id,
+                                    from_generation,
+                                    summary_rel_path,
+                                };
+                                if let Ok(msg) = encode_worker_frame(&frame) {
+                                    if ctrl_tx.try_send(msg).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(FrameAction::HandoffCommitted {
+                                handoff_id,
+                                active_generation,
+                            }) => {
+                                let frame = WorkerServerFrame::HandoffCommitted {
+                                    handoff_id,
+                                    active_generation,
+                                };
+                                if let Ok(msg) = encode_worker_frame(&frame) {
+                                    if ctrl_tx.try_send(msg).is_err() {
+                                        break;
+                                    }
+                                }
+                                if session.mode == WorkerMode::Daemon {
+                                    spawn_drain_next_queued_run(
+                                        state.worker.clone(),
+                                        session.worker_id.clone(),
+                                    );
+                                }
+                            }
+                            Ok(FrameAction::HandoffFailedAcked) => {
                                 if session.mode == WorkerMode::Daemon {
                                     spawn_drain_next_queued_run(
                                         state.worker.clone(),
@@ -561,6 +690,51 @@ fn attach_run_error_details(mut err: DomainError, run_id: &str) -> DomainError {
         obj.insert("retryable".to_owned(), serde_json::Value::Bool(retryable));
     }
     err
+}
+
+fn attach_handoff_error_details(mut err: DomainError, handoff_id: &str) -> DomainError {
+    let retryable = matches!(
+        err.code,
+        ErrorCode::ErrInternal | ErrorCode::ErrInsufficientStorage
+    );
+    if !err.details.is_object() {
+        err.details = serde_json::json!({});
+    }
+    if let Some(obj) = err.details.as_object_mut() {
+        obj.insert(
+            "handoff_id".to_owned(),
+            serde_json::Value::String(handoff_id.to_owned()),
+        );
+        obj.insert("retryable".to_owned(), serde_json::Value::Bool(retryable));
+    }
+    err
+}
+
+fn spawn_handoff_or_drain(
+    handoff_svc: HandoffService,
+    worker_svc: WorkerService,
+    worker_id: String,
+) {
+    tokio::spawn(async move {
+        match handoff_svc.dispatch_scheduled_if_idle(&worker_id).await {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(
+                    worker_id = %worker_id,
+                    error = %err,
+                    "failed to check or dispatch scheduled handoff"
+                );
+            }
+        }
+        if let Err(err) = worker_svc.drain_next_queued_run(&worker_id).await {
+            tracing::warn!(
+                worker_id = %worker_id,
+                error = %err,
+                "failed to drain next queued worker run"
+            );
+        }
+    });
 }
 
 fn spawn_drain_next_queued_run(worker_svc: WorkerService, worker_id: String) {
@@ -1206,6 +1380,15 @@ fn domain_event_to_ui_frame(event: DomainEvent) -> Option<UiServerFrame> {
         DomainEvent::KillSwitchChanged { state, .. } => {
             Some(UiServerFrame::KillSwitchUpdated(state))
         }
+        DomainEvent::HandoffUpdated {
+            worker_id,
+            handoff_id,
+            status,
+        } => Some(UiServerFrame::HandoffUpdated {
+            worker_id,
+            handoff_id,
+            status,
+        }),
     }
 }
 

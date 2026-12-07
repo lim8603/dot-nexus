@@ -281,6 +281,9 @@ pub struct BootRecoveryReport {
     /// Boot orphan sweep items (failed file unlinks or failed directory scans) retained in
     /// `HubStore`'s OS-thread background retry queue (`REQ-028 R1`).
     pub orphaned_upload_files_pending: usize,
+    /// Completed handoffs with `announced_at IS NULL` whose room completion announcement was
+    /// idempotently reconciled on boot (`ADR-005` Phase 3).
+    pub announced_handoffs: usize,
 }
 
 /// Outcome of an idempotent outbox file deletion sweep (`data_model.md` §1.18–§1.19).
@@ -1759,6 +1762,91 @@ impl HubStore {
             )
             .map_err(map_sqlite_error)?;
 
+            // Reconcile orphaned `handoff_requested = 1` flags for workers without a durable
+            // Phase 1 `pending` handoff (in-progress `pending` rows stay preserved for reconnect
+            // recovery via `worker.registered.pending_handoff`, `ADR-005` Phase 3).
+            tx.execute(
+                "UPDATE workers
+                 SET handoff_requested = 0,
+                     updated_at = ?1
+                 WHERE handoff_requested != 0
+                   AND worker_id NOT IN (SELECT worker_id FROM handoffs WHERE status = 'pending')",
+                params![now_str],
+            )
+            .map_err(map_sqlite_error)?;
+
+            // Idempotently announce any `completed` handoff whose `announced_at` was left NULL
+            // prior to a crash (`ADR-005` Phase 3).
+            let unannounced_handoffs: Vec<(String, String, i64, i64)> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT handoff_id, worker_id, from_generation, to_generation
+                         FROM handoffs
+                         WHERE status = 'completed' AND announced_at IS NULL
+                         ORDER BY created_at ASC, handoff_id ASC",
+                    )
+                    .map_err(map_sqlite_error)?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                        ))
+                    })
+                    .map_err(map_sqlite_error)?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row.map_err(map_sqlite_error)?);
+                }
+                out
+            };
+
+            let mut announced_handoffs = 0usize;
+            if !unannounced_handoffs.is_empty() {
+                let general_exists: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM rooms WHERE room_id = ?1)",
+                        params![crate::domain::model::DEFAULT_ROOM_ID],
+                        |r| r.get::<_, i64>(0).map(|v| v != 0),
+                    )
+                    .map_err(map_sqlite_error)?;
+                for (handoff_id, worker_id, from_gen, to_gen) in unannounced_handoffs {
+                    if general_exists {
+                        let sys_msg_id = nexus_protocol::new_uuid_v7();
+                        let sys_body = format!(
+                            "@{worker_id} 핸드오프 완료 (세대 #{from_gen} → #{to_gen})"
+                        );
+                        tx.execute(
+                            "INSERT INTO messages (
+                                message_id, room_id, thread_id, sender_type, sender_id,
+                                kind, body_md, mentions_json, auto_fanout_used, created_at
+                             ) VALUES (?1, ?2, NULL, 'system', 'system', 'system_event', ?3, '[]', 0, ?4)",
+                            params![
+                                sys_msg_id,
+                                crate::domain::model::DEFAULT_ROOM_ID,
+                                sys_body,
+                                now_str
+                            ],
+                        )
+                        .map_err(map_sqlite_error)?;
+                    }
+                    let updated = tx
+                        .execute(
+                            "UPDATE handoffs
+                             SET announced_at = ?1,
+                                 updated_at = ?1
+                             WHERE handoff_id = ?2 AND announced_at IS NULL",
+                            params![now_str, handoff_id],
+                        )
+                        .map_err(map_sqlite_error)?;
+                    if updated == 1 {
+                        announced_handoffs = announced_handoffs.saturating_add(1);
+                    }
+                }
+            }
+
             let pending_file_deletions: i64 = tx
                 .query_row(
                     "SELECT COUNT(*) FROM pending_file_deletions WHERE target_kind != 'quarantined'",
@@ -1785,6 +1873,7 @@ impl HubStore {
                     .unwrap_or(0),
                 orphaned_upload_files_removed: 0,
                 orphaned_upload_files_pending: 0,
+                announced_handoffs,
             })
         })?;
 

@@ -261,16 +261,30 @@ pub enum HandoffStatus {
     Failed,
 }
 
-/// Reason a context handoff was initiated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Reason a context handoff was initiated (`ADR-005`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HandoffTriggerKind {
-    /// Explicit Human or Leader request.
+    /// Explicit Human or Room Leader request.
+    #[default]
     Manual,
-    /// Task or thread boundary handoff.
+    /// Task or thread boundary reset (lightweight summary permitted).
     Boundary,
-    /// Automatic context threshold handoff.
-    Auto,
+    /// Automatic context utilization or turn threshold reached.
+    #[serde(alias = "auto")]
+    Threshold,
+}
+
+impl HandoffTriggerKind {
+    /// Returns the canonical SQLite / wire string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Boundary => "boundary",
+            Self::Threshold => "threshold",
+        }
+    }
 }
 
 /// Action submitted to `POST /api/v1/threads/:thread_id/approve` (`REQ-007 R3`).
@@ -540,6 +554,9 @@ pub struct WorkerSummary {
     pub host_name: String,
     /// Assigned skill slugs.
     pub skills: Vec<String>,
+    /// Whether a two-phase context handoff is scheduled or currently in progress (`ADR-005`).
+    #[serde(default)]
+    pub handoff_requested: bool,
 }
 
 /// Worker run history record DTO (`FR-016`).
@@ -1027,6 +1044,33 @@ pub struct ResumeKillSwitchRequest {
     /// Target room identifier (required when `scope == Room`, must be `None` when `scope == Global`).
     #[serde(default)]
     pub room_id: Option<String>,
+}
+
+/// Request body for `POST /api/v1/workers/{worker_id}/handoff` (`interface_contract.md` §2.5, `ADR-005`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TriggerHandoffRequest {
+    /// Reason for triggering the handoff (`manual`, `boundary`, or `threshold`; defaults to `manual`).
+    #[serde(default)]
+    pub trigger_kind: HandoffTriggerKind,
+    /// Optional Human or Room Leader note injected into the handoff summary/bootstrap prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Optional target room identifier for completion announcement and Room Leader authorization
+    /// (defaults to `#general` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_id: Option<String>,
+}
+
+/// Response body (`202 Accepted`) for `POST /api/v1/workers/{worker_id}/handoff` (`interface_contract.md` §2.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerHandoffResponse {
+    /// Unique handoff identifier (UUID v7).
+    pub handoff_id: String,
+    /// `"scheduled"` when the worker is currently `Busy` (runs after current turn), or
+    /// `"pending"` when triggered immediately on an `Idle` worker.
+    pub status: String,
+    /// Authoritative source generation `#N` at trigger time.
+    pub from_generation: u64,
 }
 
 #[cfg(test)]

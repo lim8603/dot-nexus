@@ -6,10 +6,10 @@ use serde_json::Value;
 use crate::error::ErrorBody;
 use crate::secret::SecretToken;
 use crate::types::{
-    AdapterKind, ContextMetricKind, ExecutionMode, HumanIdentity, HumanPresenceDto,
-    KillSwitchStateDto, LockWaiterDto, MessageDto, MissionPhase, ResourceLockDto, RoomSummary,
-    RunTriggerKind, ThreadSummary, TokenUsage, WorkerMode, WorkerRunDto, WorkerRunStatus,
-    WorkerStatus, WorkerSummary,
+    AdapterKind, ContextMetricKind, ExecutionMode, HandoffTriggerKind, HumanIdentity,
+    HumanPresenceDto, KillSwitchStateDto, LockWaiterDto, MessageDto, MissionPhase, ResourceLockDto,
+    RoomSummary, RunTriggerKind, ThreadSummary, TokenUsage, WorkerMode, WorkerRunDto,
+    WorkerRunStatus, WorkerStatus, WorkerSummary,
 };
 
 /// Server -> Client frames on `WS /ws/ui` (Human-only channel).
@@ -205,6 +205,13 @@ pub enum WorkerClientFrame {
         summary_rel_path: String,
         /// Whether `.cowork/` context was detected and linked.
         cowork_linked: bool,
+        /// Optional trigger kind for daemon-initiated threshold handoffs (`ADR-005`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trigger_kind: Option<HandoffTriggerKind>,
+        /// Structured 5-section summary markdown to persist atomically under hub
+        /// `.nexus/handoffs/<worker_id>/<handoff_id>.md` (Tier 2 safe, `ADR-005`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary_md: Option<String>,
     },
     /// Handoff Phase 2 atomic commit request (`#N -> #N+1`).
     #[serde(rename = "handoff.commit")]
@@ -217,6 +224,18 @@ pub enum WorkerClientFrame {
         from_generation: u64,
         /// Fresh session handle for generation `#N+1`.
         new_session_handle: Option<String>,
+    },
+    /// Unrecoverable handoff failure notification prior to commit (`ADR-005`).
+    #[serde(rename = "handoff.failed")]
+    HandoffFailed {
+        /// Handoff identifier.
+        handoff_id: String,
+        /// Connection epoch.
+        conn_epoch: u64,
+        /// Source generation `#N`.
+        from_generation: u64,
+        /// Human-readable failure reason.
+        error_message: String,
     },
 }
 
@@ -317,6 +336,23 @@ pub enum WorkerServerFrame {
         from_generation: u64,
         /// Optional Human/leader note.
         note: Option<String>,
+        /// Recent room context messages (up to 30, `BlindGuard`-filtered) for Phase 1 fallback
+        /// and Phase 2 bootstrap (`ADR-005`, `US-006 AC-3`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        recent_context: Vec<Value>,
+        /// Previous completed handoff summary markdown for fallback continuity, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_summary_md: Option<String>,
+    },
+    /// Durable persistence acknowledgement for `handoff.phase1_saved` (`ADR-005`).
+    #[serde(rename = "handoff.phase1_acked")]
+    HandoffPhase1Acked {
+        /// Handoff identifier.
+        handoff_id: String,
+        /// Source generation `#N`.
+        from_generation: u64,
+        /// Canonical relative summary file path under `.nexus/handoffs/`.
+        summary_rel_path: String,
     },
     /// Idempotent acknowledgement that handoff `#N -> #N+1` committed.
     #[serde(rename = "handoff.committed")]
@@ -354,6 +390,10 @@ pub struct PendingHandoffInfo {
     pub from_generation: u64,
     /// Persisted Phase 1 summary path under `.nexus/handoffs/`.
     pub summary_rel_path: String,
+    /// Persisted Phase 1 summary markdown loaded from `.nexus/handoffs/` so Tier 2 daemons
+    /// can safely retry Phase 2 bootstrap without direct hub filesystem access (`ADR-005`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_md: Option<String>,
 }
 
 /// Rebound run entry reconciled upon graceful reconnect (`REQ-003 R6`).

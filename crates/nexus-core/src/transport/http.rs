@@ -28,7 +28,8 @@ use nexus_protocol::{
     ReleaseLockRequest, ReleaseLockResponse, RenewLockRequest, ResourceLockDto,
     ResumeKillSwitchRequest, RevokeHumanResponse, RoomListResponse, RoomSummary, SecretToken,
     SetRoomBudgetRequest, SetRoomLeaderRequest, TakeoverTicketResponse, TransferLeaderRequest,
-    UpdateHumanRequest, WorkerKickResponse, WorkerListResponse, WorkerTokenResponse, new_uuid_v7,
+    TriggerHandoffRequest, TriggerHandoffResponse, UpdateHumanRequest, WorkerKickResponse,
+    WorkerListResponse, WorkerTokenResponse, new_uuid_v7,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -181,6 +182,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(WS_WORKER_PATH, get(ws_worker_handler))
         // Shared Worker (`dnx_c_`) + Human routes (`interface_contract.md` §2.2, §2.5)
         .route("/api/v1/workers", get(list_workers_handler))
+        .route(
+            "/api/v1/workers/{worker_id}/handoff",
+            post(trigger_handoff_handler),
+        )
         .route(
             "/api/v1/rooms",
             get(list_rooms_handler).post(create_room_handler),
@@ -499,6 +504,20 @@ async fn list_workers_handler(
 ) -> Result<Json<WorkerListResponse>, ApiError> {
     let workers = state.worker.list_workers(&auth.actor).await?;
     Ok(Json(WorkerListResponse { workers }))
+}
+
+async fn trigger_handoff_handler(
+    State(state): State<Arc<AppState>>,
+    SharedActor(auth): SharedActor,
+    Path(worker_id): Path<String>,
+    body: Option<Json<TriggerHandoffRequest>>,
+) -> Result<(StatusCode, Json<TriggerHandoffResponse>), ApiError> {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let res = state
+        .handoff
+        .trigger_handoff(&auth.actor, &worker_id, req)
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(res)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

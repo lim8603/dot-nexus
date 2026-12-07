@@ -133,3 +133,22 @@ export function appendWorkerMentionToDraft(draft: string, workerId: string): str
   if (/\s$/.test(draft)) return `${draft}${mention}`;
   return `${draft} ${mention}`;
 }
+
+export interface ParsedHandoffSlashCommand {
+  workerId: string;
+  note?: string;
+}
+
+/**
+ * Parses a manual `/handoff @worker-id [optional note]` slash command entered in the room
+ * composer (`ADR-005`, `US-006 AC-1`). Returns `null` for ordinary messages or invalid syntax.
+ */
+export function parseHandoffSlashCommand(draft: string): ParsedHandoffSlashCommand | null {
+  const trimmed = draft.trim();
+  if (!trimmed.startsWith("/handoff")) return null;
+  const match = /^\/handoff\s+@?([a-z0-9][a-z0-9_-]{0,63})(?:\s+([\s\S]+))?$/i.exec(trimmed);
+  if (!match || !match[1]) return null;
+  const workerId = match[1].toLowerCase();
+  const note = match[2]?.trim();
+  return note ? { workerId, note } : { workerId };
+}

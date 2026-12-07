@@ -88,8 +88,13 @@ impl AppState {
             OrchestratorService::new(Arc::clone(&store), Arc::clone(&clock), Arc::clone(&events));
         let ambient =
             AmbientService::new(Arc::clone(&store), Arc::clone(&clock), Arc::clone(&events));
-        let handoff =
-            HandoffService::new(Arc::clone(&store), Arc::clone(&clock), Arc::clone(&events));
+        let handoff = HandoffService::new(
+            Arc::clone(&store),
+            Arc::clone(&clock),
+            Arc::clone(&events),
+            dispatch.clone(),
+            config.data_dir.clone(),
+        );
         let eval = EvalService::new(Arc::clone(&store), Arc::clone(&clock), Arc::clone(&events));
 
         Self {

@@ -318,6 +318,15 @@ pub enum DomainEvent {
         /// Timestamp of the transition.
         changed_at: DateTime<Utc>,
     },
+    /// Two-phase context handoff progressed or completed (`ADR-005`, `TASK-012`).
+    HandoffUpdated {
+        /// Target worker identifier.
+        worker_id: String,
+        /// Handoff identifier.
+        handoff_id: String,
+        /// Current handoff status (`scheduled`, `pending`, `completed`, `failed`).
+        status: String,
+    },
 }
 
 #[cfg(test)]

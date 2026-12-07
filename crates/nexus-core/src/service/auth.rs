@@ -2182,6 +2182,7 @@ impl AuthService {
 
         let raw_conn_token = generate_connection_token();
         let conn_token_hash = sha256_bytes(raw_conn_token.expose().as_bytes());
+        let payload_worker_id_for_handoff = target_id.clone();
         let cancel_token = CancellationToken::new();
         let cancel_post = cancel_token.clone();
 
@@ -2560,20 +2561,46 @@ impl AuthService {
                         .query_row(
                             "SELECT handoff_id, from_generation, summary_rel_path
                              FROM handoffs
-                             WHERE worker_id = ?1 AND status = 'pending'
+                             WHERE worker_id = ?1
+                               AND status = 'pending'
+                               AND from_generation = ?2
+                             ORDER BY created_at DESC
                              LIMIT 1",
-                            params![target_id],
+                            params![target_id, i64::try_from(active_generation).unwrap_or(1)],
                             |row| {
                                 let from_gen_i: i64 = row.get(1)?;
                                 Ok(PendingHandoffInfo {
                                     handoff_id: row.get(0)?,
                                     from_generation: u64::try_from(from_gen_i).unwrap_or(1).max(1),
                                     summary_rel_path: row.get(2)?,
+                                    summary_md: None,
                                 })
                             },
                         )
                         .optional()
                         .map_err(map_sqlite_err)?;
+
+                    // Clear any orphaned pre-Phase-1 `handoff_requested = 1` flag when no
+                    // durable pending handoff or rebound active run survived across reconnect.
+                    if pending_handoff.is_none() && rebound_runs.is_empty() {
+                        tx.execute(
+                            "UPDATE workers
+                             SET handoff_requested = 0,
+                                 updated_at = ?1
+                             WHERE worker_id = ?2 AND handoff_requested != 0",
+                            params![now_str, target_id],
+                        )
+                        .map_err(map_sqlite_err)?;
+                    } else if pending_handoff.is_some() {
+                        tx.execute(
+                            "UPDATE workers
+                             SET handoff_requested = 1,
+                                 updated_at = ?1
+                             WHERE worker_id = ?2 AND handoff_requested = 0",
+                            params![now_str, target_id],
+                        )
+                        .map_err(map_sqlite_err)?;
+                    }
 
                     let assigned_skills =
                         load_verified_worker_skills_in_tx(tx, &data_dir, &target_id)?;
@@ -2695,6 +2722,24 @@ impl AuthService {
             )
             .await?;
 
+        let mut pending_handoff = established.pending_handoff;
+        if let Some(ref mut pending) = pending_handoff {
+            let fs_dir = NexusDataDir::new(self.config.data_dir.clone());
+            let wid_fs = payload_worker_id_for_handoff;
+            let hid_fs = pending.handoff_id.clone();
+            if let Ok(Ok(summary_md)) = tokio::task::spawn_blocking(move || {
+                fs_dir.read_handoff_summary_no_link(
+                    &wid_fs,
+                    &hid_fs,
+                    crate::domain::model::MAX_MESSAGE_BYTES,
+                )
+            })
+            .await
+            {
+                pending.summary_md = summary_md;
+            }
+        }
+
         Ok(WorkerRegistrationOutcome {
             registered: WorkerRegisteredPayload {
                 connection_id,
@@ -2703,7 +2748,7 @@ impl AuthService {
                 active_generation: established.active_generation,
                 active_session_handle: established.active_session_handle,
                 assigned_skills: established.assigned_skills,
-                pending_handoff: established.pending_handoff,
+                pending_handoff,
                 rebound_runs: established.rebound_runs,
                 acknowledged_run_ids: established.acknowledged_run_ids,
                 acknowledged_runs: established.acknowledged_runs,

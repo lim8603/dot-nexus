@@ -26,9 +26,11 @@ use nexus_protocol::ws::{
     WorkerServerFrame,
 };
 use nexus_protocol::{
-    AdapterKind, ContextMetric, ContextMetricKind, DomainError, ErrorCode, ResourceLockDto,
-    SecretToken, WorkerMode, WorkerRunStatus, WorkerStatus, new_uuid_v7,
+    AdapterKind, ContextMetric, ContextMetricKind, DomainError, ErrorCode, ExecutionMode,
+    HandoffTriggerKind, ResourceLockDto, SecretToken, WorkerMode, WorkerRunStatus, WorkerStatus,
+    new_uuid_v7,
 };
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, watch};
@@ -43,6 +45,14 @@ use crate::adapter::{
     AdapterError, AdapterEvent, AdapterInvokeRequest, AdapterInvokeResult, AgentAdapter,
 };
 use crate::adapters::build_adapter;
+use crate::handoff::{
+    DEFAULT_HANDOFF_ACK_TIMEOUT, DEFAULT_HANDOFF_CONTEXT_THRESHOLD_PCT,
+    DEFAULT_HANDOFF_LOCK_RENEW_INTERVAL, DEFAULT_HANDOFF_TURN_THRESHOLD,
+    HANDOFF_RECENT_CONTEXT_LIMIT, build_daemon_http_client, build_fallback_summary,
+    build_phase1_summary_prompt, build_phase2_bootstrap_prompt, detect_cowork_workspace,
+    fetch_recent_room_messages, normalize_handoff_summary, renew_owned_locks_once,
+    should_trigger_threshold_handoff,
+};
 use crate::tls::{build_worker_ws_url, build_ws_tls_connector};
 use crate::tombstone::{CancelledRunTombstones, DEFAULT_TOMBSTONE_CAPACITY, DEFAULT_TOMBSTONE_TTL};
 
@@ -178,6 +188,14 @@ pub struct AgentDaemonConfig {
     pub tombstone_ttl: Duration,
     /// Tombstone cache capacity (`default 1024`, `interface_contract.md` §3.2).
     pub tombstone_capacity: usize,
+    /// Automatic context utilization handoff threshold percentage (`default 80.0`, `ADR-005`).
+    pub handoff_context_threshold_pct: f32,
+    /// Automatic turn threshold when exact context % is unavailable (`default 20`, `ADR-005`).
+    pub handoff_turn_threshold: u32,
+    /// Interval for renewing owned shared resource locks while a handoff runs (`default 30s`, `ADR-005`).
+    pub handoff_lock_renew_interval: Duration,
+    /// Timeout waiting for `handoff.phase1_acked` / `handoff.committed` before idempotent retry (`default 2s`).
+    pub handoff_ack_timeout: Duration,
 }
 
 impl AgentDaemonConfig {
@@ -222,6 +240,10 @@ impl AgentDaemonConfig {
             delta_queue_capacity: DEFAULT_DELTA_QUEUE_CAPACITY,
             tombstone_ttl: DEFAULT_TOMBSTONE_TTL,
             tombstone_capacity: DEFAULT_TOMBSTONE_CAPACITY,
+            handoff_context_threshold_pct: DEFAULT_HANDOFF_CONTEXT_THRESHOLD_PCT,
+            handoff_turn_threshold: DEFAULT_HANDOFF_TURN_THRESHOLD,
+            handoff_lock_renew_interval: DEFAULT_HANDOFF_LOCK_RENEW_INTERVAL,
+            handoff_ack_timeout: DEFAULT_HANDOFF_ACK_TIMEOUT,
         }
     }
 }
@@ -248,6 +270,10 @@ pub struct DaemonStateSnapshot {
     /// Cumulative number of ephemeral streaming deltas dropped due to bounded delta queue
     /// saturation (`REQ-049 R2`, `REQ-050 R3`).
     pub dropped_delta_count: u64,
+    /// Active two-phase handoff identifier while a handoff is executing (`TASK-012`).
+    pub active_handoff_id: Option<String>,
+    /// Most recently committed handoff identifier (`TASK-012`).
+    pub last_completed_handoff_id: Option<String>,
 }
 
 /// Fallback adapter used only when `AgentDaemon::new` received an incomplete adapter config;
@@ -399,6 +425,12 @@ impl AgentDaemon {
         } else {
             None
         };
+        let (hub_http_base, http_client) = build_daemon_http_client(
+            &self.config.hub_url,
+            self.config.allow_insecure_http,
+            self.config.tls_ca.as_deref(),
+            self.config.tls_pin.as_deref(),
+        )?;
 
         let instance_id = self
             .config
@@ -424,6 +456,7 @@ impl AgentDaemon {
         let (delta_tx, mut delta_rx) =
             mpsc::channel::<LocalRunDelta>(self.config.delta_queue_capacity.max(1));
         let (finished_tx, mut finished_rx) = mpsc::unbounded_channel::<LocalRunFinished>();
+        let (handoff_tx, mut handoff_rx) = mpsc::unbounded_channel::<LocalHandoffEvent>();
         let mut runtime = DaemonRuntime {
             worker_id: self.config.worker_id.clone(),
             adapter: Arc::clone(&self.adapter),
@@ -454,7 +487,14 @@ impl AgentDaemon {
             deadman_deadline: None,
             delta_tx,
             finished_tx,
+            handoff_tx,
             dropped_deltas: Arc::clone(&self.dropped_deltas),
+            hub_http_base,
+            http_client,
+            last_room_id: "general".to_owned(),
+            active_handoff: None,
+            deferred_handoff_trigger: None,
+            last_completed_handoff_id: None,
         };
 
         let mut backoff = self.config.reconnect_initial_backoff;
@@ -475,6 +515,7 @@ impl AgentDaemon {
                 &mut runtime,
                 &mut delta_rx,
                 &mut finished_rx,
+                &mut handoff_rx,
                 &shutdown,
                 &self.state_tx,
             )
@@ -513,6 +554,7 @@ impl AgentDaemon {
                         &mut runtime,
                         &mut delta_rx,
                         &mut finished_rx,
+                        &mut handoff_rx,
                         &shutdown,
                         &self.state_tx,
                     )
@@ -545,6 +587,7 @@ impl AgentDaemon {
                         &mut runtime,
                         &mut delta_rx,
                         &mut finished_rx,
+                        &mut handoff_rx,
                         &shutdown,
                         &self.state_tx,
                     )
@@ -590,6 +633,7 @@ impl AgentDaemon {
                                 &mut runtime,
                                 &mut delta_rx,
                                 &mut finished_rx,
+                                &mut handoff_rx,
                                 &shutdown,
                                 &self.state_tx,
                             )
@@ -624,6 +668,8 @@ impl AgentDaemon {
             assigned_skill_slugs: skill_slugs,
             last_promoted_lock: runtime.last_promoted_lock.clone(),
             dropped_delta_count: runtime.dropped_deltas.load(Ordering::SeqCst),
+            active_handoff_id: runtime.active_handoff_id().map(str::to_owned),
+            last_completed_handoff_id: runtime.last_completed_handoff_id.clone(),
         });
     }
 }
@@ -645,6 +691,117 @@ struct LocalRunDelta {
 struct LocalRunFinished {
     run_id: String,
     outcome: LocalRunOutcome,
+}
+
+enum LocalHandoffEvent {
+    Phase1Finished {
+        handoff_id: String,
+        summary_run_id: String,
+        result: Result<AdapterInvokeResult, String>,
+    },
+    Phase2Finished {
+        handoff_id: String,
+        bootstrap_run_id: String,
+        result: Result<AdapterInvokeResult, String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct DeferredHandoffTrigger {
+    handoff_id: String,
+    trigger_kind: HandoffTriggerKind,
+    from_generation: u64,
+    note: Option<String>,
+    recent_context: Vec<Value>,
+    previous_summary_md: Option<String>,
+}
+
+enum ActiveHandoff {
+    Phase1Summarizing {
+        handoff_id: String,
+        trigger_kind: HandoffTriggerKind,
+        from_generation: u64,
+        note: Option<String>,
+        recent_context: Vec<Value>,
+        previous_summary_md: Option<String>,
+        cowork_linked: bool,
+        summary_run_id: String,
+        cancel: CancellationToken,
+    },
+    AwaitingPhase1Ack {
+        handoff_id: String,
+        trigger_kind: HandoffTriggerKind,
+        from_generation: u64,
+        summary_rel_path: String,
+        summary_md: String,
+        cowork_linked: bool,
+        recent_context: Vec<Value>,
+        sent_epoch: Option<u64>,
+        attempts_in_epoch: u32,
+        next_retry_at: Option<tokio::time::Instant>,
+    },
+    Phase2Bootstrapping {
+        handoff_id: String,
+        from_generation: u64,
+        summary_rel_path: String,
+        summary_md: String,
+        cowork_linked: bool,
+        recent_context: Vec<Value>,
+        bootstrap_run_id: String,
+        cancel: CancellationToken,
+        bootstrap_attempts: u32,
+    },
+    AwaitingPhase2Retry {
+        handoff_id: String,
+        from_generation: u64,
+        summary_rel_path: String,
+        summary_md: String,
+        cowork_linked: bool,
+        recent_context: Vec<Value>,
+        bootstrap_attempts: u32,
+        retry_at: tokio::time::Instant,
+    },
+    AwaitingCommitAck {
+        handoff_id: String,
+        from_generation: u64,
+        new_session_handle: Option<String>,
+        bootstrap_run_id: String,
+        sent_epoch: Option<u64>,
+        attempts_in_epoch: u32,
+        next_retry_at: Option<tokio::time::Instant>,
+    },
+}
+
+impl ActiveHandoff {
+    fn handoff_id(&self) -> &str {
+        match self {
+            Self::Phase1Summarizing { handoff_id, .. }
+            | Self::AwaitingPhase1Ack { handoff_id, .. }
+            | Self::Phase2Bootstrapping { handoff_id, .. }
+            | Self::AwaitingPhase2Retry { handoff_id, .. }
+            | Self::AwaitingCommitAck { handoff_id, .. } => handoff_id,
+        }
+    }
+
+    fn cancel_in_flight(&self) {
+        match self {
+            Self::Phase1Summarizing { cancel, .. } | Self::Phase2Bootstrapping { cancel, .. } => {
+                cancel.cancel();
+            }
+            Self::AwaitingPhase1Ack { .. }
+            | Self::AwaitingPhase2Retry { .. }
+            | Self::AwaitingCommitAck { .. } => {}
+        }
+    }
+
+    fn next_timer(&self) -> Option<tokio::time::Instant> {
+        match self {
+            Self::AwaitingPhase1Ack { next_retry_at, .. }
+            | Self::AwaitingCommitAck { next_retry_at, .. } => *next_retry_at,
+            Self::AwaitingPhase2Retry { retry_at, .. } => Some(*retry_at),
+            Self::Phase1Summarizing { .. } | Self::Phase2Bootstrapping { .. } => None,
+        }
+    }
 }
 
 struct LocalActiveRun {
@@ -670,6 +827,7 @@ struct PendingSessionCommit {
     generation: u64,
     session_handle: Option<String>,
     context_metric: ContextMetric,
+    increment_turn: bool,
 }
 
 struct DaemonRuntime {
@@ -713,8 +871,22 @@ struct DaemonRuntime {
     /// Unbounded terminal completion/panic channel guaranteeing every spawned adapter releases its
     /// local execution slot (`REQ-049 R2`).
     finished_tx: mpsc::UnboundedSender<LocalRunFinished>,
+    /// Unbounded completion channel for Phase 1 / Phase 2 handoff adapter tasks (`TASK-012`).
+    handoff_tx: mpsc::UnboundedSender<LocalHandoffEvent>,
     /// Counter of ephemeral deltas dropped when `delta_tx` was full (`REQ-050 R3`).
     dropped_deltas: Arc<AtomicU64>,
+    /// Normalized HTTP(S) hub base URL for lock renewal and room context fetches during handoff.
+    hub_http_base: String,
+    /// Shared HTTP client honoring `--tls-ca` and `--tls-pin`.
+    http_client: reqwest::Client,
+    /// Most recently dispatched room ID (defaults to `"general"`).
+    last_room_id: String,
+    /// Active two-phase context handoff state machine (`ADR-005`, `TASK-012`).
+    active_handoff: Option<ActiveHandoff>,
+    /// Deferred `handoff.trigger` received while an adapter run was still executing locally.
+    deferred_handoff_trigger: Option<DeferredHandoffTrigger>,
+    /// Most recently committed handoff ID (exposed in `DaemonStateSnapshot`).
+    last_completed_handoff_id: Option<String>,
 }
 
 impl DaemonRuntime {
@@ -741,6 +913,14 @@ impl DaemonRuntime {
         !self.in_flight_adapter_runs.is_empty()
     }
 
+    fn active_handoff_id(&self) -> Option<&str> {
+        self.active_handoff.as_ref().map(ActiveHandoff::handoff_id)
+    }
+
+    fn is_handoff_in_progress(&self) -> bool {
+        self.active_handoff.is_some()
+    }
+
     fn has_pending_commit_in_active_generation(&self) -> bool {
         self.pending_session_commits
             .iter()
@@ -759,8 +939,10 @@ impl DaemonRuntime {
                         if front.session_handle.is_some() {
                             self.active_session_handle = front.session_handle;
                         }
-                        self.turn_count_in_gen = self.turn_count_in_gen.saturating_add(1);
-                        self.apply_context_metric(front.context_metric);
+                        if front.increment_turn {
+                            self.turn_count_in_gen = self.turn_count_in_gen.saturating_add(1);
+                            self.apply_context_metric(front.context_metric);
+                        }
                     }
                 }
                 Err(err) => {
@@ -792,6 +974,25 @@ impl DaemonRuntime {
 
     async fn cancel_all_active_runs(&mut self, reason: &str) {
         self.pending_dispatches.clear();
+        self.deferred_handoff_trigger = None;
+        if let Some(handoff) = self.active_handoff.take() {
+            handoff.cancel_in_flight();
+            match handoff {
+                ActiveHandoff::Phase1Summarizing { summary_run_id, .. } => {
+                    self.adapter.discard_run_session(&summary_run_id).await;
+                }
+                ActiveHandoff::Phase2Bootstrapping {
+                    bootstrap_run_id, ..
+                }
+                | ActiveHandoff::AwaitingCommitAck {
+                    bootstrap_run_id, ..
+                } => {
+                    self.adapter.discard_run_session(&bootstrap_run_id).await;
+                }
+                ActiveHandoff::AwaitingPhase1Ack { .. }
+                | ActiveHandoff::AwaitingPhase2Retry { .. } => {}
+            }
+        }
         if self.active_runs.is_empty() {
             return;
         }
@@ -825,6 +1026,135 @@ impl DaemonRuntime {
         }
         if !retained {
             self.adapter.discard_run_session(&run_id).await;
+        }
+    }
+
+    async fn record_disconnected_handoff_event(&mut self, ev: LocalHandoffEvent) {
+        match ev {
+            LocalHandoffEvent::Phase1Finished {
+                handoff_id,
+                summary_run_id,
+                result,
+            } => {
+                self.in_flight_adapter_runs.remove(&summary_run_id);
+                self.adapter.discard_run_session(&summary_run_id).await;
+                let matches_active = matches!(
+                    self.active_handoff,
+                    Some(ActiveHandoff::Phase1Summarizing { handoff_id: ref hid, .. })
+                        if hid == &handoff_id
+                );
+                if matches_active {
+                    if let Some(ActiveHandoff::Phase1Summarizing {
+                        handoff_id,
+                        trigger_kind,
+                        from_generation,
+                        note,
+                        recent_context,
+                        previous_summary_md,
+                        cowork_linked,
+                        ..
+                    }) = self.active_handoff.take()
+                    {
+                        let summary_md = match result {
+                            Ok(res) if !res.final_text.trim().is_empty() => {
+                                normalize_handoff_summary(&res.final_text, MAX_FINAL_TEXT_BYTES)
+                            }
+                            Ok(_) => build_fallback_summary(
+                                &self.worker_id,
+                                from_generation,
+                                trigger_kind,
+                                note.as_deref(),
+                                cowork_linked,
+                                &recent_context,
+                                previous_summary_md.as_deref(),
+                                "empty summary returned by source session",
+                                MAX_FINAL_TEXT_BYTES,
+                            ),
+                            Err(reason) => build_fallback_summary(
+                                &self.worker_id,
+                                from_generation,
+                                trigger_kind,
+                                note.as_deref(),
+                                cowork_linked,
+                                &recent_context,
+                                previous_summary_md.as_deref(),
+                                &reason,
+                                MAX_FINAL_TEXT_BYTES,
+                            ),
+                        };
+                        let summary_rel_path =
+                            format!("handoffs/{}/{}.md", self.worker_id, handoff_id);
+                        self.active_handoff = Some(ActiveHandoff::AwaitingPhase1Ack {
+                            handoff_id,
+                            trigger_kind,
+                            from_generation,
+                            summary_rel_path,
+                            summary_md,
+                            cowork_linked,
+                            recent_context,
+                            sent_epoch: None,
+                            attempts_in_epoch: 0,
+                            next_retry_at: None,
+                        });
+                    }
+                }
+            }
+            LocalHandoffEvent::Phase2Finished {
+                handoff_id,
+                bootstrap_run_id,
+                result,
+            } => {
+                self.in_flight_adapter_runs.remove(&bootstrap_run_id);
+                let matches_active = matches!(
+                    self.active_handoff,
+                    Some(ActiveHandoff::Phase2Bootstrapping { handoff_id: ref hid, .. })
+                        if hid == &handoff_id
+                );
+                if matches_active {
+                    if let Some(ActiveHandoff::Phase2Bootstrapping {
+                        handoff_id,
+                        from_generation,
+                        summary_rel_path,
+                        summary_md,
+                        cowork_linked,
+                        recent_context,
+                        bootstrap_run_id,
+                        bootstrap_attempts,
+                        ..
+                    }) = self.active_handoff.take()
+                    {
+                        match result {
+                            Ok(res) => {
+                                self.active_handoff = Some(ActiveHandoff::AwaitingCommitAck {
+                                    handoff_id,
+                                    from_generation,
+                                    new_session_handle: res.session_handle,
+                                    bootstrap_run_id,
+                                    sent_epoch: None,
+                                    attempts_in_epoch: 0,
+                                    next_retry_at: None,
+                                });
+                            }
+                            Err(_) => {
+                                self.adapter.discard_run_session(&bootstrap_run_id).await;
+                                self.active_handoff = Some(ActiveHandoff::AwaitingPhase2Retry {
+                                    handoff_id,
+                                    from_generation,
+                                    summary_rel_path,
+                                    summary_md,
+                                    cowork_linked,
+                                    recent_context,
+                                    bootstrap_attempts: bootstrap_attempts.saturating_add(1),
+                                    retry_at: tokio::time::Instant::now()
+                                        + Duration::from_millis(250),
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    self.adapter.discard_run_session(&bootstrap_run_id).await;
+                }
+            }
         }
     }
 
@@ -864,6 +1194,7 @@ async fn connect_and_register(
     runtime: &mut DaemonRuntime,
     delta_rx: &mut mpsc::Receiver<LocalRunDelta>,
     finished_rx: &mut mpsc::UnboundedReceiver<LocalRunFinished>,
+    handoff_rx: &mut mpsc::UnboundedReceiver<LocalHandoffEvent>,
     shutdown: &CancellationToken,
     state_tx: &watch::Sender<DaemonStateSnapshot>,
 ) -> ConnectAttempt {
@@ -901,6 +1232,9 @@ async fn connect_and_register(
             }
             Some(fin) = finished_rx.recv() => {
                 runtime.record_disconnected_run_finished(fin).await;
+            }
+            Some(hev) = handoff_rx.recv() => {
+                runtime.record_disconnected_handoff_event(hev).await;
             }
             Some(_delta) = delta_rx.recv() => {
                 // Drop ephemeral deltas while disconnected.
@@ -968,6 +1302,9 @@ async fn connect_and_register(
             }
             Some(fin) = finished_rx.recv() => {
                 runtime.record_disconnected_run_finished(fin).await;
+            }
+            Some(hev) = handoff_rx.recv() => {
+                runtime.record_disconnected_handoff_event(hev).await;
             }
             Some(_delta) = delta_rx.recv() => {
                 // Drop ephemeral deltas while disconnected.
@@ -1052,6 +1389,7 @@ async fn run_connected_session(
     runtime: &mut DaemonRuntime,
     delta_rx: &mut mpsc::Receiver<LocalRunDelta>,
     finished_rx: &mut mpsc::UnboundedReceiver<LocalRunFinished>,
+    handoff_rx: &mut mpsc::UnboundedReceiver<LocalHandoffEvent>,
     shutdown: &CancellationToken,
     state_tx: &watch::Sender<DaemonStateSnapshot>,
 ) -> SessionOutcome {
@@ -1173,6 +1511,16 @@ async fn run_connected_session(
         }
     }
 
+    // Reconcile any in-flight or hub-persisted `pending_handoff` across reconnect/crash recovery
+    // (`ADR-005` Phase 3, `US-006 AC-3`).
+    if !reconcile_handoff_on_register(ws_stream, &registered, conn_epoch, config, adapter, runtime)
+        .await
+    {
+        return SessionOutcome::Disconnected(
+            "failed while reconciling pending handoff after register".to_owned(),
+        );
+    }
+
     publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
 
     let mut heartbeat_interval = tokio::time::interval(config.heartbeat_interval);
@@ -1183,15 +1531,45 @@ async fn run_connected_session(
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping_interval.tick().await;
 
+    let mut lock_renew_interval = tokio::time::interval(
+        config
+            .handoff_lock_renew_interval
+            .max(Duration::from_millis(50)),
+    );
+    lock_renew_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    lock_renew_interval.tick().await;
+
     let mut last_activity = Instant::now();
 
     loop {
         let next_outcome_retry = runtime.next_outcome_retry();
+        let next_handoff_timer = runtime
+            .active_handoff
+            .as_ref()
+            .and_then(ActiveHandoff::next_timer);
         tokio::select! {
             biased;
 
             () = shutdown.cancelled() => {
                 return SessionOutcome::Shutdown;
+            }
+
+            () = wait_for_optional_deadline(next_handoff_timer) => {
+                if !handle_handoff_timer_tick(
+                    ws_stream,
+                    conn_epoch,
+                    config,
+                    adapter,
+                    runtime,
+                )
+                .await
+                {
+                    return SessionOutcome::Disconnected(
+                        "handoff protocol ack timed out or failed to send; reconnecting to reconcile"
+                            .to_owned(),
+                    );
+                }
+                publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
             }
 
             retry_run_id = wait_for_outcome_retry(next_outcome_retry) => {
@@ -1246,8 +1624,28 @@ async fn run_connected_session(
                 }
             }
 
+            _ = lock_renew_interval.tick(), if runtime.is_handoff_in_progress() => {
+                let http_client = runtime.http_client.clone();
+                let hub_http_base = runtime.hub_http_base.clone();
+                let tok = conn_token.clone();
+                let wid = runtime.worker_id.clone();
+                tokio::spawn(async move {
+                    let renewed = renew_owned_locks_once(&http_client, &hub_http_base, &tok, &wid).await;
+                    if renewed > 0 {
+                        tracing::debug!(
+                            worker_id = %wid,
+                            renewed,
+                            "auto-renewed owned resource lock TTL during active context handoff"
+                        );
+                    }
+                });
+            }
+
             _ = heartbeat_interval.tick() => {
-                let status = if runtime.active_runs.is_empty() && !runtime.has_in_flight_adapter() {
+                let status = if runtime.active_runs.is_empty()
+                    && !runtime.has_in_flight_adapter()
+                    && !runtime.is_handoff_in_progress()
+                {
                     WorkerStatus::Idle
                 } else {
                     WorkerStatus::Busy
@@ -1293,6 +1691,36 @@ async fn run_connected_session(
                         return SessionOutcome::Disconnected("run.stream_delta send failed".to_owned());
                     }
                 }
+            }
+
+            Some(hev) = handoff_rx.recv() => {
+                if !handle_local_handoff_event(
+                    ws_stream,
+                    hev,
+                    conn_epoch,
+                    config,
+                    adapter,
+                    runtime,
+                )
+                .await
+                {
+                    return SessionOutcome::Disconnected(
+                        "handoff WS frame send failed".to_owned(),
+                    );
+                }
+                if !runtime.is_handoff_in_progress()
+                    && !start_next_pending_dispatch(
+                        ws_stream,
+                        conn_epoch,
+                        config.run_timeout,
+                        adapter,
+                        runtime,
+                    )
+                    .await
+                {
+                    return SessionOutcome::Disconnected("run.started send failed".to_owned());
+                }
+                publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
             }
 
             Some(LocalRunFinished { run_id, outcome }) = finished_rx.recv() => {
@@ -1388,7 +1816,32 @@ async fn run_connected_session(
                                 publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
                             }
                             Ok(WorkerServerFrame::RunAcked(ack)) => {
-                                apply_acknowledged_run(runtime, adapter, &ack.run_id, ack.status).await;
+                                let ack_status = ack.status;
+                                apply_acknowledged_run(runtime, adapter, &ack.run_id, ack_status).await;
+                                if !maybe_start_deferred_or_threshold_handoff(
+                                    ack_status,
+                                    config,
+                                    adapter,
+                                    runtime,
+                                    &conn_token,
+                                )
+                                .await
+                                {
+                                    // Deferred/threshold handoff not triggered; start any queued dispatch.
+                                    if !start_next_pending_dispatch(
+                                        ws_stream,
+                                        conn_epoch,
+                                        config.run_timeout,
+                                        adapter,
+                                        runtime,
+                                    )
+                                    .await
+                                    {
+                                        return SessionOutcome::Disconnected(
+                                            "run.started send failed".to_owned(),
+                                        );
+                                    }
+                                }
                                 publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
                             }
                             Ok(WorkerServerFrame::SkillsSynced { skills }) => {
@@ -1399,16 +1852,69 @@ async fn run_connected_session(
                                 runtime.last_promoted_lock = Some(lock);
                                 publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
                             }
-                            Ok(WorkerServerFrame::HandoffTrigger { handoff_id, .. }) => {
-                                tracing::info!(
-                                    worker_id = %runtime.worker_id,
-                                    handoff_id = %handoff_id,
-                                    "received handoff.trigger (full two-phase runner wired in TASK-012)"
+                            Ok(WorkerServerFrame::HandoffTrigger {
+                                handoff_id,
+                                trigger_kind,
+                                from_generation,
+                                note,
+                                recent_context,
+                                previous_summary_md,
+                            }) => {
+                                handle_handoff_trigger(
+                                    DeferredHandoffTrigger {
+                                        handoff_id,
+                                        trigger_kind: parse_handoff_trigger_kind(&trigger_kind),
+                                        from_generation,
+                                        note,
+                                        recent_context,
+                                        previous_summary_md,
+                                    },
+                                    config,
+                                    adapter,
+                                    runtime,
+                                    &conn_token,
                                 );
+                                publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
                             }
-                            Ok(WorkerServerFrame::HandoffCommitted { active_generation, .. }) => {
-                                runtime.active_generation = active_generation.max(1);
-                                runtime.turn_count_in_gen = 0;
+                            Ok(WorkerServerFrame::HandoffPhase1Acked {
+                                handoff_id,
+                                from_generation,
+                                summary_rel_path,
+                            }) => {
+                                handle_handoff_phase1_acked(
+                                    &handoff_id,
+                                    from_generation,
+                                    summary_rel_path,
+                                    config,
+                                    adapter,
+                                    runtime,
+                                );
+                                publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
+                            }
+                            Ok(WorkerServerFrame::HandoffCommitted {
+                                handoff_id,
+                                active_generation,
+                            }) => {
+                                handle_handoff_committed(
+                                    &handoff_id,
+                                    active_generation,
+                                    adapter,
+                                    runtime,
+                                )
+                                .await;
+                                if !start_next_pending_dispatch(
+                                    ws_stream,
+                                    conn_epoch,
+                                    config.run_timeout,
+                                    adapter,
+                                    runtime,
+                                )
+                                .await
+                                {
+                                    return SessionOutcome::Disconnected(
+                                        "run.started send failed".to_owned(),
+                                    );
+                                }
                                 publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
                             }
                             Ok(WorkerServerFrame::Registered(_)) => {
@@ -1512,6 +2018,53 @@ async fn run_connected_session(
                                             "hub definitively rejected run outcome; dropped local entry"
                                         );
                                     }
+                                } else if let Some(handoff_id) = err_details
+                                    .get("handoff_id")
+                                    .and_then(serde_json::Value::as_str)
+                                {
+                                    let retryable = err_details
+                                        .get("retryable")
+                                        .and_then(serde_json::Value::as_bool)
+                                        .unwrap_or(matches!(
+                                            err_code,
+                                            ErrorCode::ErrInternal
+                                                | ErrorCode::ErrInsufficientStorage
+                                        ));
+                                    if handle_handoff_error_frame(
+                                        handoff_id,
+                                        retryable,
+                                        &domain_err,
+                                        config,
+                                        adapter,
+                                        runtime,
+                                    )
+                                    .await
+                                    {
+                                        return SessionOutcome::Disconnected(format!(
+                                            "retryable handoff error for '{handoff_id}'; reconnecting"
+                                        ));
+                                    }
+                                    if !runtime.is_handoff_in_progress()
+                                        && !start_next_pending_dispatch(
+                                            ws_stream,
+                                            conn_epoch,
+                                            config.run_timeout,
+                                            adapter,
+                                            runtime,
+                                        )
+                                        .await
+                                    {
+                                        return SessionOutcome::Disconnected(
+                                            "run.started send failed".to_owned(),
+                                        );
+                                    }
+                                    publish_connected_state(
+                                        state_tx,
+                                        runtime,
+                                        conn_epoch,
+                                        &connection_id,
+                                        &conn_token,
+                                    );
                                 } else {
                                     tracing::warn!(
                                         worker_id = %runtime.worker_id,
@@ -1611,13 +2164,15 @@ async fn handle_dispatch_request(
         return true;
     }
 
-    // Defensive single-slot serialization (`REQ-047 R1`): never invoke two adapters concurrently
-    // on the same daemon even if multiple `dispatch.request` frames arrive back-to-back.
-    if runtime.has_in_flight_adapter() {
+    runtime.last_room_id = req.room_id.clone();
+
+    // Defensive single-slot serialization (`REQ-047 R1`, `ADR-005`): never invoke two adapters
+    // concurrently or overlap a dispatch with an active two-phase handoff.
+    if runtime.has_in_flight_adapter() || runtime.is_handoff_in_progress() {
         tracing::debug!(
             worker_id = %runtime.worker_id,
             run_id = %req.run_id,
-            "adapter busy; buffering dispatch.request until current execution finishes"
+            "adapter busy or handoff in progress; buffering dispatch.request"
         );
         runtime.pending_dispatches.push_back(req);
         return true;
@@ -1634,7 +2189,7 @@ async fn start_next_pending_dispatch(
     runtime: &mut DaemonRuntime,
 ) -> bool {
     let now = Instant::now();
-    while !runtime.has_in_flight_adapter() {
+    while !runtime.has_in_flight_adapter() && !runtime.is_handoff_in_progress() {
         let Some(next_req) = runtime.pending_dispatches.pop_front() else {
             return true;
         };
@@ -1976,6 +2531,7 @@ async fn apply_acknowledged_run(
                             generation: completed_entry.generation,
                             session_handle: res.session_handle,
                             context_metric: res.context_metric,
+                            increment_turn: true,
                         });
                 }
                 let _ = runtime.flush_pending_session_commits().await;
@@ -2074,6 +2630,999 @@ async fn wait_for_outcome_retry(next: Option<(String, tokio::time::Instant)>) ->
     }
 }
 
+async fn wait_for_optional_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn parse_handoff_trigger_kind(raw: &str) -> HandoffTriggerKind {
+    match raw {
+        "boundary" => HandoffTriggerKind::Boundary,
+        "threshold" | "auto" => HandoffTriggerKind::Threshold,
+        _ => HandoffTriggerKind::Manual,
+    }
+}
+
+/// Reconciles local handoff state against `worker.registered` after a reconnect or crash restart
+/// (`ADR-005` Phase 3, `US-006 AC-3`).
+async fn reconcile_handoff_on_register(
+    ws_stream: &mut WsStream,
+    registered: &WorkerRegisteredPayload,
+    conn_epoch: u64,
+    config: &AgentDaemonConfig,
+    adapter: &Arc<dyn AgentAdapter>,
+    runtime: &mut DaemonRuntime,
+) -> bool {
+    let hub_pending = registered.pending_handoff.as_ref();
+
+    // 1. Reconcile any in-memory handoff state from before a transient disconnect.
+    let action = match runtime.active_handoff.as_mut() {
+        Some(ActiveHandoff::AwaitingCommitAck {
+            handoff_id,
+            from_generation,
+            sent_epoch,
+            attempts_in_epoch,
+            next_retry_at,
+            ..
+        }) => {
+            if runtime.active_generation > *from_generation {
+                Some("already_committed")
+            } else if hub_pending.is_some_and(|p| p.handoff_id == *handoff_id) {
+                *sent_epoch = None;
+                *attempts_in_epoch = 0;
+                *next_retry_at = None;
+                Some("flush")
+            } else {
+                Some("discard")
+            }
+        }
+        Some(ActiveHandoff::AwaitingPhase1Ack {
+            handoff_id,
+            from_generation,
+            sent_epoch,
+            attempts_in_epoch,
+            next_retry_at,
+            ..
+        }) => {
+            if runtime.active_generation != *from_generation {
+                Some("discard")
+            } else if hub_pending.is_some_and(|p| p.handoff_id == *handoff_id) {
+                Some("advance_phase2")
+            } else {
+                *sent_epoch = None;
+                *attempts_in_epoch = 0;
+                *next_retry_at = None;
+                Some("flush")
+            }
+        }
+        Some(ActiveHandoff::Phase1Summarizing { .. })
+        | Some(ActiveHandoff::Phase2Bootstrapping { .. })
+        | Some(ActiveHandoff::AwaitingPhase2Retry { .. }) => None,
+        None => {
+            if hub_pending.is_some_and(|p| p.from_generation == runtime.active_generation) {
+                Some("recover_hub_pending")
+            } else {
+                None
+            }
+        }
+    };
+
+    match action {
+        Some("already_committed") => {
+            if let Some(ActiveHandoff::AwaitingCommitAck {
+                handoff_id,
+                bootstrap_run_id,
+                ..
+            }) = runtime.active_handoff.take()
+            {
+                let _ = adapter.commit_run_session(&bootstrap_run_id).await;
+                runtime.turn_count_in_gen = 0;
+                runtime.last_context_pct = Some(0.0);
+                runtime.last_completed_handoff_id = Some(handoff_id);
+            }
+            true
+        }
+        Some("discard") => {
+            if let Some(ActiveHandoff::AwaitingCommitAck {
+                bootstrap_run_id, ..
+            }) = runtime.active_handoff.take()
+            {
+                adapter.discard_run_session(&bootstrap_run_id).await;
+            }
+            true
+        }
+        Some("flush") => {
+            flush_active_handoff_frame(ws_stream, runtime, conn_epoch, config.handoff_ack_timeout)
+                .await
+        }
+        Some("advance_phase2") => {
+            if let Some(ActiveHandoff::AwaitingPhase1Ack {
+                handoff_id,
+                from_generation,
+                summary_rel_path,
+                summary_md,
+                cowork_linked,
+                recent_context,
+                ..
+            }) = runtime.active_handoff.take()
+            {
+                start_phase2_bootstrap(
+                    handoff_id,
+                    from_generation,
+                    summary_rel_path,
+                    summary_md,
+                    cowork_linked,
+                    recent_context,
+                    0,
+                    config.run_timeout,
+                    adapter,
+                    runtime,
+                );
+            }
+            true
+        }
+        Some("recover_hub_pending") => {
+            if let Some(pending) = hub_pending {
+                let cowork_linked = detect_cowork_workspace(&runtime.worktree_path);
+                let summary_md = pending
+                    .summary_md
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        build_fallback_summary(
+                            &runtime.worker_id,
+                            pending.from_generation,
+                            HandoffTriggerKind::Manual,
+                            Some("Recovered pending handoff after daemon restart"),
+                            cowork_linked,
+                            &[],
+                            None,
+                            "summary body unavailable; recovered from pending metadata",
+                            MAX_FINAL_TEXT_BYTES,
+                        )
+                    });
+                if !runtime.has_in_flight_adapter() && runtime.active_runs.is_empty() {
+                    start_phase2_bootstrap(
+                        pending.handoff_id.clone(),
+                        pending.from_generation,
+                        pending.summary_rel_path.clone(),
+                        summary_md,
+                        cowork_linked,
+                        Vec::new(),
+                        0,
+                        config.run_timeout,
+                        adapter,
+                        runtime,
+                    );
+                } else {
+                    runtime.active_handoff = Some(ActiveHandoff::AwaitingPhase2Retry {
+                        handoff_id: pending.handoff_id.clone(),
+                        from_generation: pending.from_generation,
+                        summary_rel_path: pending.summary_rel_path.clone(),
+                        summary_md,
+                        cowork_linked,
+                        recent_context: Vec::new(),
+                        bootstrap_attempts: 0,
+                        retry_at: tokio::time::Instant::now() + Duration::from_millis(100),
+                    });
+                }
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+fn handle_handoff_trigger(
+    trigger: DeferredHandoffTrigger,
+    config: &AgentDaemonConfig,
+    adapter: &Arc<dyn AgentAdapter>,
+    runtime: &mut DaemonRuntime,
+    conn_token: &SecretToken,
+) {
+    if trigger.from_generation != runtime.active_generation {
+        tracing::warn!(
+            worker_id = %runtime.worker_id,
+            handoff_id = %trigger.handoff_id,
+            trigger_gen = trigger.from_generation,
+            active_gen = runtime.active_generation,
+            "ignoring stale handoff.trigger for mismatched generation"
+        );
+        return;
+    }
+    if runtime.is_handoff_in_progress() {
+        tracing::debug!(
+            worker_id = %runtime.worker_id,
+            handoff_id = %trigger.handoff_id,
+            "handoff already in progress; ignoring duplicate trigger"
+        );
+        return;
+    }
+    if runtime.has_in_flight_adapter() || !runtime.active_runs.is_empty() {
+        tracing::info!(
+            worker_id = %runtime.worker_id,
+            handoff_id = %trigger.handoff_id,
+            "deferring handoff.trigger until active run finishes"
+        );
+        runtime.deferred_handoff_trigger = Some(trigger);
+        return;
+    }
+    start_phase1_handoff(trigger, config.run_timeout, adapter, runtime, conn_token);
+}
+
+async fn maybe_start_deferred_or_threshold_handoff(
+    ack_status: WorkerRunStatus,
+    config: &AgentDaemonConfig,
+    adapter: &Arc<dyn AgentAdapter>,
+    runtime: &mut DaemonRuntime,
+    conn_token: &SecretToken,
+) -> bool {
+    if !runtime.active_runs.is_empty()
+        || runtime.has_in_flight_adapter()
+        || runtime.is_handoff_in_progress()
+        || runtime.has_pending_commit_in_active_generation()
+    {
+        return false;
+    }
+
+    if let Some(deferred) = runtime.deferred_handoff_trigger.take() {
+        if deferred.from_generation == runtime.active_generation {
+            start_phase1_handoff(deferred, config.run_timeout, adapter, runtime, conn_token);
+            return true;
+        }
+    }
+
+    if ack_status == WorkerRunStatus::Succeeded
+        && should_trigger_threshold_handoff(
+            runtime.last_context_pct,
+            runtime.last_context_metric_kind,
+            runtime.turn_count_in_gen,
+            config.handoff_context_threshold_pct,
+            config.handoff_turn_threshold,
+        )
+    {
+        let recent_context = fetch_recent_room_messages(
+            &runtime.http_client,
+            &runtime.hub_http_base,
+            conn_token,
+            &runtime.last_room_id,
+            HANDOFF_RECENT_CONTEXT_LIMIT,
+        )
+        .await;
+        let trigger = DeferredHandoffTrigger {
+            handoff_id: new_uuid_v7(),
+            trigger_kind: HandoffTriggerKind::Threshold,
+            from_generation: runtime.active_generation,
+            note: Some(format!(
+                "Automatic context threshold reached (pct={:?}, turns={}).",
+                runtime.last_context_pct, runtime.turn_count_in_gen
+            )),
+            recent_context,
+            previous_summary_md: None,
+        };
+        tracing::info!(
+            worker_id = %runtime.worker_id,
+            handoff_id = %trigger.handoff_id,
+            generation = runtime.active_generation,
+            context_pct = ?runtime.last_context_pct,
+            turns = runtime.turn_count_in_gen,
+            "context threshold reached; starting automatic two-phase handoff"
+        );
+        start_phase1_handoff(trigger, config.run_timeout, adapter, runtime, conn_token);
+        return true;
+    }
+
+    false
+}
+
+fn start_phase1_handoff(
+    trigger: DeferredHandoffTrigger,
+    run_timeout: Duration,
+    adapter: &Arc<dyn AgentAdapter>,
+    runtime: &mut DaemonRuntime,
+    conn_token: &SecretToken,
+) {
+    let cowork_linked = detect_cowork_workspace(&runtime.worktree_path);
+    let summary_run_id = format!("handoff-summary-{}", trigger.handoff_id);
+    let cancel = CancellationToken::new();
+
+    // Immediately renew any owned shared resource locks as handoff begins (`ADR-005` §2).
+    {
+        let http_client = runtime.http_client.clone();
+        let hub_http_base = runtime.hub_http_base.clone();
+        let tok = conn_token.clone();
+        let wid = runtime.worker_id.clone();
+        tokio::spawn(async move {
+            let _ = renew_owned_locks_once(&http_client, &hub_http_base, &tok, &wid).await;
+        });
+    }
+
+    let prompt = build_phase1_summary_prompt(
+        &runtime.worker_id,
+        trigger.from_generation,
+        trigger.trigger_kind,
+        trigger.note.as_deref(),
+        cowork_linked,
+        &trigger.recent_context,
+        trigger.previous_summary_md.as_deref(),
+    );
+    let system_skills_block = compile_verified_skills(&runtime.assigned_skills);
+    let invoke_req = AdapterInvokeRequest {
+        run_id: summary_run_id.clone(),
+        generation: trigger.from_generation,
+        execution_mode: ExecutionMode::Normal,
+        prompt,
+        system_skills_block,
+        session_handle: runtime.active_session_handle.clone(),
+        worktree_path: runtime.worktree_path.clone(),
+        timeout: run_timeout,
+    };
+
+    runtime
+        .in_flight_adapter_runs
+        .insert(summary_run_id.clone());
+    let handoff_id = trigger.handoff_id.clone();
+    runtime.active_handoff = Some(ActiveHandoff::Phase1Summarizing {
+        handoff_id: handoff_id.clone(),
+        trigger_kind: trigger.trigger_kind,
+        from_generation: trigger.from_generation,
+        note: trigger.note,
+        recent_context: trigger.recent_context,
+        previous_summary_md: trigger.previous_summary_md,
+        cowork_linked,
+        summary_run_id: summary_run_id.clone(),
+        cancel: cancel.clone(),
+    });
+
+    spawn_handoff_adapter_task(
+        Arc::clone(adapter),
+        invoke_req,
+        cancel,
+        runtime.handoff_tx.clone(),
+        move |result| LocalHandoffEvent::Phase1Finished {
+            handoff_id,
+            summary_run_id,
+            result,
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_phase2_bootstrap(
+    handoff_id: String,
+    from_generation: u64,
+    summary_rel_path: String,
+    summary_md: String,
+    cowork_linked: bool,
+    recent_context: Vec<Value>,
+    bootstrap_attempts: u32,
+    run_timeout: Duration,
+    adapter: &Arc<dyn AgentAdapter>,
+    runtime: &mut DaemonRuntime,
+) {
+    let to_generation = from_generation.saturating_add(1);
+    let bootstrap_run_id = format!("handoff-bootstrap-{handoff_id}-{bootstrap_attempts}");
+    let cancel = CancellationToken::new();
+
+    let prompt = build_phase2_bootstrap_prompt(
+        &runtime.worker_id,
+        to_generation,
+        &summary_md,
+        cowork_linked,
+        &recent_context,
+    );
+    let system_skills_block = compile_verified_skills(&runtime.assigned_skills);
+    let invoke_req = AdapterInvokeRequest {
+        run_id: bootstrap_run_id.clone(),
+        generation: to_generation,
+        execution_mode: ExecutionMode::Normal,
+        prompt,
+        system_skills_block,
+        // Phase 2 ALWAYS starts a brand-new backend LLM session without prior handle (`ADR-005`).
+        session_handle: None,
+        worktree_path: runtime.worktree_path.clone(),
+        timeout: run_timeout,
+    };
+
+    runtime
+        .in_flight_adapter_runs
+        .insert(bootstrap_run_id.clone());
+    let hid_ev = handoff_id.clone();
+    let run_ev = bootstrap_run_id.clone();
+    runtime.active_handoff = Some(ActiveHandoff::Phase2Bootstrapping {
+        handoff_id,
+        from_generation,
+        summary_rel_path,
+        summary_md,
+        cowork_linked,
+        recent_context,
+        bootstrap_run_id,
+        cancel: cancel.clone(),
+        bootstrap_attempts,
+    });
+
+    spawn_handoff_adapter_task(
+        Arc::clone(adapter),
+        invoke_req,
+        cancel,
+        runtime.handoff_tx.clone(),
+        move |result| LocalHandoffEvent::Phase2Finished {
+            handoff_id: hid_ev,
+            bootstrap_run_id: run_ev,
+            result,
+        },
+    );
+}
+
+fn spawn_handoff_adapter_task<F>(
+    adapter: Arc<dyn AgentAdapter>,
+    invoke_req: AdapterInvokeRequest,
+    cancel: CancellationToken,
+    handoff_tx: mpsc::UnboundedSender<LocalHandoffEvent>,
+    build_event: F,
+) where
+    F: FnOnce(Result<AdapterInvokeResult, String>) -> LocalHandoffEvent + Send + 'static,
+{
+    let run_timeout = invoke_req.timeout;
+    tokio::spawn(async move {
+        let (ev_tx, mut ev_rx) = mpsc::channel::<AdapterEvent>(16);
+        let drain_task = tokio::spawn(async move { while ev_rx.recv().await.is_some() {} });
+
+        let deadline = tokio::time::Instant::now() + run_timeout;
+        let timer_cancel = cancel.clone();
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep_until(deadline).await;
+            timer_cancel.cancel();
+        });
+
+        let invoke_handle =
+            tokio::spawn(async move { adapter.invoke(invoke_req, cancel, ev_tx).await });
+
+        let res = match invoke_handle.await {
+            Ok(Ok(out)) => {
+                timer.abort();
+                let _ = drain_task.await;
+                if tokio::time::Instant::now() >= deadline {
+                    Err(AdapterError::TimedOut(run_timeout).to_string())
+                } else {
+                    Ok(out)
+                }
+            }
+            Ok(Err(err)) => {
+                timer.abort();
+                let _ = drain_task.await;
+                Err(err.to_string())
+            }
+            Err(join_err) => {
+                timer.abort();
+                drain_task.abort();
+                let _ = drain_task.await;
+                Err(format!("handoff adapter task panicked: {join_err}"))
+            }
+        };
+
+        let _ = handoff_tx.send(build_event(res));
+    });
+}
+
+async fn handle_local_handoff_event(
+    ws_stream: &mut WsStream,
+    ev: LocalHandoffEvent,
+    conn_epoch: u64,
+    config: &AgentDaemonConfig,
+    adapter: &Arc<dyn AgentAdapter>,
+    runtime: &mut DaemonRuntime,
+) -> bool {
+    match ev {
+        LocalHandoffEvent::Phase1Finished {
+            handoff_id,
+            summary_run_id,
+            result,
+        } => {
+            runtime.in_flight_adapter_runs.remove(&summary_run_id);
+            adapter.discard_run_session(&summary_run_id).await;
+
+            let matches_active = matches!(
+                runtime.active_handoff,
+                Some(ActiveHandoff::Phase1Summarizing { handoff_id: ref hid, .. })
+                    if hid == &handoff_id
+            );
+            if !matches_active {
+                return true;
+            }
+            let Some(ActiveHandoff::Phase1Summarizing {
+                handoff_id,
+                trigger_kind,
+                from_generation,
+                note,
+                recent_context,
+                previous_summary_md,
+                cowork_linked,
+                ..
+            }) = runtime.active_handoff.take()
+            else {
+                return true;
+            };
+
+            let summary_md = match result {
+                Ok(res) if !res.final_text.trim().is_empty() => {
+                    normalize_handoff_summary(&res.final_text, MAX_FINAL_TEXT_BYTES)
+                }
+                Ok(_) => build_fallback_summary(
+                    &runtime.worker_id,
+                    from_generation,
+                    trigger_kind,
+                    note.as_deref(),
+                    cowork_linked,
+                    &recent_context,
+                    previous_summary_md.as_deref(),
+                    "empty summary returned by source session",
+                    MAX_FINAL_TEXT_BYTES,
+                ),
+                Err(reason) => {
+                    tracing::warn!(
+                        worker_id = %runtime.worker_id,
+                        handoff_id = %handoff_id,
+                        error = %reason,
+                        "Phase 1 source-session summary failed; falling back to recent room context + prior snapshot"
+                    );
+                    build_fallback_summary(
+                        &runtime.worker_id,
+                        from_generation,
+                        trigger_kind,
+                        note.as_deref(),
+                        cowork_linked,
+                        &recent_context,
+                        previous_summary_md.as_deref(),
+                        &reason,
+                        MAX_FINAL_TEXT_BYTES,
+                    )
+                }
+            };
+
+            let summary_rel_path = format!("handoffs/{}/{}.md", runtime.worker_id, handoff_id);
+            runtime.active_handoff = Some(ActiveHandoff::AwaitingPhase1Ack {
+                handoff_id,
+                trigger_kind,
+                from_generation,
+                summary_rel_path,
+                summary_md,
+                cowork_linked,
+                recent_context,
+                sent_epoch: None,
+                attempts_in_epoch: 0,
+                next_retry_at: None,
+            });
+            flush_active_handoff_frame(ws_stream, runtime, conn_epoch, config.handoff_ack_timeout)
+                .await
+        }
+        LocalHandoffEvent::Phase2Finished {
+            handoff_id,
+            bootstrap_run_id,
+            result,
+        } => {
+            runtime.in_flight_adapter_runs.remove(&bootstrap_run_id);
+            let matches_active = matches!(
+                runtime.active_handoff,
+                Some(ActiveHandoff::Phase2Bootstrapping { handoff_id: ref hid, .. })
+                    if hid == &handoff_id
+            );
+            if !matches_active {
+                adapter.discard_run_session(&bootstrap_run_id).await;
+                return true;
+            }
+            let Some(ActiveHandoff::Phase2Bootstrapping {
+                handoff_id,
+                from_generation,
+                summary_rel_path,
+                summary_md,
+                cowork_linked,
+                recent_context,
+                bootstrap_run_id,
+                bootstrap_attempts,
+                ..
+            }) = runtime.active_handoff.take()
+            else {
+                return true;
+            };
+
+            match result {
+                Ok(res) => {
+                    runtime.active_handoff = Some(ActiveHandoff::AwaitingCommitAck {
+                        handoff_id,
+                        from_generation,
+                        new_session_handle: res.session_handle,
+                        bootstrap_run_id,
+                        sent_epoch: None,
+                        attempts_in_epoch: 0,
+                        next_retry_at: None,
+                    });
+                    flush_active_handoff_frame(
+                        ws_stream,
+                        runtime,
+                        conn_epoch,
+                        config.handoff_ack_timeout,
+                    )
+                    .await
+                }
+                Err(reason) => {
+                    adapter.discard_run_session(&bootstrap_run_id).await;
+                    let next_attempt = bootstrap_attempts.saturating_add(1);
+                    if next_attempt < 2 {
+                        tracing::warn!(
+                            worker_id = %runtime.worker_id,
+                            handoff_id = %handoff_id,
+                            attempt = next_attempt,
+                            error = %reason,
+                            "Phase 2 bootstrap failed; scheduling retry from persisted Phase 1 summary"
+                        );
+                        runtime.active_handoff = Some(ActiveHandoff::AwaitingPhase2Retry {
+                            handoff_id,
+                            from_generation,
+                            summary_rel_path,
+                            summary_md,
+                            cowork_linked,
+                            recent_context,
+                            bootstrap_attempts: next_attempt,
+                            retry_at: tokio::time::Instant::now() + Duration::from_millis(200),
+                        });
+                        true
+                    } else {
+                        tracing::error!(
+                            worker_id = %runtime.worker_id,
+                            handoff_id = %handoff_id,
+                            error = %reason,
+                            "Phase 2 bootstrap exhausted retries; reporting handoff.failed"
+                        );
+                        let fail_frame = WorkerClientFrame::HandoffFailed {
+                            handoff_id,
+                            conn_epoch,
+                            from_generation,
+                            error_message: format!("Phase 2 bootstrap failed: {reason}"),
+                        };
+                        send_client_frame(ws_stream, &fail_frame).await
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn handle_handoff_phase1_acked(
+    handoff_id: &str,
+    _from_generation: u64,
+    summary_rel_path: String,
+    config: &AgentDaemonConfig,
+    adapter: &Arc<dyn AgentAdapter>,
+    runtime: &mut DaemonRuntime,
+) {
+    let matches_active = matches!(
+        runtime.active_handoff,
+        Some(ActiveHandoff::AwaitingPhase1Ack { handoff_id: ref hid, .. })
+            if hid == handoff_id
+    );
+    if !matches_active {
+        return;
+    }
+    if let Some(ActiveHandoff::AwaitingPhase1Ack {
+        handoff_id,
+        from_generation,
+        summary_md,
+        cowork_linked,
+        recent_context,
+        ..
+    }) = runtime.active_handoff.take()
+    {
+        start_phase2_bootstrap(
+            handoff_id,
+            from_generation,
+            summary_rel_path,
+            summary_md,
+            cowork_linked,
+            recent_context,
+            0,
+            config.run_timeout,
+            adapter,
+            runtime,
+        );
+    }
+}
+
+async fn handle_handoff_committed(
+    handoff_id: &str,
+    active_generation: u64,
+    adapter: &Arc<dyn AgentAdapter>,
+    runtime: &mut DaemonRuntime,
+) {
+    let matches_active = matches!(
+        runtime.active_handoff,
+        Some(ActiveHandoff::AwaitingCommitAck { handoff_id: ref hid, .. })
+            if hid == handoff_id
+    );
+    if matches_active {
+        if let Some(ActiveHandoff::AwaitingCommitAck {
+            handoff_id,
+            new_session_handle,
+            bootstrap_run_id,
+            ..
+        }) = runtime.active_handoff.take()
+        {
+            // Discard old session handle and switch atomically to committed `#N+1` state (`ADR-005`).
+            let next_gen = active_generation.max(1);
+            runtime.active_generation = next_gen;
+            runtime.active_session_handle = new_session_handle.clone();
+            runtime.turn_count_in_gen = 0;
+            runtime.last_context_pct = Some(0.0);
+            runtime.last_completed_handoff_id = Some(handoff_id.clone());
+
+            if let Err(err) = adapter.commit_run_session(&bootstrap_run_id).await {
+                tracing::warn!(
+                    worker_id = %runtime.worker_id,
+                    handoff_id = %handoff_id,
+                    error = %err,
+                    "failed to commit local bootstrap session history after handoff.committed; queued for retry"
+                );
+                if !runtime
+                    .pending_session_commits
+                    .iter()
+                    .any(|p| p.run_id == bootstrap_run_id)
+                {
+                    runtime
+                        .pending_session_commits
+                        .push_back(PendingSessionCommit {
+                            run_id: bootstrap_run_id,
+                            generation: next_gen,
+                            session_handle: new_session_handle,
+                            context_metric: ContextMetric::Exact { pct: 0.0 },
+                            increment_turn: false,
+                        });
+                }
+            }
+        }
+        return;
+    }
+
+    let next_gen = active_generation.max(1);
+    if next_gen > runtime.active_generation {
+        runtime.active_generation = next_gen;
+        runtime.turn_count_in_gen = 0;
+        runtime.last_context_pct = Some(0.0);
+        runtime.last_completed_handoff_id = Some(handoff_id.to_owned());
+    }
+}
+
+async fn handle_handoff_timer_tick(
+    ws_stream: &mut WsStream,
+    conn_epoch: u64,
+    config: &AgentDaemonConfig,
+    adapter: &Arc<dyn AgentAdapter>,
+    runtime: &mut DaemonRuntime,
+) -> bool {
+    enum TimerAction {
+        None,
+        Reconnect,
+        FlushFrame,
+        RetryPhase2,
+    }
+
+    let action = match runtime.active_handoff.as_mut() {
+        Some(ActiveHandoff::AwaitingPhase1Ack {
+            sent_epoch,
+            attempts_in_epoch,
+            next_retry_at,
+            ..
+        })
+        | Some(ActiveHandoff::AwaitingCommitAck {
+            sent_epoch,
+            attempts_in_epoch,
+            next_retry_at,
+            ..
+        }) => {
+            if *attempts_in_epoch >= MAX_IN_SESSION_OUTCOME_ATTEMPTS {
+                TimerAction::Reconnect
+            } else {
+                *sent_epoch = None;
+                *next_retry_at = None;
+                TimerAction::FlushFrame
+            }
+        }
+        Some(ActiveHandoff::AwaitingPhase2Retry { .. }) => TimerAction::RetryPhase2,
+        _ => TimerAction::None,
+    };
+
+    match action {
+        TimerAction::None => true,
+        TimerAction::Reconnect => false,
+        TimerAction::FlushFrame => {
+            flush_active_handoff_frame(ws_stream, runtime, conn_epoch, config.handoff_ack_timeout)
+                .await
+        }
+        TimerAction::RetryPhase2 => {
+            if runtime.has_in_flight_adapter() || !runtime.active_runs.is_empty() {
+                if let Some(ActiveHandoff::AwaitingPhase2Retry { retry_at, .. }) =
+                    runtime.active_handoff.as_mut()
+                {
+                    *retry_at = tokio::time::Instant::now() + Duration::from_millis(100);
+                }
+                return true;
+            }
+            if let Some(ActiveHandoff::AwaitingPhase2Retry {
+                handoff_id,
+                from_generation,
+                summary_rel_path,
+                summary_md,
+                cowork_linked,
+                recent_context,
+                bootstrap_attempts,
+                ..
+            }) = runtime.active_handoff.take()
+            {
+                start_phase2_bootstrap(
+                    handoff_id,
+                    from_generation,
+                    summary_rel_path,
+                    summary_md,
+                    cowork_linked,
+                    recent_context,
+                    bootstrap_attempts,
+                    config.run_timeout,
+                    adapter,
+                    runtime,
+                );
+            }
+            true
+        }
+    }
+}
+
+async fn flush_active_handoff_frame(
+    ws_stream: &mut WsStream,
+    runtime: &mut DaemonRuntime,
+    conn_epoch: u64,
+    ack_timeout: Duration,
+) -> bool {
+    let frame = match runtime.active_handoff.as_ref() {
+        Some(ActiveHandoff::AwaitingPhase1Ack {
+            handoff_id,
+            trigger_kind,
+            from_generation,
+            summary_rel_path,
+            summary_md,
+            cowork_linked,
+            sent_epoch,
+            ..
+        }) => {
+            if *sent_epoch == Some(conn_epoch) {
+                return true;
+            }
+            WorkerClientFrame::HandoffPhase1Saved {
+                handoff_id: handoff_id.clone(),
+                conn_epoch,
+                from_generation: *from_generation,
+                summary_rel_path: summary_rel_path.clone(),
+                cowork_linked: *cowork_linked,
+                trigger_kind: Some(*trigger_kind),
+                summary_md: Some(summary_md.clone()),
+            }
+        }
+        Some(ActiveHandoff::AwaitingCommitAck {
+            handoff_id,
+            from_generation,
+            new_session_handle,
+            sent_epoch,
+            ..
+        }) => {
+            if *sent_epoch == Some(conn_epoch) {
+                return true;
+            }
+            WorkerClientFrame::HandoffCommit {
+                handoff_id: handoff_id.clone(),
+                conn_epoch,
+                from_generation: *from_generation,
+                new_session_handle: new_session_handle.clone(),
+            }
+        }
+        _ => return true,
+    };
+
+    if !send_client_frame(ws_stream, &frame).await {
+        return false;
+    }
+
+    match runtime.active_handoff.as_mut() {
+        Some(ActiveHandoff::AwaitingPhase1Ack {
+            sent_epoch,
+            attempts_in_epoch,
+            next_retry_at,
+            ..
+        })
+        | Some(ActiveHandoff::AwaitingCommitAck {
+            sent_epoch,
+            attempts_in_epoch,
+            next_retry_at,
+            ..
+        }) => {
+            *sent_epoch = Some(conn_epoch);
+            *attempts_in_epoch = attempts_in_epoch.saturating_add(1);
+            *next_retry_at = Some(tokio::time::Instant::now() + ack_timeout);
+        }
+        _ => {}
+    }
+
+    true
+}
+
+/// Handles a hub `error` frame correlated to `handoff_id`. Returns `true` when the daemon should
+/// reconnect to reconcile persistent state after exhausting in-session retries.
+async fn handle_handoff_error_frame(
+    handoff_id: &str,
+    retryable: bool,
+    err: &DomainError,
+    config: &AgentDaemonConfig,
+    adapter: &Arc<dyn AgentAdapter>,
+    runtime: &mut DaemonRuntime,
+) -> bool {
+    let matches_active = runtime.active_handoff_id() == Some(handoff_id);
+    if !matches_active {
+        return false;
+    }
+
+    if retryable {
+        match runtime.active_handoff.as_mut() {
+            Some(ActiveHandoff::AwaitingPhase1Ack {
+                attempts_in_epoch,
+                next_retry_at,
+                ..
+            })
+            | Some(ActiveHandoff::AwaitingCommitAck {
+                attempts_in_epoch,
+                next_retry_at,
+                ..
+            }) => {
+                if *attempts_in_epoch >= MAX_IN_SESSION_OUTCOME_ATTEMPTS {
+                    return true;
+                }
+                let exp = attempts_in_epoch.saturating_sub(1).min(4);
+                let delay = config
+                    .outcome_retry_backoff
+                    .saturating_mul(1u32 << exp)
+                    .min(config.handoff_ack_timeout);
+                *next_retry_at = Some(tokio::time::Instant::now() + delay);
+                return false;
+            }
+            _ => return false,
+        }
+    }
+
+    tracing::warn!(
+        worker_id = %runtime.worker_id,
+        handoff_id = %handoff_id,
+        error = %err,
+        "hub rejected handoff frame definitively; clearing local handoff state"
+    );
+    if let Some(handoff) = runtime.active_handoff.take() {
+        handoff.cancel_in_flight();
+        match handoff {
+            ActiveHandoff::Phase1Summarizing { summary_run_id, .. } => {
+                adapter.discard_run_session(&summary_run_id).await;
+            }
+            ActiveHandoff::Phase2Bootstrapping {
+                bootstrap_run_id, ..
+            }
+            | ActiveHandoff::AwaitingCommitAck {
+                bootstrap_run_id, ..
+            } => {
+                adapter.discard_run_session(&bootstrap_run_id).await;
+            }
+            ActiveHandoff::AwaitingPhase1Ack { .. } | ActiveHandoff::AwaitingPhase2Retry { .. } => {
+            }
+        }
+    }
+    false
+}
+
 async fn send_client_frame(ws_stream: &mut WsStream, frame: &WorkerClientFrame) -> bool {
     let Ok(json) = serde_json::to_string(frame) else {
         return false;
@@ -2097,6 +3646,7 @@ async fn sleep_backoff_watching_deadman(
     runtime: &mut DaemonRuntime,
     delta_rx: &mut mpsc::Receiver<LocalRunDelta>,
     finished_rx: &mut mpsc::UnboundedReceiver<LocalRunFinished>,
+    handoff_rx: &mut mpsc::UnboundedReceiver<LocalHandoffEvent>,
     shutdown: &CancellationToken,
     state_tx: &watch::Sender<DaemonStateSnapshot>,
 ) -> bool {
@@ -2113,6 +3663,9 @@ async fn sleep_backoff_watching_deadman(
             }
             Some(fin) = finished_rx.recv() => {
                 runtime.record_disconnected_run_finished(fin).await;
+            }
+            Some(hev) = handoff_rx.recv() => {
+                runtime.record_disconnected_handoff_event(hev).await;
             }
             Some(_delta) = delta_rx.recv() => {
                 // Drop ephemeral deltas while disconnected.
@@ -2166,6 +3719,8 @@ fn publish_connected_state(
         assigned_skill_slugs: skill_slugs,
         last_promoted_lock: runtime.last_promoted_lock.clone(),
         dropped_delta_count: runtime.dropped_deltas.load(Ordering::SeqCst),
+        active_handoff_id: runtime.active_handoff_id().map(str::to_owned),
+        last_completed_handoff_id: runtime.last_completed_handoff_id.clone(),
     });
 }
 
@@ -2190,6 +3745,8 @@ fn publish_disconnected_state(
         assigned_skill_slugs: skill_slugs,
         last_promoted_lock: runtime.last_promoted_lock.clone(),
         dropped_delta_count: runtime.dropped_deltas.load(Ordering::SeqCst),
+        active_handoff_id: runtime.active_handoff_id().map(str::to_owned),
+        last_completed_handoff_id: runtime.last_completed_handoff_id.clone(),
     });
 }
 
