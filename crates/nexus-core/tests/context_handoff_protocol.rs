@@ -246,6 +246,7 @@ async fn manual_handoff_idle_two_phase_atomic_commit_and_idempotent_ack() {
         cowork_linked: true,
         trigger_kind: Some(HandoffTriggerKind::Manual),
         summary_md: Some(summary_md.to_owned()),
+        room_id: None,
     };
     send_worker_frame(&mut ws, &phase1_frame).await;
     match next_worker_frame(&mut ws).await {
@@ -417,6 +418,7 @@ async fn stale_generation_late_completion_and_heartbeat_isolation_r4() {
             cowork_linked: false,
             trigger_kind: Some(HandoffTriggerKind::Threshold),
             summary_md: Some("## Goal\nG\n## Confirmed Decisions\nD\n## Changed Files & State\nC\n## Open Tasks\nO\n## Next Action\nN".to_owned()),
+            room_id: None,
         },
     )
     .await;
@@ -471,6 +473,7 @@ async fn stale_generation_late_completion_and_heartbeat_isolation_r4() {
             usage: None,
             context_pct: Some(99.0),
             context_metric_kind: Some(ContextMetricKind::Exact),
+            request_handoff: false,
         }),
     )
     .await;
@@ -600,6 +603,7 @@ async fn busy_handoff_defers_until_turn_completes_and_binds_queued_run_to_new_ge
             usage: None,
             context_pct: Some(50.0),
             context_metric_kind: Some(ContextMetricKind::Exact),
+            request_handoff: false,
         }),
     )
     .await;
@@ -642,6 +646,7 @@ async fn busy_handoff_defers_until_turn_completes_and_binds_queued_run_to_new_ge
             cowork_linked: false,
             trigger_kind: Some(HandoffTriggerKind::Boundary),
             summary_md: Some("## Goal\nG\n## Confirmed Decisions\nD\n## Changed Files & State\nC\n## Open Tasks\nO\n## Next Action\nN".to_owned()),
+            room_id: None,
         },
     )
     .await;
@@ -792,6 +797,7 @@ async fn mcp_only_conflict_hint_room_leader_rbac_and_path_traversal_guard() {
             cowork_linked: false,
             trigger_kind: Some(HandoffTriggerKind::Manual),
             summary_md: Some("bad".to_owned()),
+            room_id: None,
         },
     )
     .await;
@@ -915,4 +921,503 @@ async fn boot_recovery_idempotently_announces_completed_handoff_and_preserves_pe
     assert!(announced_at.is_some());
     assert_eq!(pending_status, "pending");
     assert_eq!(handoff_req, 1);
+}
+
+#[tokio::test]
+async fn phase1_stale_connection_race_cannot_overwrite_or_delete_committed_summary_r3() {
+    let data_dir = make_temp_nexus_dir("dnx-handoff-r3-race");
+    let (state, _http_base, ws_url, _admin_tok, worker_tok, shutdown, handle) =
+        start_test_hub(data_dir.clone()).await;
+    let worker_tok = worker_tok.expect("worker token");
+
+    // 1. Connection #1 registers, then Connection #2 supersedes it with the same `instance_id`
+    //    (graceful reconnect advancing `conn_epoch`).
+    let reg_payload = sample_register("w-r3", WorkerMode::Daemon);
+    let (mut ws1, reg1) = connect_and_register(&ws_url, &worker_tok, reg_payload.clone()).await;
+    let (mut ws2, reg2) = connect_and_register(&ws_url, &worker_tok, reg_payload).await;
+    assert!(reg2.conn_epoch > reg1.conn_epoch);
+
+    let hid = new_uuid_v7();
+    let rel_path = format!("handoffs/w-r3/{hid}.md");
+    let authoritative_md = "## Goal\nLive conn #2 authoritative summary\n\n## Confirmed Decisions\nKEEP_ME_R3\n\n## Changed Files & State\na.rs\n\n## Open Tasks\nnone\n\n## Next Action\ncommit";
+    let stale_md = "## Goal\nSTALE CONN #1 OVERWRITE ATTEMPT";
+
+    let stale_session = nexus_core::service::worker::WorkerSessionIdentity {
+        worker_id: "w-r3".to_owned(),
+        connection_id: reg1.connection_id.clone(),
+        conn_epoch: reg1.conn_epoch,
+        mode: WorkerMode::Daemon,
+    };
+    let live_session = nexus_core::service::worker::WorkerSessionIdentity {
+        worker_id: "w-r3".to_owned(),
+        connection_id: reg2.connection_id.clone(),
+        conn_epoch: reg2.conn_epoch,
+        mode: WorkerMode::Daemon,
+    };
+
+    // 2. Race stale connection #1 and live connection #2 calling `handle_phase1_saved` concurrently
+    //    for the exact same `handoff_id`.
+    let (res_live, res_stale) = tokio::join!(
+        state.handoff.handle_phase1_saved(
+            &live_session,
+            hid.clone(),
+            reg2.conn_epoch,
+            1,
+            rel_path.clone(),
+            false,
+            Some(HandoffTriggerKind::Manual),
+            Some(authoritative_md.to_owned()),
+            Some("general".to_owned()),
+        ),
+        state.handoff.handle_phase1_saved(
+            &stale_session,
+            hid.clone(),
+            reg1.conn_epoch,
+            1,
+            rel_path.clone(),
+            false,
+            Some(HandoffTriggerKind::Manual),
+            Some(stale_md.to_owned()),
+            Some("general".to_owned()),
+        ),
+    );
+    assert!(
+        res_live.is_ok(),
+        "live phase1_saved must succeed: {res_live:?}"
+    );
+    let stale_err = res_stale.expect_err("stale phase1_saved must fail");
+    assert_eq!(stale_err.code, ErrorCode::ErrStaleConnection);
+
+    // 3. The persisted summary file MUST survive intact with live connection #2's exact content.
+    let summary_disk = data_dir
+        .join("handoffs")
+        .join("w-r3")
+        .join(format!("{hid}.md"));
+    let on_disk = std::fs::read_to_string(&summary_disk)
+        .expect("committed summary file must not be unlinked by stale rollback");
+    assert_eq!(on_disk, authoritative_md);
+
+    let _ = ws1.close(None).await;
+    let _ = ws2.close(None).await;
+    shutdown.cancel();
+    let _ = handle.await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn hub_rejects_sessionless_commit_and_handoff_failed_ack_preserves_other_reservations_r4_r5()
+{
+    let data_dir = make_temp_nexus_dir("dnx-handoff-r4-r5");
+    let (state, http_base, ws_url, admin_tok, worker_tok, shutdown, handle) =
+        start_test_hub(data_dir.clone()).await;
+    let admin_tok = admin_tok.expect("admin token");
+    let worker_tok = worker_tok.expect("worker token");
+
+    let (mut ws, reg) = connect_and_register(
+        &ws_url,
+        &worker_tok,
+        sample_register("w-r5", WorkerMode::Daemon),
+    )
+    .await;
+
+    // 1. Trigger manual handoff #1 and complete Phase 1.
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{http_base}/api/v1/workers/w-r5/handoff"))
+        .header("Authorization", format!("Bearer {}", admin_tok.expose()))
+        .json(&TriggerHandoffRequest::default())
+        .send()
+        .await
+        .expect("trigger #1");
+    assert_eq!(resp.status(), reqwest::StatusCode::ACCEPTED);
+    let h1_id = match next_worker_frame(&mut ws).await {
+        WorkerServerFrame::HandoffTrigger { handoff_id, .. } => handoff_id,
+        other => panic!("expected handoff.trigger, got {other:?}"),
+    };
+
+    send_worker_frame(
+        &mut ws,
+        &WorkerClientFrame::HandoffPhase1Saved {
+            handoff_id: h1_id.clone(),
+            conn_epoch: reg.conn_epoch,
+            from_generation: 1,
+            summary_rel_path: format!("handoffs/w-r5/{h1_id}.md"),
+            cowork_linked: false,
+            trigger_kind: Some(HandoffTriggerKind::Manual),
+            summary_md: Some("## Goal\nG\n## Confirmed Decisions\nD\n## Changed Files & State\nC\n## Open Tasks\nO\n## Next Action\nN".to_owned()),
+            room_id: Some("general".to_owned()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_worker_frame(&mut ws).await,
+        WorkerServerFrame::HandoffPhase1Acked { .. }
+    ));
+
+    // Queue a mention while handoff #1 is pending so we can verify drain after `handoff.failed`.
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@w-r5 queued during failed handoff".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("queue mention");
+
+    // 2. R4: `handoff.commit` with `new_session_handle: None` MUST be rejected with ERR_VALIDATION!
+    send_worker_frame(
+        &mut ws,
+        &WorkerClientFrame::HandoffCommit {
+            handoff_id: h1_id.clone(),
+            conn_epoch: reg.conn_epoch,
+            from_generation: 1,
+            new_session_handle: None,
+        },
+    )
+    .await;
+    match next_worker_frame(&mut ws).await {
+        WorkerServerFrame::Error(err) => {
+            assert_eq!(err.code, ErrorCode::ErrValidation);
+        }
+        other => panic!("expected ERR_VALIDATION for sessionless commit, got {other:?}"),
+    }
+
+    // 3. R5: Worker reports `handoff.failed` -> hub sends `handoff.failed_acked`, transitions
+    //    handoff #1 to `failed`, clears `handoff_requested = 0`, and drains queued run!
+    send_worker_frame(
+        &mut ws,
+        &WorkerClientFrame::HandoffFailed {
+            handoff_id: h1_id.clone(),
+            conn_epoch: reg.conn_epoch,
+            from_generation: 1,
+            error_message: "phase 2 bootstrap returned no session_handle".to_owned(),
+        },
+    )
+    .await;
+    let mut saw_failed_ack = false;
+    let mut saw_drained = false;
+    for _ in 0..2 {
+        match next_worker_frame(&mut ws).await {
+            WorkerServerFrame::HandoffFailedAcked { handoff_id } => {
+                assert_eq!(handoff_id, h1_id);
+                saw_failed_ack = true;
+            }
+            WorkerServerFrame::DispatchRequest(req) => {
+                assert_eq!(req.generation, 1);
+                assert!(req.prompt_md.contains("queued during failed handoff"));
+                saw_drained = true;
+            }
+            other => panic!("expected HandoffFailedAcked + drained DispatchRequest, got {other:?}"),
+        }
+    }
+    assert!(saw_failed_ack && saw_drained);
+
+    // 4. R5 reservation ownership: trigger a NEW handoff #2 (scheduled while busy), then replay
+    //    stale `handoff.failed` for #1 -> hub returns `handoff.failed_acked` idempotently AND
+    //    MUST NOT clear handoff #2's `handoff_requested = 1` reservation!
+    let resp2 = client
+        .post(format!("{http_base}/api/v1/workers/w-r5/handoff"))
+        .header("Authorization", format!("Bearer {}", admin_tok.expose()))
+        .json(&TriggerHandoffRequest::default())
+        .send()
+        .await
+        .expect("trigger #2");
+    assert_eq!(resp2.status(), reqwest::StatusCode::ACCEPTED);
+
+    send_worker_frame(
+        &mut ws,
+        &WorkerClientFrame::HandoffFailed {
+            handoff_id: h1_id.clone(),
+            conn_epoch: reg.conn_epoch,
+            from_generation: 1,
+            error_message: "late duplicate failed retry for #1".to_owned(),
+        },
+    )
+    .await;
+    match next_worker_frame(&mut ws).await {
+        WorkerServerFrame::HandoffFailedAcked { handoff_id } => {
+            assert_eq!(handoff_id, h1_id);
+        }
+        other => panic!("expected idempotent HandoffFailedAcked, got {other:?}"),
+    }
+
+    let hreq_after_replay: i64 = state
+        .store
+        .read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT handoff_requested FROM workers WHERE worker_id = 'w-r5'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("query handoff_requested"))
+        })
+        .await
+        .expect("read handoff_requested");
+    assert_eq!(
+        hreq_after_replay, 1,
+        "idempotent replay of old handoff.failed must NOT clear newer handoff reservation"
+    );
+
+    let _ = ws.close(None).await;
+    shutdown.cancel();
+    let _ = handle.await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn non_general_room_handoff_persists_room_id_across_hub_restart_and_boot_recovery_r7() {
+    let data_dir = make_temp_nexus_dir("dnx-handoff-r7-room");
+    let db_path = data_dir.join("nexus.db");
+    let store1 = HubStore::open_file(&db_path).expect("open disk store #1");
+    let cfg1 = HubConfig {
+        data_dir: data_dir.clone(),
+        bind_host: "127.0.0.1".to_owned(),
+        auth_enabled: true,
+        tls_enabled: false,
+        is_up_mode: true,
+        save_tokens: false,
+        allow_insecure_http: false,
+        ..HubConfig::default()
+    };
+    let (state1, _pub1) = AppState::with_defaults(cfg1, store1);
+    let boot = state1.auth.bootstrap().await.expect("bootstrap");
+    let admin_tok = boot.initial_admin_token.expect("admin token");
+    let worker_tok = boot.initial_worker_token.expect("worker token");
+    let state1 = Arc::new(state1);
+
+    // Create a dedicated non-general room `#ops`.
+    let ops_room = state1
+        .room
+        .create_room(
+            &admin_actor(),
+            nexus_protocol::CreateRoomRequest {
+                name: "ops".to_owned(),
+                description: Some("ops room".to_owned()),
+                turn_budget: None,
+            },
+        )
+        .await
+        .expect("create ops room");
+
+    let router1 = build_router(Arc::clone(&state1));
+    let server1 = BoundHubServer::bind("127.0.0.1", 0, router1, None)
+        .await
+        .expect("bind hub #1");
+    let addr1 = server1.local_addr();
+    let shutdown1 = CancellationToken::new();
+    let s1 = shutdown1.clone();
+    let h1 = tokio::spawn(async move {
+        let _ = server1.serve_until(s1).await;
+    });
+
+    let (mut ws1, reg1) = connect_and_register(
+        &format!("ws://{addr1}/ws/worker"),
+        &worker_tok,
+        sample_register("w-r7", WorkerMode::Daemon),
+    )
+    .await;
+
+    // Trigger manual handoff targeting `#ops` and complete ONLY Phase 1 before hub restarts!
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{addr1}/api/v1/workers/w-r7/handoff"))
+        .header("Authorization", format!("Bearer {}", admin_tok.expose()))
+        .json(&TriggerHandoffRequest {
+            trigger_kind: HandoffTriggerKind::Manual,
+            note: Some("ops handoff".to_owned()),
+            room_id: Some(ops_room.room_id.clone()),
+        })
+        .send()
+        .await
+        .expect("trigger ops handoff");
+    assert_eq!(resp.status(), reqwest::StatusCode::ACCEPTED);
+
+    let hid = match next_worker_frame(&mut ws1).await {
+        WorkerServerFrame::HandoffTrigger { handoff_id, .. } => handoff_id,
+        other => panic!("expected handoff.trigger, got {other:?}"),
+    };
+    send_worker_frame(
+        &mut ws1,
+        &WorkerClientFrame::HandoffPhase1Saved {
+            handoff_id: hid.clone(),
+            conn_epoch: reg1.conn_epoch,
+            from_generation: 1,
+            summary_rel_path: format!("handoffs/w-r7/{hid}.md"),
+            cowork_linked: false,
+            trigger_kind: Some(HandoffTriggerKind::Manual),
+            summary_md: Some("## Goal\nOps\n## Confirmed Decisions\nD\n## Changed Files & State\nC\n## Open Tasks\nO\n## Next Action\nN".to_owned()),
+            room_id: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_worker_frame(&mut ws1).await,
+        WorkerServerFrame::HandoffPhase1Acked { .. }
+    ));
+
+    // Shut down Hub #1 (clearing all in-memory `scheduled` state!) and release `store1`.
+    let _ = ws1.close(None).await;
+    drop(ws1);
+    shutdown1.cancel();
+    let _ = h1.await;
+    drop(state1);
+    // Allow any detached WS handler task to drop its `Arc<AppState>` and release the dir lock.
+    let store2 = {
+        let mut opened = None;
+        for _ in 0..40 {
+            match HubStore::open_file(&db_path) {
+                Ok(s) => {
+                    opened = Some(s);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+            }
+        }
+        opened.expect("open disk store #2 after hub #1 shutdown")
+    };
+    store2
+        .recover_on_boot(chrono::Utc::now())
+        .await
+        .expect("recover_on_boot");
+    let cfg2 = HubConfig {
+        data_dir: data_dir.clone(),
+        bind_host: "127.0.0.1".to_owned(),
+        auth_enabled: true,
+        tls_enabled: false,
+        is_up_mode: true,
+        save_tokens: false,
+        allow_insecure_http: false,
+        ..HubConfig::default()
+    };
+    let (state2, _pub2) = AppState::with_defaults(cfg2, store2);
+    state2.auth.bootstrap().await.expect("bootstrap hub #2");
+    let state2 = Arc::new(state2);
+    let router2 = build_router(Arc::clone(&state2));
+    let server2 = BoundHubServer::bind("127.0.0.1", 0, router2, None)
+        .await
+        .expect("bind hub #2");
+    let addr2 = server2.local_addr();
+    let shutdown2 = CancellationToken::new();
+    let s2 = shutdown2.clone();
+    let h2 = tokio::spawn(async move {
+        let _ = server2.serve_until(s2).await;
+    });
+
+    // Reconnect worker on Hub #2 -> receives `pending_handoff`, commits -> announcement MUST land in `#ops`!
+    let (mut ws2, reg2) = connect_and_register(
+        &format!("ws://{addr2}/ws/worker"),
+        &worker_tok,
+        sample_register("w-r7", WorkerMode::Daemon),
+    )
+    .await;
+    assert_eq!(
+        reg2.pending_handoff.as_ref().map(|p| p.handoff_id.as_str()),
+        Some(hid.as_str())
+    );
+    send_worker_frame(
+        &mut ws2,
+        &WorkerClientFrame::HandoffCommit {
+            handoff_id: hid.clone(),
+            conn_epoch: reg2.conn_epoch,
+            from_generation: 1,
+            new_session_handle: Some("sess-r7-gen2".to_owned()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_worker_frame(&mut ws2).await,
+        WorkerServerFrame::HandoffCommitted {
+            active_generation: 2,
+            ..
+        }
+    ));
+
+    let ops_rid = ops_room.room_id.clone();
+    let (ops_anns, gen_anns): (i64, i64) = state2
+        .store
+        .read(move |conn| {
+            let o: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE room_id = ?1 AND body_md LIKE '%핸드오프 완료%'",
+                    [ops_rid.as_str()],
+                    |r| r.get(0),
+                )
+                .expect("ops count");
+            let g: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE room_id = 'general' AND body_md LIKE '%핸드오프 완료%'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("general count");
+            Ok((o, g))
+        })
+        .await
+        .expect("verify room announcement");
+    assert_eq!(
+        ops_anns, 1,
+        "announcement after hub restart must land in originating #ops room"
+    );
+    assert_eq!(
+        gen_anns, 0,
+        "announcement must NOT fall back to #general when #ops exists"
+    );
+
+    // Also verify boot recovery announces an unannounced `completed` handoff in `#ops`!
+    let unann_id = new_uuid_v7();
+    let uid_tx = unann_id.clone();
+    let ops_rid2 = ops_room.room_id.clone();
+    let now_str = chrono::Utc::now().to_rfc3339();
+    state2
+        .store
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO handoffs (
+                    handoff_id, worker_id, from_generation, to_generation,
+                    trigger_kind, status, summary_rel_path, cowork_linked,
+                    room_id, announced_at, error_message, created_at, updated_at
+                 ) VALUES (
+                    ?1, 'w-r7', 2, 3, 'manual', 'completed', 'handoffs/w-r7/u.md', 0,
+                    ?2, NULL, NULL, ?3, ?3
+                 )",
+                [uid_tx.as_str(), ops_rid2.as_str(), now_str.as_str()],
+            )
+            .expect("insert unannounced ops handoff");
+            Ok(())
+        })
+        .await
+        .expect("seed unannounced");
+    let rec = state2
+        .store
+        .recover_on_boot(chrono::Utc::now())
+        .await
+        .expect("boot recover #ops");
+    assert_eq!(rec.announced_handoffs, 1);
+
+    let ops_rid3 = ops_room.room_id.clone();
+    let ops_anns2: i64 = state2
+        .store
+        .read(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE room_id = ?1 AND body_md LIKE '%세대 #2 → #3%'",
+                    [ops_rid3.as_str()],
+                    |r| r.get(0),
+                )
+                .expect("ops boot recovery count"))
+        })
+        .await
+        .expect("verify boot recovery room");
+    assert_eq!(ops_anns2, 1);
+
+    let _ = ws2.close(None).await;
+    shutdown2.cancel();
+    let _ = h2.await;
+    let _ = std::fs::remove_dir_all(&data_dir);
 }

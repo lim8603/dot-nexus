@@ -47,11 +47,10 @@ use crate::adapter::{
 use crate::adapters::build_adapter;
 use crate::handoff::{
     DEFAULT_HANDOFF_ACK_TIMEOUT, DEFAULT_HANDOFF_CONTEXT_THRESHOLD_PCT,
-    DEFAULT_HANDOFF_LOCK_RENEW_INTERVAL, DEFAULT_HANDOFF_TURN_THRESHOLD,
-    HANDOFF_RECENT_CONTEXT_LIMIT, build_daemon_http_client, build_fallback_summary,
-    build_phase1_summary_prompt, build_phase2_bootstrap_prompt, detect_cowork_workspace,
-    fetch_recent_room_messages, normalize_handoff_summary, renew_owned_locks_once,
-    should_trigger_threshold_handoff,
+    DEFAULT_HANDOFF_LOCK_RENEW_INTERVAL, DEFAULT_HANDOFF_TURN_THRESHOLD, build_daemon_http_client,
+    build_fallback_summary, build_phase1_summary_prompt, build_phase2_bootstrap_prompt,
+    detect_cowork_workspace, normalize_handoff_summary, renew_owned_locks_once,
+    should_trigger_threshold_handoff, validate_phase2_bootstrap_result,
 };
 use crate::tls::{build_worker_ws_url, build_ws_tls_connector};
 use crate::tombstone::{CancelledRunTombstones, DEFAULT_TOMBSTONE_CAPACITY, DEFAULT_TOMBSTONE_TTL};
@@ -761,11 +760,30 @@ enum ActiveHandoff {
         bootstrap_attempts: u32,
         retry_at: tokio::time::Instant,
     },
+    /// Local bootstrap session persistence retry prior to sending `handoff.commit` (`REQ-073 R1`).
+    AwaitingBootstrapPersist {
+        handoff_id: String,
+        from_generation: u64,
+        new_session_handle: String,
+        bootstrap_run_id: String,
+        persist_attempts: u32,
+        retry_at: tokio::time::Instant,
+    },
     AwaitingCommitAck {
         handoff_id: String,
         from_generation: u64,
-        new_session_handle: Option<String>,
+        new_session_handle: String,
         bootstrap_run_id: String,
+        bootstrap_persisted: bool,
+        sent_epoch: Option<u64>,
+        attempts_in_epoch: u32,
+        next_retry_at: Option<tokio::time::Instant>,
+    },
+    /// Durable `handoff.failed` delivery awaiting `handoff.failed_acked` (`REQ-073 R5`).
+    AwaitingFailedAck {
+        handoff_id: String,
+        from_generation: u64,
+        error_message: String,
         sent_epoch: Option<u64>,
         attempts_in_epoch: u32,
         next_retry_at: Option<tokio::time::Instant>,
@@ -779,7 +797,9 @@ impl ActiveHandoff {
             | Self::AwaitingPhase1Ack { handoff_id, .. }
             | Self::Phase2Bootstrapping { handoff_id, .. }
             | Self::AwaitingPhase2Retry { handoff_id, .. }
-            | Self::AwaitingCommitAck { handoff_id, .. } => handoff_id,
+            | Self::AwaitingBootstrapPersist { handoff_id, .. }
+            | Self::AwaitingCommitAck { handoff_id, .. }
+            | Self::AwaitingFailedAck { handoff_id, .. } => handoff_id,
         }
     }
 
@@ -790,15 +810,19 @@ impl ActiveHandoff {
             }
             Self::AwaitingPhase1Ack { .. }
             | Self::AwaitingPhase2Retry { .. }
-            | Self::AwaitingCommitAck { .. } => {}
+            | Self::AwaitingBootstrapPersist { .. }
+            | Self::AwaitingCommitAck { .. }
+            | Self::AwaitingFailedAck { .. } => {}
         }
     }
 
     fn next_timer(&self) -> Option<tokio::time::Instant> {
         match self {
             Self::AwaitingPhase1Ack { next_retry_at, .. }
-            | Self::AwaitingCommitAck { next_retry_at, .. } => *next_retry_at,
-            Self::AwaitingPhase2Retry { retry_at, .. } => Some(*retry_at),
+            | Self::AwaitingCommitAck { next_retry_at, .. }
+            | Self::AwaitingFailedAck { next_retry_at, .. } => *next_retry_at,
+            Self::AwaitingPhase2Retry { retry_at, .. }
+            | Self::AwaitingBootstrapPersist { retry_at, .. } => Some(*retry_at),
             Self::Phase1Summarizing { .. } | Self::Phase2Bootstrapping { .. } => None,
         }
     }
@@ -984,13 +1008,23 @@ impl DaemonRuntime {
                 ActiveHandoff::Phase2Bootstrapping {
                     bootstrap_run_id, ..
                 }
-                | ActiveHandoff::AwaitingCommitAck {
+                | ActiveHandoff::AwaitingBootstrapPersist {
                     bootstrap_run_id, ..
+                }
+                | ActiveHandoff::AwaitingCommitAck {
+                    bootstrap_run_id,
+                    bootstrap_persisted: false,
+                    ..
                 } => {
                     self.adapter.discard_run_session(&bootstrap_run_id).await;
                 }
-                ActiveHandoff::AwaitingPhase1Ack { .. }
-                | ActiveHandoff::AwaitingPhase2Retry { .. } => {}
+                ActiveHandoff::AwaitingCommitAck {
+                    bootstrap_persisted: true,
+                    ..
+                }
+                | ActiveHandoff::AwaitingPhase1Ack { .. }
+                | ActiveHandoff::AwaitingPhase2Retry { .. }
+                | ActiveHandoff::AwaitingFailedAck { .. } => {}
             }
         }
         if self.active_runs.is_empty() {
@@ -1123,31 +1157,78 @@ impl DaemonRuntime {
                         ..
                     }) = self.active_handoff.take()
                     {
-                        match result {
-                            Ok(res) => {
-                                self.active_handoff = Some(ActiveHandoff::AwaitingCommitAck {
-                                    handoff_id,
-                                    from_generation,
-                                    new_session_handle: res.session_handle,
-                                    bootstrap_run_id,
-                                    sent_epoch: None,
-                                    attempts_in_epoch: 0,
-                                    next_retry_at: None,
-                                });
+                        let validated = result.and_then(|res| {
+                            validate_phase2_bootstrap_result(
+                                &res,
+                                self.active_session_handle.as_deref(),
+                            )
+                        });
+                        match validated {
+                            Ok(new_session_handle) => {
+                                // Persist brand-new `#N+1` session history disk-first BEFORE
+                                // queueing `handoff.commit` (`REQ-073 R1`).
+                                match self.adapter.commit_run_session(&bootstrap_run_id).await {
+                                    Ok(()) => {
+                                        self.active_handoff =
+                                            Some(ActiveHandoff::AwaitingCommitAck {
+                                                handoff_id,
+                                                from_generation,
+                                                new_session_handle,
+                                                bootstrap_run_id,
+                                                bootstrap_persisted: true,
+                                                sent_epoch: None,
+                                                attempts_in_epoch: 0,
+                                                next_retry_at: None,
+                                            });
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            worker_id = %self.worker_id,
+                                            handoff_id = %handoff_id,
+                                            error = %err,
+                                            "failed to persist bootstrap session while disconnected; retrying before handoff.commit"
+                                        );
+                                        self.active_handoff =
+                                            Some(ActiveHandoff::AwaitingBootstrapPersist {
+                                                handoff_id,
+                                                from_generation,
+                                                new_session_handle,
+                                                bootstrap_run_id,
+                                                persist_attempts: 1,
+                                                retry_at: tokio::time::Instant::now()
+                                                    + Duration::from_millis(150),
+                                            });
+                                    }
+                                }
                             }
-                            Err(_) => {
+                            Err(reason) => {
                                 self.adapter.discard_run_session(&bootstrap_run_id).await;
-                                self.active_handoff = Some(ActiveHandoff::AwaitingPhase2Retry {
-                                    handoff_id,
-                                    from_generation,
-                                    summary_rel_path,
-                                    summary_md,
-                                    cowork_linked,
-                                    recent_context,
-                                    bootstrap_attempts: bootstrap_attempts.saturating_add(1),
-                                    retry_at: tokio::time::Instant::now()
-                                        + Duration::from_millis(250),
-                                });
+                                let next_attempt = bootstrap_attempts.saturating_add(1);
+                                if next_attempt < 2 {
+                                    self.active_handoff =
+                                        Some(ActiveHandoff::AwaitingPhase2Retry {
+                                            handoff_id,
+                                            from_generation,
+                                            summary_rel_path,
+                                            summary_md,
+                                            cowork_linked,
+                                            recent_context,
+                                            bootstrap_attempts: next_attempt,
+                                            retry_at: tokio::time::Instant::now()
+                                                + Duration::from_millis(250),
+                                        });
+                                } else {
+                                    self.active_handoff = Some(ActiveHandoff::AwaitingFailedAck {
+                                        handoff_id,
+                                        from_generation,
+                                        error_message: format!(
+                                            "Phase 2 bootstrap failed: {reason}"
+                                        ),
+                                        sent_epoch: None,
+                                        attempts_in_epoch: 0,
+                                        next_retry_at: None,
+                                    });
+                                }
                             }
                         }
                     }
@@ -1496,15 +1577,7 @@ async fn run_connected_session(
     }
 
     for rid in ready_ids {
-        if !flush_active_run_outcome(
-            ws_stream,
-            runtime,
-            conn_epoch,
-            &rid,
-            config.outcome_ack_timeout,
-        )
-        .await
-        {
+        if !flush_active_run_outcome(ws_stream, runtime, conn_epoch, &rid, config).await {
             return SessionOutcome::Disconnected(
                 "failed while flushing rebound run outcome".to_owned(),
             );
@@ -1599,7 +1672,7 @@ async fn run_connected_session(
                     runtime,
                     conn_epoch,
                     &retry_run_id,
-                    config.outcome_ack_timeout,
+                    config,
                 )
                 .await
                 {
@@ -1739,7 +1812,7 @@ async fn run_connected_session(
                             runtime,
                             conn_epoch,
                             &run_id,
-                            config.outcome_ack_timeout,
+                            config,
                         )
                         .await
                         {
@@ -1818,16 +1891,13 @@ async fn run_connected_session(
                             Ok(WorkerServerFrame::RunAcked(ack)) => {
                                 let ack_status = ack.status;
                                 apply_acknowledged_run(runtime, adapter, &ack.run_id, ack_status).await;
-                                if !maybe_start_deferred_or_threshold_handoff(
-                                    ack_status,
+                                if !maybe_start_deferred_handoff(
                                     config,
                                     adapter,
                                     runtime,
                                     &conn_token,
-                                )
-                                .await
-                                {
-                                    // Deferred/threshold handoff not triggered; start any queued dispatch.
+                                ) {
+                                    // Deferred handoff not pending; start any queued dispatch.
                                     if !start_next_pending_dispatch(
                                         ws_stream,
                                         conn_epoch,
@@ -1902,6 +1972,31 @@ async fn run_connected_session(
                                     runtime,
                                 )
                                 .await;
+                                if !start_next_pending_dispatch(
+                                    ws_stream,
+                                    conn_epoch,
+                                    config.run_timeout,
+                                    adapter,
+                                    runtime,
+                                )
+                                .await
+                                {
+                                    return SessionOutcome::Disconnected(
+                                        "run.started send failed".to_owned(),
+                                    );
+                                }
+                                publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
+                            }
+                            Ok(WorkerServerFrame::HandoffFailedAcked { handoff_id }) => {
+                                if matches!(
+                                    runtime.active_handoff,
+                                    Some(ActiveHandoff::AwaitingFailedAck {
+                                        handoff_id: ref hid,
+                                        ..
+                                    }) if hid == &handoff_id
+                                ) {
+                                    runtime.active_handoff = None;
+                                }
                                 if !start_next_pending_dispatch(
                                     ws_stream,
                                     conn_epoch,
@@ -2031,6 +2126,8 @@ async fn run_connected_session(
                                                 | ErrorCode::ErrInsufficientStorage
                                         ));
                                     if handle_handoff_error_frame(
+                                        ws_stream,
+                                        conn_epoch,
                                         handoff_id,
                                         retryable,
                                         &domain_err,
@@ -2041,7 +2138,7 @@ async fn run_connected_session(
                                     .await
                                     {
                                         return SessionOutcome::Disconnected(format!(
-                                            "retryable handoff error for '{handoff_id}'; reconnecting"
+                                            "handoff error recovery for '{handoff_id}'; reconnecting"
                                         ));
                                     }
                                     if !runtime.is_handoff_in_progress()
@@ -2564,7 +2661,7 @@ async fn flush_active_run_outcome(
     runtime: &mut DaemonRuntime,
     conn_epoch: u64,
     run_id: &str,
-    outcome_ack_timeout: Duration,
+    config: &AgentDaemonConfig,
 ) -> bool {
     let Some(entry) = runtime.active_runs.get(run_id) else {
         return true;
@@ -2588,6 +2685,24 @@ async fn flush_active_run_outcome(
                     Some(ContextMetricKind::Estimated),
                 ),
             };
+            // Evaluate threshold handoff BEFORE committing `run.completed` so the hub atomically
+            // reserves `workers.handoff_requested = 1` in the same SQLite transaction, preventing
+            // queued runs from being promoted onto the retiring generation (`REQ-073 R2/R6`).
+            let projected_turn_count = if generation == runtime.active_generation {
+                runtime.turn_count_in_gen.saturating_add(1)
+            } else {
+                runtime.turn_count_in_gen
+            };
+            let request_handoff = generation == runtime.active_generation
+                && !runtime.is_handoff_in_progress()
+                && runtime.deferred_handoff_trigger.is_none()
+                && should_trigger_threshold_handoff(
+                    context_pct,
+                    context_metric_kind,
+                    projected_turn_count,
+                    config.handoff_context_threshold_pct,
+                    config.handoff_turn_threshold,
+                );
             WorkerClientFrame::RunCompleted(RunCompletedPayload {
                 run_id: run_id.to_owned(),
                 conn_epoch,
@@ -2598,6 +2713,7 @@ async fn flush_active_run_outcome(
                 usage: res.usage,
                 context_pct,
                 context_metric_kind,
+                request_handoff,
             })
         }
         LocalRunOutcome::Failed(error_message) => WorkerClientFrame::RunFailed {
@@ -2615,7 +2731,8 @@ async fn flush_active_run_outcome(
     if let Some(entry) = runtime.active_runs.get_mut(run_id) {
         entry.outcome_sent_epoch = Some(conn_epoch);
         entry.outcome_attempts_in_epoch = entry.outcome_attempts_in_epoch.saturating_add(1);
-        entry.outcome_next_retry_at = Some(tokio::time::Instant::now() + outcome_ack_timeout);
+        entry.outcome_next_retry_at =
+            Some(tokio::time::Instant::now() + config.outcome_ack_timeout);
     }
     true
 }
@@ -2659,6 +2776,21 @@ async fn reconcile_handoff_on_register(
 
     // 1. Reconcile any in-memory handoff state from before a transient disconnect.
     let action = match runtime.active_handoff.as_mut() {
+        Some(ActiveHandoff::AwaitingBootstrapPersist {
+            handoff_id,
+            from_generation,
+            retry_at,
+            ..
+        }) => {
+            if runtime.active_generation > *from_generation {
+                Some("already_committed")
+            } else if hub_pending.is_some_and(|p| p.handoff_id == *handoff_id) {
+                *retry_at = tokio::time::Instant::now();
+                None
+            } else {
+                Some("discard")
+            }
+        }
         Some(ActiveHandoff::AwaitingCommitAck {
             handoff_id,
             from_generation,
@@ -2670,6 +2802,22 @@ async fn reconcile_handoff_on_register(
             if runtime.active_generation > *from_generation {
                 Some("already_committed")
             } else if hub_pending.is_some_and(|p| p.handoff_id == *handoff_id) {
+                *sent_epoch = None;
+                *attempts_in_epoch = 0;
+                *next_retry_at = None;
+                Some("flush")
+            } else {
+                Some("discard")
+            }
+        }
+        Some(ActiveHandoff::AwaitingFailedAck {
+            handoff_id,
+            sent_epoch,
+            attempts_in_epoch,
+            next_retry_at,
+            ..
+        }) => {
+            if hub_pending.is_some_and(|p| p.handoff_id == *handoff_id) {
                 *sent_epoch = None;
                 *attempts_in_epoch = 0;
                 *next_retry_at = None;
@@ -2711,25 +2859,57 @@ async fn reconcile_handoff_on_register(
 
     match action {
         Some("already_committed") => {
-            if let Some(ActiveHandoff::AwaitingCommitAck {
-                handoff_id,
-                bootstrap_run_id,
-                ..
-            }) = runtime.active_handoff.take()
-            {
-                let _ = adapter.commit_run_session(&bootstrap_run_id).await;
-                runtime.turn_count_in_gen = 0;
-                runtime.last_context_pct = Some(0.0);
-                runtime.last_completed_handoff_id = Some(handoff_id);
+            match runtime.active_handoff.take() {
+                Some(ActiveHandoff::AwaitingCommitAck {
+                    handoff_id,
+                    new_session_handle,
+                    bootstrap_run_id,
+                    bootstrap_persisted,
+                    ..
+                }) => {
+                    finalize_committed_handoff(
+                        &handoff_id,
+                        runtime.active_generation,
+                        Some(new_session_handle),
+                        Some((bootstrap_run_id, bootstrap_persisted)),
+                        adapter,
+                        runtime,
+                    )
+                    .await;
+                }
+                Some(ActiveHandoff::AwaitingBootstrapPersist {
+                    handoff_id,
+                    new_session_handle,
+                    bootstrap_run_id,
+                    ..
+                }) => {
+                    finalize_committed_handoff(
+                        &handoff_id,
+                        runtime.active_generation,
+                        Some(new_session_handle),
+                        Some((bootstrap_run_id, false)),
+                        adapter,
+                        runtime,
+                    )
+                    .await;
+                }
+                _ => {}
             }
             true
         }
         Some("discard") => {
-            if let Some(ActiveHandoff::AwaitingCommitAck {
-                bootstrap_run_id, ..
-            }) = runtime.active_handoff.take()
-            {
-                adapter.discard_run_session(&bootstrap_run_id).await;
+            match runtime.active_handoff.take() {
+                Some(ActiveHandoff::AwaitingBootstrapPersist {
+                    bootstrap_run_id, ..
+                })
+                | Some(ActiveHandoff::AwaitingCommitAck {
+                    bootstrap_run_id,
+                    bootstrap_persisted: false,
+                    ..
+                }) => {
+                    adapter.discard_run_session(&bootstrap_run_id).await;
+                }
+                _ => {}
             }
             true
         }
@@ -2852,8 +3032,7 @@ fn handle_handoff_trigger(
     start_phase1_handoff(trigger, config.run_timeout, adapter, runtime, conn_token);
 }
 
-async fn maybe_start_deferred_or_threshold_handoff(
-    ack_status: WorkerRunStatus,
+fn maybe_start_deferred_handoff(
     config: &AgentDaemonConfig,
     adapter: &Arc<dyn AgentAdapter>,
     runtime: &mut DaemonRuntime,
@@ -2872,46 +3051,6 @@ async fn maybe_start_deferred_or_threshold_handoff(
             start_phase1_handoff(deferred, config.run_timeout, adapter, runtime, conn_token);
             return true;
         }
-    }
-
-    if ack_status == WorkerRunStatus::Succeeded
-        && should_trigger_threshold_handoff(
-            runtime.last_context_pct,
-            runtime.last_context_metric_kind,
-            runtime.turn_count_in_gen,
-            config.handoff_context_threshold_pct,
-            config.handoff_turn_threshold,
-        )
-    {
-        let recent_context = fetch_recent_room_messages(
-            &runtime.http_client,
-            &runtime.hub_http_base,
-            conn_token,
-            &runtime.last_room_id,
-            HANDOFF_RECENT_CONTEXT_LIMIT,
-        )
-        .await;
-        let trigger = DeferredHandoffTrigger {
-            handoff_id: new_uuid_v7(),
-            trigger_kind: HandoffTriggerKind::Threshold,
-            from_generation: runtime.active_generation,
-            note: Some(format!(
-                "Automatic context threshold reached (pct={:?}, turns={}).",
-                runtime.last_context_pct, runtime.turn_count_in_gen
-            )),
-            recent_context,
-            previous_summary_md: None,
-        };
-        tracing::info!(
-            worker_id = %runtime.worker_id,
-            handoff_id = %trigger.handoff_id,
-            generation = runtime.active_generation,
-            context_pct = ?runtime.last_context_pct,
-            turns = runtime.turn_count_in_gen,
-            "context threshold reached; starting automatic two-phase handoff"
-        );
-        start_phase1_handoff(trigger, config.run_timeout, adapter, runtime, conn_token);
-        return true;
     }
 
     false
@@ -3228,24 +3367,54 @@ async fn handle_local_handoff_event(
                 return true;
             };
 
-            match result {
-                Ok(res) => {
-                    runtime.active_handoff = Some(ActiveHandoff::AwaitingCommitAck {
-                        handoff_id,
-                        from_generation,
-                        new_session_handle: res.session_handle,
-                        bootstrap_run_id,
-                        sent_epoch: None,
-                        attempts_in_epoch: 0,
-                        next_retry_at: None,
-                    });
-                    flush_active_handoff_frame(
-                        ws_stream,
-                        runtime,
-                        conn_epoch,
-                        config.handoff_ack_timeout,
-                    )
-                    .await
+            let validated = result.and_then(|res| {
+                validate_phase2_bootstrap_result(&res, runtime.active_session_handle.as_deref())
+            });
+            match validated {
+                Ok(new_session_handle) => {
+                    // Persist brand-new `#N+1` bootstrap history disk-first BEFORE sending
+                    // `handoff.commit` so a crash right after hub SQLite commit never loses
+                    // bootstrap context (`REQ-073 R1`).
+                    match adapter.commit_run_session(&bootstrap_run_id).await {
+                        Ok(()) => {
+                            runtime.active_handoff = Some(ActiveHandoff::AwaitingCommitAck {
+                                handoff_id,
+                                from_generation,
+                                new_session_handle,
+                                bootstrap_run_id,
+                                bootstrap_persisted: true,
+                                sent_epoch: None,
+                                attempts_in_epoch: 0,
+                                next_retry_at: None,
+                            });
+                            flush_active_handoff_frame(
+                                ws_stream,
+                                runtime,
+                                conn_epoch,
+                                config.handoff_ack_timeout,
+                            )
+                            .await
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                worker_id = %runtime.worker_id,
+                                handoff_id = %handoff_id,
+                                error = %err,
+                                "failed to persist Phase 2 bootstrap session before handoff.commit; scheduling local retry"
+                            );
+                            runtime.active_handoff =
+                                Some(ActiveHandoff::AwaitingBootstrapPersist {
+                                    handoff_id,
+                                    from_generation,
+                                    new_session_handle,
+                                    bootstrap_run_id,
+                                    persist_attempts: 1,
+                                    retry_at: tokio::time::Instant::now()
+                                        + Duration::from_millis(150),
+                                });
+                            true
+                        }
+                    }
                 }
                 Err(reason) => {
                     adapter.discard_run_session(&bootstrap_run_id).await;
@@ -3256,7 +3425,7 @@ async fn handle_local_handoff_event(
                             handoff_id = %handoff_id,
                             attempt = next_attempt,
                             error = %reason,
-                            "Phase 2 bootstrap failed; scheduling retry from persisted Phase 1 summary"
+                            "Phase 2 bootstrap failed validation or execution; scheduling retry from persisted Phase 1 summary"
                         );
                         runtime.active_handoff = Some(ActiveHandoff::AwaitingPhase2Retry {
                             handoff_id,
@@ -3274,15 +3443,23 @@ async fn handle_local_handoff_event(
                             worker_id = %runtime.worker_id,
                             handoff_id = %handoff_id,
                             error = %reason,
-                            "Phase 2 bootstrap exhausted retries; reporting handoff.failed"
+                            "Phase 2 bootstrap exhausted retries; transitioning to AwaitingFailedAck"
                         );
-                        let fail_frame = WorkerClientFrame::HandoffFailed {
+                        runtime.active_handoff = Some(ActiveHandoff::AwaitingFailedAck {
                             handoff_id,
-                            conn_epoch,
                             from_generation,
                             error_message: format!("Phase 2 bootstrap failed: {reason}"),
-                        };
-                        send_client_frame(ws_stream, &fail_frame).await
+                            sent_epoch: None,
+                            attempts_in_epoch: 0,
+                            next_retry_at: None,
+                        });
+                        flush_active_handoff_frame(
+                            ws_stream,
+                            runtime,
+                            conn_epoch,
+                            config.handoff_ack_timeout,
+                        )
+                        .await
                     }
                 }
             }
@@ -3330,39 +3507,31 @@ fn handle_handoff_phase1_acked(
     }
 }
 
-async fn handle_handoff_committed(
+async fn finalize_committed_handoff(
     handoff_id: &str,
     active_generation: u64,
+    new_session_handle: Option<String>,
+    bootstrap_commit: Option<(String, bool)>,
     adapter: &Arc<dyn AgentAdapter>,
     runtime: &mut DaemonRuntime,
 ) {
-    let matches_active = matches!(
-        runtime.active_handoff,
-        Some(ActiveHandoff::AwaitingCommitAck { handoff_id: ref hid, .. })
-            if hid == handoff_id
-    );
-    if matches_active {
-        if let Some(ActiveHandoff::AwaitingCommitAck {
-            handoff_id,
-            new_session_handle,
-            bootstrap_run_id,
-            ..
-        }) = runtime.active_handoff.take()
-        {
-            // Discard old session handle and switch atomically to committed `#N+1` state (`ADR-005`).
-            let next_gen = active_generation.max(1);
-            runtime.active_generation = next_gen;
-            runtime.active_session_handle = new_session_handle.clone();
-            runtime.turn_count_in_gen = 0;
-            runtime.last_context_pct = Some(0.0);
-            runtime.last_completed_handoff_id = Some(handoff_id.clone());
+    let next_gen = active_generation.max(1);
+    runtime.active_generation = next_gen;
+    if let Some(handle) = new_session_handle.clone() {
+        runtime.active_session_handle = Some(handle);
+    }
+    runtime.turn_count_in_gen = 0;
+    runtime.last_context_pct = Some(0.0);
+    runtime.last_completed_handoff_id = Some(handoff_id.to_owned());
 
+    if let Some((bootstrap_run_id, already_persisted)) = bootstrap_commit {
+        if !already_persisted {
             if let Err(err) = adapter.commit_run_session(&bootstrap_run_id).await {
                 tracing::warn!(
                     worker_id = %runtime.worker_id,
                     handoff_id = %handoff_id,
                     error = %err,
-                    "failed to commit local bootstrap session history after handoff.committed; queued for retry"
+                    "failed to commit local bootstrap session history after handoff commit; queued for retry"
                 );
                 if !runtime
                     .pending_session_commits
@@ -3381,15 +3550,45 @@ async fn handle_handoff_committed(
                 }
             }
         }
+    }
+}
+
+async fn handle_handoff_committed(
+    handoff_id: &str,
+    active_generation: u64,
+    adapter: &Arc<dyn AgentAdapter>,
+    runtime: &mut DaemonRuntime,
+) {
+    let matches_active = matches!(
+        runtime.active_handoff,
+        Some(ActiveHandoff::AwaitingCommitAck { handoff_id: ref hid, .. })
+            if hid == handoff_id
+    );
+    if matches_active {
+        if let Some(ActiveHandoff::AwaitingCommitAck {
+            handoff_id,
+            new_session_handle,
+            bootstrap_run_id,
+            bootstrap_persisted,
+            ..
+        }) = runtime.active_handoff.take()
+        {
+            finalize_committed_handoff(
+                &handoff_id,
+                active_generation,
+                Some(new_session_handle),
+                Some((bootstrap_run_id, bootstrap_persisted)),
+                adapter,
+                runtime,
+            )
+            .await;
+        }
         return;
     }
 
     let next_gen = active_generation.max(1);
     if next_gen > runtime.active_generation {
-        runtime.active_generation = next_gen;
-        runtime.turn_count_in_gen = 0;
-        runtime.last_context_pct = Some(0.0);
-        runtime.last_completed_handoff_id = Some(handoff_id.to_owned());
+        finalize_committed_handoff(handoff_id, next_gen, None, None, adapter, runtime).await;
     }
 }
 
@@ -3405,6 +3604,7 @@ async fn handle_handoff_timer_tick(
         Reconnect,
         FlushFrame,
         RetryPhase2,
+        RetryBootstrapPersist,
     }
 
     let action = match runtime.active_handoff.as_mut() {
@@ -3419,6 +3619,12 @@ async fn handle_handoff_timer_tick(
             attempts_in_epoch,
             next_retry_at,
             ..
+        })
+        | Some(ActiveHandoff::AwaitingFailedAck {
+            sent_epoch,
+            attempts_in_epoch,
+            next_retry_at,
+            ..
         }) => {
             if *attempts_in_epoch >= MAX_IN_SESSION_OUTCOME_ATTEMPTS {
                 TimerAction::Reconnect
@@ -3429,6 +3635,7 @@ async fn handle_handoff_timer_tick(
             }
         }
         Some(ActiveHandoff::AwaitingPhase2Retry { .. }) => TimerAction::RetryPhase2,
+        Some(ActiveHandoff::AwaitingBootstrapPersist { .. }) => TimerAction::RetryBootstrapPersist,
         _ => TimerAction::None,
     };
 
@@ -3438,6 +3645,88 @@ async fn handle_handoff_timer_tick(
         TimerAction::FlushFrame => {
             flush_active_handoff_frame(ws_stream, runtime, conn_epoch, config.handoff_ack_timeout)
                 .await
+        }
+        TimerAction::RetryBootstrapPersist => {
+            if let Some(ActiveHandoff::AwaitingBootstrapPersist {
+                handoff_id,
+                from_generation,
+                new_session_handle,
+                bootstrap_run_id,
+                persist_attempts,
+                ..
+            }) = runtime.active_handoff.take()
+            {
+                match adapter.commit_run_session(&bootstrap_run_id).await {
+                    Ok(()) => {
+                        runtime.active_handoff = Some(ActiveHandoff::AwaitingCommitAck {
+                            handoff_id,
+                            from_generation,
+                            new_session_handle,
+                            bootstrap_run_id,
+                            bootstrap_persisted: true,
+                            sent_epoch: None,
+                            attempts_in_epoch: 0,
+                            next_retry_at: None,
+                        });
+                        return flush_active_handoff_frame(
+                            ws_stream,
+                            runtime,
+                            conn_epoch,
+                            config.handoff_ack_timeout,
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        let next_attempt = persist_attempts.saturating_add(1);
+                        if next_attempt <= 3 {
+                            let delay = Duration::from_millis(150)
+                                .saturating_mul(1u32 << persist_attempts.min(3));
+                            tracing::warn!(
+                                worker_id = %runtime.worker_id,
+                                handoff_id = %handoff_id,
+                                attempt = next_attempt,
+                                error = %err,
+                                "bootstrap session persist retry failed; scheduling next attempt"
+                            );
+                            runtime.active_handoff =
+                                Some(ActiveHandoff::AwaitingBootstrapPersist {
+                                    handoff_id,
+                                    from_generation,
+                                    new_session_handle,
+                                    bootstrap_run_id,
+                                    persist_attempts: next_attempt,
+                                    retry_at: tokio::time::Instant::now() + delay,
+                                });
+                            return true;
+                        }
+                        tracing::error!(
+                            worker_id = %runtime.worker_id,
+                            handoff_id = %handoff_id,
+                            error = %err,
+                            "bootstrap session persist exhausted retries; reporting handoff.failed"
+                        );
+                        adapter.discard_run_session(&bootstrap_run_id).await;
+                        runtime.active_handoff = Some(ActiveHandoff::AwaitingFailedAck {
+                            handoff_id,
+                            from_generation,
+                            error_message: format!(
+                                "Failed to persist Phase 2 bootstrap session locally: {err}"
+                            ),
+                            sent_epoch: None,
+                            attempts_in_epoch: 0,
+                            next_retry_at: None,
+                        });
+                        return flush_active_handoff_frame(
+                            ws_stream,
+                            runtime,
+                            conn_epoch,
+                            config.handoff_ack_timeout,
+                        )
+                        .await;
+                    }
+                }
+            }
+            true
         }
         TimerAction::RetryPhase2 => {
             if runtime.has_in_flight_adapter() || !runtime.active_runs.is_empty() {
@@ -3505,6 +3794,7 @@ async fn flush_active_handoff_frame(
                 cowork_linked: *cowork_linked,
                 trigger_kind: Some(*trigger_kind),
                 summary_md: Some(summary_md.clone()),
+                room_id: Some(runtime.last_room_id.clone()),
             }
         }
         Some(ActiveHandoff::AwaitingCommitAck {
@@ -3521,7 +3811,24 @@ async fn flush_active_handoff_frame(
                 handoff_id: handoff_id.clone(),
                 conn_epoch,
                 from_generation: *from_generation,
-                new_session_handle: new_session_handle.clone(),
+                new_session_handle: Some(new_session_handle.clone()),
+            }
+        }
+        Some(ActiveHandoff::AwaitingFailedAck {
+            handoff_id,
+            from_generation,
+            error_message,
+            sent_epoch,
+            ..
+        }) => {
+            if *sent_epoch == Some(conn_epoch) {
+                return true;
+            }
+            WorkerClientFrame::HandoffFailed {
+                handoff_id: handoff_id.clone(),
+                conn_epoch,
+                from_generation: *from_generation,
+                error_message: error_message.clone(),
             }
         }
         _ => return true,
@@ -3543,6 +3850,12 @@ async fn flush_active_handoff_frame(
             attempts_in_epoch,
             next_retry_at,
             ..
+        })
+        | Some(ActiveHandoff::AwaitingFailedAck {
+            sent_epoch,
+            attempts_in_epoch,
+            next_retry_at,
+            ..
         }) => {
             *sent_epoch = Some(conn_epoch);
             *attempts_in_epoch = attempts_in_epoch.saturating_add(1);
@@ -3555,8 +3868,11 @@ async fn flush_active_handoff_frame(
 }
 
 /// Handles a hub `error` frame correlated to `handoff_id`. Returns `true` when the daemon should
-/// reconnect to reconcile persistent state after exhausting in-session retries.
+/// reconnect to reconcile persistent state after exhausting in-session retries or write failures.
+#[allow(clippy::too_many_arguments)]
 async fn handle_handoff_error_frame(
+    ws_stream: &mut WsStream,
+    conn_epoch: u64,
     handoff_id: &str,
     retryable: bool,
     err: &DomainError,
@@ -3580,6 +3896,11 @@ async fn handle_handoff_error_frame(
                 attempts_in_epoch,
                 next_retry_at,
                 ..
+            })
+            | Some(ActiveHandoff::AwaitingFailedAck {
+                attempts_in_epoch,
+                next_retry_at,
+                ..
             }) => {
                 if *attempts_in_epoch >= MAX_IN_SESSION_OUTCOME_ATTEMPTS {
                     return true;
@@ -3600,24 +3921,59 @@ async fn handle_handoff_error_frame(
         worker_id = %runtime.worker_id,
         handoff_id = %handoff_id,
         error = %err,
-        "hub rejected handoff frame definitively; clearing local handoff state"
+        "hub rejected handoff frame definitively"
     );
     if let Some(handoff) = runtime.active_handoff.take() {
         handoff.cancel_in_flight();
         match handoff {
+            ActiveHandoff::AwaitingCommitAck {
+                handoff_id,
+                from_generation,
+                bootstrap_run_id,
+                bootstrap_persisted,
+                ..
+            } => {
+                if !bootstrap_persisted {
+                    adapter.discard_run_session(&bootstrap_run_id).await;
+                }
+                // Escalate definitive `handoff.commit` rejection (e.g. `ERR_VALIDATION`) into
+                // durable `handoff.failed` so hub does not stay wedged in `pending` (`REQ-073 R5`).
+                if err.code != ErrorCode::ErrNotFound {
+                    runtime.active_handoff = Some(ActiveHandoff::AwaitingFailedAck {
+                        handoff_id,
+                        from_generation,
+                        error_message: format!(
+                            "Hub rejected handoff.commit ({}): {}",
+                            err.code.as_str(),
+                            err.message
+                        ),
+                        sent_epoch: None,
+                        attempts_in_epoch: 0,
+                        next_retry_at: None,
+                    });
+                    return !flush_active_handoff_frame(
+                        ws_stream,
+                        runtime,
+                        conn_epoch,
+                        config.handoff_ack_timeout,
+                    )
+                    .await;
+                }
+            }
             ActiveHandoff::Phase1Summarizing { summary_run_id, .. } => {
                 adapter.discard_run_session(&summary_run_id).await;
             }
             ActiveHandoff::Phase2Bootstrapping {
                 bootstrap_run_id, ..
             }
-            | ActiveHandoff::AwaitingCommitAck {
+            | ActiveHandoff::AwaitingBootstrapPersist {
                 bootstrap_run_id, ..
             } => {
                 adapter.discard_run_session(&bootstrap_run_id).await;
             }
-            ActiveHandoff::AwaitingPhase1Ack { .. } | ActiveHandoff::AwaitingPhase2Retry { .. } => {
-            }
+            ActiveHandoff::AwaitingPhase1Ack { .. }
+            | ActiveHandoff::AwaitingPhase2Retry { .. }
+            | ActiveHandoff::AwaitingFailedAck { .. } => {}
         }
     }
     false

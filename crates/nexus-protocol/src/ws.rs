@@ -212,6 +212,9 @@ pub enum WorkerClientFrame {
         /// `.nexus/handoffs/<worker_id>/<handoff_id>.md` (Tier 2 safe, `ADR-005`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary_md: Option<String>,
+        /// Optional originating room ID for persisted announcement routing (`REQ-073 R7`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room_id: Option<String>,
     },
     /// Handoff Phase 2 atomic commit request (`#N -> #N+1`).
     #[serde(rename = "handoff.commit")]
@@ -307,6 +310,15 @@ pub struct RunCompletedPayload {
     pub context_pct: Option<f32>,
     /// Context metric precision kind.
     pub context_metric_kind: Option<ContextMetricKind>,
+    /// Requests the hub to atomically reserve a `threshold` handoff (`handoff_requested = 1`) in
+    /// the same SQLite transaction as `run.completed` so no queued run can be promoted onto the
+    /// retiring generation `#N` before `handoff.trigger` (`REQ-073 R2/R6`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub request_handoff: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Server -> Client frames on `WS /ws/worker`.
@@ -361,6 +373,12 @@ pub enum WorkerServerFrame {
         handoff_id: String,
         /// New active generation `#N+1`.
         active_generation: u64,
+    },
+    /// Durable acknowledgement that `handoff.failed` closed or reconciled the handoff (`REQ-073 R5`).
+    #[serde(rename = "handoff.failed_acked")]
+    HandoffFailedAcked {
+        /// Handoff identifier.
+        handoff_id: String,
     },
     /// Notification that this worker was atomically promoted to lock owner.
     #[serde(rename = "lock.promoted")]

@@ -474,6 +474,7 @@ async fn ws_worker_conflict_takeover_stale_generation_and_cancelled_completion_g
             usage: None,
             context_pct: Some(50.0),
             context_metric_kind: Some(ContextMetricKind::Exact),
+            request_handoff: false,
         }),
     )
     .await;
@@ -803,6 +804,7 @@ async fn ws_worker_emits_run_acked_and_idempotently_acknowledges_committed_runs_
         usage: None,
         context_pct: Some(15.0),
         context_metric_kind: Some(ContextMetricKind::Exact),
+        request_handoff: false,
     };
 
     // 1. First `run.completed` commits and emits `run.acked(succeeded)`.
@@ -906,6 +908,7 @@ async fn ws_worker_emits_run_acked_and_idempotently_acknowledges_committed_runs_
             usage: None,
             context_pct: Some(88.0),
             context_metric_kind: Some(ContextMetricKind::Exact),
+            request_handoff: false,
         }),
     )
     .await;

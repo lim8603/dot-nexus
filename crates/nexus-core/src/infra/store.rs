@@ -1776,11 +1776,11 @@ impl HubStore {
             .map_err(map_sqlite_error)?;
 
             // Idempotently announce any `completed` handoff whose `announced_at` was left NULL
-            // prior to a crash (`ADR-005` Phase 3).
-            let unannounced_handoffs: Vec<(String, String, i64, i64)> = {
+            // prior to a crash (`ADR-005` Phase 3, `REQ-073 R7` preserves originating `room_id`).
+            let unannounced_handoffs: Vec<(String, String, i64, i64, String)> = {
                 let mut stmt = tx
                     .prepare(
-                        "SELECT handoff_id, worker_id, from_generation, to_generation
+                        "SELECT handoff_id, worker_id, from_generation, to_generation, room_id
                          FROM handoffs
                          WHERE status = 'completed' AND announced_at IS NULL
                          ORDER BY created_at ASC, handoff_id ASC",
@@ -1793,6 +1793,7 @@ impl HubStore {
                             r.get::<_, String>(1)?,
                             r.get::<_, i64>(2)?,
                             r.get::<_, i64>(3)?,
+                            r.get::<_, String>(4)?,
                         ))
                     })
                     .map_err(map_sqlite_error)?;
@@ -1812,8 +1813,28 @@ impl HubStore {
                         |r| r.get::<_, i64>(0).map(|v| v != 0),
                     )
                     .map_err(map_sqlite_error)?;
-                for (handoff_id, worker_id, from_gen, to_gen) in unannounced_handoffs {
-                    if general_exists {
+                for (handoff_id, worker_id, from_gen, to_gen, room_id) in unannounced_handoffs {
+                    let target_room = if !room_id.trim().is_empty() {
+                        let room_exists: bool = tx
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM rooms WHERE room_id = ?1)",
+                                params![room_id],
+                                |r| r.get::<_, i64>(0).map(|v| v != 0),
+                            )
+                            .map_err(map_sqlite_error)?;
+                        if room_exists {
+                            Some(room_id)
+                        } else if general_exists {
+                            Some(crate::domain::model::DEFAULT_ROOM_ID.to_owned())
+                        } else {
+                            None
+                        }
+                    } else if general_exists {
+                        Some(crate::domain::model::DEFAULT_ROOM_ID.to_owned())
+                    } else {
+                        None
+                    };
+                    if let Some(announce_room) = target_room {
                         let sys_msg_id = nexus_protocol::new_uuid_v7();
                         let sys_body = format!(
                             "@{worker_id} 핸드오프 완료 (세대 #{from_gen} → #{to_gen})"
@@ -1823,12 +1844,7 @@ impl HubStore {
                                 message_id, room_id, thread_id, sender_type, sender_id,
                                 kind, body_md, mentions_json, auto_fanout_used, created_at
                              ) VALUES (?1, ?2, NULL, 'system', 'system', 'system_event', ?3, '[]', 0, ?4)",
-                            params![
-                                sys_msg_id,
-                                crate::domain::model::DEFAULT_ROOM_ID,
-                                sys_body,
-                                now_str
-                            ],
+                            params![sys_msg_id, announce_room, sys_body, now_str],
                         )
                         .map_err(map_sqlite_error)?;
                     }
@@ -3310,6 +3326,24 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), DomainError> {
             .map_err(map_sqlite_error)?;
         }
 
+        // v13: persist originating `room_id` on `handoffs` so completion announcements land in the
+        // requesting room even across hub restarts and boot recovery (`REQ-073 R7`).
+        if !applied.contains(&13) {
+            if !table_has_column(tx, "handoffs", "room_id")? {
+                tx.execute(
+                    "ALTER TABLE handoffs ADD COLUMN room_id TEXT NOT NULL DEFAULT 'general'",
+                    [],
+                )
+                .map_err(map_sqlite_error)?;
+            }
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at)
+                 VALUES (13, '0013_handoff_room_id', ?1)",
+                params![now_str],
+            )
+            .map_err(map_sqlite_error)?;
+        }
+
         let fk_violations: usize = tx
             .prepare("PRAGMA foreign_key_check")
             .map_err(map_sqlite_error)?
@@ -3901,7 +3935,7 @@ mod tests {
 
             assert!(journal_mode.eq_ignore_ascii_case("wal"));
             assert_eq!(foreign_keys, 1);
-            assert_eq!(mig_count, 12);
+            assert_eq!(mig_count, 13);
 
             let writer_sync: i64 = store
                 .write(|tx| {
@@ -3922,7 +3956,7 @@ mod tests {
                 })
                 .await
                 .expect("read migration count after reopen");
-            assert_eq!(mig_count, 12);
+            assert_eq!(mig_count, 13);
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -4191,7 +4225,7 @@ mod tests {
                 })
                 .await
                 .expect("migration count");
-            assert_eq!(mig_count, 12);
+            assert_eq!(mig_count, 13);
 
             // Existing quarantined row metadata (attempts=3, last_error) must be preserved.
             let (q_attempts, q_err): (i64, String) = store
@@ -4253,7 +4287,7 @@ mod tests {
                 })
                 .await
                 .expect("verify idempotent reopen");
-            assert_eq!(mig_count, 12);
+            assert_eq!(mig_count, 13);
             assert_eq!(row_count, 1, "only preserved quarantined row remains");
         }
 
@@ -5758,7 +5792,7 @@ mod tests {
             })
             .await
             .expect("read migration count");
-        assert_eq!(mig_count, 12);
+        assert_eq!(mig_count, 13);
 
         seed_base_fixtures(&store).await;
         let t0 = Utc.with_ymd_and_hms(2026, 11, 27, 14, 30, 0).unwrap();

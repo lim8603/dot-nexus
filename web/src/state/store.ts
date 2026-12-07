@@ -369,6 +369,78 @@ export const workers = signal<WorkerSummary[]>([]);
 export const workerHandoffStates = signal<
   Record<string, { handoff_id: string; status: string }>
 >({});
+const MAX_HANDOFF_STATUS_TRACKED = 256;
+const handoffStatusRank = new Map<string, number>();
+
+function handoffStatusToRank(status: string): number {
+  switch (status) {
+    case "scheduled":
+      return 1;
+    case "pending":
+      return 2;
+    case "completed":
+    case "failed":
+      return 3;
+    default:
+      return 0;
+  }
+}
+
+function recordHandoffRank(handoffId: string, rank: number): void {
+  if (handoffStatusRank.has(handoffId)) {
+    handoffStatusRank.delete(handoffId);
+  }
+  handoffStatusRank.set(handoffId, rank);
+  while (handoffStatusRank.size > MAX_HANDOFF_STATUS_TRACKED) {
+    const oldest = handoffStatusRank.keys().next().value;
+    if (oldest === undefined) break;
+    handoffStatusRank.delete(oldest);
+  }
+}
+
+/**
+ * Monotonically merges `handoff.updated` WS events and `POST /handoff` HTTP `202` responses so a
+ * delayed REST `202` resolving after WS `completed`/`failed` never re-inserts a terminal handoff
+ * into `workerHandoffStates` or overwrites the completion notice (`REQ-073 R8`).
+ */
+function applyHandoffStatusUpdate(
+  workerId: string,
+  handoffId: string,
+  status: string,
+  source: "ws" | "rest",
+): boolean {
+  const prevRank = handoffStatusRank.get(handoffId) ?? 0;
+  const nextRank = handoffStatusToRank(status);
+
+  // Never regress or re-open a handoff that already reached a terminal state.
+  if (prevRank >= 3) {
+    return false;
+  }
+  // Ignore delayed REST `202` when WS already advanced this handoff to an equal/newer phase
+  // or when another handoff is already active for this worker.
+  if (source === "rest") {
+    if (prevRank >= nextRank && nextRank > 0) {
+      return false;
+    }
+    const existing = workerHandoffStates.value[workerId];
+    if (existing && existing.handoff_id !== handoffId) {
+      return false;
+    }
+  } else if (nextRank < prevRank) {
+    return false;
+  }
+
+  recordHandoffRank(handoffId, Math.max(prevRank, nextRank));
+
+  const next = { ...workerHandoffStates.value };
+  if (status === "scheduled" || status === "pending") {
+    next[workerId] = { handoff_id: handoffId, status };
+  } else if (!next[workerId] || next[workerId].handoff_id === handoffId) {
+    delete next[workerId];
+  }
+  workerHandoffStates.value = next;
+  return true;
+}
 export const locks = signal<ResourceLockDto[]>([]);
 export const waiters = signal<LockWaiterDto[]>([]);
 export const killSwitch = signal<KillSwitchStateDto>({ global: false, rooms: [], revision: 0 });
@@ -524,6 +596,7 @@ function clearSessionSignals(notice: string | null): void {
   actionNotice.value = null;
   pendingControlAction.value = null;
   workerHandoffStates.value = {};
+  handoffStatusRank.clear();
   adminUsersModalOpen.value = false;
   sessionNotice.value = notice;
 }
@@ -670,6 +743,7 @@ export function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void 
         : snap.rooms;
       workers.value = snap.workers;
       workerHandoffStates.value = {};
+      handoffStatusRank.clear();
       applyLockSnapshot(snap.locks, snap.waiters, snap.lock_revision, "ws");
       for (const r of snap.rooms) {
         roomSyncVersion.set(r.room_id, (roomSyncVersion.get(r.room_id) ?? 0) + 1);
@@ -751,18 +825,14 @@ export function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void 
     }
     case "handoff.updated": {
       const p = frame.payload as { worker_id: string; handoff_id: string; status: string };
-      const next = { ...workerHandoffStates.value };
-      if (p.status === "scheduled" || p.status === "pending") {
-        next[p.worker_id] = { handoff_id: p.handoff_id, status: p.status };
-      } else {
-        delete next[p.worker_id];
+      const applied = applyHandoffStatusUpdate(p.worker_id, p.handoff_id, p.status, "ws");
+      if (applied) {
         if (p.status === "completed") {
           actionNotice.value = `Context handoff completed for @${p.worker_id}.`;
         } else if (p.status === "failed") {
           globalError.value = `Context handoff failed for @${p.worker_id}.`;
         }
       }
-      workerHandoffStates.value = next;
       break;
     }
     case "resync.required": {
@@ -1567,19 +1637,18 @@ export async function triggerWorkerHandoffAction(
     };
     const res = await triggerFn(workerId, payload);
     if (authGeneration !== startAuthGen || me.value === null) return null;
-    workerHandoffStates.value = {
-      ...workerHandoffStates.value,
-      [workerId]: { handoff_id: res.handoff_id, status: res.status },
-    };
-    if ((workerSyncVersion.get(workerId) ?? 0) === startWorkerVer) {
-      workers.value = workers.value.map((w) =>
-        w.worker_id === workerId ? { ...w, handoff_requested: true } : w,
-      );
+    const applied = applyHandoffStatusUpdate(workerId, res.handoff_id, res.status, "rest");
+    if (applied) {
+      if ((workerSyncVersion.get(workerId) ?? 0) === startWorkerVer) {
+        workers.value = workers.value.map((w) =>
+          w.worker_id === workerId ? { ...w, handoff_requested: true } : w,
+        );
+      }
+      actionNotice.value =
+        res.status === "scheduled"
+          ? `Scheduled context handoff for @${workerId} (gen #${res.from_generation}) after current turn.`
+          : `Started context handoff for @${workerId} (gen #${res.from_generation} → #${res.from_generation + 1}).`;
     }
-    actionNotice.value =
-      res.status === "scheduled"
-        ? `Scheduled context handoff for @${workerId} (gen #${res.from_generation}) after current turn.`
-        : `Started context handoff for @${workerId} (gen #${res.from_generation} → #${res.from_generation + 1}).`;
     return res;
   } catch (err) {
     if (

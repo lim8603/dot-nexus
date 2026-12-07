@@ -103,6 +103,8 @@ pub struct HandoffService {
     dispatch: DispatchService,
     data_dir: NexusDataDir,
     scheduled: Arc<Mutex<HashMap<String, ScheduledHandoff>>>,
+    /// Per-worker async serialization guard for Phase 1 disk writes + DB commits (`REQ-073 R3`).
+    phase1_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl HandoffService {
@@ -122,6 +124,58 @@ impl HandoffService {
             dispatch,
             data_dir: NexusDataDir::new(data_dir),
             scheduled: Arc::new(Mutex::new(HashMap::new())),
+            phase1_locks: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn phase1_lock(&self, worker_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self
+            .phase1_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            map.entry(worker_id.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    /// Registers in-memory schedule metadata for a `threshold` handoff whose `handoff_requested = 1`
+    /// reservation was atomically committed inside `run.completed` (`REQ-073 R2/R6/R7`).
+    pub fn register_threshold_schedule(
+        &self,
+        worker_id: &str,
+        room_id: String,
+        from_generation: u64,
+    ) {
+        let handoff_id = new_uuid_v7();
+        let inserted = {
+            let mut map = self
+                .scheduled
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if map.contains_key(worker_id) {
+                false
+            } else {
+                map.insert(
+                    worker_id.to_owned(),
+                    ScheduledHandoff {
+                        handoff_id: handoff_id.clone(),
+                        trigger_kind: HandoffTriggerKind::Threshold,
+                        note: None,
+                        room_id,
+                        from_generation,
+                        dispatched_connection_id: None,
+                    },
+                );
+                true
+            }
+        };
+        if inserted {
+            self.events.publish(DomainEvent::HandoffUpdated {
+                worker_id: worker_id.to_owned(),
+                handoff_id,
+                status: "scheduled".to_owned(),
+            });
         }
     }
 
@@ -655,6 +709,7 @@ impl HandoffService {
         cowork_linked: bool,
         trigger_kind_override: Option<HandoffTriggerKind>,
         summary_md: Option<String>,
+        room_id_override: Option<String>,
     ) -> Result<Phase1SavedOutcome, DomainError> {
         if conn_epoch != session.conn_epoch {
             return Err(DomainError::new(
@@ -672,6 +727,10 @@ impl HandoffService {
                 "handoff.phase1_saved from_generation must be >= 1.",
             ));
         }
+
+        // Serialize Phase 1 disk writes + DB commits per worker so a stale connection's rollback
+        // can NEVER overwrite or delete a live connection's committed summary file (`REQ-073 R3`).
+        let _phase1_guard = self.phase1_lock(&session.worker_id).lock_owned().await;
 
         // Pre-check DB state before performing any disk write so stale or completed frames never
         // overwrite an existing summary file.
@@ -785,16 +844,27 @@ impl HandoffService {
             false
         };
 
-        let resolved_trigger_kind = {
+        let (resolved_trigger_kind, preferred_room_id) = {
             let map = self
                 .scheduled
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            map.get(&session.worker_id)
-                .filter(|s| s.handoff_id == handoff_id)
+            let matched = map
+                .get(&session.worker_id)
+                .filter(|s| s.handoff_id == handoff_id);
+            let kind = matched
                 .map(|s| s.trigger_kind)
                 .or(trigger_kind_override)
-                .unwrap_or(HandoffTriggerKind::Threshold)
+                .unwrap_or(HandoffTriggerKind::Threshold);
+            let room = matched
+                .map(|s| s.room_id.clone())
+                .or_else(|| {
+                    room_id_override
+                        .map(|r| r.trim().to_owned())
+                        .filter(|r| !r.is_empty())
+                })
+                .unwrap_or_else(|| DEFAULT_ROOM_ID.to_owned());
+            (kind, room)
         };
 
         let worker_id = session.worker_id.clone();
@@ -906,15 +976,19 @@ impl HandoffService {
                         DomainError::validation("to_generation exceeds SQLite integer range.")
                     })?;
 
+                    let persisted_room_id =
+                        resolve_announcement_room_in_tx(tx, &preferred_room_id)?
+                            .unwrap_or_else(|| DEFAULT_ROOM_ID.to_owned());
+
                     tx.execute(
                         "INSERT INTO handoffs (
                             handoff_id, worker_id, from_generation, to_generation,
                             trigger_kind, status, summary_rel_path, cowork_linked,
-                            announced_at, error_message, created_at, updated_at
+                            room_id, announced_at, error_message, created_at, updated_at
                          ) VALUES (
                             ?1, ?2, ?3, ?4,
                             ?5, 'pending', ?6, ?7,
-                            NULL, NULL, ?8, ?8
+                            ?8, NULL, NULL, ?9, ?9
                          )",
                         params![
                             handoff_id_tx,
@@ -924,6 +998,7 @@ impl HandoffService {
                             resolved_trigger_kind.as_str(),
                             rel_path_tx,
                             i64::from(cowork_linked),
+                            persisted_room_id,
                             now_str
                         ],
                     )
@@ -971,13 +1046,30 @@ impl HandoffService {
             Ok(c) => c,
             Err(err) => {
                 if wrote_summary_file {
-                    let fs_dir = self.data_dir.clone();
-                    let wid_fs = session.worker_id.clone();
-                    let hid_fs = handoff_id.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = fs_dir.delete_handoff_summary_no_link(&wid_fs, &hid_fs);
-                    })
-                    .await;
+                    // Never unlink a summary file if a durable `handoffs` row already exists in
+                    // SQLite for `handoff_id` (`REQ-073 R3`).
+                    let hid_check = handoff_id.clone();
+                    let row_exists = self
+                        .store
+                        .read(move |conn| {
+                            conn.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM handoffs WHERE handoff_id = ?1)",
+                                params![hid_check],
+                                |r| r.get::<_, i64>(0).map(|v| v != 0),
+                            )
+                            .map_err(map_sqlite_err)
+                        })
+                        .await
+                        .unwrap_or(true);
+                    if !row_exists {
+                        let fs_dir = self.data_dir.clone();
+                        let wid_fs = session.worker_id.clone();
+                        let hid_fs = handoff_id.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = fs_dir.delete_handoff_summary_no_link(&wid_fs, &hid_fs);
+                        })
+                        .await;
+                    }
                 }
                 return Err(err);
             }
@@ -1007,13 +1099,9 @@ impl HandoffService {
                 "handoff.commit conn_epoch does not match the active worker connection.",
             ));
         }
-        let normalized_handle = normalize_optional_text(
-            new_session_handle,
-            MAX_SESSION_HANDLE_BYTES,
-            "new_session_handle",
-        )?;
+        let normalized_handle = validate_required_session_handle(new_session_handle)?;
 
-        let preferred_room_id = {
+        let fallback_room_id = {
             let map = self
                 .scheduled
                 .lock()
@@ -1056,10 +1144,12 @@ impl HandoffService {
                         to_generation: u64,
                         status: String,
                         announced_at: Option<String>,
+                        room_id: String,
                     }
                     let row: Option<HandoffRow> = tx
                         .query_row(
-                            "SELECT worker_id, from_generation, to_generation, status, announced_at
+                            "SELECT worker_id, from_generation, to_generation, status,
+                                    announced_at, room_id
                              FROM handoffs
                              WHERE handoff_id = ?1",
                             params![handoff_id_tx],
@@ -1072,6 +1162,7 @@ impl HandoffService {
                                     to_generation: u64::try_from(tg).unwrap_or(2).max(2),
                                     status: r.get(3)?,
                                     announced_at: r.get(4)?,
+                                    room_id: r.get(5)?,
                                 })
                             },
                         )
@@ -1089,6 +1180,12 @@ impl HandoffService {
                         )));
                     }
 
+                    let preferred_room_id = if !handoff.room_id.trim().is_empty() {
+                        handoff.room_id.as_str()
+                    } else {
+                        fallback_room_id.as_str()
+                    };
+
                     // Phase 3 idempotent ACK replay (`ADR-005`): if already committed for this
                     // generation, return `handoff.committed` without bumping generation or
                     // duplicating the announcement.
@@ -1096,7 +1193,7 @@ impl HandoffService {
                         let mut reconciled_msg = None;
                         if handoff.announced_at.is_none() {
                             let announce_room =
-                                resolve_announcement_room_in_tx(tx, &preferred_room_id)?;
+                                resolve_announcement_room_in_tx(tx, preferred_room_id)?;
                             if let Some(room_id) = announce_room {
                                 let body = format!(
                                     "@{worker_id} 핸드오프 완료 (세대 #{} → #{})",
@@ -1196,7 +1293,7 @@ impl HandoffService {
                         ));
                     }
 
-                    let announce_room = resolve_announcement_room_in_tx(tx, &preferred_room_id)?;
+                    let announce_room = resolve_announcement_room_in_tx(tx, preferred_room_id)?;
                     let system_message = if let Some(room_id) = announce_room {
                         let sys_body = format!(
                             "@{worker_id} 핸드오프 완료 (세대 #{} → #{})",
@@ -1295,6 +1392,15 @@ impl HandoffService {
             err_clean
         };
 
+        let scheduled_matches = {
+            let map = self
+                .scheduled
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.get(&session.worker_id)
+                .is_some_and(|s| s.handoff_id == handoff_id)
+        };
+
         let worker_id = session.worker_id.clone();
         let connection_id = session.connection_id.clone();
         let handoff_id_tx = handoff_id.clone();
@@ -1306,6 +1412,7 @@ impl HandoffService {
             worker_id: String,
             handoff_id: String,
             worker_summary: Option<WorkerSummary>,
+            emit_events: bool,
         }
 
         self.store
@@ -1330,6 +1437,9 @@ impl HandoffService {
                         .optional()
                         .map_err(map_sqlite_err)?;
 
+                    let mut owns_reservation = false;
+                    let mut emit_events = false;
+
                     if let Some((db_wid, db_status, db_from_gen)) = existing {
                         if db_wid != worker_id {
                             return Err(DomainError::not_found(format!(
@@ -1349,33 +1459,64 @@ impl HandoffService {
                             ));
                         }
                         if db_status == "pending" {
-                            tx.execute(
-                                "UPDATE handoffs
-                                 SET status = 'failed',
-                                     error_message = ?1,
-                                     updated_at = ?2
-                                 WHERE handoff_id = ?3 AND status = 'pending'",
-                                params![err_display, now_str, handoff_id_tx],
+                            let updated = tx
+                                .execute(
+                                    "UPDATE handoffs
+                                     SET status = 'failed',
+                                         error_message = ?1,
+                                         updated_at = ?2
+                                     WHERE handoff_id = ?3 AND status = 'pending'",
+                                    params![err_display, now_str, handoff_id_tx],
+                                )
+                                .map_err(map_sqlite_err)?;
+                            if updated == 1 {
+                                owns_reservation = true;
+                                emit_events = true;
+                            }
+                        }
+                        // `db_status == "failed"`: idempotent retry; do NOT clear another handoff's
+                        // `handoff_requested` reservation (`REQ-073 R5`).
+                    } else if scheduled_matches {
+                        let has_other_pending: bool = tx
+                            .query_row(
+                                "SELECT EXISTS(
+                                     SELECT 1 FROM handoffs
+                                     WHERE worker_id = ?1 AND status = 'pending'
+                                 )",
+                                params![worker_id],
+                                |r| r.get::<_, i64>(0).map(|v| v != 0),
                             )
                             .map_err(map_sqlite_err)?;
+                        if !has_other_pending {
+                            owns_reservation = true;
+                            emit_events = true;
                         }
                     }
 
-                    tx.execute(
-                        "UPDATE workers
-                         SET handoff_requested = 0,
-                             last_heartbeat_at = ?1,
-                             updated_at = ?1
-                         WHERE worker_id = ?2",
-                        params![now_str, worker_id],
-                    )
-                    .map_err(map_sqlite_err)?;
+                    let worker_summary = if owns_reservation {
+                        tx.execute(
+                            "UPDATE workers
+                             SET handoff_requested = 0,
+                                 last_heartbeat_at = ?1,
+                                 updated_at = ?1
+                             WHERE worker_id = ?2
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM handoffs
+                                   WHERE worker_id = ?2 AND status = 'pending'
+                               )",
+                            params![now_str, worker_id],
+                        )
+                        .map_err(map_sqlite_err)?;
+                        query_worker_by_id(tx, &worker_id)?
+                    } else {
+                        None
+                    };
 
-                    let worker_summary = query_worker_by_id(tx, &worker_id)?;
                     Ok(FailedTxResult {
                         worker_id,
                         handoff_id: handoff_id_tx,
                         worker_summary,
+                        emit_events,
                     })
                 },
                 move |commit| {
@@ -1390,14 +1531,16 @@ impl HandoffService {
                             map.remove(&commit.worker_id);
                         }
                     }
-                    if let Some(worker) = &commit.worker_summary {
-                        events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
+                    if commit.emit_events {
+                        if let Some(worker) = &commit.worker_summary {
+                            events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
+                        }
+                        events_post.publish(DomainEvent::HandoffUpdated {
+                            worker_id: commit.worker_id.clone(),
+                            handoff_id: commit.handoff_id.clone(),
+                            status: "failed".to_owned(),
+                        });
                     }
-                    events_post.publish(DomainEvent::HandoffUpdated {
-                        worker_id: commit.worker_id.clone(),
-                        handoff_id: commit.handoff_id.clone(),
-                        status: "failed".to_owned(),
-                    });
                 },
             )
             .await?;
@@ -1535,6 +1678,31 @@ fn resolve_announcement_room_in_tx(
         }
     }
     Ok(None)
+}
+
+fn validate_required_session_handle(input: Option<String>) -> Result<String, DomainError> {
+    let Some(raw) = input else {
+        return Err(DomainError::validation(
+            "new_session_handle is required to commit a context handoff.",
+        ));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(DomainError::validation(
+            "new_session_handle must not be empty.",
+        ));
+    }
+    if trimmed.len() > MAX_SESSION_HANDLE_BYTES {
+        return Err(DomainError::validation(format!(
+            "new_session_handle exceeds maximum size of {MAX_SESSION_HANDLE_BYTES} bytes."
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(DomainError::validation(
+            "new_session_handle must not contain control characters.",
+        ));
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn normalize_optional_text(

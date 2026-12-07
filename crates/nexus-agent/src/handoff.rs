@@ -22,7 +22,11 @@ use nexus_protocol::{
 };
 use serde_json::Value;
 
+use crate::adapter::AdapterInvokeResult;
 use crate::tls::{build_hub_http_url, build_rustls_client_config};
+
+/// Maximum UTF-8 byte length allowed for a backend session handle (`REQ-073 R4`).
+pub const MAX_HANDOFF_SESSION_HANDLE_BYTES: usize = 512;
 
 /// Default automatic handoff context window utilization threshold (`80%`, `ADR-005` §1).
 pub const DEFAULT_HANDOFF_CONTEXT_THRESHOLD_PCT: f32 = 80.0;
@@ -144,32 +148,236 @@ pub fn build_phase1_summary_prompt(
 }
 
 /// Ensures the Phase 1 summary contains all 5 required Markdown section headings and fits within
-/// `max_bytes` (`ADR-005`, `US-006 AC-2`).
+/// `max_bytes` (`ADR-005`, `US-006 AC-2`, `REQ-073 R9`).
+///
+/// Even when an early section (such as `## Goal`) approaches `max_bytes`, byte space for all 5
+/// required headings is reserved first and remaining capacity is allocated across sections using
+/// iterative water-filling so no trailing required heading is ever clipped off.
 #[must_use]
 pub fn normalize_handoff_summary(raw: &str, max_bytes: usize) -> String {
-    let mut normalized = raw.trim().to_owned();
-    if normalized.is_empty() {
-        normalized = String::from("_No summary text returned by source session._");
+    let trimmed = raw.trim();
+    if !trimmed.is_empty()
+        && trimmed.len() <= max_bytes
+        && REQUIRED_SUMMARY_SECTIONS
+            .iter()
+            .all(|heading| has_markdown_section(trimmed, heading))
+    {
+        return trimmed.to_owned();
     }
 
-    let missing: Vec<&str> = REQUIRED_SUMMARY_SECTIONS
-        .iter()
-        .copied()
-        .filter(|heading| !has_markdown_section(&normalized, heading))
-        .collect();
+    let source = if trimmed.is_empty() {
+        "_No summary text returned by source session._"
+    } else {
+        trimmed
+    };
 
-    if !missing.is_empty() {
-        let mut suffix = String::new();
-        for heading in missing {
-            suffix.push_str(&format!("\n\n## {heading}\n- (None noted)\n"));
+    let (preamble, parsed_sections) = parse_required_sections(source);
+    let mut bodies: [String; 5] = std::array::from_fn(|idx| {
+        parsed_sections[idx]
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| "- (None noted)".to_owned())
+    });
+
+    // If the raw response had no recognized required headings at all, carry the raw text under
+    // `## Goal` rather than losing it in an untitled preamble when space is tight.
+    let preamble_trimmed = preamble.trim();
+    let effective_preamble =
+        if parsed_sections.iter().all(Option::is_none) && !preamble_trimmed.is_empty() {
+            bodies[0] = preamble_trimmed.to_owned();
+            ""
+        } else {
+            preamble_trimmed
+        };
+
+    // Reserve fixed heading scaffolding for all 5 required sections first.
+    let mut fixed_headings_bytes = 0usize;
+    for (idx, heading) in REQUIRED_SUMMARY_SECTIONS.iter().enumerate() {
+        if idx > 0 {
+            fixed_headings_bytes += 2; // "\n\n"
         }
-        let budget_for_body = max_bytes.saturating_sub(suffix.len());
-        let mut combined = truncate_utf8_clean(&normalized, budget_for_body);
-        combined.push_str(&suffix);
-        return truncate_utf8_clean(&combined, max_bytes);
+        fixed_headings_bytes += 3 + heading.len() + 1; // "## " + heading + "\n"
     }
 
-    truncate_utf8_clean(&normalized, max_bytes)
+    if max_bytes <= fixed_headings_bytes {
+        let mut minimal = String::new();
+        for (idx, heading) in REQUIRED_SUMMARY_SECTIONS.iter().enumerate() {
+            if idx > 0 {
+                minimal.push_str("\n\n");
+            }
+            minimal.push_str("## ");
+            minimal.push_str(heading);
+            minimal.push('\n');
+        }
+        return truncate_utf8_clean(&minimal, max_bytes);
+    }
+
+    let mut remaining_budget = max_bytes - fixed_headings_bytes;
+    let total_section_bytes: usize = bodies.iter().map(String::len).sum();
+
+    // Keep preamble only if it fits comfortably without starving sections.
+    let preamble_out = if !effective_preamble.is_empty() && remaining_budget > 2 {
+        let preamble_cap = if total_section_bytes + effective_preamble.len() + 2 <= remaining_budget
+        {
+            effective_preamble.len()
+        } else {
+            (remaining_budget / 10).saturating_sub(2)
+        };
+        if preamble_cap > 0 {
+            let clipped = truncate_utf8_clean(effective_preamble, preamble_cap);
+            if !clipped.is_empty() {
+                remaining_budget = remaining_budget.saturating_sub(clipped.len() + 2);
+                Some(clipped)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Water-filling allocation across the 5 section bodies so short sections keep 100% of their
+    // content and oversized sections are clipped cleanly on UTF-8 boundaries.
+    let mut allocated = [0usize; 5];
+    let mut done = [false; 5];
+    let mut budget_left = remaining_budget;
+    loop {
+        let active: Vec<usize> = (0..5).filter(|&i| !done[i]).collect();
+        if active.is_empty() || budget_left == 0 {
+            break;
+        }
+        let share = budget_left / active.len();
+        let mut progressed = false;
+        for &idx in &active {
+            if bodies[idx].len() <= share {
+                allocated[idx] = bodies[idx].len();
+                budget_left = budget_left.saturating_sub(bodies[idx].len());
+                done[idx] = true;
+                progressed = true;
+            }
+        }
+        if !progressed {
+            let base = budget_left / active.len();
+            let mut rem = budget_left % active.len();
+            for &idx in &active {
+                let extra = usize::from(rem > 0);
+                rem = rem.saturating_sub(1);
+                allocated[idx] = base + extra;
+                done[idx] = true;
+            }
+            break;
+        }
+    }
+
+    let mut out = String::with_capacity(max_bytes.min(64 * 1024));
+    if let Some(pre) = preamble_out {
+        out.push_str(&pre);
+        out.push_str("\n\n");
+    }
+    for (idx, heading) in REQUIRED_SUMMARY_SECTIONS.iter().enumerate() {
+        if idx > 0 {
+            out.push_str("\n\n");
+        }
+        out.push_str("## ");
+        out.push_str(heading);
+        out.push('\n');
+        let clipped = truncate_utf8_clean(&bodies[idx], allocated[idx]);
+        out.push_str(clipped.trim_end());
+    }
+    out
+}
+
+/// Validates a Phase 2 bootstrap adapter invocation result before persisting or committing it
+/// (`REQ-073 R4`):
+/// - requires a non-empty acknowledgement body (`final_text`),
+/// - requires a non-empty resumable `session_handle` (`<= 512` bytes, no control characters),
+/// - forbids reusing the previous generation's `session_handle`.
+pub fn validate_phase2_bootstrap_result(
+    res: &AdapterInvokeResult,
+    previous_session_handle: Option<&str>,
+) -> Result<String, String> {
+    if res.final_text.trim().is_empty() {
+        return Err("Phase 2 bootstrap returned an empty acknowledgement body.".to_owned());
+    }
+    let Some(raw_handle) = res.session_handle.as_deref() else {
+        return Err(
+            "Phase 2 bootstrap did not return a resumable session_handle (cannot guarantee generation continuity)."
+                .to_owned(),
+        );
+    };
+    let trimmed = raw_handle.trim();
+    if trimmed.is_empty() {
+        return Err("Phase 2 bootstrap returned an empty session_handle.".to_owned());
+    }
+    if trimmed.len() > MAX_HANDOFF_SESSION_HANDLE_BYTES {
+        return Err(format!(
+            "Phase 2 bootstrap session_handle exceeds maximum size of {MAX_HANDOFF_SESSION_HANDLE_BYTES} bytes."
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("Phase 2 bootstrap session_handle contains control characters.".to_owned());
+    }
+    if previous_session_handle
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        == Some(trimmed)
+    {
+        return Err(
+            "Phase 2 bootstrap reused the previous generation's session_handle instead of starting a fresh session."
+                .to_owned(),
+        );
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn match_required_heading_index(line: &str) -> Option<usize> {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = trimmed[hashes..].trim();
+    REQUIRED_SUMMARY_SECTIONS
+        .iter()
+        .position(|heading| rest.eq_ignore_ascii_case(heading))
+}
+
+fn parse_required_sections(input: &str) -> (String, [Option<String>; 5]) {
+    let mut preamble = String::new();
+    let mut sections: [Option<String>; 5] = Default::default();
+    let mut current: Option<usize> = None;
+
+    for line in input.lines() {
+        if let Some(idx) = match_required_heading_index(line) {
+            current = Some(idx);
+            let slot = sections[idx].get_or_insert_with(String::new);
+            if !slot.is_empty() {
+                slot.push('\n');
+            }
+            continue;
+        }
+        match current {
+            None => {
+                if !preamble.is_empty() {
+                    preamble.push('\n');
+                }
+                preamble.push_str(line);
+            }
+            Some(idx) => {
+                let slot = sections[idx].get_or_insert_with(String::new);
+                if !slot.is_empty() {
+                    slot.push('\n');
+                }
+                slot.push_str(line);
+            }
+        }
+    }
+
+    (preamble, sections)
 }
 
 /// Builds a deterministic 5-section fallback summary from the latest 30 room messages and previous
@@ -579,5 +787,97 @@ mod tests {
         std::fs::create_dir_all(tmp.join(".cowork")).expect("mkdir .cowork");
         assert!(detect_cowork_workspace(&tmp));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn normalize_preserves_all_five_headings_when_early_section_exceeds_budget_r9() {
+        let max_bytes = 512;
+        // `## Goal` alone exceeds `max_bytes`, plus multibyte UTF-8 text in `## Confirmed Decisions`.
+        let huge_goal = "G".repeat(max_bytes + 200);
+        let korean_decisions = "결정사항: 포트 7700 유지 ".repeat(40);
+        let raw = format!(
+            "## Goal\n{huge_goal}\n\n\
+             ## Confirmed Decisions\n{korean_decisions}\n\n\
+             ## Changed Files & State\n- handoff.rs\n\n\
+             ## Open Tasks\n- Run full gates\n\n\
+             ## Next Action\nContinue TASK-012 verification"
+        );
+        let out = normalize_handoff_summary(&raw, max_bytes);
+        assert!(
+            out.len() <= max_bytes,
+            "normalized summary {} bytes exceeded max_bytes {max_bytes}",
+            out.len()
+        );
+        for sec in REQUIRED_SUMMARY_SECTIONS {
+            assert!(
+                out.contains(&format!("## {sec}")),
+                "required heading `## {sec}` was clipped by truncation:\n{out}"
+            );
+        }
+        assert!(out.contains("Continue TASK-012 verification"));
+    }
+
+    #[test]
+    fn validate_phase2_bootstrap_result_enforces_ack_and_fresh_handle_r4() {
+        use crate::adapter::AdapterInvokeResult;
+        use nexus_protocol::ContextMetric;
+
+        let make = |text: &str, handle: Option<&str>| AdapterInvokeResult {
+            final_text: text.to_owned(),
+            reasoning_text: None,
+            session_handle: handle.map(str::to_owned),
+            usage: None,
+            context_metric: ContextMetric::Exact { pct: 5.0 },
+        };
+
+        assert!(
+            super::validate_phase2_bootstrap_result(&make("", Some("sess-2")), Some("sess-1"))
+                .is_err()
+        );
+        assert!(
+            super::validate_phase2_bootstrap_result(&make("   \n", Some("sess-2")), Some("sess-1"))
+                .is_err()
+        );
+        assert!(
+            super::validate_phase2_bootstrap_result(&make("ACK ready", None), Some("sess-1"))
+                .is_err()
+        );
+        assert!(
+            super::validate_phase2_bootstrap_result(
+                &make("ACK ready", Some("   ")),
+                Some("sess-1")
+            )
+            .is_err()
+        );
+        assert!(
+            super::validate_phase2_bootstrap_result(
+                &make("ACK ready", Some("sess-1")),
+                Some("sess-1")
+            )
+            .is_err()
+        );
+        assert!(
+            super::validate_phase2_bootstrap_result(
+                &make("ACK ready", Some("bad\nhandle")),
+                Some("sess-1")
+            )
+            .is_err()
+        );
+        let oversized = "x".repeat(513);
+        assert!(
+            super::validate_phase2_bootstrap_result(
+                &make("ACK ready", Some(&oversized)),
+                Some("sess-1")
+            )
+            .is_err()
+        );
+        assert_eq!(
+            super::validate_phase2_bootstrap_result(
+                &make("ACK ready", Some("  sess-2  ")),
+                Some("sess-1")
+            )
+            .expect("valid bootstrap result"),
+            "sess-2"
+        );
     }
 }

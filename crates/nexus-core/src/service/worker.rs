@@ -75,6 +75,25 @@ pub struct AttachedWorkerSession {
     pub revoke_token: CancellationToken,
 }
 
+/// Atomic threshold handoff reservation committed alongside `run.completed` (`REQ-073 R2/R6`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThresholdHandoffReservation {
+    /// Originating room ID of the completed run.
+    pub room_id: String,
+    /// Retiring generation `#N` reserved for handoff.
+    pub from_generation: u64,
+}
+
+/// Outcome returned by [`WorkerService::handle_run_completed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunCompletedOutcome {
+    /// Committed terminal run status (`Succeeded` or `Failed` on payload validation fallback).
+    pub status: WorkerRunStatus,
+    /// Populated when `payload.request_handoff` atomically reserved `workers.handoff_requested = 1`
+    /// in the same SQLite transaction as the run completion (`REQ-073 R2/R6`).
+    pub threshold_handoff: Option<ThresholdHandoffReservation>,
+}
+
 /// Service orchestrating `WS /ws/worker` registration, heartbeat, run lifecycle, and dispatch
 /// payload assembly (`ADR-001`, `TASK-009`).
 #[derive(Clone)]
@@ -589,7 +608,7 @@ impl WorkerService {
         &self,
         session: &WorkerSessionIdentity,
         payload: RunCompletedPayload,
-    ) -> Result<WorkerRunStatus, DomainError> {
+    ) -> Result<RunCompletedOutcome, DomainError> {
         if payload.conn_epoch != session.conn_epoch {
             return Err(DomainError::new(
                 ErrorCode::ErrStaleConnection,
@@ -607,7 +626,7 @@ impl WorkerService {
                 "ERR_VALIDATION: final_text exceeds maximum size of {MAX_MESSAGE_BYTES} bytes (got {} bytes).",
                 payload.final_text.len()
             );
-            return self
+            let status = self
                 .handle_run_failed(
                     session,
                     &payload.run_id,
@@ -615,7 +634,11 @@ impl WorkerService {
                     payload.generation,
                     reason,
                 )
-                .await;
+                .await?;
+            return Ok(RunCompletedOutcome {
+                status,
+                threshold_handoff: None,
+            });
         }
         let clamped_pct = match payload.context_pct {
             Some(pct) => {
@@ -623,7 +646,7 @@ impl WorkerService {
                     let reason =
                         "ERR_VALIDATION: context_pct must be a finite number between 0 and 100."
                             .to_owned();
-                    return self
+                    let status = self
                         .handle_run_failed(
                             session,
                             &payload.run_id,
@@ -631,7 +654,11 @@ impl WorkerService {
                             payload.generation,
                             reason,
                         )
-                        .await;
+                        .await?;
+                    return Ok(RunCompletedOutcome {
+                        status,
+                        threshold_handoff: None,
+                    });
                 }
                 Some(pct.clamp(0.0, 100.0).round() as i64)
             }
@@ -652,6 +679,7 @@ impl WorkerService {
         let generation = payload.generation;
         let final_text = payload.final_text;
         let session_handle = payload.session_handle;
+        let request_handoff = payload.request_handoff;
         let clock_tx = Arc::clone(&self.clock);
         let events_post = Arc::clone(&self.events);
 
@@ -661,9 +689,11 @@ impl WorkerService {
             updated_room: Option<RoomSummary>,
             run_updates: Vec<WorkerRunDto>,
             worker_summary: Option<WorkerSummary>,
+            threshold_handoff: Option<ThresholdHandoffReservation>,
         }
 
-        self.store
+        let commit = self
+            .store
             .write_with_post_commit(
                 move |tx| -> Result<CompletedCommit, DomainError> {
                     verify_active_worker_connection_in_tx(
@@ -675,16 +705,21 @@ impl WorkerService {
                     let now = clock_tx.now_utc();
                     let now_str = format_utc_ts(now);
 
-                    let (worker_display_name, active_gen_i): (String, i64) = tx
+                    let (worker_display_name, active_gen_i, handoff_requested_i): (
+                        String,
+                        i64,
+                        i64,
+                    ) = tx
                         .query_row(
-                            "SELECT display_name, active_generation
+                            "SELECT display_name, active_generation, handoff_requested
                              FROM workers
                              WHERE worker_id = ?1",
                             params![worker_id],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                         )
                         .map_err(map_sqlite_err)?;
                     let active_gen = u64::try_from(active_gen_i).unwrap_or(1).max(1);
+                    let handoff_already_requested = handoff_requested_i != 0;
 
                     struct RunRow {
                         worker_id: String,
@@ -750,6 +785,7 @@ impl WorkerService {
                             updated_room: None,
                             run_updates: Vec::new(),
                             worker_summary: None,
+                            threshold_handoff: None,
                         });
                     }
                     if run.status != "running" {
@@ -1137,7 +1173,23 @@ impl WorkerService {
 
                     // Generation guard (`R4`, `ADR-005`): never let a stale generation completion
                     // overwrite the active generation's session handle, context %, or turn counter.
+                    let mut threshold_handoff = None;
                     if generation == active_gen {
+                        let reserve_threshold = if request_handoff && !handoff_already_requested {
+                            let has_pending: bool = tx
+                                .query_row(
+                                    "SELECT EXISTS(
+                                         SELECT 1 FROM handoffs
+                                         WHERE worker_id = ?1 AND status = 'pending'
+                                     )",
+                                    params![worker_id],
+                                    |r| r.get::<_, i64>(0).map(|v| v != 0),
+                                )
+                                .map_err(map_sqlite_err)?;
+                            !has_pending
+                        } else {
+                            false
+                        };
                         tx.execute(
                             "UPDATE workers
                              SET status = ?1,
@@ -1145,6 +1197,7 @@ impl WorkerService {
                                  context_pct = COALESCE(?3, context_pct),
                                  context_metric_kind = COALESCE(?4, context_metric_kind),
                                  turn_count_in_gen = turn_count_in_gen + 1,
+                                 handoff_requested = CASE WHEN ?7 != 0 THEN 1 ELSE handoff_requested END,
                                  last_heartbeat_at = ?5,
                                  updated_at = ?5
                              WHERE worker_id = ?6",
@@ -1154,10 +1207,17 @@ impl WorkerService {
                                 clamped_pct,
                                 metric_kind_sql,
                                 now_str,
-                                worker_id
+                                worker_id,
+                                i64::from(reserve_threshold)
                             ],
                         )
                         .map_err(map_sqlite_err)?;
+                        if reserve_threshold {
+                            threshold_handoff = Some(ThresholdHandoffReservation {
+                                room_id: run.room_id.clone(),
+                                from_generation: active_gen,
+                            });
+                        }
                     } else {
                         tx.execute(
                             "UPDATE workers
@@ -1178,6 +1238,7 @@ impl WorkerService {
                         updated_room,
                         run_updates,
                         worker_summary,
+                        threshold_handoff,
                     })
                 },
                 move |commit| {
@@ -1200,7 +1261,10 @@ impl WorkerService {
             )
             .await?;
 
-        Ok(WorkerRunStatus::Succeeded)
+        Ok(RunCompletedOutcome {
+            status: WorkerRunStatus::Succeeded,
+            threshold_handoff: commit.threshold_handoff,
+        })
     }
 
     /// Processes a `run.failed` report (`interface_contract.md` §3.2, `US-005 AC-3`):

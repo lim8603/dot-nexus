@@ -404,7 +404,9 @@ async fn serve_worker_socket(
                                 handoff_id: String,
                                 active_generation: u64,
                             },
-                            HandoffFailedAcked,
+                            HandoffFailedAcked {
+                                handoff_id: String,
+                            },
                         }
                         let res: Result<FrameAction, DomainError> =
                             match serde_json::from_str::<WorkerClientFrame>(&text) {
@@ -443,17 +445,23 @@ async fn serve_worker_socket(
                                     .map(|()| FrameAction::None),
                                 Ok(WorkerClientFrame::RunCompleted(payload)) => {
                                     let rid = payload.run_id.clone();
-                                    state
-                                        .worker
-                                        .handle_run_completed(&session, payload)
-                                        .await
-                                        .map(|status| {
-                                            FrameAction::RunAcked(RunAckedPayload {
+                                    match state.worker.handle_run_completed(&session, payload).await
+                                    {
+                                        Ok(outcome) => {
+                                            if let Some(res) = outcome.threshold_handoff {
+                                                state.handoff.register_threshold_schedule(
+                                                    &session.worker_id,
+                                                    res.room_id,
+                                                    res.from_generation,
+                                                );
+                                            }
+                                            Ok(FrameAction::RunAcked(RunAckedPayload {
                                                 run_id: rid.clone(),
-                                                status,
-                                            })
-                                        })
-                                        .map_err(|err| attach_run_error_details(err, &rid))
+                                                status: outcome.status,
+                                            }))
+                                        }
+                                        Err(err) => Err(attach_run_error_details(err, &rid)),
+                                    }
                                 }
                                 Ok(WorkerClientFrame::RunFailed {
                                     run_id,
@@ -488,6 +496,7 @@ async fn serve_worker_socket(
                                     cowork_linked,
                                     trigger_kind,
                                     summary_md,
+                                    room_id,
                                 }) => {
                                     let hid = handoff_id.clone();
                                     state
@@ -501,6 +510,7 @@ async fn serve_worker_socket(
                                             cowork_linked,
                                             trigger_kind,
                                             summary_md,
+                                            room_id,
                                         )
                                         .await
                                         .map(|out| FrameAction::HandoffPhase1Acked {
@@ -550,7 +560,9 @@ async fn serve_worker_socket(
                                             error_message,
                                         )
                                         .await
-                                        .map(|()| FrameAction::HandoffFailedAcked)
+                                        .map(|()| FrameAction::HandoffFailedAcked {
+                                            handoff_id: hid.clone(),
+                                        })
                                         .map_err(|err| attach_handoff_error_details(err, &hid))
                                 }
                                 Err(err) => Err(DomainError::validation(format!(
@@ -611,7 +623,13 @@ async fn serve_worker_socket(
                                     );
                                 }
                             }
-                            Ok(FrameAction::HandoffFailedAcked) => {
+                            Ok(FrameAction::HandoffFailedAcked { handoff_id }) => {
+                                let frame = WorkerServerFrame::HandoffFailedAcked { handoff_id };
+                                if let Ok(msg) = encode_worker_frame(&frame) {
+                                    if ctrl_tx.try_send(msg).is_err() {
+                                        break;
+                                    }
+                                }
                                 if session.mode == WorkerMode::Daemon {
                                     spawn_drain_next_queued_run(
                                         state.worker.clone(),
