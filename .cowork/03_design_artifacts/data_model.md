@@ -263,6 +263,7 @@
 | `status` | `TEXT` | `NOT NULL CHECK (status IN ('pending','completed','failed'))` | 2단계 상태 |
 | `summary_rel_path` | `TEXT` | `NOT NULL` | `.nexus/handoffs/<worker_id>/<handoff_id>.md` |
 | `cowork_linked` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (cowork_linked IN (0,1))` | `.cowork/` 감지 연계 여부 (`OQ-004`) |
+| `room_id` | `TEXT` | `NOT NULL DEFAULT 'general'` | 핸드오프 요청/임계치 발생 원래 방 ID (`v13`, 허브 재기동·부팅 복구 시에도 원래 방 공지 유지, 삭제 시 `#general` 폴백, `REQ-073 R7`) |
 | `announced_at` | `TEXT` | `NULL` | 방 완료 메시지 멱등 게시 시각 |
 | `error_message` | `TEXT` | `NULL` | 실패 사유 |
 | `created_at` | `TEXT` | `NOT NULL` | 생성 시각 |
@@ -519,7 +520,9 @@ erDiagram
 | `v5` (`0005_lock_leases_history`) | 영속 Fencing Token 이력 테이블 `lock_leases`(`lease_id PK`, `resource_name`, `owner_worker_id`, `status`, `acquired_at`, `ended_at`) + 인덱스 추가 및 기존 활성 `locks` 백필 — 허브 재기동·대량 종료 리스 누적 후에도 구 소유자 `409 ERR_STALE_LEASE` vs 비소유자 `403 ERR_NOT_LOCK_OWNER` 판정을 영속 단일 권위로 보장 (`REQ-034 R2`) | Forward-compatible |
 | `v6` (`0006_kill_switch_revision`) | `hub_state.kill_switch_revision` (`INTEGER NOT NULL DEFAULT 0 CHECK (kill_switch_revision >= 0)`) 추가 — 전역/방별 Kill Switch 및 Resume 커밋마다 트랜잭션 내에서 단조 증가시켜 REST 응답·`WS /ws/ui` `kill_switch.updated`·`snapshot.init` 및 허브 재기동 간 엄격한 전순서를 보장 (`REQ-044 R2`) | Forward-compatible |
 | `v7` (`0007_lock_revision`) | `hub_state.lock_revision` (`INTEGER NOT NULL DEFAULT 0 CHECK (lock_revision >= 0)`) 추가 — 모든 락/FIFO 대기자 변경(획득·갱신·해제·강제 해제·만료 스윕·단절/강퇴 정리·부팅 복구) 커밋마다 트랜잭션 내에서 단조 증가시켜 REST `GET /locks`·WS `lock.updated`·`snapshot.init` 간 엄격한 전순서를 보장 (`REQ-045 R2`) | Forward-compatible |
-| 향후 `v8+` | `nexus-core` 내장 SQL 파일(`include_str!`)을 부팅 시 트랜잭션 내 순차 적용, `schema_migrations`로 버전 추적. 파괴적 컬럼 삭제 없이 Additive 마이그레이션 원칙 준수 | Forward-compatible |
+| `v8`~`v12` (`0008`~`0012`) | MCP 락 전달 확인 및 요청 귀속(`lock_waiters.origin_request_id`, `locks.acquired_request_id`/`delivery_confirmed`/`confirmed_by_request_id`/`delivery_state`/`publish_grace_until`, `lock_cancelled_requests`, `lock_request_refs`, `TASK-011` `REQ-057`~`061`) | Forward-compatible |
+| `v13` (`0013_handoff_room_id`) | `handoffs.room_id` (`TEXT NOT NULL DEFAULT 'general'`) 추가 — Phase 1 저장 시 요청/발생 방 ID를 SQLite에 영속화해 허브 재기동 후 커밋 공지와 부팅 복구 미공지 보정이 모두 원래 방(방 삭제 시 `#general` 폴백)에 게시되도록 보장 (`REQ-073 R7`) | Forward-compatible |
+| 향후 `v14+` | `nexus-core` 내장 SQL 파일(`include_str!`) 및 전진 전용 마이그레이션을 부팅 시 트랜잭션 내 순차 적용, `schema_migrations`로 버전 추적. 파괴적 컬럼 삭제 없이 Additive 마이그레이션 원칙 준수 | Forward-compatible |
 
 ---
 
