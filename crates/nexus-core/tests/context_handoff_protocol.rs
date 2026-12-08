@@ -1900,3 +1900,181 @@ async fn req075_r1_stale_deferred_task_cannot_retrigger_failed_reservation_or_co
     let _ = handle.await;
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+#[tokio::test]
+async fn req076_r1_r2_failed_serialization_and_manual_trigger_read_error_rollback() {
+    let data_dir = make_temp_nexus_dir("dnx-handoff-req076-r1-r2");
+    let (state, _http_base, ws_url, _admin_tok, worker_tok, shutdown, handle) =
+        start_test_hub(data_dir.clone()).await;
+    let worker_tok = worker_tok.expect("worker token");
+
+    let (mut ws, reg) = connect_and_register(
+        &ws_url,
+        &worker_tok,
+        sample_register("w-req076-r1r2", WorkerMode::Daemon),
+    )
+    .await;
+
+    // Part A (REQ-076 R2): Inject a one-shot SQLite read error during post-commit trigger
+    // re-verification on an idle worker. `trigger_handoff` MUST fail with `ERR_INTERNAL` AND
+    // roll back the `handoff_requested` reservation so subsequent manual triggers and runs are
+    // not wedged!
+    state.dispatch.fail_next_handoff_recheck_for_test();
+    let err = state
+        .handoff
+        .trigger_handoff(
+            &admin_actor(),
+            "w-req076-r1r2",
+            TriggerHandoffRequest {
+                trigger_kind: HandoffTriggerKind::Manual,
+                note: Some("will fail recheck read".to_owned()),
+                room_id: Some("general".to_owned()),
+            },
+        )
+        .await
+        .expect_err("simulated SQLite read error must fail trigger_handoff");
+    assert_eq!(err.code, ErrorCode::ErrInternal);
+
+    let (hreq_after_err, hreq_id_after_err): (i64, Option<String>) = state
+        .store
+        .read(|conn| {
+            conn.query_row(
+                "SELECT handoff_requested, handoff_requested_id
+                 FROM workers WHERE worker_id = 'w-req076-r1r2'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| nexus_protocol::DomainError::new(ErrorCode::ErrInternal, e.to_string()))
+        })
+        .await
+        .expect("query worker after rollback");
+    assert_eq!(
+        hreq_after_err, 0,
+        "failed manual trigger MUST clear handoff_requested"
+    );
+    assert!(
+        hreq_id_after_err.is_none(),
+        "failed manual trigger MUST clear handoff_requested_id"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), ws.next())
+            .await
+            .is_err(),
+        "no handoff.trigger frame should be sent when recheck read fails"
+    );
+
+    // Immediately issue a fresh manual handoff on the SAME connection: MUST succeed cleanly!
+    let trigger_a = state
+        .handoff
+        .trigger_handoff(
+            &admin_actor(),
+            "w-req076-r1r2",
+            TriggerHandoffRequest {
+                trigger_kind: HandoffTriggerKind::Manual,
+                note: Some("clean reservation A".to_owned()),
+                room_id: Some("general".to_owned()),
+            },
+        )
+        .await
+        .expect("subsequent manual trigger must succeed after rollback");
+    match next_worker_frame(&mut ws).await {
+        WorkerServerFrame::HandoffTrigger { handoff_id, .. } => {
+            assert_eq!(handoff_id, trigger_a.handoff_id);
+        }
+        other => panic!("expected handoff.trigger(A), got {other:?}"),
+    }
+
+    // Part B (REQ-076 R1): Prove `handle_failed` serializes on the EXACT same
+    // `DispatchFence.read() -> WorkerOutboundGate(worker_id)` critical section as
+    // `enqueue_handoff_trigger_if_reserved`.
+    let gate_entered = Arc::new(tokio::sync::Notify::new());
+    let gate_release = Arc::new(tokio::sync::Notify::new());
+    let gate_entered_bg = Arc::clone(&gate_entered);
+    let gate_release_bg = Arc::clone(&gate_release);
+    let dispatch_bg = state.dispatch.clone();
+    let gate_holder = tokio::spawn(async move {
+        dispatch_bg
+            .serialize_worker_handoff("w-req076-r1r2", || async move {
+                gate_entered_bg.notify_one();
+                gate_release_bg.notified().await;
+            })
+            .await;
+    });
+    tokio::time::timeout(Duration::from_secs(3), gate_entered.notified())
+        .await
+        .expect("gate acquired");
+
+    let identity = nexus_core::service::worker::WorkerSessionIdentity {
+        worker_id: "w-req076-r1r2".to_owned(),
+        connection_id: reg.connection_id.clone(),
+        conn_epoch: reg.conn_epoch,
+        mode: WorkerMode::Daemon,
+    };
+    let handoff_bg = state.handoff.clone();
+    let hid_a = trigger_a.handoff_id.clone();
+    let failed_task = tokio::spawn(async move {
+        handoff_bg
+            .handle_failed(
+                &identity,
+                hid_a,
+                reg.conn_epoch,
+                1,
+                "serialized failure test".to_owned(),
+            )
+            .await
+    });
+
+    // While the outbound gate is held, `handle_failed` MUST block and NOT clear the DB reservation.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !failed_task.is_finished(),
+        "handle_failed MUST serialize on the worker outbound gate"
+    );
+    let hreq_while_locked: i64 = state
+        .store
+        .read(|conn| {
+            conn.query_row(
+                "SELECT handoff_requested FROM workers WHERE worker_id = 'w-req076-r1r2'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| nexus_protocol::DomainError::new(ErrorCode::ErrInternal, e.to_string()))
+        })
+        .await
+        .expect("query while locked");
+    assert_eq!(hreq_while_locked, 1);
+
+    // Release the outbound gate -> `handle_failed` immediately completes and frees reservation A.
+    gate_release.notify_one();
+    let _ = gate_holder.await;
+    failed_task
+        .await
+        .expect("join failed_task")
+        .expect("handle_failed ok");
+
+    // Subsequent reservation B on the same connection & generation succeeds immediately.
+    let trigger_b = state
+        .handoff
+        .trigger_handoff(
+            &admin_actor(),
+            "w-req076-r1r2",
+            TriggerHandoffRequest {
+                trigger_kind: HandoffTriggerKind::Manual,
+                note: Some("successor reservation B".to_owned()),
+                room_id: Some("general".to_owned()),
+            },
+        )
+        .await
+        .expect("trigger B after serialized failure A");
+    match next_worker_frame(&mut ws).await {
+        WorkerServerFrame::HandoffTrigger { handoff_id, .. } => {
+            assert_eq!(handoff_id, trigger_b.handoff_id);
+        }
+        other => panic!("expected handoff.trigger(B), got {other:?}"),
+    }
+
+    let _ = ws.close(None).await;
+    shutdown.cancel();
+    let _ = handle.await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}

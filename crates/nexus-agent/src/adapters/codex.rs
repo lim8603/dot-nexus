@@ -37,7 +37,7 @@ const CODEX_ALLOWED_ENV_KEYS: &[&str] = &[
 ];
 
 /// CLI flags managed by [`CodexAdapter`] that must not be overridden via `--adapter-arg`
-/// (`REQ-052 R2`).
+/// (`REQ-052 R2`, `REQ-076 R3`).
 const CODEX_FORBIDDEN_EXTRA_ARGS: &[&str] = &[
     "--sandbox",
     "-s",
@@ -48,6 +48,7 @@ const CODEX_FORBIDDEN_EXTRA_ARGS: &[&str] = &[
     "--json",
     "--model",
     "-m",
+    "--ephemeral",
 ];
 
 /// Configuration for [`CodexAdapter`].
@@ -608,5 +609,18 @@ mod tests {
             ..CodexConfig::default()
         };
         assert!(CodexAdapter::try_new(bad2).is_err());
+
+        // REQ-076 R3: `--ephemeral` disables disk session persistence and must be rejected.
+        let bad_ephemeral = CodexConfig {
+            extra_args: vec!["--ephemeral".to_owned()],
+            ..CodexConfig::default()
+        };
+        assert!(CodexAdapter::try_new(bad_ephemeral).is_err());
+
+        let bad_ephemeral_eq = CodexConfig {
+            extra_args: vec!["--ephemeral=true".to_owned()],
+            ..CodexConfig::default()
+        };
+        assert!(CodexAdapter::try_new(bad_ephemeral_eq).is_err());
     }
 }

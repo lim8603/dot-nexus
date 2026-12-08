@@ -2033,14 +2033,22 @@ async fn run_connected_session(
                                     runtime,
                                 )
                                 .await;
-                                if !start_next_pending_dispatch(
-                                    ws_stream,
-                                    conn_epoch,
-                                    config.run_timeout,
+                                let started_deferred = maybe_start_deferred_handoff(
+                                    config,
                                     adapter,
                                     runtime,
+                                    &conn_token,
                                 )
-                                .await
+                                .await;
+                                if !started_deferred
+                                    && !start_next_pending_dispatch(
+                                        ws_stream,
+                                        conn_epoch,
+                                        config.run_timeout,
+                                        adapter,
+                                        runtime,
+                                    )
+                                    .await
                                 {
                                     return SessionOutcome::Disconnected(
                                         "run.started send failed".to_owned(),
@@ -2058,14 +2066,22 @@ async fn run_connected_session(
                                 ) {
                                     runtime.active_handoff = None;
                                 }
-                                if !start_next_pending_dispatch(
-                                    ws_stream,
-                                    conn_epoch,
-                                    config.run_timeout,
+                                let started_deferred = maybe_start_deferred_handoff(
+                                    config,
                                     adapter,
                                     runtime,
+                                    &conn_token,
                                 )
-                                .await
+                                .await;
+                                if !started_deferred
+                                    && !start_next_pending_dispatch(
+                                        ws_stream,
+                                        conn_epoch,
+                                        config.run_timeout,
+                                        adapter,
+                                        runtime,
+                                    )
+                                    .await
                                 {
                                     return SessionOutcome::Disconnected(
                                         "run.started send failed".to_owned(),
@@ -3102,12 +3118,24 @@ async fn handle_handoff_trigger(
         );
         return;
     }
-    if runtime.is_handoff_in_progress() {
-        tracing::debug!(
-            worker_id = %runtime.worker_id,
-            handoff_id = %trigger.handoff_id,
-            "handoff already in progress; ignoring duplicate trigger"
-        );
+    if let Some(active_id) = runtime.active_handoff_id() {
+        if active_id == trigger.handoff_id {
+            tracing::debug!(
+                worker_id = %runtime.worker_id,
+                handoff_id = %trigger.handoff_id,
+                "handoff already in progress; ignoring duplicate trigger"
+            );
+        } else {
+            // Preserve a distinct newer `handoff_id` trigger so a late/in-flight previous handoff
+            // can never cause a valid successor reservation to be dropped (`REQ-076 R1`).
+            tracing::info!(
+                worker_id = %runtime.worker_id,
+                active_handoff_id = %active_id,
+                queued_handoff_id = %trigger.handoff_id,
+                "deferring distinct successor handoff.trigger until current handoff settles"
+            );
+            runtime.deferred_handoff_trigger = Some(trigger);
+        }
         return;
     }
     if runtime.has_in_flight_adapter() || !runtime.active_runs.is_empty() {

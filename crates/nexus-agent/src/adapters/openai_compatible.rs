@@ -178,12 +178,7 @@ impl OpenAiCompatibleAdapter {
         })?;
 
         if let Some(dir) = config.session_store_dir.as_deref() {
-            std::fs::create_dir_all(dir).map_err(|err| {
-                DomainError::validation(format!(
-                    "failed to initialize session_store_dir '{}': {err}",
-                    dir.display()
-                ))
-            })?;
+            ensure_private_session_store_dir(dir)?;
         }
 
         Ok(Self {
@@ -385,6 +380,118 @@ fn validate_session_handle_slug(handle: &str) -> Result<(), AdapterError> {
     Ok(())
 }
 
+/// Initializes and validates `dir` as a private, account-owned session history store (`REQ-076 R4`):
+/// - Rejects symlinks and non-directory paths.
+/// - On Unix, creates the directory with `0700`, enforces no group/other permission bits
+///   (`mode & 0o077 == 0`), and verifies owner UID ownership via an ephemeral `0600` probe file
+///   without requiring `unsafe` or external crates.
+fn ensure_private_session_store_dir(dir: &Path) -> Result<(), DomainError> {
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(DomainError::validation(format!(
+                "session_store_dir '{}' must be a real directory (not a symlink or file).",
+                dir.display()
+            )));
+        }
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(dir).map_err(|err| {
+                DomainError::validation(format!(
+                    "failed to initialize session_store_dir '{}': {err}",
+                    dir.display()
+                ))
+            })?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(dir).map_err(|err| {
+                DomainError::validation(format!(
+                    "failed to initialize session_store_dir '{}': {err}",
+                    dir.display()
+                ))
+            })?;
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+        let meta = std::fs::symlink_metadata(dir).map_err(|err| {
+            DomainError::validation(format!(
+                "failed to stat session_store_dir '{}': {err}",
+                dir.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(DomainError::validation(format!(
+                "session_store_dir '{}' must be a real directory (not a symlink).",
+                dir.display()
+            )));
+        }
+        if (meta.mode() & 0o077) != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(
+                |err| {
+                    DomainError::validation(format!(
+                        "failed to tighten permissions on session_store_dir '{}' to 0700: {err}",
+                        dir.display()
+                    ))
+                },
+            )?;
+            let rechecked = std::fs::symlink_metadata(dir).map_err(|err| {
+                DomainError::validation(format!(
+                    "failed to re-stat session_store_dir '{}': {err}",
+                    dir.display()
+                ))
+            })?;
+            if (rechecked.mode() & 0o077) != 0 {
+                return Err(DomainError::validation(format!(
+                    "session_store_dir '{}' remains group/world-accessible (mode {:o}); refusing to store session history.",
+                    dir.display(),
+                    rechecked.mode() & 0o777
+                )));
+            }
+        }
+        // Verify directory owner UID equals current effective UID by creating a `0600` probe file
+        // and comparing its kernel-assigned UID against the directory's UID.
+        let probe_path = dir.join(format!(".uid-probe-{}.tmp", new_uuid_v7()));
+        let probe_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&probe_path)
+            .map_err(|err| {
+                DomainError::validation(format!(
+                    "session_store_dir '{}' is not writable by current account: {err}",
+                    dir.display()
+                ))
+            })?;
+        let probe_uid = probe_file.metadata().map(|m| m.uid());
+        drop(probe_file);
+        let _ = std::fs::remove_file(&probe_path);
+        let current_uid = probe_uid.map_err(|err| {
+            DomainError::validation(format!(
+                "failed to verify account ownership of session_store_dir '{}': {err}",
+                dir.display()
+            ))
+        })?;
+        if meta.uid() != current_uid {
+            return Err(DomainError::validation(format!(
+                "session_store_dir '{}' is owned by uid {}, not current account uid {}; refusing to store session history.",
+                dir.display(),
+                meta.uid(),
+                current_uid
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 async fn persist_history_atomic(
     dir: &Path,
     session_handle: &str,
@@ -393,19 +500,54 @@ async fn persist_history_atomic(
     let serialized = serde_json::to_vec_pretty(messages).map_err(|err| {
         AdapterError::BackendFailure(format!("failed to serialize session history: {err}"))
     })?;
-    let target = dir.join(format!("{session_handle}.json"));
-    let tmp = dir.join(format!("{session_handle}.{}.tmp", new_uuid_v7()));
-    tokio::fs::write(&tmp, serialized).await.map_err(|err| {
-        AdapterError::BackendFailure(format!("failed to write temp session history: {err}"))
-    })?;
-    if let Err(err) = tokio::fs::rename(&tmp, &target).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(AdapterError::BackendFailure(format!(
-            "failed to commit session history '{}': {err}",
-            target.display()
-        )));
-    }
-    Ok(())
+    let dir_owned = dir.to_path_buf();
+    let handle_owned = session_handle.to_owned();
+
+    tokio::task::spawn_blocking(move || -> Result<(), AdapterError> {
+        use std::io::Write;
+
+        ensure_private_session_store_dir(&dir_owned).map_err(|err| {
+            AdapterError::BackendFailure(format!(
+                "session store directory validation failed: {err}"
+            ))
+        })?;
+        let target = dir_owned.join(format!("{handle_owned}.json"));
+        let tmp = dir_owned.join(format!("{handle_owned}.{}.tmp", new_uuid_v7()));
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Create the history file with mode `0600` from birth regardless of process umask
+            // (`REQ-076 R4`).
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp).map_err(|err| {
+            AdapterError::BackendFailure(format!("failed to create temp session history: {err}"))
+        })?;
+        if let Err(err) = file.write_all(&serialized).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(AdapterError::BackendFailure(format!(
+                "failed to write temp session history: {err}"
+            )));
+        }
+        drop(file);
+
+        if let Err(err) = std::fs::rename(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(AdapterError::BackendFailure(format!(
+                "failed to commit session history '{}': {err}",
+                target.display()
+            )));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|err| {
+        AdapterError::BackendFailure(format!("session history persistence task failed: {err}"))
+    })?
 }
 
 /// Chunk-boundary-independent SSE line decoder enforcing identical per-line and cumulative
@@ -1236,5 +1378,52 @@ mod tests {
                 .expect("final LF completes line"),
         );
         assert_eq!(split_out, one);
+    }
+
+    #[tokio::test]
+    async fn session_store_enforces_private_directory_and_atomic_history_file_r4() {
+        let base =
+            std::env::temp_dir().join(format!("dnx-oai-r4-perm-{}", nexus_protocol::new_uuid_v7()));
+        std::fs::create_dir_all(&base).expect("create base");
+
+        // Regular file path MUST be rejected as session_store_dir.
+        let file_not_dir = base.join("not-a-dir");
+        std::fs::write(&file_not_dir, b"x").expect("write file");
+        assert!(super::ensure_private_session_store_dir(&file_not_dir).is_err());
+
+        // Real directory succeeds and writes session history atomically.
+        let store_dir = base.join("sessions");
+        super::ensure_private_session_store_dir(&store_dir).expect("init private dir");
+        let msgs = vec![super::ChatMessage {
+            role: "user".to_owned(),
+            content: "secret bootstrap decision".to_owned(),
+        }];
+        super::persist_history_atomic(&store_dir, "sess-r4-1", &msgs)
+            .await
+            .expect("persist history");
+        let saved = store_dir.join("sess-r4-1.json");
+        assert!(saved.is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::symlink_metadata(&store_dir)
+                .expect("dir meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = std::fs::symlink_metadata(&saved)
+                .expect("file meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "session dir must be 0700 on Unix");
+            assert_eq!(
+                file_mode, 0o600,
+                "session history file must be 0600 on Unix"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

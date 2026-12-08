@@ -49,7 +49,7 @@ const CLAUDE_ALLOWED_ENV_KEYS: &[&str] = &[
 ];
 
 /// CLI flags managed by [`ClaudeCodeAdapter`] that must not be overridden via `--adapter-arg`
-/// (`REQ-052 R2`).
+/// (`REQ-052 R2`, `REQ-076 R3`).
 const CLAUDE_FORBIDDEN_EXTRA_ARGS: &[&str] = &[
     "--permission-mode",
     "--dangerously-skip-permissions",
@@ -60,6 +60,7 @@ const CLAUDE_FORBIDDEN_EXTRA_ARGS: &[&str] = &[
     "--continue",
     "-c",
     "--model",
+    "--no-session-persistence",
 ];
 
 /// Configuration for [`ClaudeCodeAdapter`].
@@ -935,5 +936,18 @@ mod tests {
             ..ClaudeCodeConfig::default()
         };
         assert!(ClaudeCodeAdapter::try_new(bad2).is_err());
+
+        // REQ-076 R3: disabling disk session persistence violates `persists_sessions_durably()`.
+        let bad_ephemeral = ClaudeCodeConfig {
+            extra_args: vec!["--no-session-persistence".to_owned()],
+            ..ClaudeCodeConfig::default()
+        };
+        assert!(ClaudeCodeAdapter::try_new(bad_ephemeral).is_err());
+
+        let bad_ephemeral_eq = ClaudeCodeConfig {
+            extra_args: vec!["--no-session-persistence=true".to_owned()],
+            ..ClaudeCodeConfig::default()
+        };
+        assert!(ClaudeCodeAdapter::try_new(bad_ephemeral_eq).is_err());
     }
 }

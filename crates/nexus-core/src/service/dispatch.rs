@@ -604,6 +604,7 @@ pub struct DispatchService {
     events: Arc<dyn EventPublisher>,
     dispatch_fence: Arc<AsyncRwLock<()>>,
     gates: WorkerGateRegistry,
+    fail_next_handoff_recheck: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl DispatchService {
@@ -620,7 +621,31 @@ impl DispatchService {
             events,
             dispatch_fence: Arc::new(AsyncRwLock::new(())),
             gates: WorkerGateRegistry::default(),
+            fail_next_handoff_recheck: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Test hook: forces the next `enqueue_handoff_trigger_if_reserved` SQLite re-verification
+    /// read to fail once with `ERR_INTERNAL` so rollback handling can be tested deterministically
+    /// (`REQ-076 R2`).
+    #[doc(hidden)]
+    pub fn fail_next_handoff_recheck_for_test(&self) {
+        self.fail_next_handoff_recheck
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Serializes a handoff state transition (e.g. `handle_failed` or unsent trigger rollback)
+    /// inside the EXACT same `DispatchFence.read() -> WorkerOutboundGate(worker_id)` critical
+    /// section used by `enqueue_handoff_trigger_if_reserved` (`REQ-076 R1`).
+    pub async fn serialize_worker_handoff<T, F, Fut>(&self, worker_id: &str, f: F) -> T
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        let _fence_read = self.dispatch_fence.read().await;
+        let gate_arc = self.gates.gate_for(worker_id);
+        let _gate = gate_arc.lock().await;
+        f().await
     }
 
     /// Returns a reference to the backing `HubStore`.
@@ -1633,6 +1658,16 @@ impl DispatchService {
         gate.harvest_dead_outbound();
         if gate.active_connection_id() != Some(expected_connection_id) {
             return Ok(false);
+        }
+
+        if self
+            .fail_next_handoff_recheck
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(DomainError::new(
+                ErrorCode::ErrInternal,
+                "Simulated SQLite read failure during handoff trigger re-verification.",
+            ));
         }
 
         let wid = worker_id.to_owned();

@@ -3166,3 +3166,194 @@ async fn req075_r3_phase2_ready_prefix_with_failure_prose_or_multiline_refuses_c
         let _ = std::fs::remove_dir_all(&worktree);
     }
 }
+
+#[tokio::test]
+async fn req076_r1_daemon_defers_distinct_successor_handoff_trigger_while_previous_fails() {
+    use futures_util::{SinkExt, StreamExt};
+    use nexus_protocol::ws::{WorkerClientFrame, WorkerRegisteredPayload, WorkerServerFrame};
+
+    // Mock WS hub that:
+    // 1) Triggers handoff A (`hf-a`), rejects A's Phase 1 with definitive `ERR_VALIDATION`,
+    // 2) While A is still settling (`AwaitingFailedAck`), sends a DISTINCT successor reservation
+    //    B (`hf-b`) on the SAME generation #1, then replies `HandoffFailedAcked(hf-a)`.
+    // 3) Verifies the daemon does NOT drop `hf-b`, immediately starts Phase 1 & Phase 2 for
+    //    `hf-b`, and sends `HandoffCommit(hf-b)` advancing to gen #2!
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock hub");
+    let addr = listener.local_addr().expect("mock addr");
+    let hub_url = format!("http://{addr}");
+
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<String>();
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut ws = tokio_tungstenite::accept_async(stream)
+            .await
+            .expect("ws accept");
+
+        // 1. Receive `worker.register` and reply `worker.registered`.
+        let _reg = ws.next().await.expect("reg msg").expect("reg ok");
+        let reg_frame = WorkerServerFrame::Registered(WorkerRegisteredPayload {
+            connection_id: "conn-r1-mock".to_owned(),
+            conn_epoch: 1,
+            conn_token: nexus_protocol::SecretToken::new("dnx_c_mock_token"),
+            active_generation: 1,
+            active_session_handle: Some("sess-gen-1".to_owned()),
+            assigned_skills: Vec::new(),
+            pending_handoff: None,
+            rebound_runs: Vec::new(),
+            acknowledged_runs: Vec::new(),
+            acknowledged_run_ids: Vec::new(),
+            cancelled_run_ids: Vec::new(),
+            unknown_run_ids: Vec::new(),
+            kill_switch: nexus_protocol::KillSwitchStateDto {
+                global: false,
+                rooms: Vec::new(),
+                revision: 0,
+            },
+        });
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::to_string(&reg_frame).unwrap().into(),
+        ))
+        .await
+        .expect("send registered");
+
+        // 2. Trigger handoff A (`hf-a`).
+        let trig_a = WorkerServerFrame::HandoffTrigger {
+            handoff_id: "hf-a".to_owned(),
+            trigger_kind: "manual".to_owned(),
+            from_generation: 1,
+            note: None,
+            recent_context: Vec::new(),
+            previous_summary_md: None,
+        };
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::to_string(&trig_a).unwrap().into(),
+        ))
+        .await
+        .expect("send trig A");
+
+        let mut committed_b: Option<String> = None;
+        while let Some(Ok(msg)) = ws.next().await {
+            let tokio_tungstenite::tungstenite::Message::Text(txt) = msg else {
+                continue;
+            };
+            let Ok(frame) = serde_json::from_str::<WorkerClientFrame>(&txt) else {
+                continue;
+            };
+            match frame {
+                WorkerClientFrame::HandoffPhase1Saved {
+                    handoff_id,
+                    from_generation,
+                    summary_rel_path,
+                    ..
+                } if handoff_id == "hf-a" => {
+                    // Definitively reject A's Phase 1 so daemon transitions to `AwaitingFailedAck`.
+                    let err_frame = WorkerServerFrame::Error(nexus_protocol::ErrorBody {
+                        code: nexus_protocol::ErrorCode::ErrValidation,
+                        message: "definitive phase1 reject for hf-a".to_owned(),
+                        details: serde_json::json!({
+                            "handoff_id": "hf-a",
+                            "retryable": false
+                        }),
+                    });
+                    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                        serde_json::to_string(&err_frame).unwrap().into(),
+                    ))
+                    .await
+                    .expect("send phase1 err");
+                    let _ = (from_generation, summary_rel_path);
+                }
+                WorkerClientFrame::HandoffFailed { handoff_id, .. } if handoff_id == "hf-a" => {
+                    // Send successor trigger B BEFORE `HandoffFailedAcked(hf-a)` while `hf-a` is
+                    // STILL active in `AwaitingFailedAck` (`REQ-076 R1`).
+                    let trig_b = WorkerServerFrame::HandoffTrigger {
+                        handoff_id: "hf-b".to_owned(),
+                        trigger_kind: "manual".to_owned(),
+                        from_generation: 1,
+                        note: Some("successor B".to_owned()),
+                        recent_context: Vec::new(),
+                        previous_summary_md: None,
+                    };
+                    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                        serde_json::to_string(&trig_b).unwrap().into(),
+                    ))
+                    .await
+                    .expect("send trig B");
+
+                    let ack_a = WorkerServerFrame::HandoffFailedAcked {
+                        handoff_id: "hf-a".to_owned(),
+                    };
+                    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                        serde_json::to_string(&ack_a).unwrap().into(),
+                    ))
+                    .await
+                    .expect("send failed_acked A");
+                }
+                WorkerClientFrame::HandoffPhase1Saved {
+                    handoff_id,
+                    from_generation,
+                    summary_rel_path,
+                    ..
+                } if handoff_id == "hf-b" => {
+                    let p1_ack = WorkerServerFrame::HandoffPhase1Acked {
+                        handoff_id,
+                        from_generation,
+                        summary_rel_path,
+                    };
+                    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                        serde_json::to_string(&p1_ack).unwrap().into(),
+                    ))
+                    .await
+                    .expect("send phase1_acked B");
+                }
+                WorkerClientFrame::HandoffCommit { handoff_id, .. } if handoff_id == "hf-b" => {
+                    let committed = WorkerServerFrame::HandoffCommitted {
+                        handoff_id: handoff_id.clone(),
+                        active_generation: 2,
+                    };
+                    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                        serde_json::to_string(&committed).unwrap().into(),
+                    ))
+                    .await
+                    .expect("send committed B");
+                    committed_b = Some(handoff_id);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let _ = done_tx.send(committed_b.unwrap_or_default());
+    });
+
+    let worktree = make_temp_dir("dnx-e2e-req076-r1-wt");
+    let adapter = Arc::new(HandoffMemoryAdapter::new());
+    let mut cfg = AgentDaemonConfig::with_defaults(
+        &hub_url,
+        "w-req076-r1-daemon",
+        AdapterKind::ClaudeCode,
+        &worktree,
+    );
+    cfg.worker_token = Some(nexus_protocol::SecretToken::new("dnx_w_mock"));
+    let daemon = AgentDaemon::with_adapter(cfg, adapter as Arc<dyn AgentAdapter>);
+    let state_rx = daemon.subscribe_state();
+    let shutdown = CancellationToken::new();
+    let ds = shutdown.clone();
+    let d_clone = daemon.clone();
+    let dh = tokio::spawn(async move { d_clone.run_until(ds).await });
+
+    let committed = tokio::time::timeout(Duration::from_secs(8), done_rx)
+        .await
+        .expect("successor handoff B must complete within timeout")
+        .expect("mock server result");
+    assert_eq!(committed, "hf-b");
+    wait_until(Duration::from_secs(5), || async {
+        state_rx.borrow().active_generation == 2
+    })
+    .await;
+
+    shutdown.cancel();
+    let _ = dh.await;
+    let _ = server_task.await;
+    let _ = std::fs::remove_dir_all(&worktree);
+}

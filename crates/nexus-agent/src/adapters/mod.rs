@@ -153,6 +153,11 @@ fn path_starts_with_os(child: &Path, parent: &Path) -> bool {
 }
 
 fn default_local_agent_state_roots() -> Vec<PathBuf> {
+    // Only per-account persistent state roots are permitted; shared world-accessible temp paths
+    // (`/var/tmp`, `temp_dir()`) are intentionally excluded so conversation history is never
+    // placed in a multi-user shared directory (`REQ-076 R4`). If no isolated per-account root is
+    // available outside `--worktree` and `.nexus/`, resolution fails closed with a clear
+    // validation error asking for an explicit `--session-store-dir`.
     let mut roots = Vec::new();
     #[cfg(windows)]
     {
@@ -184,9 +189,7 @@ fn default_local_agent_state_roots() -> Vec<PathBuf> {
                 );
             }
         }
-        roots.push(PathBuf::from("/var/tmp").join("dot-nexus-agent-state"));
     }
-    roots.push(std::env::temp_dir().join("dot-nexus-agent-state"));
     roots
 }
 
@@ -646,6 +649,24 @@ mod tests {
         )
         .expect_err("must reject overlapping roots");
         assert_eq!(err.code, nexus_protocol::ErrorCode::ErrValidation);
+
+        // 3. REQ-076 R4: default candidate roots MUST NOT include shared world-accessible temp
+        //    directories (`/var/tmp` or `std::env::temp_dir()`).
+        let default_roots = super::default_local_agent_state_roots();
+        let shared_tmp = std::env::temp_dir().join("dot-nexus-agent-state");
+        assert!(
+            !default_roots.contains(&shared_tmp),
+            "default roots must not fall back to shared temp_dir: {default_roots:?}"
+        );
+        #[cfg(unix)]
+        {
+            assert!(
+                !default_roots
+                    .iter()
+                    .any(|p| p.starts_with(std::path::Path::new("/var/tmp"))),
+                "default roots must not fall back to shared /var/tmp: {default_roots:?}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

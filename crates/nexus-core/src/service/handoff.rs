@@ -460,16 +460,16 @@ impl HandoffService {
                         let mut map = scheduled_post
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        // Record reservation metadata with `dispatched_connection_id: None`;
+                        // dispatch ownership is claimed ONLY once `enqueue_handoff_trigger_if_reserved`
+                        // verifies SQLite state and enqueues the frame (`REQ-076 R2`).
                         map.insert(
                             commit.worker_id.clone(),
                             ScheduledHandoff {
                                 handoff_id: commit.handoff_id.clone(),
                                 trigger_kind,
                                 room_id: commit.room_id.clone(),
-                                dispatched_connection_id: commit
-                                    .immediate
-                                    .as_ref()
-                                    .map(|imm| imm.connection_id.clone()),
+                                dispatched_connection_id: None,
                             },
                         );
                     }
@@ -499,7 +499,16 @@ impl HandoffService {
                 recent_context: imm.recent_context,
                 previous_summary_md,
             };
-            let sent = self
+            let scheduled_claim = Arc::clone(&self.scheduled);
+            let scheduled_rollback = Arc::clone(&self.scheduled);
+            let wid_claim = commit.worker_id.clone();
+            let wid_rollback = commit.worker_id.clone();
+            let hid_claim = commit.handoff_id.clone();
+            let hid_rollback = commit.handoff_id.clone();
+            let cid_claim = imm.connection_id.clone();
+            let room_claim = commit.room_id.clone();
+
+            let enqueue_res = self
                 .dispatch
                 .enqueue_handoff_trigger_if_reserved(
                     &commit.worker_id,
@@ -507,26 +516,85 @@ impl HandoffService {
                     &commit.handoff_id,
                     commit.from_generation,
                     frame,
-                    || true,
-                    || {},
-                )
-                .await?;
-            if !sent {
-                // Roll back the pre-Phase-1 flag so the worker is not wedged if the socket
-                // closed between SQLite commit and FIFO enqueue.
-                self.revert_unsent_trigger(
-                    &commit.worker_id,
-                    &commit.handoff_id,
-                    &imm.connection_id,
+                    move || {
+                        let mut map = scheduled_claim
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let already_dispatched = map.get(&wid_claim).is_some_and(|e| {
+                            e.handoff_id == hid_claim
+                                && e.dispatched_connection_id.as_deref() == Some(cid_claim.as_str())
+                        });
+                        if already_dispatched {
+                            return false;
+                        }
+                        map.insert(
+                            wid_claim,
+                            ScheduledHandoff {
+                                handoff_id: hid_claim,
+                                trigger_kind,
+                                room_id: room_claim,
+                                dispatched_connection_id: Some(cid_claim),
+                            },
+                        );
+                        true
+                    },
+                    move || {
+                        let mut map = scheduled_rollback
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if let Some(entry) = map.get_mut(&wid_rollback) {
+                            if entry.handoff_id == hid_rollback {
+                                entry.dispatched_connection_id = None;
+                            }
+                        }
+                    },
                 )
                 .await;
-                return Err(DomainError::new(
-                    ErrorCode::ErrHandoffConflict,
-                    format!(
-                        "Worker '@{}' disconnected or its outbound queue saturated before handoff.trigger could be delivered.",
-                        commit.worker_id
-                    ),
-                ));
+
+            match enqueue_res {
+                Ok(true) => {}
+                Ok(false) => {
+                    // Roll back the pre-Phase-1 reservation only if this exact `handoff_id` was
+                    // never delivered (`REQ-076 R2`).
+                    let already_sent_by_deferred = {
+                        let map = self
+                            .scheduled
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        map.get(&commit.worker_id).is_some_and(|e| {
+                            e.handoff_id == commit.handoff_id
+                                && e.dispatched_connection_id.as_deref()
+                                    == Some(imm.connection_id.as_str())
+                        })
+                    };
+                    if !already_sent_by_deferred {
+                        self.revert_unsent_trigger(
+                            &commit.worker_id,
+                            &commit.handoff_id,
+                            &imm.connection_id,
+                        )
+                        .await;
+                        return Err(DomainError::new(
+                            ErrorCode::ErrHandoffConflict,
+                            format!(
+                                "Worker '@{}' disconnected or its outbound queue saturated before handoff.trigger could be delivered.",
+                                commit.worker_id
+                            ),
+                        ));
+                    }
+                }
+                Err(err) => {
+                    // Also clean up the reservation when the post-commit SQLite re-verification
+                    // read fails so the worker is never left wedged in `handoff_requested = 1`
+                    // (`REQ-076 R2`).
+                    self.revert_unsent_trigger(
+                        &commit.worker_id,
+                        &commit.handoff_id,
+                        &imm.connection_id,
+                    )
+                    .await;
+                    return Err(err);
+                }
             }
         }
 
@@ -1535,240 +1603,253 @@ impl HandoffService {
             err_clean
         };
 
-        let scheduled_matches = {
-            let map = self
-                .scheduled
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            map.get(&session.worker_id)
-                .is_some_and(|s| s.handoff_id == handoff_id)
-        };
+        // Serialize reservation failure + in-memory dispatch clearing under the EXACT same
+        // `DispatchFence.read() -> WorkerOutboundGate(worker_id)` critical section used by
+        // `enqueue_handoff_trigger_if_reserved` so a concurrent deferred dispatch task can NEVER
+        // observe pre-failure SQLite state and send a stale trigger after failure commits
+        // (`REQ-076 R1`).
+        let worker_id_gate = session.worker_id.clone();
+        self.dispatch
+            .serialize_worker_handoff(&worker_id_gate, || async {
+                let scheduled_matches = {
+                    let map = self
+                        .scheduled
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    map.get(&session.worker_id)
+                        .is_some_and(|s| s.handoff_id == handoff_id)
+                };
 
-        let worker_id = session.worker_id.clone();
-        let connection_id = session.connection_id.clone();
-        let handoff_id_tx = handoff_id.clone();
-        let clock_tx = Arc::clone(&self.clock);
-        let events_post = Arc::clone(&self.events);
-        let scheduled_post = Arc::clone(&self.scheduled);
+                let worker_id = session.worker_id.clone();
+                let connection_id = session.connection_id.clone();
+                let handoff_id_tx = handoff_id.clone();
+                let clock_tx = Arc::clone(&self.clock);
+                let events_post = Arc::clone(&self.events);
+                let scheduled_post = Arc::clone(&self.scheduled);
 
-        struct FailedTxResult {
-            worker_id: String,
-            handoff_id: String,
-            worker_summary: Option<WorkerSummary>,
-            emit_events: bool,
-        }
+                struct FailedTxResult {
+                    worker_id: String,
+                    handoff_id: String,
+                    worker_summary: Option<WorkerSummary>,
+                    emit_events: bool,
+                }
 
-        self.store
-            .write_with_post_commit(
-                move |tx| -> Result<FailedTxResult, DomainError> {
-                    verify_active_worker_connection_in_tx(
-                        tx,
-                        &worker_id,
-                        &connection_id,
-                        conn_epoch,
-                    )?;
-                    let now_str = format_utc_ts(clock_tx.now_utc());
+                self.store
+                    .write_with_post_commit(
+                        move |tx| -> Result<FailedTxResult, DomainError> {
+                            verify_active_worker_connection_in_tx(
+                                tx,
+                                &worker_id,
+                                &connection_id,
+                                conn_epoch,
+                            )?;
+                            let now_str = format_utc_ts(clock_tx.now_utc());
 
-                    let existing: Option<(String, String, i64)> = tx
-                        .query_row(
-                            "SELECT worker_id, status, from_generation
-                             FROM handoffs
-                             WHERE handoff_id = ?1",
-                            params![handoff_id_tx],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                        )
-                        .optional()
-                        .map_err(map_sqlite_err)?;
-
-                    let mut owns_reservation = false;
-                    let mut emit_events = false;
-
-                    if let Some((db_wid, db_status, db_from_gen)) = existing {
-                        if db_wid != worker_id {
-                            return Err(DomainError::not_found(format!(
-                                "Handoff '{handoff_id_tx}' does not belong to '@{worker_id}'."
-                            )));
-                        }
-                        if db_status == "completed" {
-                            return Err(DomainError::new(
-                                ErrorCode::ErrHandoffConflict,
-                                format!("Handoff '{handoff_id_tx}' is already completed."),
-                            ));
-                        }
-                        if u64::try_from(db_from_gen).ok() != Some(from_generation) {
-                            return Err(DomainError::new(
-                                ErrorCode::ErrHandoffConflict,
-                                format!("Handoff '{handoff_id_tx}' generation mismatch."),
-                            ));
-                        }
-                        if db_status == "pending" {
-                            let updated = tx
-                                .execute(
-                                    "UPDATE handoffs
-                                     SET status = 'failed',
-                                         error_message = ?1,
-                                         updated_at = ?2
-                                     WHERE handoff_id = ?3 AND status = 'pending'",
-                                    params![err_display, now_str, handoff_id_tx],
-                                )
-                                .map_err(map_sqlite_err)?;
-                            if updated == 1 {
-                                owns_reservation = true;
-                                emit_events = true;
-                            }
-                        }
-                        // `db_status == "failed"`: idempotent retry; do NOT clear another handoff's
-                        // `handoff_requested` reservation (`REQ-073 R5`).
-                    } else {
-                        struct ReservedFailRow {
-                            active_gen_i: i64,
-                            req_id: Option<String>,
-                            req_kind: Option<String>,
-                            req_room: Option<String>,
-                        }
-                        let req_row: Option<ReservedFailRow> = tx
-                            .query_row(
-                                "SELECT active_generation, handoff_requested_id,
-                                        handoff_requested_kind, handoff_requested_room_id
-                                 FROM workers
-                                 WHERE worker_id = ?1 AND handoff_requested != 0",
-                                params![worker_id],
-                                |r| {
-                                    Ok(ReservedFailRow {
-                                        active_gen_i: r.get(0)?,
-                                        req_id: r.get(1)?,
-                                        req_kind: r.get(2)?,
-                                        req_room: r.get(3)?,
-                                    })
-                                },
-                            )
-                            .optional()
-                            .map_err(map_sqlite_err)?;
-                        let (db_active_gen_i, db_req_id, db_req_kind, db_req_room) = match req_row {
-                            Some(row) => (
-                                Some(row.active_gen_i),
-                                row.req_id,
-                                row.req_kind,
-                                row.req_room,
-                            ),
-                            None => (None, None, None, None),
-                        };
-                        let reservation_matches = db_req_id.as_deref()
-                            == Some(handoff_id_tx.as_str())
-                            || (db_active_gen_i.is_some()
-                                && db_req_id.is_none()
-                                && scheduled_matches);
-                        if reservation_matches {
-                            let has_other_pending: bool = tx
+                            let existing: Option<(String, String, i64)> = tx
                                 .query_row(
-                                    "SELECT EXISTS(
-                                         SELECT 1 FROM handoffs
-                                         WHERE worker_id = ?1 AND status = 'pending'
-                                     )",
-                                    params![worker_id],
-                                    |r| r.get::<_, i64>(0).map(|v| v != 0),
+                                    "SELECT worker_id, status, from_generation
+                                     FROM handoffs
+                                     WHERE handoff_id = ?1",
+                                    params![handoff_id_tx],
+                                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                                 )
-                                .map_err(map_sqlite_err)?;
-                            if !has_other_pending {
-                                // Persist a durable terminal `failed` row even for pre-Phase-1
-                                // failures so late deferred tasks or stale retries for the same
-                                // `handoff_id` can never re-trigger or resurrect it (`REQ-075 R1`).
-                                let rec_from_gen = db_active_gen_i
-                                    .and_then(|g| u64::try_from(g).ok())
-                                    .unwrap_or(from_generation)
-                                    .max(1);
-                                let rec_to_gen = rec_from_gen.saturating_add(1);
-                                let rec_kind = parse_trigger_kind_opt(db_req_kind.as_deref())
-                                    .unwrap_or(HandoffTriggerKind::Manual);
-                                let preferred_room = db_req_room
-                                    .filter(|r| !r.trim().is_empty())
-                                    .unwrap_or_else(|| DEFAULT_ROOM_ID.to_owned());
-                                let persisted_room_id =
-                                    resolve_announcement_room_in_tx(tx, &preferred_room)?
-                                        .unwrap_or_else(|| DEFAULT_ROOM_ID.to_owned());
-                                tx.execute(
-                                    "INSERT OR IGNORE INTO handoffs (
-                                        handoff_id, worker_id, from_generation, to_generation,
-                                        trigger_kind, status, summary_rel_path, cowork_linked,
-                                        room_id, announced_at, error_message, created_at, updated_at
-                                     ) VALUES (
-                                        ?1, ?2, ?3, ?4,
-                                        ?5, 'failed', '', 0,
-                                        ?6, NULL, ?7, ?8, ?8
-                                     )",
-                                    params![
-                                        handoff_id_tx,
-                                        worker_id,
-                                        i64::try_from(rec_from_gen).unwrap_or(1),
-                                        i64::try_from(rec_to_gen).unwrap_or(2),
-                                        rec_kind.as_str(),
-                                        persisted_room_id,
-                                        err_display,
-                                        now_str
-                                    ],
-                                )
+                                .optional()
                                 .map_err(map_sqlite_err)?;
 
-                                owns_reservation = true;
-                                emit_events = true;
+                            let mut owns_reservation = false;
+                            let mut emit_events = false;
+
+                            if let Some((db_wid, db_status, db_from_gen)) = existing {
+                                if db_wid != worker_id {
+                                    return Err(DomainError::not_found(format!(
+                                        "Handoff '{handoff_id_tx}' does not belong to '@{worker_id}'."
+                                    )));
+                                }
+                                if db_status == "completed" {
+                                    return Err(DomainError::new(
+                                        ErrorCode::ErrHandoffConflict,
+                                        format!("Handoff '{handoff_id_tx}' is already completed."),
+                                    ));
+                                }
+                                if u64::try_from(db_from_gen).ok() != Some(from_generation) {
+                                    return Err(DomainError::new(
+                                        ErrorCode::ErrHandoffConflict,
+                                        format!("Handoff '{handoff_id_tx}' generation mismatch."),
+                                    ));
+                                }
+                                if db_status == "pending" {
+                                    let updated = tx
+                                        .execute(
+                                            "UPDATE handoffs
+                                             SET status = 'failed',
+                                                 error_message = ?1,
+                                                 updated_at = ?2
+                                             WHERE handoff_id = ?3 AND status = 'pending'",
+                                            params![err_display, now_str, handoff_id_tx],
+                                        )
+                                        .map_err(map_sqlite_err)?;
+                                    if updated == 1 {
+                                        owns_reservation = true;
+                                        emit_events = true;
+                                    }
+                                }
+                                // `db_status == "failed"`: idempotent retry; do NOT clear another handoff's
+                                // `handoff_requested` reservation (`REQ-073 R5`).
+                            } else {
+                                struct ReservedFailRow {
+                                    active_gen_i: i64,
+                                    req_id: Option<String>,
+                                    req_kind: Option<String>,
+                                    req_room: Option<String>,
+                                }
+                                let req_row: Option<ReservedFailRow> = tx
+                                    .query_row(
+                                        "SELECT active_generation, handoff_requested_id,
+                                                handoff_requested_kind, handoff_requested_room_id
+                                         FROM workers
+                                         WHERE worker_id = ?1 AND handoff_requested != 0",
+                                        params![worker_id],
+                                        |r| {
+                                            Ok(ReservedFailRow {
+                                                active_gen_i: r.get(0)?,
+                                                req_id: r.get(1)?,
+                                                req_kind: r.get(2)?,
+                                                req_room: r.get(3)?,
+                                            })
+                                        },
+                                    )
+                                    .optional()
+                                    .map_err(map_sqlite_err)?;
+                                let (db_active_gen_i, db_req_id, db_req_kind, db_req_room) =
+                                    match req_row {
+                                        Some(row) => (
+                                            Some(row.active_gen_i),
+                                            row.req_id,
+                                            row.req_kind,
+                                            row.req_room,
+                                        ),
+                                        None => (None, None, None, None),
+                                    };
+                                let reservation_matches = db_req_id.as_deref()
+                                    == Some(handoff_id_tx.as_str())
+                                    || (db_active_gen_i.is_some()
+                                        && db_req_id.is_none()
+                                        && scheduled_matches);
+                                if reservation_matches {
+                                    let has_other_pending: bool = tx
+                                        .query_row(
+                                            "SELECT EXISTS(
+                                                 SELECT 1 FROM handoffs
+                                                 WHERE worker_id = ?1 AND status = 'pending'
+                                             )",
+                                            params![worker_id],
+                                            |r| r.get::<_, i64>(0).map(|v| v != 0),
+                                        )
+                                        .map_err(map_sqlite_err)?;
+                                    if !has_other_pending {
+                                        // Persist a durable terminal `failed` row even for pre-Phase-1
+                                        // failures so late deferred tasks or stale retries for the same
+                                        // `handoff_id` can never re-trigger or resurrect it (`REQ-075 R1`).
+                                        let rec_from_gen = db_active_gen_i
+                                            .and_then(|g| u64::try_from(g).ok())
+                                            .unwrap_or(from_generation)
+                                            .max(1);
+                                        let rec_to_gen = rec_from_gen.saturating_add(1);
+                                        let rec_kind =
+                                            parse_trigger_kind_opt(db_req_kind.as_deref())
+                                                .unwrap_or(HandoffTriggerKind::Manual);
+                                        let preferred_room = db_req_room
+                                            .filter(|r| !r.trim().is_empty())
+                                            .unwrap_or_else(|| DEFAULT_ROOM_ID.to_owned());
+                                        let persisted_room_id =
+                                            resolve_announcement_room_in_tx(tx, &preferred_room)?
+                                                .unwrap_or_else(|| DEFAULT_ROOM_ID.to_owned());
+                                        tx.execute(
+                                            "INSERT OR IGNORE INTO handoffs (
+                                                handoff_id, worker_id, from_generation, to_generation,
+                                                trigger_kind, status, summary_rel_path, cowork_linked,
+                                                room_id, announced_at, error_message, created_at, updated_at
+                                             ) VALUES (
+                                                ?1, ?2, ?3, ?4,
+                                                ?5, 'failed', '', 0,
+                                                ?6, NULL, ?7, ?8, ?8
+                                             )",
+                                            params![
+                                                handoff_id_tx,
+                                                worker_id,
+                                                i64::try_from(rec_from_gen).unwrap_or(1),
+                                                i64::try_from(rec_to_gen).unwrap_or(2),
+                                                rec_kind.as_str(),
+                                                persisted_room_id,
+                                                err_display,
+                                                now_str
+                                            ],
+                                        )
+                                        .map_err(map_sqlite_err)?;
+
+                                        owns_reservation = true;
+                                        emit_events = true;
+                                    }
+                                }
                             }
-                        }
-                    }
 
-                    let worker_summary = if owns_reservation {
-                        tx.execute(
-                            "UPDATE workers
-                             SET handoff_requested = 0,
-                                 handoff_requested_id = NULL,
-                                 handoff_requested_kind = NULL,
-                                 handoff_requested_room_id = NULL,
-                                 handoff_requested_note = NULL,
-                                 last_heartbeat_at = ?1,
-                                 updated_at = ?1
-                             WHERE worker_id = ?2
-                               AND NOT EXISTS (
-                                   SELECT 1 FROM handoffs
-                                   WHERE worker_id = ?2 AND status = 'pending'
-                               )",
-                            params![now_str, worker_id],
-                        )
-                        .map_err(map_sqlite_err)?;
-                        query_worker_by_id(tx, &worker_id)?
-                    } else {
-                        None
-                    };
+                            let worker_summary = if owns_reservation {
+                                tx.execute(
+                                    "UPDATE workers
+                                     SET handoff_requested = 0,
+                                         handoff_requested_id = NULL,
+                                         handoff_requested_kind = NULL,
+                                         handoff_requested_room_id = NULL,
+                                         handoff_requested_note = NULL,
+                                         last_heartbeat_at = ?1,
+                                         updated_at = ?1
+                                     WHERE worker_id = ?2
+                                       AND NOT EXISTS (
+                                           SELECT 1 FROM handoffs
+                                           WHERE worker_id = ?2 AND status = 'pending'
+                                       )",
+                                    params![now_str, worker_id],
+                                )
+                                .map_err(map_sqlite_err)?;
+                                query_worker_by_id(tx, &worker_id)?
+                            } else {
+                                None
+                            };
 
-                    Ok(FailedTxResult {
-                        worker_id,
-                        handoff_id: handoff_id_tx,
-                        worker_summary,
-                        emit_events,
-                    })
-                },
-                move |commit| {
-                    {
-                        let mut map = scheduled_post
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if map
-                            .get(&commit.worker_id)
-                            .is_some_and(|s| s.handoff_id == commit.handoff_id)
-                        {
-                            map.remove(&commit.worker_id);
-                        }
-                    }
-                    if commit.emit_events {
-                        if let Some(worker) = &commit.worker_summary {
-                            events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
-                        }
-                        events_post.publish(DomainEvent::HandoffUpdated {
-                            worker_id: commit.worker_id.clone(),
-                            handoff_id: commit.handoff_id.clone(),
-                            status: "failed".to_owned(),
-                        });
-                    }
-                },
-            )
+                            Ok(FailedTxResult {
+                                worker_id,
+                                handoff_id: handoff_id_tx,
+                                worker_summary,
+                                emit_events,
+                            })
+                        },
+                        move |commit| {
+                            {
+                                let mut map = scheduled_post
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                if map
+                                    .get(&commit.worker_id)
+                                    .is_some_and(|s| s.handoff_id == commit.handoff_id)
+                                {
+                                    map.remove(&commit.worker_id);
+                                }
+                            }
+                            if commit.emit_events {
+                                if let Some(worker) = &commit.worker_summary {
+                                    events_post
+                                        .publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
+                                }
+                                events_post.publish(DomainEvent::HandoffUpdated {
+                                    worker_id: commit.worker_id.clone(),
+                                    handoff_id: commit.handoff_id.clone(),
+                                    status: "failed".to_owned(),
+                                });
+                            }
+                        },
+                    )
+                    .await
+            })
             .await?;
 
         Ok(())
@@ -1787,53 +1868,88 @@ impl HandoffService {
         .flatten()
     }
 
-    async fn revert_unsent_trigger(&self, worker_id: &str, handoff_id: &str, connection_id: &str) {
-        {
-            let mut map = self
-                .scheduled
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if map
-                .get(worker_id)
-                .is_some_and(|s| s.handoff_id == handoff_id)
-            {
-                map.remove(worker_id);
-            }
-        }
+    async fn revert_unsent_trigger(&self, worker_id: &str, handoff_id: &str, _connection_id: &str) {
         let wid = worker_id.to_owned();
-        let cid = connection_id.to_owned();
+        let hid = handoff_id.to_owned();
         let clock_tx = Arc::clone(&self.clock);
         let events_post = Arc::clone(&self.events);
+        let scheduled_post = Arc::clone(&self.scheduled);
+
+        struct RevertResult {
+            worker_id: String,
+            handoff_id: String,
+            reverted: bool,
+            worker_summary: Option<WorkerSummary>,
+        }
+
+        // Run inside the same `DispatchFence.read() -> WorkerOutboundGate(worker_id)` critical
+        // section and filter SQLite cleanup strictly by `handoff_requested_id = ?3` so a rollback
+        // can never race with dispatch or clear a newer reservation (`REQ-076 R1/R2`).
         let _ = self
-            .store
-            .write_with_post_commit(
-                move |tx| -> Result<Option<WorkerSummary>, DomainError> {
-                    let now_str = format_utc_ts(clock_tx.now_utc());
-                    tx.execute(
-                        "UPDATE workers
-                         SET handoff_requested = 0,
-                             handoff_requested_id = NULL,
-                             handoff_requested_kind = NULL,
-                             handoff_requested_room_id = NULL,
-                             handoff_requested_note = NULL,
-                             updated_at = ?1
-                         WHERE worker_id = ?2
-                           AND (connection_id = ?3 OR connection_id IS NULL)
-                           AND NOT EXISTS (
-                               SELECT 1 FROM handoffs
-                               WHERE worker_id = ?2 AND status = 'pending'
-                           )",
-                        params![now_str, wid, cid],
+            .dispatch
+            .serialize_worker_handoff(worker_id, || async {
+                self.store
+                    .write_with_post_commit(
+                        move |tx| -> Result<RevertResult, DomainError> {
+                            let now_str = format_utc_ts(clock_tx.now_utc());
+                            let updated = tx
+                                .execute(
+                                    "UPDATE workers
+                                     SET handoff_requested = 0,
+                                         handoff_requested_id = NULL,
+                                         handoff_requested_kind = NULL,
+                                         handoff_requested_room_id = NULL,
+                                         handoff_requested_note = NULL,
+                                         updated_at = ?1
+                                     WHERE worker_id = ?2
+                                       AND handoff_requested_id = ?3
+                                       AND NOT EXISTS (
+                                           SELECT 1 FROM handoffs
+                                           WHERE worker_id = ?2 AND status = 'pending'
+                                       )",
+                                    params![now_str, wid, hid],
+                                )
+                                .map_err(map_sqlite_err)?;
+                            let worker_summary = if updated == 1 {
+                                query_worker_by_id(tx, &wid)?
+                            } else {
+                                None
+                            };
+                            Ok(RevertResult {
+                                worker_id: wid,
+                                handoff_id: hid,
+                                reverted: updated == 1,
+                                worker_summary,
+                            })
+                        },
+                        move |res| {
+                            {
+                                let mut map = scheduled_post
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                if map
+                                    .get(&res.worker_id)
+                                    .is_some_and(|s| s.handoff_id == res.handoff_id)
+                                {
+                                    map.remove(&res.worker_id);
+                                }
+                            }
+                            if res.reverted {
+                                if let Some(worker) = &res.worker_summary {
+                                    events_post.publish(DomainEvent::WorkerPresenceChanged(
+                                        worker.clone(),
+                                    ));
+                                }
+                                events_post.publish(DomainEvent::HandoffUpdated {
+                                    worker_id: res.worker_id.clone(),
+                                    handoff_id: res.handoff_id.clone(),
+                                    status: "failed".to_owned(),
+                                });
+                            }
+                        },
                     )
-                    .map_err(map_sqlite_err)?;
-                    query_worker_by_id(tx, &wid)
-                },
-                move |worker_summary| {
-                    if let Some(worker) = worker_summary {
-                        events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
-                    }
-                },
-            )
+                    .await
+            })
             .await;
     }
 }
