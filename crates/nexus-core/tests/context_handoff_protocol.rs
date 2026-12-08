@@ -2078,3 +2078,182 @@ async fn req076_r1_r2_failed_serialization_and_manual_trigger_read_error_rollbac
     let _ = handle.await;
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+#[tokio::test]
+async fn req077_r1_rollback_preserves_already_dispatched_reservation_and_succeeds() {
+    let data_dir = make_temp_nexus_dir("dnx-handoff-req077-r1");
+    let (state, _http_base, ws_url, _admin_tok, worker_tok, shutdown, handle) =
+        start_test_hub(data_dir.clone()).await;
+    let worker_tok = worker_tok.expect("worker token");
+
+    let (mut ws, reg) = connect_and_register(
+        &ws_url,
+        &worker_tok,
+        sample_register("w-req077-r1", WorkerMode::Daemon),
+    )
+    .await;
+
+    // 1. Force the immediate manual trigger's SQLite re-verification read to fail once AND pause
+    //    right before `revert_unsent_trigger` acquires the worker gate (`REQ-077 R1`).
+    state.dispatch.fail_next_handoff_recheck_for_test();
+    let (revert_reached, revert_release) = state.handoff.pause_next_before_revert_for_test();
+
+    let handoff_bg = state.handoff.clone();
+    let trigger_task = tokio::spawn(async move {
+        handoff_bg
+            .trigger_handoff(
+                &admin_actor(),
+                "w-req077-r1",
+                TriggerHandoffRequest {
+                    trigger_kind: HandoffTriggerKind::Manual,
+                    note: Some("competing deferred dispatch".to_owned()),
+                    room_id: Some("general".to_owned()),
+                },
+            )
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), revert_reached.notified())
+        .await
+        .expect("trigger_handoff reached pre-revert pause after read error");
+
+    // 2. While `trigger_handoff` is paused before rollback, a competing deferred dispatch task
+    //    sends the EXACT same reservation A to the worker.
+    let sent_by_deferred = state
+        .handoff
+        .dispatch_scheduled_if_idle("w-req077-r1")
+        .await
+        .expect("competing deferred dispatch");
+    assert!(sent_by_deferred);
+    let dispatched_hid = match next_worker_frame(&mut ws).await {
+        WorkerServerFrame::HandoffTrigger { handoff_id, .. } => handoff_id,
+        other => panic!("expected handoff.trigger(A) from deferred task, got {other:?}"),
+    };
+
+    // 3. Resume `trigger_handoff`'s rollback: inside the worker gate it MUST detect that A was
+    //    already dispatched, preserve the reservation, and return `Ok(TriggerHandoffResponse)`.
+    revert_release.notify_one();
+    let trigger_res = trigger_task
+        .await
+        .expect("join trigger_task")
+        .expect("already-dispatched reservation MUST resolve as Ok");
+    assert_eq!(trigger_res.handoff_id, dispatched_hid);
+
+    // 4. Phase 1 for A MUST succeed because A's reservation was never wrongly cleared.
+    send_worker_frame(
+        &mut ws,
+        &WorkerClientFrame::HandoffPhase1Saved {
+            handoff_id: dispatched_hid.clone(),
+            conn_epoch: reg.conn_epoch,
+            from_generation: 1,
+            summary_rel_path: format!("handoffs/w-req077-r1/{dispatched_hid}.md"),
+            cowork_linked: false,
+            trigger_kind: Some(HandoffTriggerKind::Manual),
+            summary_md: Some("## Goal\nG\n## Confirmed Decisions\nD\n## Changed Files & State\nC\n## Open Tasks\nO\n## Next Action\nN".to_owned()),
+            room_id: Some("general".to_owned()),
+        },
+    )
+    .await;
+    match next_worker_frame(&mut ws).await {
+        WorkerServerFrame::HandoffPhase1Acked { handoff_id, .. } => {
+            assert_eq!(handoff_id, dispatched_hid);
+        }
+        other => panic!("expected handoff.phase1_acked(A), got {other:?}"),
+    }
+
+    let _ = ws.close(None).await;
+    shutdown.cancel();
+    let _ = handle.await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn req077_r2_unsent_rollback_drains_queued_run_without_new_events() {
+    let data_dir = make_temp_nexus_dir("dnx-handoff-req077-r2");
+    let (state, _http_base, ws_url, _admin_tok, worker_tok, shutdown, handle) =
+        start_test_hub(data_dir.clone()).await;
+    let worker_tok = worker_tok.expect("worker token");
+
+    let (mut ws, _reg) = connect_and_register(
+        &ws_url,
+        &worker_tok,
+        sample_register("w-req077-r2", WorkerMode::Daemon),
+    )
+    .await;
+
+    // 1. Pause `trigger_handoff` right after SQLite reservation commit and force its immediate
+    //    re-verification read to fail once so rollback executes (`REQ-077 R2`).
+    let (send_reached, send_release) = state.handoff.pause_next_before_immediate_send_for_test();
+    state.dispatch.fail_next_handoff_recheck_for_test();
+
+    let handoff_bg = state.handoff.clone();
+    let trigger_task = tokio::spawn(async move {
+        handoff_bg
+            .trigger_handoff(
+                &admin_actor(),
+                "w-req077-r2",
+                TriggerHandoffRequest {
+                    trigger_kind: HandoffTriggerKind::Manual,
+                    note: Some("will fail and drain queued run".to_owned()),
+                    room_id: Some("general".to_owned()),
+                },
+            )
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), send_reached.notified())
+        .await
+        .expect("trigger_handoff reached pre-send pause");
+
+    // 2. While `handoff_requested = 1` is active, post a normal mention targeting `@w-req077-r2`.
+    //    Initial drain attempt MUST be held back (`queued`) because of `handoff_requested = 1`.
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@w-req077-r2 queued while handoff reserved".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post mention");
+    let held_outcome = state
+        .worker
+        .drain_next_queued_run("w-req077-r2")
+        .await
+        .expect("drain attempt while reserved");
+    assert_eq!(
+        held_outcome,
+        nexus_core::service::dispatch::DispatchNextOutcome::Busy,
+        "queued run must stay held while handoff_requested = 1"
+    );
+
+    // 3. Resume `trigger_handoff` -> simulated SQLite read error -> `revert_unsent_trigger` clears
+    //    the reservation AND drains the queued run automatically without any new mention/reconnect!
+    send_release.notify_one();
+    let err = trigger_task
+        .await
+        .expect("join trigger_task")
+        .expect_err("simulated read error must return Err");
+    assert_eq!(err.code, ErrorCode::ErrInternal);
+
+    match next_worker_frame(&mut ws).await {
+        WorkerServerFrame::DispatchRequest(req) => {
+            assert_eq!(req.generation, 1);
+            assert!(
+                req.prompt_md.contains("queued while handoff reserved"),
+                "unexpected prompt: {}",
+                req.prompt_md
+            );
+        }
+        other => panic!("expected queued dispatch.request to drain after rollback, got {other:?}"),
+    }
+
+    let _ = ws.close(None).await;
+    shutdown.cancel();
+    let _ = handle.await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}

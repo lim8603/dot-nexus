@@ -117,6 +117,19 @@ pub struct DeferredHandoffCandidate {
     pub previous_handoff_id: Option<String>,
 }
 
+/// Outcome of attempting to roll back an unsent immediate manual trigger (`REQ-077 R1/R2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RevertUnsentOutcome {
+    /// Confirmed the reservation was never dispatched and cleared `workers.handoff_requested`.
+    Reverted,
+    /// Another concurrent task already dispatched (or progressed) this exact `handoff_id`.
+    AlreadyDispatched,
+    /// Reservation was already cleared or superseded by another `handoff_id`.
+    NoOp,
+}
+
+type TestPauseHook = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
 /// Service coordinating `#N -> #N+1` generation handoffs and idempotent commit acknowledgements.
 #[derive(Clone)]
 pub struct HandoffService {
@@ -128,6 +141,10 @@ pub struct HandoffService {
     scheduled: Arc<Mutex<HashMap<String, ScheduledHandoff>>>,
     /// Per-worker async serialization guard for Phase 1 disk writes + DB commits (`REQ-073 R3`).
     phase1_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Optional one-shot test pause before immediate trigger dispatch (`REQ-077 R2`).
+    pause_before_immediate_send: Arc<Mutex<Option<TestPauseHook>>>,
+    /// Optional one-shot test pause before unsent rollback after send error (`REQ-077 R1`).
+    pause_before_revert: Arc<Mutex<Option<TestPauseHook>>>,
 }
 
 impl HandoffService {
@@ -148,7 +165,41 @@ impl HandoffService {
             data_dir: NexusDataDir::new(data_dir),
             scheduled: Arc::new(Mutex::new(HashMap::new())),
             phase1_locks: Arc::new(Mutex::new(HashMap::new())),
+            pause_before_immediate_send: Arc::new(Mutex::new(None)),
+            pause_before_revert: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Test hook: pauses the next immediate `trigger_handoff` right after SQLite reservation
+    /// commit and before `enqueue_handoff_trigger_if_reserved` (`REQ-077 R2`).
+    #[doc(hidden)]
+    pub fn pause_next_before_immediate_send_for_test(
+        &self,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *self
+            .pause_before_immediate_send
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((Arc::clone(&reached), Arc::clone(&release)));
+        (reached, release)
+    }
+
+    /// Test hook: pauses the next `trigger_handoff` rollback right after `enqueue_handoff_trigger_if_reserved`
+    /// fails/returns `false` and before `revert_unsent_trigger` acquires the worker gate (`REQ-077 R1`).
+    #[doc(hidden)]
+    pub fn pause_next_before_revert_for_test(
+        &self,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *self
+            .pause_before_revert
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((Arc::clone(&reached), Arc::clone(&release)));
+        (reached, release)
     }
 
     fn phase1_lock(&self, worker_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -486,6 +537,15 @@ impl HandoffService {
             .await?;
 
         if let Some(imm) = commit.immediate {
+            let pre_send_pause = self
+                .pause_before_immediate_send
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some((reached, release)) = pre_send_pause {
+                reached.notify_one();
+                release.notified().await;
+            }
             let previous_summary_md = if let Some(prev_id) = imm.previous_handoff_id {
                 self.read_summary_async(&commit.worker_id, &prev_id).await
             } else {
@@ -554,46 +614,64 @@ impl HandoffService {
             match enqueue_res {
                 Ok(true) => {}
                 Ok(false) => {
-                    // Roll back the pre-Phase-1 reservation only if this exact `handoff_id` was
-                    // never delivered (`REQ-076 R2`).
-                    let already_sent_by_deferred = {
-                        let map = self
-                            .scheduled
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        map.get(&commit.worker_id).is_some_and(|e| {
-                            e.handoff_id == commit.handoff_id
-                                && e.dispatched_connection_id.as_deref()
-                                    == Some(imm.connection_id.as_str())
-                        })
-                    };
-                    if !already_sent_by_deferred {
-                        self.revert_unsent_trigger(
+                    let pre_revert_pause = self
+                        .pause_before_revert
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take();
+                    if let Some((reached, release)) = pre_revert_pause {
+                        reached.notify_one();
+                        release.notified().await;
+                    }
+                    // Decide already-dispatched vs unsent strictly INSIDE the worker outbound
+                    // gate (`REQ-077 R1`) and drain queued runs if unsent was cleared (`REQ-077 R2`).
+                    match self
+                        .revert_unsent_trigger(
                             &commit.worker_id,
                             &commit.handoff_id,
                             &imm.connection_id,
                         )
-                        .await;
-                        return Err(DomainError::new(
-                            ErrorCode::ErrHandoffConflict,
-                            format!(
-                                "Worker '@{}' disconnected or its outbound queue saturated before handoff.trigger could be delivered.",
-                                commit.worker_id
-                            ),
-                        ));
+                        .await
+                    {
+                        RevertUnsentOutcome::AlreadyDispatched => {}
+                        RevertUnsentOutcome::Reverted | RevertUnsentOutcome::NoOp => {
+                            return Err(DomainError::new(
+                                ErrorCode::ErrHandoffConflict,
+                                format!(
+                                    "Worker '@{}' disconnected or its outbound queue saturated before handoff.trigger could be delivered.",
+                                    commit.worker_id
+                                ),
+                            ));
+                        }
                     }
                 }
                 Err(err) => {
-                    // Also clean up the reservation when the post-commit SQLite re-verification
-                    // read fails so the worker is never left wedged in `handoff_requested = 1`
-                    // (`REQ-076 R2`).
-                    self.revert_unsent_trigger(
-                        &commit.worker_id,
-                        &commit.handoff_id,
-                        &imm.connection_id,
-                    )
-                    .await;
-                    return Err(err);
+                    let pre_revert_pause = self
+                        .pause_before_revert
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take();
+                    if let Some((reached, release)) = pre_revert_pause {
+                        reached.notify_one();
+                        release.notified().await;
+                    }
+                    // Decide already-dispatched vs unsent strictly INSIDE the worker outbound
+                    // gate (`REQ-077 R1`): if a concurrent deferred task already sent this exact
+                    // `handoff_id`, preserve it and succeed; otherwise clear it and drain queued
+                    // runs (`REQ-077 R2`).
+                    match self
+                        .revert_unsent_trigger(
+                            &commit.worker_id,
+                            &commit.handoff_id,
+                            &imm.connection_id,
+                        )
+                        .await
+                    {
+                        RevertUnsentOutcome::AlreadyDispatched => {}
+                        RevertUnsentOutcome::Reverted | RevertUnsentOutcome::NoOp => {
+                            return Err(err);
+                        }
+                    }
                 }
             }
         }
@@ -1868,29 +1946,66 @@ impl HandoffService {
         .flatten()
     }
 
-    async fn revert_unsent_trigger(&self, worker_id: &str, handoff_id: &str, _connection_id: &str) {
+    async fn revert_unsent_trigger(
+        &self,
+        worker_id: &str,
+        handoff_id: &str,
+        _connection_id: &str,
+    ) -> RevertUnsentOutcome {
         let wid = worker_id.to_owned();
         let hid = handoff_id.to_owned();
         let clock_tx = Arc::clone(&self.clock);
         let events_post = Arc::clone(&self.events);
+        let scheduled_check = Arc::clone(&self.scheduled);
         let scheduled_post = Arc::clone(&self.scheduled);
 
         struct RevertResult {
             worker_id: String,
             handoff_id: String,
-            reverted: bool,
+            outcome: RevertUnsentOutcome,
             worker_summary: Option<WorkerSummary>,
         }
 
-        // Run inside the same `DispatchFence.read() -> WorkerOutboundGate(worker_id)` critical
-        // section and filter SQLite cleanup strictly by `handoff_requested_id = ?3` so a rollback
-        // can never race with dispatch or clear a newer reservation (`REQ-076 R1/R2`).
-        let _ = self
+        // Run inside the EXACT same `DispatchFence.read() -> WorkerOutboundGate(worker_id)`
+        // critical section used by `enqueue_handoff_trigger_if_reserved` and `handle_failed` so
+        // the "already dispatched vs unsent vs superseded" check is completely atomic with
+        // concurrent deferred dispatchers (`REQ-076 R1/R2`, `REQ-077 R1`).
+        let (outcome, reverted_worker_summary) = self
             .dispatch
             .serialize_worker_handoff(worker_id, || async {
-                self.store
+                let already_dispatched_in_mem = {
+                    let map = scheduled_check
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    map.get(&wid).is_some_and(|s| {
+                        s.handoff_id == hid && s.dispatched_connection_id.is_some()
+                    })
+                };
+                if already_dispatched_in_mem {
+                    return (RevertUnsentOutcome::AlreadyDispatched, None);
+                }
+
+                match self
+                    .store
                     .write_with_post_commit(
                         move |tx| -> Result<RevertResult, DomainError> {
+                            let existing_status: Option<String> = tx
+                                .query_row(
+                                    "SELECT status FROM handoffs WHERE handoff_id = ?1",
+                                    params![hid],
+                                    |r| r.get(0),
+                                )
+                                .optional()
+                                .map_err(map_sqlite_err)?;
+                            if matches!(existing_status.as_deref(), Some("pending" | "completed")) {
+                                return Ok(RevertResult {
+                                    worker_id: wid,
+                                    handoff_id: hid,
+                                    outcome: RevertUnsentOutcome::AlreadyDispatched,
+                                    worker_summary: None,
+                                });
+                            }
+
                             let now_str = format_utc_ts(clock_tx.now_utc());
                             let updated = tx
                                 .execute(
@@ -1910,20 +2025,20 @@ impl HandoffService {
                                     params![now_str, wid, hid],
                                 )
                                 .map_err(map_sqlite_err)?;
-                            let worker_summary = if updated == 1 {
-                                query_worker_by_id(tx, &wid)?
+                            let (outcome, worker_summary) = if updated == 1 {
+                                (RevertUnsentOutcome::Reverted, query_worker_by_id(tx, &wid)?)
                             } else {
-                                None
+                                (RevertUnsentOutcome::NoOp, None)
                             };
                             Ok(RevertResult {
                                 worker_id: wid,
                                 handoff_id: hid,
-                                reverted: updated == 1,
+                                outcome,
                                 worker_summary,
                             })
                         },
                         move |res| {
-                            {
+                            if res.outcome == RevertUnsentOutcome::Reverted {
                                 let mut map = scheduled_post
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1934,23 +2049,31 @@ impl HandoffService {
                                     map.remove(&res.worker_id);
                                 }
                             }
-                            if res.reverted {
-                                if let Some(worker) = &res.worker_summary {
-                                    events_post.publish(DomainEvent::WorkerPresenceChanged(
-                                        worker.clone(),
-                                    ));
-                                }
-                                events_post.publish(DomainEvent::HandoffUpdated {
-                                    worker_id: res.worker_id.clone(),
-                                    handoff_id: res.handoff_id.clone(),
-                                    status: "failed".to_owned(),
-                                });
-                            }
                         },
                     )
                     .await
+                {
+                    Ok(res) => (res.outcome, res.worker_summary),
+                    Err(_) => (RevertUnsentOutcome::NoOp, None),
+                }
             })
             .await;
+
+        // Release the worker gate FIRST, then publish `HandoffUpdated(failed)` so the worker WS
+        // subscriber immediately runs `spawn_drain_next_queued_run` without lock contention
+        // (`REQ-077 R2`).
+        if outcome == RevertUnsentOutcome::Reverted {
+            if let Some(worker) = reverted_worker_summary {
+                events_post.publish(DomainEvent::WorkerPresenceChanged(worker));
+            }
+            events_post.publish(DomainEvent::HandoffUpdated {
+                worker_id: worker_id.to_owned(),
+                handoff_id: handoff_id.to_owned(),
+                status: "failed".to_owned(),
+            });
+        }
+
+        outcome
     }
 }
 

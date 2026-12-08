@@ -370,6 +370,24 @@ async fn serve_worker_socket(
                             }
                         }
                     }
+                    BroadcastStep::Event(DomainEvent::HandoffUpdated {
+                        worker_id,
+                        status,
+                        ..
+                    }) => {
+                        // Whenever a handoff settles (including an unsent manual trigger rollback
+                        // that cleared `handoff_requested = 0`), schedule the same queued-run drain
+                        // path used after `handoff.failed_acked` (`REQ-077 R2`).
+                        if session.mode == WorkerMode::Daemon
+                            && worker_id == session.worker_id
+                            && matches!(status.as_str(), "failed" | "completed")
+                        {
+                            spawn_drain_next_queued_run(
+                                state.worker.clone(),
+                                session.worker_id.clone(),
+                            );
+                        }
+                    }
                     BroadcastStep::Event(_) => {}
                     BroadcastStep::Lagged(skipped) => {
                         tracing::warn!(
