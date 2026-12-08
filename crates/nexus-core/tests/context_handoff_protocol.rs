@@ -2494,3 +2494,123 @@ async fn req078_r2_r3_rollback_write_failure_retries_and_publishes_worker_events
     let _ = handle.await;
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+#[tokio::test]
+async fn req079_r1_prepared_deferred_candidate_blocked_after_atomic_pending_revert_and_queued_run_resumes()
+ {
+    let data_dir = make_temp_nexus_dir("nexus-handoff-req079-r1");
+    let (state, _http_base, ws_url, _admin_tok, worker_tok, shutdown, handle) =
+        start_test_hub(data_dir.clone()).await;
+    let worker_tok = worker_tok.expect("worker token");
+
+    let (mut ws, _reg) = connect_and_register(
+        &ws_url,
+        &worker_tok,
+        sample_register("w-req079-r1", WorkerMode::Daemon),
+    )
+    .await;
+
+    // 1. Pause the manual trigger immediately after SQLite reservation commits, before immediate
+    //    send enters `WorkerOutboundGate`.
+    let (send_reached, send_release) = state.handoff.pause_next_before_immediate_send_for_test();
+    let handoff_bg = state.handoff.clone();
+    let trigger_task = tokio::spawn(async move {
+        handoff_bg
+            .trigger_handoff(
+                &admin_actor(),
+                "w-req079-r1",
+                TriggerHandoffRequest {
+                    trigger_kind: HandoffTriggerKind::Manual,
+                    note: Some("prepared candidate before pending revert".to_owned()),
+                    room_id: Some("general".to_owned()),
+                },
+            )
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), send_reached.notified())
+        .await
+        .expect("reached pre-send pause");
+
+    // 2. Prepare a deferred candidate BEFORE rollback fails and registers `pending_unsent_reverts`
+    //    (simulating a deferred dispatcher that read the candidate and then waited on summary I/O
+    //    or `WorkerOutboundGate`).
+    let prepared_candidate = state
+        .handoff
+        .prepare_deferred_handoff_candidate("w-req079-r1")
+        .await
+        .expect("prepare deferred candidate")
+        .expect("reservation A must be visible before rollback");
+
+    // 3. Queue a normal mention while A is reserved and confirm initial drain is `Busy`.
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@w-req079-r1 must run on generation 1 after blocked candidate".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post mention");
+    assert_eq!(
+        state
+            .worker
+            .drain_next_queued_run("w-req079-r1")
+            .await
+            .expect("drain while reserved"),
+        nexus_core::service::dispatch::DispatchNextOutcome::Busy
+    );
+
+    // 4. Force immediate recheck read to fail once AND all 3 immediate rollback writes + 1
+    //    background reconciler attempt (total 4 writes) to fail so SQLite STILL holds reservation
+    //    A when the HTTP call returns `ErrInternal` and A is atomically registered in
+    //    `pending_unsent_reverts` inside `WorkerOutboundGate`.
+    state.dispatch.fail_next_handoff_recheck_for_test();
+    state.handoff.fail_next_revert_writes_for_test(4);
+    send_release.notify_one();
+
+    let err = trigger_task
+        .await
+        .expect("join trigger_task")
+        .expect_err("manual trigger must return ErrInternal");
+    assert_eq!(err.code, ErrorCode::ErrInternal);
+
+    // 5. Now SQLite reads succeed and reservation A is STILL in SQLite (4th write failure has not
+    //    yet recovered on 5th attempt). Attempt to finish the ALREADY-PREPARED deferred candidate:
+    //    `finish_deferred_handoff_dispatch` MUST reject it inside `WorkerOutboundGate` (`Ok(false)`)!
+    let dispatched = state
+        .handoff
+        .finish_deferred_handoff_dispatch(prepared_candidate)
+        .await
+        .expect("finish_deferred_handoff_dispatch must not error");
+    assert!(
+        !dispatched,
+        "already-prepared deferred candidate MUST be rejected once pending_unsent_reverts is registered"
+    );
+
+    // 6. Once the 5th rollback write succeeds on the background reconciler, the worker MUST
+    //    receive the queued normal `DispatchRequest` on generation 1 — NEVER `HandoffTrigger`.
+    match next_worker_frame(&mut ws).await {
+        WorkerServerFrame::DispatchRequest(req) => {
+            assert_eq!(req.generation, 1);
+            assert!(
+                req.prompt_md
+                    .contains("must run on generation 1 after blocked candidate"),
+                "unexpected prompt: {}",
+                req.prompt_md
+            );
+        }
+        other => {
+            panic!("expected queued generation-1 DispatchRequest without handoff, got {other:?}")
+        }
+    }
+
+    let _ = ws.close(None).await;
+    shutdown.cancel();
+    let _ = handle.await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}

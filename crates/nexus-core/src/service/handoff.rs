@@ -608,6 +608,7 @@ impl HandoffService {
             };
             let scheduled_claim = Arc::clone(&self.scheduled);
             let scheduled_rollback = Arc::clone(&self.scheduled);
+            let pending_reverts_claim = Arc::clone(&self.pending_unsent_reverts);
             let wid_claim = commit.worker_id.clone();
             let wid_rollback = commit.worker_id.clone();
             let hid_claim = commit.handoff_id.clone();
@@ -624,6 +625,14 @@ impl HandoffService {
                     commit.from_generation,
                     frame,
                     move || {
+                        let is_pending_revert = pending_reverts_claim
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .iter()
+                            .any(|(w, h)| w == &wid_claim && h == &hid_claim);
+                        if is_pending_revert {
+                            return false;
+                        }
                         let mut map = scheduled_claim
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -899,6 +908,7 @@ impl HandoffService {
 
         let scheduled_claim = Arc::clone(&self.scheduled);
         let scheduled_rollback = Arc::clone(&self.scheduled);
+        let pending_reverts_claim = Arc::clone(&self.pending_unsent_reverts);
         let wid_claim = cand.worker_id.clone();
         let wid_rollback = cand.worker_id.clone();
         let hid_claim = cand.handoff_id.clone();
@@ -916,6 +926,17 @@ impl HandoffService {
                 cand.active_generation,
                 frame,
                 move || {
+                    // Re-check `pending_unsent_reverts` inside the EXACT same
+                    // `DispatchFence.read() -> WorkerOutboundGate(worker_id)` critical section
+                    // where final rollback failure registers pending cleanup (`REQ-079 R1`).
+                    let is_pending_revert = pending_reverts_claim
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .iter()
+                        .any(|(w, h)| w == &wid_claim && h == &hid_claim);
+                    if is_pending_revert {
+                        return false;
+                    }
                     let mut map = scheduled_claim
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2012,9 +2033,12 @@ impl HandoffService {
         &self,
         worker_id: &str,
         handoff_id: &str,
+        enqueue_on_err: bool,
     ) -> Result<RevertUnsentOutcome, DomainError> {
         let wid = worker_id.to_owned();
         let hid = handoff_id.to_owned();
+        let wid_err = worker_id.to_owned();
+        let hid_err = handoff_id.to_owned();
         let clock_tx = Arc::clone(&self.clock);
         let events_post = Arc::clone(&self.events);
         let scheduled_check = Arc::clone(&self.scheduled);
@@ -2030,8 +2054,9 @@ impl HandoffService {
 
         // Run inside the EXACT same `DispatchFence.read() -> WorkerOutboundGate(worker_id)`
         // critical section used by `enqueue_handoff_trigger_if_reserved` and `handle_failed` so
-        // the "already dispatched vs unsent vs superseded" check is completely atomic with
-        // concurrent deferred dispatchers (`REQ-076 R1/R2`, `REQ-077 R1`).
+        // the "already dispatched vs unsent vs superseded" check and final `pending_unsent_reverts`
+        // registration (`REQ-079 R1`) are completely atomic with concurrent deferred dispatchers
+        // (`REQ-076 R1/R2`, `REQ-077 R1`).
         //
         // Publish BOTH `WorkerPresenceChanged` and `HandoffUpdated(failed)` inside SQLite's
         // serialized `post_commit` hook (`REQ-078 R1/R3`):
@@ -2074,93 +2099,107 @@ impl HandoffService {
                         break;
                     }
                 }
-                if inject_write_failure {
-                    return Err(DomainError::new(
+                let write_res: Result<RevertResult, DomainError> = if inject_write_failure {
+                    Err(DomainError::new(
                         ErrorCode::ErrInternal,
                         "Simulated SQLite write error during unsent handoff rollback.",
-                    ));
-                }
+                    ))
+                } else {
+                    self.store
+                        .write_with_post_commit(
+                            move |tx| -> Result<RevertResult, DomainError> {
+                                let existing_status: Option<String> = tx
+                                    .query_row(
+                                        "SELECT status FROM handoffs WHERE handoff_id = ?1",
+                                        params![hid],
+                                        |r| r.get(0),
+                                    )
+                                    .optional()
+                                    .map_err(map_sqlite_err)?;
+                                if matches!(
+                                    existing_status.as_deref(),
+                                    Some("pending" | "completed")
+                                ) {
+                                    return Ok(RevertResult {
+                                        worker_id: wid,
+                                        handoff_id: hid,
+                                        outcome: RevertUnsentOutcome::AlreadyDispatched,
+                                        worker_summary: None,
+                                    });
+                                }
 
-                let res = self
-                    .store
-                    .write_with_post_commit(
-                        move |tx| -> Result<RevertResult, DomainError> {
-                            let existing_status: Option<String> = tx
-                                .query_row(
-                                    "SELECT status FROM handoffs WHERE handoff_id = ?1",
-                                    params![hid],
-                                    |r| r.get(0),
-                                )
-                                .optional()
-                                .map_err(map_sqlite_err)?;
-                            if matches!(existing_status.as_deref(), Some("pending" | "completed")) {
-                                return Ok(RevertResult {
+                                let now_str = format_utc_ts(clock_tx.now_utc());
+                                let updated = tx
+                                    .execute(
+                                        "UPDATE workers
+                                         SET handoff_requested = 0,
+                                             handoff_requested_id = NULL,
+                                             handoff_requested_kind = NULL,
+                                             handoff_requested_room_id = NULL,
+                                             handoff_requested_note = NULL,
+                                             updated_at = ?1
+                                         WHERE worker_id = ?2
+                                           AND handoff_requested_id = ?3
+                                           AND NOT EXISTS (
+                                               SELECT 1 FROM handoffs
+                                               WHERE worker_id = ?2 AND status = 'pending'
+                                           )",
+                                        params![now_str, wid, hid],
+                                    )
+                                    .map_err(map_sqlite_err)?;
+                                let (outcome, worker_summary) = if updated == 1 {
+                                    (RevertUnsentOutcome::Reverted, query_worker_by_id(tx, &wid)?)
+                                } else {
+                                    (RevertUnsentOutcome::NoOp, None)
+                                };
+                                Ok(RevertResult {
                                     worker_id: wid,
                                     handoff_id: hid,
-                                    outcome: RevertUnsentOutcome::AlreadyDispatched,
-                                    worker_summary: None,
-                                });
-                            }
-
-                            let now_str = format_utc_ts(clock_tx.now_utc());
-                            let updated = tx
-                                .execute(
-                                    "UPDATE workers
-                                     SET handoff_requested = 0,
-                                         handoff_requested_id = NULL,
-                                         handoff_requested_kind = NULL,
-                                         handoff_requested_room_id = NULL,
-                                         handoff_requested_note = NULL,
-                                         updated_at = ?1
-                                     WHERE worker_id = ?2
-                                       AND handoff_requested_id = ?3
-                                       AND NOT EXISTS (
-                                           SELECT 1 FROM handoffs
-                                           WHERE worker_id = ?2 AND status = 'pending'
-                                       )",
-                                    params![now_str, wid, hid],
-                                )
-                                .map_err(map_sqlite_err)?;
-                            let (outcome, worker_summary) = if updated == 1 {
-                                (RevertUnsentOutcome::Reverted, query_worker_by_id(tx, &wid)?)
-                            } else {
-                                (RevertUnsentOutcome::NoOp, None)
-                            };
-                            Ok(RevertResult {
-                                worker_id: wid,
-                                handoff_id: hid,
-                                outcome,
-                                worker_summary,
-                            })
-                        },
-                        move |res| {
-                            if res.outcome == RevertUnsentOutcome::Reverted {
-                                {
-                                    let mut map = scheduled_post
-                                        .lock()
-                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                    if map
-                                        .get(&res.worker_id)
-                                        .is_some_and(|s| s.handoff_id == res.handoff_id)
+                                    outcome,
+                                    worker_summary,
+                                })
+                            },
+                            move |res| {
+                                if res.outcome == RevertUnsentOutcome::Reverted {
                                     {
-                                        map.remove(&res.worker_id);
+                                        let mut map = scheduled_post
+                                            .lock()
+                                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                        if map
+                                            .get(&res.worker_id)
+                                            .is_some_and(|s| s.handoff_id == res.handoff_id)
+                                        {
+                                            map.remove(&res.worker_id);
+                                        }
                                     }
+                                    if let Some(worker) = &res.worker_summary {
+                                        events_post.publish(DomainEvent::WorkerPresenceChanged(
+                                            worker.clone(),
+                                        ));
+                                    }
+                                    events_post.publish(DomainEvent::HandoffUpdated {
+                                        worker_id: res.worker_id.clone(),
+                                        handoff_id: res.handoff_id.clone(),
+                                        status: "failed".to_owned(),
+                                    });
                                 }
-                                if let Some(worker) = &res.worker_summary {
-                                    events_post.publish(DomainEvent::WorkerPresenceChanged(
-                                        worker.clone(),
-                                    ));
-                                }
-                                events_post.publish(DomainEvent::HandoffUpdated {
-                                    worker_id: res.worker_id.clone(),
-                                    handoff_id: res.handoff_id.clone(),
-                                    status: "failed".to_owned(),
-                                });
-                            }
-                        },
-                    )
-                    .await?;
-                Ok(res.outcome)
+                            },
+                        )
+                        .await
+                };
+
+                match write_res {
+                    Ok(res) => Ok(res.outcome),
+                    Err(err) => {
+                        if enqueue_on_err {
+                            // Register pending rollback BEFORE releasing `WorkerOutboundGate` so
+                            // any already-prepared deferred candidate that enters the gate next
+                            // is deterministically rejected (`REQ-079 R1`).
+                            self.enqueue_pending_unsent_revert(&wid_err, &hid_err);
+                        }
+                        Err(err)
+                    }
+                }
             })
             .await
     }
@@ -2176,7 +2215,11 @@ impl HandoffService {
             if delay_ms > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
             }
-            match self.revert_unsent_trigger_once(worker_id, handoff_id).await {
+            let is_last_attempt = attempt + 1 == RETRY_BACKOFFS_MS.len();
+            match self
+                .revert_unsent_trigger_once(worker_id, handoff_id, is_last_attempt)
+                .await
+            {
                 Ok(outcome) => return outcome,
                 Err(err) => {
                     tracing::warn!(
@@ -2190,10 +2233,9 @@ impl HandoffService {
             }
         }
 
-        // All immediate retries failed: enqueue for background reconciliation on the live hub so
-        // the unsent reservation is cleaned up and queued runs resume as soon as SQLite recovers
-        // (`REQ-078 R2`).
-        self.enqueue_pending_unsent_revert(worker_id, handoff_id);
+        // The final attempt atomically registered `(worker_id, handoff_id)` in
+        // `pending_unsent_reverts` inside `WorkerOutboundGate` before returning `Err`, guaranteeing
+        // no concurrent deferred candidate can dispatch it after the HTTP error (`REQ-079 R1`).
         RevertUnsentOutcome::NoOp
     }
 
@@ -2210,7 +2252,11 @@ impl HandoffService {
         }
         let mut settled = Vec::new();
         for (wid, hid) in matching {
-            if self.revert_unsent_trigger_once(&wid, &hid).await.is_ok() {
+            if self
+                .revert_unsent_trigger_once(&wid, &hid, false)
+                .await
+                .is_ok()
+            {
                 settled.push((wid, hid));
             }
         }
@@ -2291,7 +2337,7 @@ impl HandoffService {
 
             let mut settled = Vec::new();
             for (wid, hid) in batch {
-                match self.revert_unsent_trigger_once(&wid, &hid).await {
+                match self.revert_unsent_trigger_once(&wid, &hid, false).await {
                     Ok(_) => settled.push((wid, hid)),
                     Err(err) => {
                         tracing::debug!(
