@@ -12,13 +12,16 @@ import {
   createNoAuthSession,
   createParallelAsk,
   createRoom,
+  concludeThread,
   getAuthMe,
   getAuthMode,
   listLocks,
   listMessages,
+  listRoomThreads,
   loginWithToken,
   logoutSession,
   postMessage,
+  readThread,
   transferRoomLeader,
   triggerWorkerHandoff,
   uploadRoomFile,
@@ -47,6 +50,8 @@ import type {
   ResumeKillSwitchRequest,
   RoomSummary,
   SetRoomLeaderRequest,
+  ThreadDetail,
+  ThreadDto,
   ThreadRunUpdate,
   ThreadStreamDelta,
   TransferLeaderRequest,
@@ -1390,6 +1395,39 @@ export async function sendParallelAsk(
     }
     return null;
   }
+}
+
+async function runThreadRequest<T>(
+  signal: AbortSignal,
+  request: () => Promise<T>,
+): Promise<T | null> {
+  if (me.value === null || signal.aborted) return null;
+  const startAuthGen = authGeneration;
+  try {
+    const response = await request();
+    return signal.aborted || authGeneration !== startAuthGen ? null : response;
+  } catch (err) {
+    if (signal.aborted || authGeneration !== startAuthGen) return null;
+    if (err instanceof ApiClientError && err.status === 401) {
+      handleSecondaryAuthFailure(err, startAuthGen);
+      return null;
+    }
+    throw err;
+  }
+}
+
+export async function loadRoomThreads(roomId: string, signal: AbortSignal): Promise<ThreadDto[] | null> {
+  const response = await runThreadRequest(signal, () => listRoomThreads(roomId, signal));
+  return response?.threads ?? null;
+}
+
+export function loadThread(threadId: string, signal: AbortSignal): Promise<ThreadDetail | null> {
+  return runThreadRequest(signal, () => readThread(threadId, signal));
+}
+
+export async function endParallelAsk(threadId: string, signal: AbortSignal): Promise<void> {
+  const response = await runThreadRequest(signal, () => concludeThread(threadId, signal));
+  if (response !== null) threadRevision.value += 1;
 }
 
 export async function createNewRoom(req: CreateRoomRequest): Promise<RoomSummary> {

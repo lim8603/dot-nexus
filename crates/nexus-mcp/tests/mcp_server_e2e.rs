@@ -25,7 +25,7 @@ use nexus_protocol::mcp::{
     JSONRPC_ERR_INVALID_PARAMS, JSONRPC_ERR_INVALID_REQUEST, JSONRPC_ERR_METHOD_NOT_FOUND,
     JSONRPC_ERR_PARSE,
 };
-use nexus_protocol::ws::{WorkerRegisteredPayload, WorkerServerFrame};
+use nexus_protocol::ws::{UiServerFrame, WorkerRegisteredPayload, WorkerServerFrame};
 use nexus_protocol::{
     ErrorCode, KillSwitchStateDto, MCP_PROTOCOL_VERSION, SecretToken, new_uuid_v7,
 };
@@ -33,6 +33,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_util::sync::CancellationToken;
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
@@ -408,6 +410,14 @@ async fn mcp_stdio_protocol_boundaries_and_staged_tool_gating() {
 #[tokio::test]
 async fn mcp_parallel_ask_tools_hide_peer_replies_until_all_workers_answer() {
     let hub = TestHub::start(false).await;
+    let mut request = format!("ws://{}/ws/ui", hub.addr)
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {}", hub.admin_token).parse().unwrap(),
+    );
+    let (mut ui, _) = tokio_tungstenite::connect_async(request).await.unwrap();
     let mut first = McpServerConfig::with_defaults(hub.base_url(), "ask-first");
     first.worker_token = Some(hub.worker_token.clone());
     let mut second = McpServerConfig::with_defaults(hub.base_url(), "ask-second");
@@ -492,7 +502,33 @@ async fn mcp_parallel_ask_tools_hide_peer_replies_until_all_workers_answer() {
     assert_eq!(detail["thread"]["status"], "completed");
     assert_eq!(detail["messages"][0]["body_md"], "First private reply");
     assert_eq!(detail["messages"][1]["body_md"], "Second private reply");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut last_run_published = false;
+        while let Some(frame) = ui.next().await {
+            if let WsMessage::Text(text) = frame.unwrap() {
+                match serde_json::from_str::<UiServerFrame>(&text).unwrap() {
+                    UiServerFrame::WorkerRunUpdated(run)
+                        if run.thread_id.as_deref() == Some(id.as_str())
+                            && run.worker_id == "ask-second"
+                            && run.status == nexus_protocol::WorkerRunStatus::Succeeded =>
+                    {
+                        last_run_published = true;
+                    }
+                    UiServerFrame::ThreadUpdated(thread) if thread.thread_id == id => {
+                        assert!(last_run_published);
+                        assert_eq!(thread.status, nexus_protocol::ThreadStatus::Completed);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        panic!("UI socket closed before publishing MCP thread completion");
+    })
+    .await
+    .expect("missing thread completion event for the last MCP answer");
 
+    ui.close(None).await.unwrap();
     first.close_stdin_and_join().await;
     second.close_stdin_and_join().await;
     hub.shutdown().await;

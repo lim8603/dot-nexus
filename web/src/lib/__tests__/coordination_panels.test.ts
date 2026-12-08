@@ -22,6 +22,7 @@ import {
   actionNotice,
   activeRoomId,
   composers,
+  endParallelAsk,
   forceReleaseLockAction,
   globalError,
   handleWsFrame,
@@ -29,6 +30,8 @@ import {
   kickWorkerAction,
   killSwitch,
   loadActiveAdminHumans,
+  loadRoomThreads,
+  loadThread,
   locks,
   me,
   pendingControlAction,
@@ -72,6 +75,7 @@ it("shows live Parallel Ask replies and refreshes progress after a worker settle
   };
   const fetchThread = vi.fn(async () => Response.json(detail));
   vi.stubGlobal("fetch", fetchThread);
+  me.value = ADMIN;
   try {
     await act(async () => render(h(ParallelAskThread, { threadId: "thread", onClose: vi.fn() }), container));
     await vi.waitFor(() => expect(container.textContent).toContain("1/2 settled"));
@@ -93,6 +97,42 @@ it("shows live Parallel Ask replies and refreshes progress after a worker settle
   } finally {
     render(null, container);
     threadStreams.value = {};
+    vi.unstubAllGlobals();
+  }
+});
+
+it("signs out on expired Parallel Ask requests and ignores a stale unauthorized response", async () => {
+  const signal = new AbortController().signal;
+  const unauthorized = () => new Response(null, { status: 401 });
+  const fetchThread = vi.fn(async (..._args: Parameters<typeof fetch>) => unauthorized());
+  vi.stubGlobal("fetch", fetchThread);
+  try {
+    const requests = [
+      () => loadRoomThreads("general", signal),
+      () => loadThread("thread", signal),
+      () => endParallelAsk("thread", signal),
+    ];
+    for (const request of requests) {
+      me.value = ADMIN;
+      await request();
+      expect(me.value).toBeNull();
+    }
+    expect(fetchThread.mock.calls.map(([path, options]) => [path, options?.method ?? "GET"])).toEqual([
+      ["/api/v1/rooms/general/threads", "GET"],
+      ["/api/v1/threads/thread", "GET"],
+      ["/api/v1/threads/thread/conclude", "POST"],
+    ]);
+
+    let reply!: (response: Response) => void;
+    fetchThread.mockImplementationOnce(() => new Promise((resolve) => { reply = resolve; }));
+    me.value = ADMIN;
+    const previous = loadThread("thread", signal);
+    await signOut(async () => ({ logged_out: true }));
+    me.value = ALICE;
+    reply(unauthorized());
+    expect(await previous).toBeNull();
+    expect(me.value).toEqual(ALICE);
+  } finally {
     vi.unstubAllGlobals();
   }
 });

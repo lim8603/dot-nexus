@@ -9,8 +9,8 @@ use nexus_core::domain::model::{ActorContext, HubConfig};
 use nexus_core::infra::store::HubStore;
 use nexus_core::{AppState, BoundHubServer, build_router};
 use nexus_protocol::ws::{
-    RunCompletedPayload, WorkerClientFrame, WorkerHeartbeatPayload, WorkerRegisterPayload,
-    WorkerServerFrame,
+    RunCompletedPayload, UiServerFrame, WorkerClientFrame, WorkerHeartbeatPayload,
+    WorkerRegisterPayload, WorkerServerFrame,
 };
 use nexus_protocol::{
     AcquireLockRequest, AdapterKind, ContextMetricKind, ErrorCode, HumanRole, KillSwitchRequest,
@@ -129,6 +129,234 @@ fn sample_register(worker_id: &str, instance_id: &str) -> WorkerRegisterPayload 
         takeover_ticket: None,
         active_run_ids: Vec::new(),
     }
+}
+
+#[tokio::test]
+async fn blind_parallel_ask_keeps_failures_private_and_publishes_committed_terminal_events() {
+    let dir = make_temp_nexus_dir("dot-nexus-ask-terminal");
+    let (state, http_base, ws_url, admin_token, worker_token, shutdown, server) =
+        start_test_hub(dir, true).await;
+    let admin_token = admin_token.unwrap();
+    let worker_token = worker_token.unwrap();
+    let client = reqwest::Client::new();
+    let mut ui_req = ws_url
+        .replace("/ws/worker", "/ws/ui")
+        .into_client_request()
+        .unwrap();
+    ui_req.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {}", admin_token.expose()).parse().unwrap(),
+    );
+    let (mut ui, _) = tokio_tungstenite::connect_async(ui_req).await.unwrap();
+    let mut workers = Vec::new();
+    for id in ["ask-alpha", "ask-beta"] {
+        let mut request = ws_url.as_str().into_client_request().unwrap();
+        request.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {}", worker_token.expose()).parse().unwrap(),
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        send_worker_frame(
+            &mut socket,
+            &WorkerClientFrame::Register(sample_register(id, id)),
+        )
+        .await;
+        let WorkerServerFrame::Registered(session) = next_worker_frame(&mut socket).await else {
+            panic!("expected worker registration");
+        };
+        workers.push((socket, session));
+    }
+    let (mut beta, beta_session) = workers.pop().unwrap();
+    let (mut alpha, alpha_session) = workers.pop().unwrap();
+
+    for disconnect in [false, true] {
+        let created: nexus_protocol::CreateThreadResponse = client
+            .post(format!("{http_base}/api/v1/rooms/general/threads"))
+            .bearer_auth(admin_token.expose())
+            .json(&serde_json::json!({ "kind": "parallel_ask", "prompt_md": "Shared question" }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let thread_id = created.thread.summary.thread_id;
+        let WorkerServerFrame::DispatchRequest(alpha_run) = next_worker_frame(&mut alpha).await
+        else {
+            panic!("expected Alpha dispatch");
+        };
+        let WorkerServerFrame::DispatchRequest(beta_run) = next_worker_frame(&mut beta).await
+        else {
+            panic!("expected Beta dispatch");
+        };
+        send_worker_frame(
+            &mut alpha,
+            &WorkerClientFrame::RunFailed {
+                run_id: alpha_run.run_id,
+                conn_epoch: alpha_session.conn_epoch,
+                generation: alpha_run.generation,
+                error_message: "Private adapter failure".to_owned(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            next_worker_frame(&mut alpha).await,
+            WorkerServerFrame::RunAcked(ack) if ack.status == WorkerRunStatus::Failed
+        ));
+        let detail_url = format!("{http_base}/api/v1/threads/{thread_id}");
+        let human: ThreadDetailResponse = client
+            .get(&detail_url)
+            .bearer_auth(admin_token.expose())
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            human.messages.is_empty(),
+            "new failures belong in participant progress"
+        );
+        assert_eq!(
+            human.thread.participants[0].response_status,
+            ThreadResponseStatus::Failed
+        );
+        assert_eq!(
+            human.thread.participants[0].error_message.as_deref(),
+            Some("Private adapter failure")
+        );
+
+        // A database written before the fix can already contain a public system notice.
+        let legacy_thread = thread_id.clone();
+        state
+            .store
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO messages (message_id, room_id, thread_id, sender_type, sender_id,
+                                       kind, body_md, created_at)
+                 VALUES (?1, 'general', ?2, 'system', 'system', 'system_event',
+                         'Worker @ask-alpha failed to answer.', '2026-12-08T00:00:00Z')",
+                    rusqlite::params![new_uuid_v7(), legacy_thread],
+                )
+                .unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let peer: ThreadDetailResponse = client
+            .get(&detail_url)
+            .bearer_auth(beta_session.conn_token.expose())
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(peer.messages.is_empty());
+        assert_eq!(
+            peer.thread.participants[0].response_status,
+            ThreadResponseStatus::Pending
+        );
+        assert!(peer.thread.participants[0].error_message.is_none());
+        for query in [
+            format!("thread_id={thread_id}"),
+            "include_threads=true".to_owned(),
+        ] {
+            let page: nexus_protocol::MessageListResponse = client
+                .get(format!("{http_base}/api/v1/rooms/general/messages?{query}"))
+                .bearer_auth(beta_session.conn_token.expose())
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert!(!page.messages.iter().any(|message| {
+                message.thread_id.as_deref() == Some(thread_id.as_str())
+                    && message.body_md.contains("failed to answer")
+            }));
+        }
+
+        let expected_status = if disconnect {
+            // Simulate a failed transaction before letting the actual disconnect take effect.
+            let mut events = state.events.subscribe_events().unwrap();
+            let rolled_back = state
+                .store
+                .write(|tx| {
+                    tx.execute(
+                        "UPDATE workers SET status = 'offline' WHERE worker_id = 'ask-beta'",
+                        [],
+                    )
+                    .unwrap();
+                    Err::<(), _>(nexus_protocol::DomainError::validation("test rollback"))
+                })
+                .await;
+            assert!(rolled_back.is_err());
+            assert!(events.try_recv().is_err());
+            beta.close(None).await.unwrap();
+            WorkerRunStatus::Failed
+        } else {
+            send_worker_frame(
+                &mut beta,
+                &WorkerClientFrame::RunCompleted(RunCompletedPayload {
+                    run_id: beta_run.run_id.clone(),
+                    conn_epoch: beta_session.conn_epoch,
+                    generation: beta_run.generation,
+                    final_text: "Beta answer".to_owned(),
+                    reasoning_text: None,
+                    session_handle: None,
+                    usage: None,
+                    context_pct: None,
+                    context_metric_kind: None,
+                    request_handoff: false,
+                }),
+            )
+            .await;
+            assert!(matches!(
+                next_worker_frame(&mut beta).await,
+                WorkerServerFrame::RunAcked(_)
+            ));
+            WorkerRunStatus::Succeeded
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut run_published = false;
+            while let Some(frame) = ui.next().await {
+                if let WsMessage::Text(text) = frame.unwrap() {
+                    match serde_json::from_str::<UiServerFrame>(&text).unwrap() {
+                        UiServerFrame::WorkerRunUpdated(run)
+                            if run.run_id == beta_run.run_id && run.status == expected_status =>
+                        {
+                            run_published = true;
+                        }
+                        UiServerFrame::ThreadUpdated(thread) if thread.thread_id == thread_id => {
+                            assert!(
+                                run_published,
+                                "the terminal run must precede thread completion"
+                            );
+                            assert_eq!(thread.status, ThreadStatus::Completed);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            panic!("UI socket closed before publishing thread completion");
+        })
+        .await
+        .expect("missing terminal Parallel Ask events");
+    }
+    alpha.close(None).await.unwrap();
+    ui.close(None).await.unwrap();
+    shutdown.cancel();
+    server.await.unwrap();
 }
 
 #[tokio::test]

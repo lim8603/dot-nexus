@@ -35,10 +35,11 @@ use crate::domain::auth::{
 };
 use crate::domain::model::{ActorContext, BootstrapMode, DomainEvent, HubConfig};
 use crate::infra::fs::{AuthJsonFile, NexusDataDir};
+use crate::infra::orchestration::query_worker_run_dto_in_tx;
 use crate::infra::store::{HubStore, StoreBackend, format_utc_ts};
 use crate::infra::tls::{ExportedCaInfo, export_ca_pem};
 use crate::ports::{Clock, EventPublisher};
-use crate::service::dispatch::{query_kill_switch_state, query_worker_run_dto_in_tx};
+use crate::service::dispatch::query_kill_switch_state;
 use crate::service::lock::{
     LockNotifierRegistry, UnconfirmedLockSelector, bump_and_query_lock_snapshot_in_tx,
     collect_waiter_resources_by_conn_in_tx, collect_waiter_resources_by_worker_in_tx,
@@ -2694,6 +2695,7 @@ impl AuthService {
                         );
                     }
                     match execute_worker_cleanup_tx(
+                        &store_cleanup,
                         conn,
                         &runtime_cleanup,
                         &target_cleanup,
@@ -3072,6 +3074,7 @@ impl AuthService {
                     //    If a transient SQLite error occurs, observe it, keep the entry queued for
                     //    subsequent in-transaction draining, and trigger background retry.
                     match execute_worker_cleanup_tx(
+                        &store_cleanup,
                         conn,
                         &runtime_cleanup,
                         &target_cleanup,
@@ -3770,12 +3773,13 @@ fn verify_human_token_on_conn(
 }
 
 fn execute_worker_cleanup_tx(
+    store: &HubStore,
     conn: &mut rusqlite::Connection,
     runtime: &Arc<RwLock<AuthRuntimeInner>>,
     worker_id: &str,
     connection_id: &str,
     updated_at: &str,
-) -> Result<(), rusqlite::Error> {
+) -> Result<(), DomainError> {
     #[cfg(test)]
     {
         let mut rt = runtime
@@ -3783,23 +3787,25 @@ fn execute_worker_cleanup_tx(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if rt.fail_next_worker_cleanup_attempts > 0 {
             rt.fail_next_worker_cleanup_attempts -= 1;
-            return Err(rusqlite::Error::SqliteFailure(
+            return Err(map_sqlite_err(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
                 Some("injected transient worker cleanup failure".to_owned()),
-            ));
+            )));
         }
     }
     let _ = runtime;
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    tx.execute(
-        "UPDATE workers
-         SET status = 'offline',
-             connection_id = NULL,
-             updated_at = ?1
-         WHERE worker_id = ?2 AND connection_id = ?3",
-        params![updated_at, worker_id, connection_id],
-    )?;
-    tx.commit()
+    store.compensate_write(conn, |tx| {
+        tx.execute(
+            "UPDATE workers
+             SET status = 'offline',
+                 connection_id = NULL,
+                 updated_at = ?1
+             WHERE worker_id = ?2 AND connection_id = ?3",
+            params![updated_at, worker_id, connection_id],
+        )
+        .map_err(map_sqlite_err)?;
+        Ok(())
+    })
 }
 
 async fn reconcile_pending_worker_cleanups_once(

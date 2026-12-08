@@ -1,7 +1,7 @@
 import { useEffect, useState } from "preact/hooks";
-import { ApiClientError, concludeThread, listRoomThreads, readThread } from "../lib/api";
+import { ApiClientError } from "../lib/api";
 import { renderSafeMarkdown } from "../lib/markdown";
-import { me, threadRevision, threadStreams, workers } from "../state/store";
+import { endParallelAsk, loadRoomThreads, loadThread, me, threadRevision, threadStreams, workers } from "../state/store";
 import type { ThreadDetail, ThreadDto } from "../types";
 
 export function useRoomThreads(roomId: string, enabled: boolean): ThreadDto[] {
@@ -13,8 +13,8 @@ export function useRoomThreads(roomId: string, enabled: boolean): ThreadDto[] {
       return;
     }
     const request = new AbortController();
-    void listRoomThreads(roomId, request.signal).then(({ threads }) => {
-      if (!request.signal.aborted) setResult({ roomId, threads });
+    void loadRoomThreads(roomId, request.signal).then((threads) => {
+      if (!request.signal.aborted && threads !== null) setResult({ roomId, threads });
     }).catch(() => {
       // A reconnect or subsequent thread update will reload the room.
     });
@@ -89,8 +89,8 @@ export function ParallelAskThread({ threadId, onClose }: ThreadPanelProps) {
   useEffect(() => () => closeRequest.abort(), [closeRequest]);
   useEffect(() => {
     const request = new AbortController();
-    void readThread(threadId, request.signal).then((response) => {
-      if (!request.signal.aborted) {
+    void loadThread(threadId, request.signal).then((response) => {
+      if (!request.signal.aborted && response !== null) {
         setDetail(response);
         setError(undefined);
       }
@@ -113,8 +113,7 @@ export function ParallelAskThread({ threadId, onClose }: ThreadPanelProps) {
     setClosing(true);
     setError(undefined);
     try {
-      await concludeThread(threadId, closeRequest.signal);
-      if (!closeRequest.signal.aborted) threadRevision.value += 1;
+      await endParallelAsk(threadId, closeRequest.signal);
     } catch (err) {
       if (!closeRequest.signal.aborted) {
         setError(err instanceof ApiClientError ? err.message : "Failed to end the thread.");

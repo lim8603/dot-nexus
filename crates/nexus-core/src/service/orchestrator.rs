@@ -13,9 +13,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::domain::blind_guard::is_blind_active;
 use crate::domain::model::{ActorContext, DomainEvent, MAX_MESSAGE_BYTES};
 use crate::infra::fs::NexusDataDir;
+use crate::infra::orchestration::{query_thread_summary, query_worker_run_dto_in_tx};
 use crate::infra::store::{HubStore, format_utc_ts, map_sqlite_error};
 use crate::ports::{Clock, EventPublisher};
-use crate::service::dispatch::{query_thread_summary, query_worker_run_dto_in_tx};
 use crate::service::room::{
     map_message_row, query_messages_page, query_room_by_id, verify_active_worker_connection_in_tx,
 };

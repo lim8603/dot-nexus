@@ -20,10 +20,13 @@ use rusqlite::{
 };
 use tokio::sync::oneshot;
 
+use crate::domain::model::DomainEvent;
 use crate::infra::fs::{
     NexusDataDir, collect_boot_orphan_candidates_from_root, delete_attachment_file_from_root,
     delete_room_dir_from_root, open_root_dir_handle, remove_boot_orphan_files_from_root,
 };
+use crate::infra::orchestration::{take_parallel_ask_changes, track_parallel_ask_changes};
+use crate::ports::EventPublisher;
 
 /// Embedded forward-only SQL schema baseline migration v1 (`data_model.md` §4).
 const MIGRATION_V1_SQL: &str = include_str!("migrations/0001_initial_schema.sql");
@@ -823,6 +826,7 @@ struct StoreInner {
     owner_root: Option<(PathBuf, PathBuf)>,
     writer_tx: StdMutex<Option<mpsc::Sender<WriterJob>>>,
     writer_thread: StdMutex<Option<thread::JoinHandle<()>>>,
+    parallel_ask_events: StdMutex<Option<Arc<dyn EventPublisher>>>,
     /// Active in-flight HTTP uploads `(room_id, filename) -> refcount` excluded from post-boot
     /// background orphan rescans (`REQ-028 R1`).
     in_flight_uploads: StdMutex<HashMap<(String, String), usize>>,
@@ -994,6 +998,7 @@ impl HubStore {
         conn: Connection,
         owner_lock: Option<DataDirOwnerLock>,
     ) -> Result<Self, DomainError> {
+        track_parallel_ask_changes(&conn)?;
         let (writer_tx, writer_rx) = mpsc::channel::<WriterJob>();
         let writer_handle = thread::Builder::new()
             .name("nexus-sqlite-writer".to_owned())
@@ -1023,6 +1028,7 @@ impl HubStore {
                 owner_root,
                 writer_tx: StdMutex::new(Some(writer_tx)),
                 writer_thread: StdMutex::new(Some(writer_handle)),
+                parallel_ask_events: StdMutex::new(None),
                 in_flight_uploads: StdMutex::new(HashMap::new()),
                 boot_orphan_retry: Arc::new(BootOrphanRetryInner::default()),
                 boot_orphan_thread: StdMutex::new(None),
@@ -1040,6 +1046,35 @@ impl HubStore {
     #[must_use]
     pub fn backend(&self) -> &StoreBackend {
         &self.inner.backend
+    }
+
+    pub(crate) fn publish_parallel_ask_changes_to(&self, publisher: Arc<dyn EventPublisher>) {
+        *self
+            .inner
+            .parallel_ask_events
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(publisher);
+    }
+
+    fn parallel_ask_publisher(&self) -> Option<Arc<dyn EventPublisher>> {
+        self.inner
+            .parallel_ask_events
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    /// Applies a compensation on the writer connection already owned by a delivery callback.
+    pub(crate) fn compensate_write(
+        &self,
+        conn: &mut Connection,
+        op: impl FnOnce(&Transaction<'_>) -> Result<(), DomainError>,
+    ) -> Result<(), DomainError> {
+        let publisher = self.parallel_ask_publisher();
+        let ((), changes) =
+            run_immediate_tx(conn, |tx| write_and_collect(tx, op, publisher.is_some()))?;
+        publish_parallel_ask_changes(publisher.as_deref(), changes);
+        Ok(())
     }
 
     /// Registers an active in-flight upload (`tmp_name` and `attachment_id`) under `room_id` so
@@ -1188,8 +1223,15 @@ impl HubStore {
         F: FnOnce(&Transaction<'_>) -> Result<T, DomainError> + Send + 'static,
     {
         let (reply_tx, reply_rx) = mpsc::channel();
+        let publisher = self.parallel_ask_publisher();
         let job: WriterJob = Box::new(move |conn: &mut Connection| {
-            let outcome = run_immediate_tx(conn, op);
+            let outcome =
+                run_immediate_tx(conn, |tx| write_and_collect(tx, op, publisher.is_some())).map(
+                    |(value, changes)| {
+                        publish_parallel_ask_changes(publisher.as_deref(), changes);
+                        value
+                    },
+                );
             let _ = reply_tx.send(outcome);
         });
 
@@ -1311,6 +1353,7 @@ impl HubStore {
 
         let (reply_tx, reply_rx) = oneshot::channel();
         let error_guard_writer = Arc::clone(&error_guard);
+        let publisher = self.parallel_ask_publisher();
         #[cfg(test)]
         let hook_inner = Arc::downgrade(&self.inner);
 
@@ -1337,26 +1380,30 @@ impl HubStore {
                 hook();
             }
 
+            let tracked_op = |tx: &Transaction<'_>| write_and_collect(tx, op, publisher.is_some());
             #[cfg(test)]
-            let outcome = run_immediate_tx_with_fault(conn, op, injected_fault);
+            let outcome = run_immediate_tx_with_fault(conn, tracked_op, injected_fault);
             #[cfg(not(test))]
-            let outcome = run_immediate_tx(conn, op);
+            let outcome = run_immediate_tx(conn, tracked_op);
 
-            match outcome {
-                Ok(ref value) => {
+            let outcome = match outcome {
+                Ok((value, changes)) => {
                     error_guard_writer
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .disarm();
-                    post_commit(value);
+                    post_commit(&value);
+                    publish_parallel_ask_changes(publisher.as_deref(), changes);
+                    Ok(value)
                 }
-                Err(ref err) => {
+                Err(err) => {
                     error_guard_writer
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .fire(err);
+                        .fire(&err);
+                    Err(err)
                 }
-            }
+            };
             let _ = reply_tx.send(outcome);
         });
 
@@ -1461,6 +1508,7 @@ impl HubStore {
         let (reply_tx, reply_rx) = oneshot::channel();
         let cleanup_slot: Arc<StdMutex<Option<C>>> = Arc::new(StdMutex::new(Some(on_undelivered)));
         let cleanup_writer = Arc::clone(&cleanup_slot);
+        let publisher = self.parallel_ask_publisher();
         #[cfg(test)]
         let hook_inner = Arc::downgrade(&self.inner);
 
@@ -1468,10 +1516,14 @@ impl HubStore {
             if reply_tx.is_closed() {
                 return;
             }
-            let outcome = run_immediate_tx(conn, op);
-            if let Ok(ref value) = outcome {
-                post_commit(value);
-            }
+            let outcome =
+                run_immediate_tx(conn, |tx| write_and_collect(tx, op, publisher.is_some())).map(
+                    |(value, changes)| {
+                        post_commit(&value);
+                        publish_parallel_ask_changes(publisher.as_deref(), changes);
+                        value
+                    },
+                );
             #[cfg(test)]
             {
                 let before_send = hook_inner.upgrade().and_then(|inner| {
@@ -3764,6 +3816,24 @@ fn column_is_not_null(
         }
     }
     Ok(false)
+}
+
+fn write_and_collect<T>(
+    tx: &Transaction<'_>,
+    op: impl FnOnce(&Transaction<'_>) -> Result<T, DomainError>,
+    subscribed: bool,
+) -> Result<(T, Vec<DomainEvent>), DomainError> {
+    let value = op(tx)?;
+    let changes = take_parallel_ask_changes(tx, subscribed)?;
+    Ok((value, changes))
+}
+
+fn publish_parallel_ask_changes(publisher: Option<&dyn EventPublisher>, changes: Vec<DomainEvent>) {
+    if let Some(publisher) = publisher {
+        for event in changes {
+            publisher.publish(event);
+        }
+    }
 }
 
 fn run_immediate_tx<T, F>(conn: &mut Connection, op: F) -> Result<T, DomainError>

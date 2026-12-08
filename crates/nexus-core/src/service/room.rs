@@ -31,9 +31,9 @@ use crate::domain::model::{
     MAX_ROOM_TURN_BUDGET,
 };
 use crate::infra::fs::NexusDataDir;
+use crate::infra::orchestration::query_worker_run_dto_in_tx;
 use crate::infra::store::{HubStore, InFlightUploadGuard, format_utc_ts};
 use crate::ports::{Clock, EventPublisher};
-use crate::service::dispatch::query_worker_run_dto_in_tx;
 
 /// Maximum number of messages returned in a single `GET /api/v1/rooms/{room_id}/messages` query.
 pub const MAX_MESSAGE_PAGE_LIMIT: usize = 200;
@@ -2317,38 +2317,26 @@ pub(crate) fn query_messages_page(
     // (`REQ-026 R3`, `REQ-027 R2`, `FR-014`).
     if blind_active {
         if include_threads {
-            if let Some(viewer_id) = viewer_worker_id {
-                sql.push_str(&format!(
-                    " AND (
-                        m.thread_id IS NULL
-                        OR t.kind != 'parallel_ask'
-                        OR t.status != 'open'
-                        OR t.blind_mode = 0
-                        OR m.sender_type != 'worker'
-                        OR m.sender_id = ?{next_idx}
-                    )"
-                ));
-                values.push(SqlValue::Text(viewer_id.to_owned()));
-                next_idx += 1;
-            } else {
-                sql.push_str(
-                    " AND (
-                        m.thread_id IS NULL
-                        OR t.kind != 'parallel_ask'
-                        OR t.status != 'open'
-                        OR t.blind_mode = 0
-                        OR m.sender_type != 'worker'
-                    )",
-                );
-            }
-        } else if let Some(viewer_id) = viewer_worker_id {
-            sql.push_str(&format!(
-                " AND (m.sender_type != 'worker' OR m.sender_id = ?{next_idx})"
-            ));
+            sql.push_str(
+                " AND (m.thread_id IS NULL OR t.kind != 'parallel_ask' OR t.status != 'open'
+                       OR t.blind_mode = 0 OR (",
+            );
+        } else {
+            sql.push_str(" AND (");
+        }
+        sql.push_str("(m.sender_type != 'worker'");
+        if let Some(viewer_id) = viewer_worker_id {
+            sql.push_str(&format!(" OR m.sender_id = ?{next_idx}"));
             values.push(SqlValue::Text(viewer_id.to_owned()));
             next_idx += 1;
-        } else {
-            sql.push_str(" AND m.sender_type != 'worker'");
+        }
+        // Releases before REQ-082 wrote these legacy failure notices as system messages.
+        sql.push_str(
+            ") AND NOT (m.sender_type = 'system' AND m.kind = 'system_event'
+                        AND m.body_md GLOB 'Worker @* failed to answer.'))",
+        );
+        if include_threads {
+            sql.push(')');
         }
     }
 

@@ -28,12 +28,12 @@ use crate::domain::model::{
     ActorContext, DEFAULT_ROOM_TURN_BUDGET, DomainEvent, MAX_AUTO_FANOUT, MAX_MESSAGE_BYTES,
 };
 use crate::infra::fs::NexusDataDir;
+use crate::infra::orchestration::query_worker_run_dto_in_tx;
 use crate::infra::store::{HubStore, format_utc_ts};
 use crate::ports::{Clock, EventPublisher};
 use crate::service::auth::{AuthService, load_verified_worker_skills_in_tx};
 use crate::service::dispatch::{
     DispatchNextOutcome, DispatchService, DispatchStartOutcome, WorkerOutboundReceiver,
-    query_worker_run_dto_in_tx,
 };
 use crate::service::room::{
     block_queued_autonomous_runs_in_room_tx, insert_room_system_event_in_tx, query_all_workers,
@@ -1442,35 +1442,35 @@ impl WorkerService {
                     )
                     .map_err(map_sqlite_err)?;
 
-                    // Post a failure summary to the room/thread (`US-005 AC-3`).
-                    let sys_body = if trigger_kind == "parallel_ask" {
-                        // Adapter errors may embed generated text. Keep the detail in run progress.
-                        format!("Worker @{worker_id} failed to answer.")
+                    // Parallel Ask exposes failures through actor-filtered participant progress.
+                    let system_message = if trigger_kind == "parallel_ask" {
+                        None
                     } else {
-                        format!("Worker @{worker_id} failed run `{run_id_owned}`: {err_display}")
+                        let sys_body = format!(
+                            "Worker @{worker_id} failed run `{run_id_owned}`: {err_display}"
+                        );
+                        let sys_msg_id = new_uuid_v7();
+                        tx.execute(
+                            "INSERT INTO messages (
+                                message_id, room_id, thread_id, sender_type, sender_id,
+                                kind, body_md, mentions_json, auto_fanout_used, created_at
+                             ) VALUES (?1, ?2, ?3, 'system', 'system', 'system_event', ?4, '[]', 0, ?5)",
+                            params![sys_msg_id, room_id, thread_id, sys_body, now_str],
+                        )
+                        .map_err(map_sqlite_err)?;
+                        Some(MessageDto {
+                            message_id: sys_msg_id,
+                            room_id,
+                            thread_id,
+                            seq_id: tx.last_insert_rowid(),
+                            sender_type: SenderType::System,
+                            sender_id: "system".to_owned(),
+                            sender_display_name: "System".to_owned(),
+                            body_md: sys_body,
+                            attachments: Vec::new(),
+                            created_at: now,
+                        })
                     };
-                    let sys_msg_id = new_uuid_v7();
-                    tx.execute(
-                        "INSERT INTO messages (
-                            message_id, room_id, thread_id, sender_type, sender_id,
-                            kind, body_md, mentions_json, auto_fanout_used, created_at
-                         ) VALUES (?1, ?2, ?3, 'system', 'system', 'system_event', ?4, '[]', 0, ?5)",
-                        params![sys_msg_id, room_id, thread_id, sys_body, now_str],
-                    )
-                    .map_err(map_sqlite_err)?;
-                    let seq_id = tx.last_insert_rowid();
-                    let system_message = Some(MessageDto {
-                        message_id: sys_msg_id,
-                        room_id,
-                        thread_id,
-                        seq_id,
-                        sender_type: SenderType::System,
-                        sender_id: "system".to_owned(),
-                        sender_display_name: "System".to_owned(),
-                        body_md: sys_body,
-                        attachments: Vec::new(),
-                        created_at: now,
-                    });
 
                     let remaining_running: i64 = tx
                         .query_row(

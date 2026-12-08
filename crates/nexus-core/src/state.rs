@@ -55,6 +55,7 @@ impl AppState {
         clock: Arc<dyn Clock>,
         events: Arc<dyn EventPublisher>,
     ) -> Self {
+        store.publish_parallel_ask_changes_to(Arc::clone(&events));
         let lock = LockService::with_publishing_grace_sec(
             Arc::clone(&store),
             Arc::clone(&clock),
