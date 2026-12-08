@@ -18,8 +18,8 @@
 | 협업 실행 모드 | solo |
 | 현재 Phase | Build |
 | 활성 Intent | `INT-001` |
-| 활성 Milestone | `MS-3` 완료 (`TASK-009`~`TASK-012` 전수 `Done`, `REQ-080` 0/0/0 사인오프) → 다음 **`MS-4`** (`v0.1` 완성 — `TASK-013` 착수 대기) |
-| 활성 Task | `TASK-012` `Done` (`REQ-080` 0/0/0 사인오프 · 기준점 `717bb08` 전진 · Rust 292/292 · Web 32/32) → 다음 `TASK-013` 착수 대기 (개발/리뷰 역할 교체 인수인계) |
+| 활성 Milestone | `MS-4` 진행 중 (`v0.1` 완성 — `TASK-013`~`TASK-015`) |
+| 활성 Task | `TASK-013` `Review` — 개별 응답 구현 `797fdd2`, `REQ-081` 독립 리뷰 결과 대기 |
 | 상태 | Green |
 | 대화 언어 | 한국어 |
 | 작업 문서 언어 | 한국어 |
@@ -29,7 +29,7 @@
 | 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-12-05_002.md` |
 
 ### 한 줄 상태
-- **`MS-3` (`v0.1` 에이전트) 전체 완료: `TASK-012`(2단계 원자적 컨텍스트 핸드오프) `REQ-080` 0/0/0 사인오프(기준점 `717bb08` 전진 · 양 feature `fmt`/`clippy --locked` 경고 0건 · Rust 292/292 · Web Vitest 32/32 · `web/dist/` 53.53 kB gzip) → 다음 `MS-4`(`TASK-013` 개별 응답 · `BlindGuard`)부터 개발(`f12d4963`, Codex) / 리뷰(`a4475eba`, Antigravity) 역할 교체 진행.**
+- **`MS-4` 첫 작업 `TASK-013` 독립 리뷰 중.** 질문·참여자·워커 실행 예약, 블라인드 답변 수집, 조기 종료, 웹 진행 표시와 MCP 조회 도구 2종을 `797fdd2`에 구현하고 로컬에서 검증했다. `REQ-081` 리뷰 결과를 기다린다.
 
 ### 현재 작업 스트림
 - **`MS-3` (`v0.1` 에이전트) 완료:** `TASK-009`(`WS /ws/worker` + `dot-nexus agent` 데몬) `Done` → `TASK-010`(`AgentAdapter` 5종 + 프로세스/워크트리 격리) `Done` → `TASK-011`(`dot-nexus mcp` stdio 서버 + 10종 MCP 툴) `Done` → `TASK-012`(2단계 원자적 컨텍스트 핸드오프 + UI/CLI 연계) `Done` (`REQ-080` 0/0/0 사인오프). 다음 스트림: **`MS-4` (`v0.1` 완성 — `TASK-013`~`TASK-015`)**.
@@ -41,14 +41,14 @@
 
 | Task ID | 제목 | 담당 | 상태 | 마지막 갱신일 | 다음 액션 |
 |---|---|---|---|---|---|
-| `TASK-012` | 2단계 원자적 컨텍스트 핸드오프(`generation` 귀속 · `turn_count_in_gen` 초기화 · ACK 멱등 재응답 · `.cowork/` 연계) 구현 | AI | Done | 2026-12-08 | `REQ-080` 통과 권고(0/0/0 · 기준점 `717bb08` 전진 · Rust 292/292 · Web 32/32 · 양 feature `fmt`/`clippy` 경고 0건) 수락 — `MS-3` 완료, 다음 `TASK-013` 착수 대기 |
-| `TASK-013` | 스레드 기반 `개별 응답(Parallel Ask)` · 전 경로 `BlindGuard`(프롬프트/REST/MCP/WS) · MCP 스레드 2종 툴(`list_threads`/`read_thread`) 구현 | AI | Planned | 2026-12-08 | `MS-4` 첫 작업 — 신규 개발 세션(`f12d4963`, Codex) 착수 및 신규 리뷰 세션(`a4475eba`, Antigravity) 독립 검증 예정 |
+| `TASK-012` | 2단계 원자적 컨텍스트 핸드오프(`generation` 귀속 · `turn_count_in_gen` 초기화 · ACK 멱등 재응답 · `.cowork/` 연계) 구현 | AI | Done | 2026-12-08 | `REQ-080` 통과 권고(0/0/0 · 기준점 `717bb08` 전진 · Rust 292/292 · Web 32/32 · 양 feature `fmt`/`clippy` 경고 0건) 수락 및 `MS-3` 완료 |
+| `TASK-013` | 스레드 기반 `개별 응답(Parallel Ask)` · 전 경로 `BlindGuard`(프롬프트/REST/MCP/WS) · MCP 스레드 2종 툴(`list_threads`/`read_thread`) 구현 | AI | Review | 2026-12-08 | 구현·검증 `797fdd2`. 리뷰 세션(`a4475eba`, Antigravity)에서 `REQ-081` 결과 수신 후 반입 |
 
 ---
 
 ## 다음 시작점
 
-1. **`MS-4` 첫 작업 `TASK-013`(스레드 기반 `개별 응답(Parallel Ask)` · 전 경로 `BlindGuard` · MCP 스레드 2종 툴 `list_threads`/`read_thread`) 착수:** `TASK-012`(`REQ-080` 0/0/0 사인오프 · 기준점 `717bb08` 전진) 및 `MS-3` 마감을 완료했다. **역할 교체 이후 개발 세션(`orca_session_id:f12d4963-e008-41da-bd9a-66091298f2a9`, Codex, `dot-nexus` `main`)이 `TASK-013`을 구현하고, 독립 리뷰 세션(`orca_session_id:a4475eba-f97c-4663-b175-2f3b1d363856`, Antigravity, `dot-nexus-review` `sage/reviews`)이 `REQ-081`부터 독립 리뷰를 수행한다.**
+1. **`REQ-081` 리뷰 결과 수신 및 반입.** 구현 기준 `797fdd2`에서 기본 구성과 `--no-default-features` 각각 코어 129개, 에이전트 86개, MCP 55개, CLI 14개, 프로토콜 10개가 통과했다. 양 구성 Clippy 경고 0건, Web Vitest 33개, 내장 Web 번들 서빙을 확인했다. 하트비트 지표 역행을 재현하고 수정했다. 실제 브라우저 조작은 미확인이다. 착수 전부터 있던 `my_state.md` 변경은 보존했다.
 2. **리뷰 왕복 자동화(Orca):** `REQ-NNN` 커밋·푸시 후 활성 리뷰어 세션(`orca_session_id:a4475eba-f97c-4663-b175-2f3b1d363856`, `dot-nexus-review` `sage/reviews`)에게 `orca.exe orchestration send --to "orca_session_id:a4475eba-f97c-4663-b175-2f3b1d363856" --type question --body-file <파일>`로 리뷰를 요청하고, 응답 수신 후 `uv run --no-project python .cowork/tools/review.py pull`로 보고서를 반입한다. (기존 `TASK-012`까지 담당한 개발 세션 `2fd63797` 및 리뷰 세션 `a47b8229`는 `MS-3` 마감과 함께 종료한다.)
 
 ### 이번 작업에서 다음에 읽을 문서
@@ -65,7 +65,7 @@
 
 | ID | 항목 | 트리거 | 관련 | 출처 |
 |---|---|---|---|---|
-| T1 | 미설치 CLI(`codex`, `gemini`, `agy`) 및 로컬 LLM 실기기 실측 | 대상 CLI 설치 머신 또는 로컬 LLM(Ollama/vLLM) 테스트 환경 확보 시 | `RSK-001`, `DEP-001` | `session_2026-11-25_001.md` |
+| T1 | CLI(`codex`, `gemini`, `agy`) 및 로컬 LLM 실기기 실측. 이 PC의 `agy.exe`는 확인했고 실행·세션 재개 실측은 대기 중 | 대상 CLI 설치 머신 또는 로컬 LLM(Ollama/vLLM) 테스트 환경 확보 시 | `RSK-001`, `DEP-001` | `session_2026-11-25_001.md` |
 | T2 | **[완료 — 2026-11-29]** `nexus-core`/`nexus-cli` `default = ["embedded-ui"]` Cargo feature 분리 및 `web/dist` 부재 시 `--no-default-features` 독립 빌드·테스트 검증 완료 (`TASK-005`) | 해소 완료 | `TASK-005`, `ADR-001`, `FR-013`, `B2` | `session_2026-11-27_001.md` |
 | T3 | GitHub Actions `macos-latest` CI·릴리즈 매트릭스(`aarch64-apple-darwin` 네이티브 빌드·테스트 및 `x86_64-apple-darwin` 교차 빌드·릴리즈 아티팩트 검증) 구성 | `TASK-015`(`v0.1` 크로스 플랫폼 CI·릴리즈 게이트) 착수 시 | `TASK-015`, `NFR-004`, `RSK-004`, `DEC-020` | 2026-11-28 Human 요청 |
 
