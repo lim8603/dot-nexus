@@ -649,6 +649,11 @@ impl AgentAdapter for ClaudeCodeAdapter {
         true
     }
 
+    fn persists_sessions_durably(&self) -> bool {
+        // Claude Code CLI persists conversation sessions on disk and resumes via `--resume`.
+        true
+    }
+
     async fn invoke(
         &self,
         req: AdapterInvokeRequest,

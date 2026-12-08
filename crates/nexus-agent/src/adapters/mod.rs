@@ -20,14 +20,29 @@ use crate::daemon::AgentDaemonConfig;
 /// Resolves a deterministic, durable default session store directory for `OpenAiCompatibleAdapter`
 /// strictly outside both `.nexus/` and `--worktree`, keyed by `(worker_id, canonical_worktree)`
 /// so daemon restarts recover Phase 2 bootstrap history automatically even when
-/// `--session-store-dir` is omitted (`REQ-074 R1`).
-#[must_use]
-pub fn default_openai_session_store_dir(worker_id: &str, worktree_path: &Path) -> PathBuf {
-    let base = default_local_agent_state_root().join("agent_sessions");
-    let canonical_key = std::fs::canonicalize(worktree_path)
-        .unwrap_or_else(|_| worktree_path.to_path_buf())
-        .to_string_lossy()
-        .into_owned();
+/// `--session-store-dir` is omitted (`REQ-074 R1`, `REQ-075 R5`).
+///
+/// Validates the resolved path (canonicalizing the nearest existing ancestor) against
+/// `worktree_path` and `.nexus/`. If every platform candidate state root overlaps with the
+/// worktree or `.nexus/`, returns a validation error instructing the operator to pass an
+/// isolated `--session-store-dir`.
+pub fn default_openai_session_store_dir(
+    worker_id: &str,
+    worktree_path: &Path,
+) -> Result<PathBuf, DomainError> {
+    let roots = default_local_agent_state_roots();
+    resolve_default_openai_session_store_dir_with_roots(worker_id, worktree_path, &roots)
+}
+
+/// Deterministic helper accepting explicit candidate state roots for testing and platform
+/// fallback selection (`REQ-075 R5`).
+pub fn resolve_default_openai_session_store_dir_with_roots(
+    worker_id: &str,
+    worktree_path: &Path,
+    candidate_roots: &[PathBuf],
+) -> Result<PathBuf, DomainError> {
+    let canonical_wt = canonicalize_best_effort(worktree_path);
+    let canonical_key = canonical_wt.to_string_lossy().into_owned();
     let digest = Sha256::digest(canonical_key.as_bytes());
     let short_hash: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
     let safe_worker: String = worker_id
@@ -45,15 +60,110 @@ pub fn default_openai_session_store_dir(worker_id: &str, worktree_path: &Path) -
     } else {
         format!("{safe_worker}-{short_hash}")
     };
-    base.join(dir_name)
+
+    for root in candidate_roots {
+        if root.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = root.join("agent_sessions").join(&dir_name);
+        if is_session_store_outside_worktree_and_nexus(&candidate, &canonical_wt) {
+            return Ok(candidate);
+        }
+    }
+
+    Err(DomainError::validation(format!(
+        "Cannot place default OpenAI session store outside worktree '{}' and '.nexus/': every default state root overlaps with the worktree. Specify an isolated --session-store-dir explicitly.",
+        worktree_path.display()
+    )))
 }
 
-fn default_local_agent_state_root() -> PathBuf {
+/// Returns `true` ONLY when `candidate` (canonicalized via its nearest existing ancestor) is
+/// strictly outside `worktree_path` (neither inside nor an ancestor of it) and contains no
+/// `.nexus` path component (`REQ-075 R5`).
+#[must_use]
+pub fn is_session_store_outside_worktree_and_nexus(candidate: &Path, worktree_path: &Path) -> bool {
+    let cand_canon = canonicalize_best_effort(candidate);
+    let wt_canon = canonicalize_best_effort(worktree_path);
+    if path_starts_with_os(&cand_canon, &wt_canon) || path_starts_with_os(&wt_canon, &cand_canon) {
+        return false;
+    }
+    if cand_canon.components().any(|c| {
+        c.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(".nexus")
+    }) {
+        return false;
+    }
+    true
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    let abs = if path.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let mut cur = abs.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut out = canon;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        let Some(name) = cur.file_name() else {
+            return abs;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return abs;
+        };
+        cur = parent;
+    }
+}
+
+fn path_starts_with_os(child: &Path, parent: &Path) -> bool {
+    let mut child_comps = child.components();
+    for p_comp in parent.components() {
+        let Some(c_comp) = child_comps.next() else {
+            return false;
+        };
+        #[cfg(windows)]
+        {
+            if !c_comp
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&p_comp.as_os_str().to_string_lossy())
+            {
+                return false;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if c_comp != p_comp {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn default_local_agent_state_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
     #[cfg(windows)]
     {
         if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
             if !local_app_data.is_empty() {
-                return PathBuf::from(local_app_data).join("dot-nexus");
+                roots.push(PathBuf::from(local_app_data).join("dot-nexus"));
+            }
+        }
+        if let Some(app_data) = std::env::var_os("APPDATA") {
+            if !app_data.is_empty() {
+                roots.push(PathBuf::from(app_data).join("dot-nexus"));
             }
         }
     }
@@ -61,19 +171,23 @@ fn default_local_agent_state_root() -> PathBuf {
     {
         if let Some(xdg_state) = std::env::var_os("XDG_STATE_HOME") {
             if !xdg_state.is_empty() {
-                return PathBuf::from(xdg_state).join("dot-nexus");
+                roots.push(PathBuf::from(xdg_state).join("dot-nexus"));
             }
         }
         if let Some(home) = std::env::var_os("HOME") {
             if !home.is_empty() {
-                return PathBuf::from(home)
-                    .join(".local")
-                    .join("state")
-                    .join("dot-nexus");
+                roots.push(
+                    PathBuf::from(home)
+                        .join(".local")
+                        .join("state")
+                        .join("dot-nexus"),
+                );
             }
         }
+        roots.push(PathBuf::from("/var/tmp").join("dot-nexus-agent-state"));
     }
-    std::env::temp_dir().join("dot-nexus-agent-state")
+    roots.push(std::env::temp_dir().join("dot-nexus-agent-state"));
+    roots
 }
 
 pub use claude_code::{ClaudeCodeAdapter, ClaudeCodeConfig, DEFAULT_CLAUDE_MODEL_ID};
@@ -341,9 +455,22 @@ pub fn build_adapter(config: &AgentDaemonConfig) -> Result<Arc<dyn AgentAdapter>
             })?;
             let model_id =
                 explicit_model.unwrap_or_else(|| DEFAULT_OPENAI_COMPAT_MODEL_ID.to_owned());
-            let session_store_dir = config.session_store_dir.clone().unwrap_or_else(|| {
-                default_openai_session_store_dir(&config.worker_id, &config.worktree_path)
-            });
+            let session_store_dir = match config.session_store_dir.clone() {
+                Some(explicit) => {
+                    if !is_session_store_outside_worktree_and_nexus(
+                        &explicit,
+                        &config.worktree_path,
+                    ) {
+                        return Err(DomainError::validation(format!(
+                            "--session-store-dir '{}' must be strictly outside --worktree '{}' and '.nexus/'.",
+                            explicit.display(),
+                            config.worktree_path.display()
+                        )));
+                    }
+                    explicit
+                }
+                None => default_openai_session_store_dir(&config.worker_id, &config.worktree_path)?,
+            };
             let adapter = OpenAiCompatibleAdapter::try_new(OpenAiCompatibleConfig {
                 base_url,
                 model_id,
@@ -378,6 +505,7 @@ pub fn build_adapter(config: &AgentDaemonConfig) -> Result<Arc<dyn AgentAdapter>
                 stdin_mode,
                 readonly_sandbox_command,
                 extra_env: Vec::new(),
+                durable_sessions: config.generic_durable_sessions,
                 ..GenericCommandConfig::new("", Vec::new())
             })?;
             Ok(Arc::new(adapter))
@@ -476,5 +604,49 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn default_openai_session_store_dir_enforces_isolation_outside_worktree_and_nexus_r5() {
+        let base = std::env::temp_dir().join(format!(
+            "dnx-r5-store-iso-{}",
+            nexus_protocol::new_uuid_v7()
+        ));
+        let worktree = base.join("wt");
+        let overlapping_root = worktree.join(".local").join("state").join("dot-nexus");
+        let nexus_root = base.join(".nexus").join("state");
+        let isolated_root = base.join("isolated-state").join("dot-nexus");
+        std::fs::create_dir_all(&worktree).expect("create worktree");
+        std::fs::create_dir_all(&isolated_root).expect("create isolated root");
+
+        // 1. Overlapping root inside worktree and `.nexus` root are both skipped in favor of
+        //    the isolated root; non-existent subdirectories under `worktree` still canonicalize
+        //    via nearest existing ancestor (`REQ-075 R5`).
+        let chosen = super::resolve_default_openai_session_store_dir_with_roots(
+            "w-oai-r5",
+            &worktree,
+            &[
+                overlapping_root.clone(),
+                nexus_root.clone(),
+                isolated_root.clone(),
+            ],
+        )
+        .expect("should pick isolated root");
+        assert!(chosen.starts_with(&isolated_root));
+        assert!(super::is_session_store_outside_worktree_and_nexus(
+            &chosen, &worktree
+        ));
+
+        // 2. When every candidate root overlaps with the worktree or `.nexus/`, fail closed with
+        //    a clear validation error instead of writing history into the worktree.
+        let err = super::resolve_default_openai_session_store_dir_with_roots(
+            "w-oai-r5",
+            &worktree,
+            &[overlapping_root, nexus_root, worktree.clone()],
+        )
+        .expect_err("must reject overlapping roots");
+        assert_eq!(err.code, nexus_protocol::ErrorCode::ErrValidation);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

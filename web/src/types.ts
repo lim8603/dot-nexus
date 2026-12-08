@@ -150,6 +150,7 @@ export interface WorkerSummary {
   host_name: string;
   skills: string[];
   handoff_requested?: boolean;
+  handoff_requested_id?: string | null;
 }
 
 export type HandoffTriggerKind = "manual" | "boundary" | "threshold";

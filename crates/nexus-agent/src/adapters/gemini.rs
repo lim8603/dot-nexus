@@ -346,6 +346,11 @@ impl AgentAdapter for GeminiAdapter {
         true
     }
 
+    fn persists_sessions_durably(&self) -> bool {
+        // Gemini CLI persists session transcripts on disk and resumes via `--resume`.
+        true
+    }
+
     async fn invoke(
         &self,
         req: AdapterInvokeRequest,

@@ -87,11 +87,14 @@ pub trait AgentAdapter: Send + Sync {
     /// via CLI/API policy or an OS sandbox wrapper (`REQ-003 R1`).
     fn supports_enforced_readonly_plan(&self) -> bool;
 
-    /// Returns `true` when committed session history survives daemon process restarts (e.g.,
-    /// external CLI session store or disk-backed `OpenAiCompatibleAdapter` session store,
-    /// `REQ-074 R1`).
+    /// Returns `true` ONLY when committed session history survives daemon process restarts (e.g.,
+    /// external CLI session store, disk-backed `OpenAiCompatibleAdapter` session store, or a
+    /// `GenericCommandAdapter` explicitly configured with `durable_sessions = true`).
+    ///
+    /// Defaults to `false` (fail-closed) so custom/in-memory/stateless adapters cannot advance the
+    /// hub's authoritative generation without durable bootstrap recovery (`REQ-074 R1`, `REQ-075 R2`).
     fn persists_sessions_durably(&self) -> bool {
-        true
+        false
     }
 
     /// Actively verifies runtime capabilities (such as read-only sandbox enforcement on the

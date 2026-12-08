@@ -435,8 +435,18 @@ function applyHandoffStatusUpdate(
   const next = { ...workerHandoffStates.value };
   if (status === "scheduled" || status === "pending") {
     next[workerId] = { handoff_id: handoffId, status };
-  } else if (!next[workerId] || next[workerId].handoff_id === handoffId) {
-    delete next[workerId];
+  } else {
+    const existing = next[workerId];
+    const latestWorker = workers.value.find((w) => w.worker_id === workerId);
+    const supersededByServer =
+      latestWorker !== undefined &&
+      (!latestWorker.handoff_requested ||
+        (latestWorker.handoff_requested_id != null &&
+          existing !== undefined &&
+          latestWorker.handoff_requested_id !== existing.handoff_id));
+    if (!existing || existing.handoff_id === handoffId || supersededByServer) {
+      delete next[workerId];
+    }
   }
   workerHandoffStates.value = next;
   return true;
@@ -809,6 +819,17 @@ export function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void 
         const copy = list.slice();
         copy[idx] = updated;
         workers.value = copy;
+      }
+      const existingHandoff = workerHandoffStates.value[updated.worker_id];
+      if (
+        existingHandoff &&
+        (!updated.handoff_requested ||
+          (updated.handoff_requested_id != null &&
+            updated.handoff_requested_id !== existingHandoff.handoff_id))
+      ) {
+        const nextStates = { ...workerHandoffStates.value };
+        delete nextStates[updated.worker_id];
+        workerHandoffStates.value = nextStates;
       }
       break;
     }
@@ -1646,7 +1667,10 @@ export async function triggerWorkerHandoffAction(
     const supersededBySyncedWorker =
       workerSyncedSinceStart &&
       latestWorker !== undefined &&
-      (!latestWorker.handoff_requested || latestWorker.active_generation > res.from_generation);
+      (!latestWorker.handoff_requested ||
+        latestWorker.active_generation > res.from_generation ||
+        (latestWorker.handoff_requested_id != null &&
+          latestWorker.handoff_requested_id !== res.handoff_id));
     if (supersededBySyncedWorker) {
       return res;
     }
@@ -1654,7 +1678,9 @@ export async function triggerWorkerHandoffAction(
     if (applied) {
       if (!workerSyncedSinceStart) {
         workers.value = workers.value.map((w) =>
-          w.worker_id === workerId ? { ...w, handoff_requested: true } : w,
+          w.worker_id === workerId
+            ? { ...w, handoff_requested: true, handoff_requested_id: res.handoff_id }
+            : w,
         );
       }
       actionNotice.value =

@@ -406,8 +406,21 @@ async fn stale_generation_late_completion_and_heartbeat_isolation_r4() {
         other => panic!("expected dispatch.request, got {other:?}"),
     };
 
-    // Perform a direct two-phase handoff from generation #1 -> #2 while `old_run_id` is still open.
-    let hid = new_uuid_v7();
+    // Perform a two-phase handoff from generation #1 -> #2 while `old_run_id` is still open.
+    let trigger_res = state
+        .handoff
+        .trigger_handoff(
+            &admin_actor(),
+            "w-r4",
+            TriggerHandoffRequest {
+                trigger_kind: HandoffTriggerKind::Threshold,
+                note: None,
+                room_id: Some("general".to_owned()),
+            },
+        )
+        .await
+        .expect("reserve handoff");
+    let hid = trigger_res.handoff_id;
     send_worker_frame(
         &mut ws,
         &WorkerClientFrame::HandoffPhase1Saved {
@@ -937,7 +950,20 @@ async fn phase1_stale_connection_race_cannot_overwrite_or_delete_committed_summa
     let (mut ws2, reg2) = connect_and_register(&ws_url, &worker_tok, reg_payload).await;
     assert!(reg2.conn_epoch > reg1.conn_epoch);
 
-    let hid = new_uuid_v7();
+    let trigger_res = state
+        .handoff
+        .trigger_handoff(
+            &admin_actor(),
+            "w-r3",
+            TriggerHandoffRequest {
+                trigger_kind: HandoffTriggerKind::Manual,
+                note: None,
+                room_id: Some("general".to_owned()),
+            },
+        )
+        .await
+        .expect("reserve handoff for r3 race");
+    let hid = trigger_res.handoff_id;
     let rel_path = format!("handoffs/w-r3/{hid}.md");
     let authoritative_md = "## Goal\nLive conn #2 authoritative summary\n\n## Confirmed Decisions\nKEEP_ME_R3\n\n## Changed Files & State\na.rs\n\n## Open Tasks\nnone\n\n## Next Action\ncommit";
     let stale_md = "## Goal\nSTALE CONN #1 OVERWRITE ATTEMPT";
@@ -1626,6 +1652,248 @@ async fn threshold_reservation_metadata_commits_atomically_with_run_completed_in
         .expect("verify announcement room");
     assert_eq!(ops_anns, 1);
     assert_eq!(gen_anns, 0);
+
+    let _ = ws.close(None).await;
+    shutdown.cancel();
+    let _ = handle.await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn req075_r1_stale_deferred_task_cannot_retrigger_failed_reservation_or_corrupt_next_reservation()
+ {
+    let data_dir = make_temp_nexus_dir("dnx-handoff-req075-r1");
+    let (state, _http_base, ws_url, _admin_tok, worker_tok, shutdown, handle) =
+        start_test_hub(data_dir.clone()).await;
+    let worker_tok = worker_tok.expect("worker token");
+
+    let (mut ws, reg) = connect_and_register(
+        &ws_url,
+        &worker_tok,
+        sample_register("w-req075-r1", WorkerMode::Daemon),
+    )
+    .await;
+
+    // 1. Mention `@w-req075-r1` and complete the run with `request_handoff = true` so reservation
+    //    `A` is committed atomically in SQLite without dispatching yet.
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@w-req075-r1 hit threshold".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post mention");
+    let run_id = match next_worker_frame(&mut ws).await {
+        WorkerServerFrame::DispatchRequest(req) => req.run_id,
+        other => panic!("expected dispatch.request, got {other:?}"),
+    };
+    let identity = nexus_core::service::worker::WorkerSessionIdentity {
+        worker_id: "w-req075-r1".to_owned(),
+        connection_id: reg.connection_id.clone(),
+        conn_epoch: reg.conn_epoch,
+        mode: WorkerMode::Daemon,
+    };
+    let completed = state
+        .worker
+        .handle_run_completed(
+            &identity,
+            nexus_protocol::ws::RunCompletedPayload {
+                run_id,
+                conn_epoch: reg.conn_epoch,
+                generation: 1,
+                final_text: "threshold reached".to_owned(),
+                reasoning_text: None,
+                session_handle: Some("sess-gen-1".to_owned()),
+                usage: None,
+                context_pct: Some(85.0),
+                context_metric_kind: Some(ContextMetricKind::Exact),
+                request_handoff: true,
+            },
+        )
+        .await
+        .expect("handle_run_completed");
+    let reservation_a = completed
+        .threshold_handoff
+        .expect("atomic threshold reservation A");
+
+    // 2. Simulate TWO deferred dispatch tasks reading reservation A concurrently from SQLite,
+    //    pausing task #2 between SQLite read and outbound gate claim (`REQ-075 R1`).
+    let cand_1 = state
+        .handoff
+        .prepare_deferred_handoff_candidate("w-req075-r1")
+        .await
+        .expect("prepare cand_1")
+        .expect("cand_1 present");
+    let cand_2 = state
+        .handoff
+        .prepare_deferred_handoff_candidate("w-req075-r1")
+        .await
+        .expect("prepare cand_2")
+        .expect("cand_2 present");
+    assert_eq!(cand_1.handoff_id, reservation_a.handoff_id);
+    assert_eq!(cand_2.handoff_id, reservation_a.handoff_id);
+
+    // 3. Dispatch reservation A (either the live event subscriber already dispatched it or
+    //    `cand_1` dispatches it now); either way the worker MUST receive `handoff.trigger(A)`
+    //    exactly once.
+    let _sent_1 = state
+        .handoff
+        .finish_deferred_handoff_dispatch(cand_1)
+        .await
+        .expect("dispatch cand_1");
+    match next_worker_frame(&mut ws).await {
+        WorkerServerFrame::HandoffTrigger { handoff_id, .. } => {
+            assert_eq!(handoff_id, reservation_a.handoff_id);
+        }
+        other => panic!("expected handoff.trigger(A), got {other:?}"),
+    }
+
+    // 4. Before Phase 1 commits, reservation A fails and is acknowledged via `handoff.failed`.
+    state
+        .handoff
+        .handle_failed(
+            &identity,
+            reservation_a.handoff_id.clone(),
+            reg.conn_epoch,
+            1,
+            "Phase 1 definitively rejected".to_owned(),
+        )
+        .await
+        .expect("handle_failed(A)");
+
+    // Durable terminal `failed` row exists and `workers.handoff_requested` is cleared.
+    let (hreq_after_fail, status_a): (i64, String) = state
+        .store
+        .read({
+            let hid_a = reservation_a.handoff_id.clone();
+            move |conn| {
+                let hr: i64 = conn
+                    .query_row(
+                        "SELECT handoff_requested FROM workers WHERE worker_id = 'w-req075-r1'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .expect("worker hreq");
+                let st: String = conn
+                    .query_row(
+                        "SELECT status FROM handoffs WHERE handoff_id = ?1",
+                        [hid_a.as_str()],
+                        |r| r.get(0),
+                    )
+                    .expect("durable failed row for A");
+                Ok((hr, st))
+            }
+        })
+        .await
+        .expect("verify failed A");
+    assert_eq!(hreq_after_fail, 0);
+    assert_eq!(status_a, "failed");
+
+    // 5. Stale task #2 now resumes on the SAME connection & generation: MUST NOT re-enqueue
+    //    `handoff.trigger(A)` or resurrect `pending`.
+    let cand_2_for_b = cand_2.clone();
+    let sent_2 = state
+        .handoff
+        .finish_deferred_handoff_dispatch(cand_2)
+        .await
+        .expect("stale cand_2 must return Ok(false)");
+    assert!(
+        !sent_2,
+        "stale deferred task #2 MUST NOT re-trigger failed A"
+    );
+
+    // Late `handle_phase1_saved(A)` MUST ALSO be rejected with `ERR_HANDOFF_CONFLICT`.
+    let late_p1 = state
+        .handoff
+        .handle_phase1_saved(
+            &identity,
+            reservation_a.handoff_id.clone(),
+            reg.conn_epoch,
+            1,
+            format!("handoffs/w-req075-r1/{}.md", reservation_a.handoff_id),
+            false,
+            Some(HandoffTriggerKind::Threshold),
+            Some("## Goal\nG\n## Confirmed Decisions\nD\n## Changed Files & State\nC\n## Open Tasks\nO\n## Next Action\nN".to_owned()),
+            Some("general".to_owned()),
+        )
+        .await
+        .expect_err("late phase1 for failed A must fail");
+    assert_eq!(late_p1.code, ErrorCode::ErrHandoffConflict);
+
+    // 6. Variant: accept a NEW reservation `B` on the same generation `#1`, then resume stale A
+    //    and attempt late Phase 1 for A — B's reservation MUST stay intact!
+    let trigger_b = state
+        .handoff
+        .trigger_handoff(
+            &admin_actor(),
+            "w-req075-r1",
+            TriggerHandoffRequest {
+                trigger_kind: HandoffTriggerKind::Manual,
+                note: Some("reservation B".to_owned()),
+                room_id: Some("general".to_owned()),
+            },
+        )
+        .await
+        .expect("reserve B");
+    match next_worker_frame(&mut ws).await {
+        WorkerServerFrame::HandoffTrigger { handoff_id, .. } => {
+            assert_eq!(handoff_id, trigger_b.handoff_id);
+        }
+        other => panic!("expected handoff.trigger(B), got {other:?}"),
+    }
+
+    let sent_2_during_b = state
+        .handoff
+        .finish_deferred_handoff_dispatch(cand_2_for_b)
+        .await
+        .expect("stale cand_2 during B");
+    assert!(!sent_2_during_b);
+
+    let late_p1_during_b = state
+        .handoff
+        .handle_phase1_saved(
+            &identity,
+            reservation_a.handoff_id.clone(),
+            reg.conn_epoch,
+            1,
+            format!("handoffs/w-req075-r1/{}.md", reservation_a.handoff_id),
+            false,
+            Some(HandoffTriggerKind::Threshold),
+            Some("## Goal\nG\n## Confirmed Decisions\nD\n## Changed Files & State\nC\n## Open Tasks\nO\n## Next Action\nN".to_owned()),
+            Some("general".to_owned()),
+        )
+        .await
+        .expect_err("late phase1 for A during B must fail");
+    assert_eq!(late_p1_during_b.code, ErrorCode::ErrHandoffConflict);
+
+    // Verify B's reservation is completely untouched and exposed in `WorkerSummary.handoff_requested_id`.
+    let workers = state
+        .worker
+        .list_workers(&admin_actor())
+        .await
+        .expect("list workers");
+    let summary = workers
+        .iter()
+        .find(|w| w.worker_id == "w-req075-r1")
+        .expect("worker summary");
+    assert!(summary.handoff_requested);
+    assert_eq!(
+        summary.handoff_requested_id.as_deref(),
+        Some(trigger_b.handoff_id.as_str())
+    );
+
+    // Confirm no stray duplicate `handoff.trigger(A)` arrived on the WS stream.
+    let stray = tokio::time::timeout(Duration::from_millis(200), ws.next()).await;
+    assert!(
+        stray.is_err(),
+        "no stray handoff.trigger frame expected, got: {stray:?}"
+    );
 
     let _ = ws.close(None).await;
     shutdown.cancel();

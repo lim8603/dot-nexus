@@ -94,6 +94,10 @@ pub struct GenericCommandConfig {
     pub max_stdout_total_bytes: usize,
     /// Optional override for sandbox probe timeout (defaults to `5s`).
     pub sandbox_probe_timeout: Duration,
+    /// Explicitly declares that the wrapped command persists conversation history durably across
+    /// daemon restarts keyed by its returned `session_handle` (defaults to `false`, fail-closed,
+    /// `REQ-075 R2`).
+    pub durable_sessions: bool,
 }
 
 impl GenericCommandConfig {
@@ -111,6 +115,7 @@ impl GenericCommandConfig {
             max_reasoning_bytes: MAX_ADAPTER_REASONING_BYTES,
             max_stdout_total_bytes: DEFAULT_MAX_STDOUT_TOTAL_BYTES,
             sandbox_probe_timeout: SANDBOX_PROBE_TIMEOUT,
+            durable_sessions: false,
         }
     }
 }
@@ -594,6 +599,10 @@ impl AgentAdapter for GenericCommandAdapter {
             .lock()
             .ok()
             .is_some_and(|g| g.is_some())
+    }
+
+    fn persists_sessions_durably(&self) -> bool {
+        self.config.durable_sessions
     }
 
     async fn verify_runtime_capabilities(&self, worktree_path: &Path) -> Result<(), DomainError> {

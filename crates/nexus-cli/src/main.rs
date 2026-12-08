@@ -211,6 +211,9 @@ struct AgentArgs {
     /// Pass structured JSON envelope over stdin to `generic-command` instead of plain text.
     #[arg(long)]
     generic_json_stdin: bool,
+    /// Declare that a `generic-command` wrapper persists session history durably across restarts (`REQ-075 R2`).
+    #[arg(long)]
+    generic_durable_sessions: bool,
     /// Optional API key for `open-ai-compatible` servers (redacted in `Debug`).
     #[arg(long)]
     api_key: Option<SecretToken>,
@@ -612,6 +615,7 @@ async fn execute(command: Command) -> Result<(), DomainError> {
                 adapter_args,
                 readonly_sandbox_cmd,
                 generic_json_stdin,
+                generic_durable_sessions,
                 api_key,
                 context_window,
                 session_store_dir,
@@ -632,6 +636,7 @@ async fn execute(command: Command) -> Result<(), DomainError> {
             cfg.adapter_args = adapter_args;
             cfg.readonly_sandbox_command = readonly_sandbox_cmd;
             cfg.generic_json_stdin = generic_json_stdin;
+            cfg.generic_durable_sessions = generic_durable_sessions;
             cfg.openai_api_key = api_key;
             cfg.context_window_tokens = context_window;
             cfg.session_store_dir = session_store_dir;

@@ -557,6 +557,10 @@ pub struct WorkerSummary {
     /// Whether a two-phase context handoff is scheduled or currently in progress (`ADR-005`).
     #[serde(default)]
     pub handoff_requested: bool,
+    /// Active scheduled or pending handoff identifier when `handoff_requested` is `true`
+    /// (`REQ-075 R4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_requested_id: Option<String>,
 }
 
 /// Worker run history record DTO (`FR-016`).

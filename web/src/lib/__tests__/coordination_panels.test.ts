@@ -1180,4 +1180,141 @@ describe("TASK-008 UI panels jsdom rendering & RBAC enforcement", () => {
       container.remove();
     }
   });
+
+  it("ignores delayed A 202 when reconnect snapshot shows B on same generation and clears stale state after B completes (REQ-075 R4)", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    try {
+      me.value = ALICE;
+      rooms.value = [sampleRoom({ room_id: "general", name: "general" })];
+      activeRoomId.value = "general";
+      workers.value = [
+        sampleWorker({
+          worker_id: "w-claude",
+          status: "idle",
+          active_generation: 1,
+          handoff_requested: false,
+          handoff_requested_id: null,
+        }),
+      ];
+      workerHandoffStates.value = {};
+      actionNotice.value = null;
+
+      // Case 1: Reconnect snapshot reports reservation B (`handoff_requested_id: "hf-b"`) on
+      // the SAME generation #1 after A failed while WS was disconnected.
+      let resolveDelayedA!: (val: {
+        handoff_id: string;
+        status: string;
+        from_generation: number;
+      }) => void;
+      const pendingA = triggerWorkerHandoffAction(
+        "w-claude",
+        { trigger_kind: "manual", room_id: "general" },
+        () =>
+          new Promise((resolve) => {
+            resolveDelayedA = resolve;
+          }),
+      );
+
+      handleWsFrame(
+        {
+          type: "snapshot.init",
+          payload: {
+            me: ALICE,
+            humans_online: [],
+            rooms: [sampleRoom({ room_id: "general", name: "general" })],
+            workers: [
+              sampleWorker({
+                worker_id: "w-claude",
+                status: "idle",
+                active_generation: 1,
+                handoff_requested: true,
+                handoff_requested_id: "hf-b",
+              }),
+            ],
+            locks: [],
+            waiters: [],
+            kill_switch: { global: false, rooms: [], revision: 1 },
+            lock_revision: 1,
+          },
+        },
+        false,
+      );
+
+      // Delayed A 202 resolves now: MUST be ignored because `handoff_requested_id` is `"hf-b"`.
+      resolveDelayedA({ handoff_id: "hf-a", status: "pending", from_generation: 1 });
+      await pendingA;
+      expect(workerHandoffStates.value["w-claude"]).toBeUndefined();
+
+      // B finishes via `worker.updated(handoff_requested: false)` + `handoff.updated(completed)`.
+      handleWsFrame(
+        {
+          type: "worker.updated",
+          payload: sampleWorker({
+            worker_id: "w-claude",
+            status: "idle",
+            active_generation: 2,
+            context_pct: 0,
+            handoff_requested: false,
+            handoff_requested_id: null,
+          }),
+        },
+        false,
+      );
+      handleWsFrame(
+        {
+          type: "handoff.updated",
+          payload: { worker_id: "w-claude", handoff_id: "hf-b", status: "completed" },
+        },
+        false,
+      );
+
+      expect(workerHandoffStates.value["w-claude"]).toBeUndefined();
+      render(h(WorkersPanel, { onMentionInserted: vi.fn() }), container);
+      await flushMicrotasks();
+      const handoffBtn1 = Array.from(container.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes("Handoff"),
+      );
+      expect(handoffBtn1).toBeDefined();
+      expect(handoffBtn1?.disabled).toBe(false);
+
+      // Case 2: Defensive fallback even if a legacy snapshot omitted `handoff_requested_id` and
+      // local state held `hf-a-legacy`: `worker.updated(handoff_requested: false)` + `hf-b2`
+      // completion still purges `hf-a-legacy` so the button is never stuck disabled.
+      workerHandoffStates.value = {
+        "w-claude": { handoff_id: "hf-a-legacy", status: "pending" },
+      };
+      handleWsFrame(
+        {
+          type: "worker.updated",
+          payload: sampleWorker({
+            worker_id: "w-claude",
+            status: "idle",
+            active_generation: 2,
+            handoff_requested: false,
+            handoff_requested_id: null,
+          }),
+        },
+        false,
+      );
+      handleWsFrame(
+        {
+          type: "handoff.updated",
+          payload: { worker_id: "w-claude", handoff_id: "hf-b2", status: "completed" },
+        },
+        false,
+      );
+      expect(workerHandoffStates.value["w-claude"]).toBeUndefined();
+
+      render(h(WorkersPanel, { onMentionInserted: vi.fn() }), container);
+      await flushMicrotasks();
+      const handoffBtn2 = Array.from(container.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes("Handoff"),
+      );
+      expect(handoffBtn2?.disabled).toBe(false);
+    } finally {
+      render(null, container);
+      container.remove();
+    }
+  });
 });

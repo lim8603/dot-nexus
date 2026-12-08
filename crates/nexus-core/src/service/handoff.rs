@@ -64,7 +64,6 @@ Then open a fresh host session and paste the summary as your opening context.";
 struct ScheduledHandoff {
     handoff_id: String,
     trigger_kind: HandoffTriggerKind,
-    note: Option<String>,
     room_id: String,
     /// Connection ID to which `handoff.trigger` has already been dispatched, or `None` while
     /// deferred behind an active `Busy` run.
@@ -91,6 +90,31 @@ pub struct HandoffCommitOutcome {
     pub active_generation: u64,
     /// `true` when this commit was an idempotent ACK replay of an already-completed handoff.
     pub was_idempotent: bool,
+}
+
+/// Prepared deferred handoff candidate read from a single SQLite snapshot before serialized
+/// outbound gate re-verification and dispatch (`REQ-075 R1`).
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct DeferredHandoffCandidate {
+    /// Target worker identifier.
+    pub worker_id: String,
+    /// Worker connection identifier observed in the read snapshot.
+    pub connection_id: String,
+    /// Active generation observed in the read snapshot.
+    pub active_generation: u64,
+    /// Reserved handoff identifier.
+    pub handoff_id: String,
+    /// Trigger kind (`threshold`, `manual`, or `boundary`).
+    pub trigger_kind: HandoffTriggerKind,
+    /// Originating room identifier for context and completion announcement.
+    pub room_id: String,
+    /// Optional human/leader handoff note.
+    pub note: Option<String>,
+    /// Recent room context items loaded in the same snapshot.
+    pub recent_context: Vec<serde_json::Value>,
+    /// Previous completed handoff ID whose summary markdown may be attached.
+    pub previous_handoff_id: Option<String>,
 }
 
 /// Service coordinating `#N -> #N+1` generation handoffs and idempotent commit acknowledgements.
@@ -182,7 +206,6 @@ impl HandoffService {
         let worker_id_owned = worker_id.to_owned();
         let trigger_kind = req.trigger_kind;
         let note_tx = note.clone();
-        let note_post = note.clone();
         let handoff_id = new_uuid_v7();
         let handoff_id_tx = handoff_id.clone();
         let clock_tx = Arc::clone(&self.clock);
@@ -442,7 +465,6 @@ impl HandoffService {
                             ScheduledHandoff {
                                 handoff_id: commit.handoff_id.clone(),
                                 trigger_kind,
-                                note: note_post.clone(),
                                 room_id: commit.room_id.clone(),
                                 dispatched_connection_id: commit
                                     .immediate
@@ -479,7 +501,15 @@ impl HandoffService {
             };
             let sent = self
                 .dispatch
-                .enqueue_worker_frame(&commit.worker_id, &imm.connection_id, frame)
+                .enqueue_handoff_trigger_if_reserved(
+                    &commit.worker_id,
+                    &imm.connection_id,
+                    &commit.handoff_id,
+                    commit.from_generation,
+                    frame,
+                    || true,
+                    || {},
+                )
                 .await?;
             if !sent {
                 // Roll back the pre-Phase-1 flag so the worker is not wedged if the socket
@@ -507,29 +537,18 @@ impl HandoffService {
         })
     }
 
-    /// Dispatches a deferred (`Busy`-scheduled) `handoff.trigger` as soon as `worker_id` has zero
-    /// `running` executions and no persisted `pending` handoff yet (`ADR-005` §2).
-    ///
-    /// Returns `Ok(true)` when a `handoff.trigger` was enqueued onto the worker's outbound gate.
-    pub async fn dispatch_scheduled_if_idle(&self, worker_id: &str) -> Result<bool, DomainError> {
+    /// Reads a reserved pre-Phase-1 handoff candidate from a single SQLite snapshot (`REQ-075 R1`).
+    #[doc(hidden)]
+    pub async fn prepare_deferred_handoff_candidate(
+        &self,
+        worker_id: &str,
+    ) -> Result<Option<DeferredHandoffCandidate>, DomainError> {
         let worker_id_owned = worker_id.to_owned();
-
-        struct DeferredCandidate {
-            connection_id: String,
-            active_generation: u64,
-            handoff_id: String,
-            trigger_kind: HandoffTriggerKind,
-            room_id: String,
-            note: Option<String>,
-            recent_context: Vec<serde_json::Value>,
-            previous_handoff_id: Option<String>,
-        }
 
         // Read the reservation flag AND its atomically committed `(handoff_id, trigger_kind,
         // room_id, note)` metadata in ONE SQLite read snapshot so concurrent drain tasks NEVER
         // fall back to `#general` or `manual` (`REQ-074 R6`).
-        let candidate: Option<DeferredCandidate> = self
-            .store
+        self.store
             .read(move |conn| {
                 struct ReservedRow {
                     status: String,
@@ -574,6 +593,10 @@ impl HandoffService {
                 if row.status == "offline" || row.handoff_requested == 0 {
                     return Ok(None);
                 }
+                let Some(handoff_id) = row.handoff_requested_id.filter(|s| !s.trim().is_empty())
+                else {
+                    return Ok(None);
+                };
 
                 let has_running: bool = conn
                     .query_row(
@@ -603,10 +626,20 @@ impl HandoffService {
                     return Ok(None);
                 }
 
-                let handoff_id = row
-                    .handoff_requested_id
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(new_uuid_v7);
+                let id_exists: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM handoffs
+                             WHERE handoff_id = ?1
+                         )",
+                        params![handoff_id],
+                        |r| r.get::<_, i64>(0).map(|v| v != 0),
+                    )
+                    .map_err(map_sqlite_err)?;
+                if id_exists {
+                    return Ok(None);
+                }
+
                 let trigger_kind = parse_trigger_kind_opt(row.handoff_requested_kind.as_deref())
                     .unwrap_or(HandoffTriggerKind::Manual);
                 let room_id = row
@@ -619,7 +652,8 @@ impl HandoffService {
                 let previous_handoff_id =
                     query_latest_completed_handoff_id_in_tx(conn, &worker_id_owned)?;
 
-                Ok(Some(DeferredCandidate {
+                Ok(Some(DeferredHandoffCandidate {
+                    worker_id: worker_id_owned,
                     connection_id: conn_id,
                     active_generation: u64::try_from(row.active_generation).unwrap_or(1).max(1),
                     handoff_id,
@@ -630,74 +664,105 @@ impl HandoffService {
                     previous_handoff_id,
                 }))
             })
-            .await?;
+            .await
+    }
 
-        let Some(cand) = candidate else {
-            return Ok(false);
-        };
-
-        // Atomically claim dispatch ownership for `(worker_id, handoff_id, connection_id)` so
-        // concurrent completion/event handlers never emit duplicate `handoff.trigger` frames.
-        let claimed = {
-            let mut map = self
-                .scheduled
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let already_dispatched = map.get(worker_id).is_some_and(|e| {
-                e.handoff_id == cand.handoff_id
-                    && e.dispatched_connection_id.as_deref() == Some(cand.connection_id.as_str())
-            });
-            if already_dispatched {
-                return Ok(false);
-            }
-            let next_entry = ScheduledHandoff {
-                handoff_id: cand.handoff_id.clone(),
-                trigger_kind: cand.trigger_kind,
-                note: cand.note.clone(),
-                room_id: cand.room_id.clone(),
-                dispatched_connection_id: Some(cand.connection_id.clone()),
-            };
-            map.insert(worker_id.to_owned(), next_entry.clone());
-            next_entry
-        };
-
-        let previous_summary_md = if let Some(prev_id) = cand.previous_handoff_id {
-            self.read_summary_async(worker_id, &prev_id).await
+    /// Re-verifies a prepared deferred candidate inside `DispatchFence.read() ->
+    /// WorkerOutboundGate(worker_id) -> HubStore` before claiming in-memory dispatch ownership
+    /// and enqueuing `handoff.trigger` (`REQ-075 R1`).
+    #[doc(hidden)]
+    pub async fn finish_deferred_handoff_dispatch(
+        &self,
+        cand: DeferredHandoffCandidate,
+    ) -> Result<bool, DomainError> {
+        let previous_summary_md = if let Some(prev_id) = cand.previous_handoff_id.as_deref() {
+            self.read_summary_async(&cand.worker_id, prev_id).await
         } else {
             None
         };
         let frame = WorkerServerFrame::HandoffTrigger {
-            handoff_id: claimed.handoff_id.clone(),
-            trigger_kind: claimed.trigger_kind.as_str().to_owned(),
+            handoff_id: cand.handoff_id.clone(),
+            trigger_kind: cand.trigger_kind.as_str().to_owned(),
             from_generation: cand.active_generation,
-            note: claimed.note.clone(),
+            note: cand.note.clone(),
             recent_context: cand.recent_context,
             previous_summary_md,
         };
 
+        let scheduled_claim = Arc::clone(&self.scheduled);
+        let scheduled_rollback = Arc::clone(&self.scheduled);
+        let wid_claim = cand.worker_id.clone();
+        let wid_rollback = cand.worker_id.clone();
+        let hid_claim = cand.handoff_id.clone();
+        let hid_rollback = cand.handoff_id.clone();
+        let cid_claim = cand.connection_id.clone();
+        let kind_claim = cand.trigger_kind;
+        let room_claim = cand.room_id.clone();
+
         let sent = self
             .dispatch
-            .enqueue_worker_frame(worker_id, &cand.connection_id, frame)
+            .enqueue_handoff_trigger_if_reserved(
+                &cand.worker_id,
+                &cand.connection_id,
+                &cand.handoff_id,
+                cand.active_generation,
+                frame,
+                move || {
+                    let mut map = scheduled_claim
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let already_dispatched = map.get(&wid_claim).is_some_and(|e| {
+                        e.handoff_id == hid_claim
+                            && e.dispatched_connection_id.as_deref() == Some(cid_claim.as_str())
+                    });
+                    if already_dispatched {
+                        return false;
+                    }
+                    map.insert(
+                        wid_claim,
+                        ScheduledHandoff {
+                            handoff_id: hid_claim,
+                            trigger_kind: kind_claim,
+                            room_id: room_claim,
+                            dispatched_connection_id: Some(cid_claim),
+                        },
+                    );
+                    true
+                },
+                move || {
+                    let mut map = scheduled_rollback
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(entry) = map.get_mut(&wid_rollback) {
+                        if entry.handoff_id == hid_rollback {
+                            entry.dispatched_connection_id = None;
+                        }
+                    }
+                },
+            )
             .await?;
+
         if !sent {
-            let mut map = self
-                .scheduled
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(entry) = map.get_mut(worker_id) {
-                if entry.handoff_id == claimed.handoff_id {
-                    entry.dispatched_connection_id = None;
-                }
-            }
             return Ok(false);
         }
 
         self.events.publish(DomainEvent::HandoffUpdated {
-            worker_id: worker_id.to_owned(),
-            handoff_id: claimed.handoff_id,
+            worker_id: cand.worker_id,
+            handoff_id: cand.handoff_id,
             status: "pending".to_owned(),
         });
         Ok(true)
+    }
+
+    /// Dispatches a deferred (`Busy`-scheduled) `handoff.trigger` as soon as `worker_id` has zero
+    /// `running` executions and no persisted `pending` handoff yet (`ADR-005` §2).
+    ///
+    /// Returns `Ok(true)` when a `handoff.trigger` was enqueued onto the worker's outbound gate.
+    pub async fn dispatch_scheduled_if_idle(&self, worker_id: &str) -> Result<bool, DomainError> {
+        let Some(cand) = self.prepare_deferred_handoff_candidate(worker_id).await? else {
+            return Ok(false);
+        };
+        self.finish_deferred_handoff_dispatch(cand).await
     }
 
     /// Processes `handoff.phase1_saved` (`ADR-005` Phase 1, `interface_contract.md` §3.2):
@@ -751,24 +816,46 @@ impl HandoffService {
         let precheck = self
             .store
             .read(move |conn| -> Result<PreCheck, DomainError> {
-                let worker_row: Option<(String, Option<String>, i64, i64)> = conn
+                struct PreCheckWorkerRow {
+                    status: String,
+                    conn_id: Option<String>,
+                    conn_epoch: i64,
+                    active_gen_i: i64,
+                    handoff_req: i64,
+                    req_id: Option<String>,
+                }
+                let worker_row: Option<PreCheckWorkerRow> = conn
                     .query_row(
-                        "SELECT status, connection_id, conn_epoch, active_generation
+                        "SELECT status, connection_id, conn_epoch, active_generation,
+                                handoff_requested, handoff_requested_id
                          FROM workers
                          WHERE worker_id = ?1",
                         params![wid_pre],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        |r| {
+                            Ok(PreCheckWorkerRow {
+                                status: r.get(0)?,
+                                conn_id: r.get(1)?,
+                                conn_epoch: r.get(2)?,
+                                active_gen_i: r.get(3)?,
+                                handoff_req: r.get(4)?,
+                                req_id: r.get(5)?,
+                            })
+                        },
                     )
                     .optional()
                     .map_err(map_sqlite_err)?;
 
-                let active_gen = match worker_row {
-                    Some((status, Some(db_cid), db_epoch, active_gen_i))
-                        if status != "offline"
-                            && db_cid == cid_pre
-                            && u64::try_from(db_epoch).ok() == Some(conn_epoch) =>
+                let (active_gen, handoff_req_flag, db_req_id) = match worker_row {
+                    Some(row)
+                        if row.status != "offline"
+                            && row.conn_id.as_deref() == Some(cid_pre.as_str())
+                            && u64::try_from(row.conn_epoch).ok() == Some(conn_epoch) =>
                     {
-                        u64::try_from(active_gen_i).unwrap_or(1).max(1)
+                        (
+                            u64::try_from(row.active_gen_i).unwrap_or(1).max(1),
+                            row.handoff_req != 0,
+                            row.req_id,
+                        )
                     }
                     _ => {
                         return Err(DomainError::new(
@@ -814,6 +901,15 @@ impl HandoffService {
                         ErrorCode::ErrHandoffConflict,
                         format!(
                             "Active generation for '@{wid_pre}' is #{active_gen}, not #{from_generation}."
+                        ),
+                    ));
+                }
+
+                if !handoff_req_flag || db_req_id.as_deref() != Some(hid_pre.as_str()) {
+                    return Err(DomainError::new(
+                        ErrorCode::ErrHandoffConflict,
+                        format!(
+                            "Handoff '{hid_pre}' does not own an active reservation for '@{wid_pre}'."
                         ),
                     ));
                 }
@@ -900,23 +996,25 @@ impl HandoffService {
                     )?;
                     let now_str = format_utc_ts(clock_tx.now_utc());
 
-                    let (active_gen_i, db_req_id, db_req_kind, db_req_room): (
+                    let (active_gen_i, db_handoff_req, db_req_id, db_req_kind, db_req_room): (
+                        i64,
                         i64,
                         Option<String>,
                         Option<String>,
                         Option<String>,
                     ) = tx
                         .query_row(
-                            "SELECT active_generation, handoff_requested_id,
+                            "SELECT active_generation, handoff_requested, handoff_requested_id,
                                     handoff_requested_kind, handoff_requested_room_id
                              FROM workers
                              WHERE worker_id = ?1",
                             params![worker_id],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                         )
                         .map_err(map_sqlite_err)?;
                     let active_gen = u64::try_from(active_gen_i).unwrap_or(1).max(1);
-                    let db_matches = db_req_id.as_deref() == Some(handoff_id_tx.as_str());
+                    let db_matches = db_handoff_req != 0
+                        && db_req_id.as_deref() == Some(handoff_id_tx.as_str());
                     let resolved_trigger_kind = if db_matches {
                         parse_trigger_kind_opt(db_req_kind.as_deref())
                             .unwrap_or(fallback_trigger_kind)
@@ -972,6 +1070,18 @@ impl HandoffService {
                             ErrorCode::ErrHandoffConflict,
                             format!(
                                 "Active generation for '@{worker_id}' is #{active_gen}, not #{from_generation}."
+                            ),
+                        ));
+                    }
+
+                    // Bind brand-new `pending` creation strictly to the active reservation
+                    // ownership so late/stale triggers for a failed or superseded reservation
+                    // can never resurrect a `pending` row (`REQ-075 R1`).
+                    if !db_matches {
+                        return Err(DomainError::new(
+                            ErrorCode::ErrHandoffConflict,
+                            format!(
+                                "Handoff '{handoff_id_tx}' does not own an active reservation for '@{worker_id}'."
                             ),
                         ));
                     }
@@ -1510,20 +1620,44 @@ impl HandoffService {
                         // `db_status == "failed"`: idempotent retry; do NOT clear another handoff's
                         // `handoff_requested` reservation (`REQ-073 R5`).
                     } else {
-                        let db_req_id: Option<String> = tx
+                        struct ReservedFailRow {
+                            active_gen_i: i64,
+                            req_id: Option<String>,
+                            req_kind: Option<String>,
+                            req_room: Option<String>,
+                        }
+                        let req_row: Option<ReservedFailRow> = tx
                             .query_row(
-                                "SELECT handoff_requested_id
+                                "SELECT active_generation, handoff_requested_id,
+                                        handoff_requested_kind, handoff_requested_room_id
                                  FROM workers
                                  WHERE worker_id = ?1 AND handoff_requested != 0",
                                 params![worker_id],
-                                |r| r.get(0),
+                                |r| {
+                                    Ok(ReservedFailRow {
+                                        active_gen_i: r.get(0)?,
+                                        req_id: r.get(1)?,
+                                        req_kind: r.get(2)?,
+                                        req_room: r.get(3)?,
+                                    })
+                                },
                             )
                             .optional()
-                            .map_err(map_sqlite_err)?
-                            .flatten();
+                            .map_err(map_sqlite_err)?;
+                        let (db_active_gen_i, db_req_id, db_req_kind, db_req_room) = match req_row {
+                            Some(row) => (
+                                Some(row.active_gen_i),
+                                row.req_id,
+                                row.req_kind,
+                                row.req_room,
+                            ),
+                            None => (None, None, None, None),
+                        };
                         let reservation_matches = db_req_id.as_deref()
                             == Some(handoff_id_tx.as_str())
-                            || (db_req_id.is_none() && scheduled_matches);
+                            || (db_active_gen_i.is_some()
+                                && db_req_id.is_none()
+                                && scheduled_matches);
                         if reservation_matches {
                             let has_other_pending: bool = tx
                                 .query_row(
@@ -1536,6 +1670,45 @@ impl HandoffService {
                                 )
                                 .map_err(map_sqlite_err)?;
                             if !has_other_pending {
+                                // Persist a durable terminal `failed` row even for pre-Phase-1
+                                // failures so late deferred tasks or stale retries for the same
+                                // `handoff_id` can never re-trigger or resurrect it (`REQ-075 R1`).
+                                let rec_from_gen = db_active_gen_i
+                                    .and_then(|g| u64::try_from(g).ok())
+                                    .unwrap_or(from_generation)
+                                    .max(1);
+                                let rec_to_gen = rec_from_gen.saturating_add(1);
+                                let rec_kind = parse_trigger_kind_opt(db_req_kind.as_deref())
+                                    .unwrap_or(HandoffTriggerKind::Manual);
+                                let preferred_room = db_req_room
+                                    .filter(|r| !r.trim().is_empty())
+                                    .unwrap_or_else(|| DEFAULT_ROOM_ID.to_owned());
+                                let persisted_room_id =
+                                    resolve_announcement_room_in_tx(tx, &preferred_room)?
+                                        .unwrap_or_else(|| DEFAULT_ROOM_ID.to_owned());
+                                tx.execute(
+                                    "INSERT OR IGNORE INTO handoffs (
+                                        handoff_id, worker_id, from_generation, to_generation,
+                                        trigger_kind, status, summary_rel_path, cowork_linked,
+                                        room_id, announced_at, error_message, created_at, updated_at
+                                     ) VALUES (
+                                        ?1, ?2, ?3, ?4,
+                                        ?5, 'failed', '', 0,
+                                        ?6, NULL, ?7, ?8, ?8
+                                     )",
+                                    params![
+                                        handoff_id_tx,
+                                        worker_id,
+                                        i64::try_from(rec_from_gen).unwrap_or(1),
+                                        i64::try_from(rec_to_gen).unwrap_or(2),
+                                        rec_kind.as_str(),
+                                        persisted_room_id,
+                                        err_display,
+                                        now_str
+                                    ],
+                                )
+                                .map_err(map_sqlite_err)?;
+
                                 owns_reservation = true;
                                 emit_events = true;
                             }

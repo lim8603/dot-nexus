@@ -147,6 +147,9 @@ pub struct AgentDaemonConfig {
     pub readonly_sandbox_command: Vec<String>,
     /// When `true`, `generic_command` receives structured JSON over stdin instead of plain text.
     pub generic_json_stdin: bool,
+    /// Explicitly declares that a `generic_command` wrapper persists session history durably
+    /// across daemon restarts (`false` by default, fail-closed, `REQ-075 R2`).
+    pub generic_durable_sessions: bool,
     /// Optional API key for `openai_compatible` backends (redacted in `Debug`).
     pub openai_api_key: Option<SecretToken>,
     /// Optional context window size override (tokens) for exact context % calculation.
@@ -219,6 +222,7 @@ impl AgentDaemonConfig {
             adapter_args: Vec::new(),
             readonly_sandbox_command: Vec::new(),
             generic_json_stdin: false,
+            generic_durable_sessions: false,
             openai_api_key: None,
             context_window_tokens: None,
             session_store_dir: None,
@@ -1181,7 +1185,7 @@ impl DaemonRuntime {
                                 self.active_handoff = Some(ActiveHandoff::AwaitingFailedAck {
                                     handoff_id,
                                     from_generation,
-                                    error_message: "Adapter does not persist session history durably across restarts (configure session_store_dir); refusing to commit generation handoff.".to_owned(),
+                                    error_message: "Adapter does not declare durable session persistence across restarts (configure --session-store-dir for open-ai-compatible or --generic-durable-sessions for a durable generic-command wrapper); refusing to commit generation handoff.".to_owned(),
                                     sent_epoch: None,
                                     attempts_in_epoch: 0,
                                     next_retry_at: None,
@@ -3584,7 +3588,7 @@ async fn handle_local_handoff_event(
                     runtime.active_handoff = Some(ActiveHandoff::AwaitingFailedAck {
                         handoff_id,
                         from_generation,
-                        error_message: "Adapter does not persist session history durably across restarts (configure session_store_dir); refusing to commit generation handoff.".to_owned(),
+                        error_message: "Adapter does not declare durable session persistence across restarts (configure --session-store-dir for open-ai-compatible or --generic-durable-sessions for a durable generic-command wrapper); refusing to commit generation handoff.".to_owned(),
                         sent_epoch: None,
                         attempts_in_epoch: 0,
                         next_retry_at: None,

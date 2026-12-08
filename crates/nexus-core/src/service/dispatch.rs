@@ -1603,6 +1603,141 @@ impl DispatchService {
         Ok(gate.try_send_request(frame) == GateSendOutcome::Sent)
     }
 
+    /// Atomically verifies under `DispatchFence.read()` -> `WorkerOutboundGate(worker_id)` ->
+    /// `HubStore` that `handoff_id` is STILL the active reservation for `(worker_id,
+    /// expected_connection_id, expected_generation)` with zero `running` executions, zero
+    /// `pending` handoffs, and no existing `handoffs` row for `handoff_id` (`REQ-075 R1`).
+    ///
+    /// Only after SQLite re-verification succeeds does this call invoke `try_claim` (for
+    /// in-memory per-connection dispatch deduplication) and enqueue `frame` onto the worker's
+    /// single-FIFO outbound gate; if enqueue fails, `rollback_claim` is invoked before releasing
+    /// the gate lock.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enqueue_handoff_trigger_if_reserved<C, R>(
+        &self,
+        worker_id: &str,
+        expected_connection_id: &str,
+        handoff_id: &str,
+        expected_generation: u64,
+        frame: WorkerServerFrame,
+        try_claim: C,
+        rollback_claim: R,
+    ) -> Result<bool, DomainError>
+    where
+        C: FnOnce() -> bool,
+        R: FnOnce(),
+    {
+        let _fence_read = self.dispatch_fence.read().await;
+        let gate_arc = self.gates.gate_for(worker_id);
+        let mut gate = gate_arc.lock().await;
+        gate.harvest_dead_outbound();
+        if gate.active_connection_id() != Some(expected_connection_id) {
+            return Ok(false);
+        }
+
+        let wid = worker_id.to_owned();
+        let expected_cid = expected_connection_id.to_owned();
+        let hid = handoff_id.to_owned();
+        let still_valid: bool = self
+            .store
+            .read(move |conn| {
+                struct WorkerReservationCheck {
+                    status: String,
+                    conn_id: Option<String>,
+                    active_gen_i: i64,
+                    handoff_req: i64,
+                    req_id: Option<String>,
+                }
+                let row: Option<WorkerReservationCheck> = conn
+                    .query_row(
+                        "SELECT status, connection_id, active_generation,
+                                handoff_requested, handoff_requested_id
+                         FROM workers
+                         WHERE worker_id = ?1",
+                        params![wid],
+                        |r| {
+                            Ok(WorkerReservationCheck {
+                                status: r.get(0)?,
+                                conn_id: r.get(1)?,
+                                active_gen_i: r.get(2)?,
+                                handoff_req: r.get(3)?,
+                                req_id: r.get(4)?,
+                            })
+                        },
+                    )
+                    .optional()
+                    .map_err(map_sqlite_err)?;
+
+                let Some(row) = row else {
+                    return Ok(false);
+                };
+                if row.status == "offline"
+                    || row.conn_id.as_deref() != Some(expected_cid.as_str())
+                    || u64::try_from(row.active_gen_i).unwrap_or(1).max(1) != expected_generation
+                    || row.handoff_req == 0
+                    || row.req_id.as_deref() != Some(hid.as_str())
+                {
+                    return Ok(false);
+                }
+
+                let has_running: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM worker_runs
+                             WHERE worker_id = ?1 AND status = 'running'
+                         )",
+                        params![wid],
+                        |r| r.get::<_, i64>(0).map(|v| v != 0),
+                    )
+                    .map_err(map_sqlite_err)?;
+                if has_running {
+                    return Ok(false);
+                }
+
+                let has_pending: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM handoffs
+                             WHERE worker_id = ?1 AND status = 'pending'
+                         )",
+                        params![wid],
+                        |r| r.get::<_, i64>(0).map(|v| v != 0),
+                    )
+                    .map_err(map_sqlite_err)?;
+                if has_pending {
+                    return Ok(false);
+                }
+
+                let id_exists: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM handoffs
+                             WHERE handoff_id = ?1
+                         )",
+                        params![hid],
+                        |r| r.get::<_, i64>(0).map(|v| v != 0),
+                    )
+                    .map_err(map_sqlite_err)?;
+                Ok(!id_exists)
+            })
+            .await?;
+
+        if !still_valid {
+            return Ok(false);
+        }
+
+        if !try_claim() {
+            return Ok(false);
+        }
+
+        if gate.try_send_request(frame) != GateSendOutcome::Sent {
+            rollback_claim();
+            return Ok(false);
+        }
+
+        Ok(true)
+    }
+
     /// Cancels a single queued or running worker execution (`timeout` or `thread_cancelled`)
     /// under `DispatchFence.read()` -> `WorkerOutboundGate(worker_id)` -> `HubStore`
     /// (`ADR-006` §4, `interface_contract.md` §3.2).

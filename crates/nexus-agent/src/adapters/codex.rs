@@ -410,6 +410,11 @@ impl AgentAdapter for CodexAdapter {
         true
     }
 
+    fn persists_sessions_durably(&self) -> bool {
+        // Codex CLI persists thread state on disk and resumes via `codex exec resume`.
+        true
+    }
+
     async fn invoke(
         &self,
         req: AdapterInvokeRequest,

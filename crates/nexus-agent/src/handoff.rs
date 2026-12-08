@@ -298,9 +298,10 @@ pub fn normalize_handoff_summary(raw: &str, max_bytes: usize) -> String {
 }
 
 /// Validates a Phase 2 bootstrap adapter invocation result before persisting or committing it
-/// (`REQ-073 R4`, `REQ-074 R5`):
-/// - requires an explicit machine-parseable `HANDOFF_READY` acknowledgement on the first non-empty
-///   line (rejecting empty output, `HANDOFF_NOT_READY`, and unconfirmed freeform/failure replies),
+/// (`REQ-073 R4`, `REQ-074 R5`, `REQ-075 R3`):
+/// - requires the entire trimmed acknowledgement body to equal the exact single token
+///   `HANDOFF_READY` (rejecting empty output, `HANDOFF_NOT_READY`, trailing failure prose such as
+///   `HANDOFF_READY: ...`, and multi-line replies containing extra tokens),
 /// - requires a non-empty resumable `session_handle` (`<= 512` bytes, no control characters),
 /// - forbids reusing the previous generation's `session_handle`.
 pub fn validate_phase2_bootstrap_result(
@@ -340,36 +341,23 @@ pub fn validate_phase2_bootstrap_result(
 }
 
 fn parse_phase2_readiness_ack(final_text: &str) -> Result<(), String> {
-    let Some(first_line) = final_text.lines().map(str::trim).find(|l| !l.is_empty()) else {
+    let trimmed = final_text.trim();
+    if trimmed.is_empty() {
         return Err("Phase 2 bootstrap returned an empty acknowledgement body.".to_owned());
-    };
-    // Strip harmless leading markdown list/bold/code wrappers (e.g., `**HANDOFF_READY**: ...`).
-    let normalized = first_line.trim_start_matches(['`', '*', '_', '>', '-', ' ']);
-
-    if has_marker_prefix(normalized, HANDOFF_NOT_READY_MARKER) {
+    }
+    if trimmed == HANDOFF_READY_MARKER {
+        return Ok(());
+    }
+    if trimmed.starts_with(HANDOFF_NOT_READY_MARKER) {
         return Err(format!(
             "Phase 2 bootstrap explicitly reported not ready: {}",
-            truncate_utf8_clean(first_line, 240)
+            truncate_utf8_clean(trimmed, 240)
         ));
     }
-    if !has_marker_prefix(normalized, HANDOFF_READY_MARKER) {
-        return Err(format!(
-            "Phase 2 bootstrap reply did not begin with explicit `{HANDOFF_READY_MARKER}` confirmation: {}",
-            truncate_utf8_clean(first_line, 240)
-        ));
-    }
-    Ok(())
-}
-
-fn has_marker_prefix(line: &str, marker: &str) -> bool {
-    let Some(rest) = line.strip_prefix(marker) else {
-        return false;
-    };
-    let rest = rest.trim_start_matches(['`', '*', '_']);
-    match rest.chars().next() {
-        None => true,
-        Some(c) => c.is_whitespace() || matches!(c, ':' | '-' | '.' | '!' | ',' | ';'),
-    }
+    Err(format!(
+        "Phase 2 bootstrap reply must be the exact standalone token `{HANDOFF_READY_MARKER}` (no extra prose or lines): {}",
+        truncate_utf8_clean(trimmed, 240)
+    ))
 }
 
 fn match_required_heading_index(line: &str) -> Option<usize> {
@@ -524,9 +512,9 @@ pub fn build_phase2_bootstrap_prompt(
 
     out.push_str(
         "\nIf you have successfully loaded this handoff context and are ready to continue, \
-         start your reply with the exact token `HANDOFF_READY` (for example: \
-         `HANDOFF_READY: loaded handoff summary`). \
-         If you could not load the context or are not ready, start your reply with \
+         reply with ONLY the exact standalone token `HANDOFF_READY` (no extra text, punctuation, \
+         or additional lines). \
+         If you could not load the context or are not ready, reply with \
          `HANDOFF_NOT_READY: <reason>`.",
     );
     out
@@ -881,29 +869,26 @@ mod tests {
                 .is_err()
         );
         assert!(
+            super::validate_phase2_bootstrap_result(&make("HANDOFF_READY", None), Some("sess-1"))
+                .is_err()
+        );
+        assert!(
             super::validate_phase2_bootstrap_result(
-                &make("HANDOFF_READY: ok", None),
+                &make("HANDOFF_READY", Some("   ")),
                 Some("sess-1")
             )
             .is_err()
         );
         assert!(
             super::validate_phase2_bootstrap_result(
-                &make("HANDOFF_READY: ok", Some("   ")),
+                &make("HANDOFF_READY", Some("sess-1")),
                 Some("sess-1")
             )
             .is_err()
         );
         assert!(
             super::validate_phase2_bootstrap_result(
-                &make("HANDOFF_READY: ok", Some("sess-1")),
-                Some("sess-1")
-            )
-            .is_err()
-        );
-        assert!(
-            super::validate_phase2_bootstrap_result(
-                &make("HANDOFF_READY: ok", Some("bad\nhandle")),
+                &make("HANDOFF_READY", Some("bad\nhandle")),
                 Some("sess-1")
             )
             .is_err()
@@ -911,13 +896,14 @@ mod tests {
         let oversized = "x".repeat(513);
         assert!(
             super::validate_phase2_bootstrap_result(
-                &make("HANDOFF_READY: ok", Some(&oversized)),
+                &make("HANDOFF_READY", Some(&oversized)),
                 Some("sess-1")
             )
             .is_err()
         );
-        // R5: explicit not-ready, failure prose, or unconfirmed freeform text MUST be rejected
-        // even when a valid fresh session_handle is returned.
+        // REQ-074 R5 & REQ-075 R3: explicit not-ready, failure prose, trailing failure prose
+        // after `HANDOFF_READY:`, and multi-line replies MUST all be rejected even with a fresh
+        // session_handle.
         assert!(
             super::validate_phase2_bootstrap_result(
                 &make("HANDOFF_NOT_READY: summary unreadable", Some("sess-2")),
@@ -946,21 +932,40 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!(
+        assert!(
             super::validate_phase2_bootstrap_result(
-                &make("HANDOFF_READY: loaded gen #2", Some("  sess-2  ")),
+                &make(
+                    "HANDOFF_READY: 요약을 읽을 수 없어 준비되지 않았습니다.",
+                    Some("sess-2")
+                ),
                 Some("sess-1")
             )
-            .expect("valid explicit HANDOFF_READY result"),
-            "sess-2"
+            .is_err()
+        );
+        assert!(
+            super::validate_phase2_bootstrap_result(
+                &make(
+                    "HANDOFF_READY\nHANDOFF_NOT_READY: missing context",
+                    Some("sess-2")
+                ),
+                Some("sess-1")
+            )
+            .is_err()
+        );
+        assert!(
+            super::validate_phase2_bootstrap_result(
+                &make("**HANDOFF_READY** - context loaded", Some("sess-2")),
+                Some("sess-1")
+            )
+            .is_err()
         );
         assert_eq!(
             super::validate_phase2_bootstrap_result(
-                &make("**HANDOFF_READY** - context loaded", Some("sess-3")),
-                Some("sess-2")
+                &make("  HANDOFF_READY\n", Some("  sess-2  ")),
+                Some("sess-1")
             )
-            .expect("markdown-wrapped HANDOFF_READY"),
-            "sess-3"
+            .expect("exact standalone HANDOFF_READY token"),
+            "sess-2"
         );
     }
 }

@@ -137,6 +137,10 @@ impl AgentAdapter for HandoffMemoryAdapter {
         true
     }
 
+    fn persists_sessions_durably(&self) -> bool {
+        true
+    }
+
     async fn invoke(
         &self,
         req: AdapterInvokeRequest,
@@ -209,7 +213,7 @@ impl AgentAdapter for HandoffMemoryAdapter {
                 .unwrap()
                 .insert(fresh_handle.clone(), vec![req.prompt.clone()]);
             return Ok(AdapterInvokeResult {
-                final_text: "HANDOFF_READY: handoff context loaded and ready.".to_owned(),
+                final_text: "HANDOFF_READY".to_owned(),
                 reasoning_text: None,
                 session_handle: Some(fresh_handle),
                 usage: None,
@@ -895,7 +899,7 @@ async fn r1_openai_compatible_bootstrap_persists_before_commit_and_survives_cras
                  ## Next Action\nAnswer recall query from gen #2"
                     .to_owned()
             } else if last_user.contains("[Context Handoff Phase 2 Bootstrap") {
-                "HANDOFF_READY: loaded DECISION_OPENAI_R1_DURABLE into gen #2".to_owned()
+                "HANDOFF_READY".to_owned()
             } else if last_user.contains("VERIFY_R1_RECALL") {
                 if all_text.contains("DECISION_OPENAI_R1_DURABLE") {
                     "RECALLED_OK: DECISION_OPENAI_R1_DURABLE".to_owned()
@@ -1095,6 +1099,9 @@ async fn r1_bootstrap_persist_transient_failure_retries_before_handoff_commit() 
         fn supports_enforced_readonly_plan(&self) -> bool {
             true
         }
+        fn persists_sessions_durably(&self) -> bool {
+            self.inner.persists_sessions_durably()
+        }
         async fn invoke(
             &self,
             req: AdapterInvokeRequest,
@@ -1198,6 +1205,9 @@ async fn r2_threshold_handoff_serializes_queued_run_onto_new_generation() {
         }
         fn supports_enforced_readonly_plan(&self) -> bool {
             true
+        }
+        fn persists_sessions_durably(&self) -> bool {
+            self.inner.persists_sessions_durably()
         }
         async fn invoke(
             &self,
@@ -1401,7 +1411,7 @@ async fn r4_r5_phase2_missing_handle_fails_cleanly_via_failed_ack_and_drains_que
             if req.run_id.starts_with("handoff-bootstrap-") {
                 // Simulate plaintext GenericCommandAdapter returning `session_handle: None` (`R4`).
                 return Ok(AdapterInvokeResult {
-                    final_text: "HANDOFF_READY: plaintext ack without handle".to_owned(),
+                    final_text: "HANDOFF_READY".to_owned(),
                     reasoning_text: None,
                     session_handle: None,
                     usage: None,
@@ -1544,6 +1554,9 @@ async fn r6_threshold_handoff_inherits_previous_summary_snapshot_on_phase1_fallb
         }
         fn supports_enforced_readonly_plan(&self) -> bool {
             true
+        }
+        fn persists_sessions_durably(&self) -> bool {
+            self.inner.persists_sessions_durably()
         }
         async fn invoke(
             &self,
@@ -1708,7 +1721,7 @@ async fn req074_r1_default_openai_config_persists_bootstrap_across_restart_and_n
                  ## Next Action\nRecall decision"
                     .to_owned()
             } else if last_user.contains("[Context Handoff Phase 2 Bootstrap") {
-                "HANDOFF_READY: loaded DECISION_DEFAULT_OAI_R1".to_owned()
+                "HANDOFF_READY".to_owned()
             } else if last_user.contains("CHECK_DEFAULT_RECALL") {
                 if all_text.contains("DECISION_DEFAULT_OAI_R1") {
                     "DEFAULT_RECALL_OK: DECISION_DEFAULT_OAI_R1".to_owned()
@@ -1739,7 +1752,8 @@ async fn req074_r1_default_openai_config_persists_bootstrap_across_restart_and_n
         .await;
 
     let default_store_dir =
-        nexus_agent::adapters::default_openai_session_store_dir("w-oai-def", &worktree);
+        nexus_agent::adapters::default_openai_session_store_dir("w-oai-def", &worktree)
+            .expect("resolve default openai session store dir");
     let _ = std::fs::remove_dir_all(&default_store_dir);
 
     // Part A: `AgentDaemon::try_new(cfg)` with `session_store_dir: None` (exact CLI default).
@@ -1954,6 +1968,9 @@ async fn req074_r2_threshold_handoff_waits_for_pending_turn_session_commit_befor
         fn supports_enforced_readonly_plan(&self) -> bool {
             true
         }
+        fn persists_sessions_durably(&self) -> bool {
+            true
+        }
         async fn invoke(
             &self,
             req: AdapterInvokeRequest,
@@ -1991,7 +2008,7 @@ async fn req074_r2_threshold_handoff_waits_for_pending_turn_session_commit_befor
                     .unwrap()
                     .insert(req.run_id.clone(), (fresh.clone(), req.prompt.clone()));
                 return Ok(AdapterInvokeResult {
-                    final_text: "HANDOFF_READY: gen2 loaded".to_owned(),
+                    final_text: "HANDOFF_READY".to_owned(),
                     reasoning_text: None,
                     session_handle: Some(fresh),
                     usage: None,
@@ -2585,6 +2602,9 @@ async fn req074_r5_phase2_explicit_not_ready_prose_refuses_commit_and_keeps_gen1
         fn supports_enforced_readonly_plan(&self) -> bool {
             true
         }
+        fn persists_sessions_durably(&self) -> bool {
+            self.inner.persists_sessions_durably()
+        }
         async fn invoke(
             &self,
             req: AdapterInvokeRequest,
@@ -2696,4 +2716,453 @@ async fn req074_r5_phase2_explicit_not_ready_prose_refuses_commit_and_keeps_gen1
     let _ = hub_handle.await;
     let _ = std::fs::remove_dir_all(&data_dir);
     let _ = std::fs::remove_dir_all(&worktree);
+}
+
+#[tokio::test]
+async fn req075_r2_default_adapter_and_generic_command_fail_closed_without_durable_sessions() {
+    // Part A: An adapter that does NOT override `persists_sessions_durably()` inherits the
+    // fail-closed default (`false`) and MUST refuse `handoff.commit` even when Phase 2 returns
+    // `HANDOFF_READY` + a fresh handle (`REQ-075 R2`).
+    struct DefaultPersistenceInMemoryAdapter {
+        inner: HandoffMemoryAdapter,
+    }
+
+    #[async_trait]
+    impl AgentAdapter for DefaultPersistenceInMemoryAdapter {
+        fn kind(&self) -> AdapterKind {
+            AdapterKind::GenericCommand
+        }
+        fn model_id(&self) -> &str {
+            "in-memory-default"
+        }
+        fn supports_enforced_readonly_plan(&self) -> bool {
+            false
+        }
+        // Intentionally omits `persists_sessions_durably()` override!
+        async fn invoke(
+            &self,
+            req: AdapterInvokeRequest,
+            cancel: CancellationToken,
+            events: mpsc::Sender<AdapterEvent>,
+        ) -> Result<AdapterInvokeResult, AdapterError> {
+            self.inner.invoke(req, cancel, events).await
+        }
+    }
+
+    let data_dir = make_temp_dir("dnx-e2e-req075-r2-data");
+    let worktree = make_temp_dir("dnx-e2e-req075-r2-wt");
+    let (state, http_base, admin_tok, worker_tok, hub_shutdown, hub_handle) =
+        start_hub(data_dir.clone()).await;
+
+    let adapter = Arc::new(DefaultPersistenceInMemoryAdapter {
+        inner: HandoffMemoryAdapter::new(),
+    });
+    assert!(
+        !adapter.persists_sessions_durably(),
+        "default AgentAdapter::persists_sessions_durably MUST be false"
+    );
+
+    let mut cfg = AgentDaemonConfig::with_defaults(
+        &http_base,
+        "w-req075-r2",
+        AdapterKind::GenericCommand,
+        &worktree,
+    );
+    cfg.worker_token = Some(worker_tok);
+    let daemon = AgentDaemon::with_adapter(cfg, adapter as Arc<dyn AgentAdapter>);
+    let state_rx = daemon.subscribe_state();
+    let shutdown = CancellationToken::new();
+    let ds = shutdown.clone();
+    let d_clone = daemon.clone();
+    let dh = tokio::spawn(async move { d_clone.run_until(ds).await });
+
+    wait_until(Duration::from_secs(5), || async {
+        state_rx.borrow().connected
+    })
+    .await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{http_base}/api/v1/workers/w-req075-r2/handoff"))
+        .header("Authorization", format!("Bearer {}", admin_tok.expose()))
+        .json(&TriggerHandoffRequest::default())
+        .send()
+        .await
+        .expect("trigger handoff");
+    assert_eq!(resp.status(), reqwest::StatusCode::ACCEPTED);
+
+    wait_until(Duration::from_secs(8), || {
+        let st = Arc::clone(&state);
+        async move {
+            st.store
+                .read(|conn| {
+                    Ok(conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM handoffs WHERE worker_id = 'w-req075-r2' AND status = 'failed'",
+                            [],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .unwrap_or(0)
+                        == 1)
+                })
+                .await
+                .unwrap_or(false)
+        }
+    })
+    .await;
+
+    let (active_gen, hreq, ann_cnt): (i64, i64, i64) = state
+        .store
+        .read(|conn| {
+            let (g, r): (i64, i64) = conn
+                .query_row(
+                    "SELECT active_generation, handoff_requested FROM workers WHERE worker_id = 'w-req075-r2'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("worker");
+            let a: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE room_id = 'general' AND body_md LIKE '%핸드오프 완료%'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("ann");
+            Ok((g, r, a))
+        })
+        .await
+        .expect("verify r2");
+    assert_eq!(active_gen, 1, "non-durable adapter must keep gen #1");
+    assert_eq!(hreq, 0, "failed handoff must clear handoff_requested");
+    assert_eq!(ann_cnt, 0, "no completion announcement expected");
+
+    // Part B: `GenericCommandAdapter` built via `build_adapter` defaults to non-durable (`false`)
+    // and only declares `persists_sessions_durably() == true` when `generic_durable_sessions` is
+    // explicitly enabled.
+    let mut gen_default_cfg = AgentDaemonConfig::with_defaults(
+        &http_base,
+        "w-gen-default",
+        AdapterKind::GenericCommand,
+        &worktree,
+    );
+    gen_default_cfg.adapter_binary = Some(std::env::current_exe().expect("current exe"));
+    let default_generic = nexus_agent::adapters::build_adapter(&gen_default_cfg)
+        .expect("build default generic adapter");
+    assert!(!default_generic.persists_sessions_durably());
+
+    let mut gen_durable_cfg = gen_default_cfg;
+    gen_durable_cfg.generic_durable_sessions = true;
+    let durable_generic = nexus_agent::adapters::build_adapter(&gen_durable_cfg)
+        .expect("build durable generic adapter");
+    assert!(durable_generic.persists_sessions_durably());
+
+    shutdown.cancel();
+    let _ = dh.await;
+    hub_shutdown.cancel();
+    let _ = hub_handle.await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&worktree);
+}
+
+#[tokio::test]
+async fn req075_r3_phase2_ready_prefix_with_failure_prose_or_multiline_refuses_commit() {
+    struct MalformedReadyAdapter {
+        inner: HandoffMemoryAdapter,
+        reply_text: String,
+        bootstrap_started: Option<Arc<tokio::sync::Notify>>,
+        bootstrap_gate: Option<Arc<tokio::sync::Notify>>,
+        bootstrap_gated_once: AtomicBool,
+    }
+
+    #[async_trait]
+    impl AgentAdapter for MalformedReadyAdapter {
+        fn kind(&self) -> AdapterKind {
+            self.inner.kind()
+        }
+        fn model_id(&self) -> &str {
+            self.inner.model_id()
+        }
+        fn supports_enforced_readonly_plan(&self) -> bool {
+            true
+        }
+        fn persists_sessions_durably(&self) -> bool {
+            true
+        }
+        async fn invoke(
+            &self,
+            req: AdapterInvokeRequest,
+            cancel: CancellationToken,
+            events: mpsc::Sender<AdapterEvent>,
+        ) -> Result<AdapterInvokeResult, AdapterError> {
+            if req.run_id.starts_with("handoff-bootstrap-") {
+                if !self.bootstrap_gated_once.swap(true, Ordering::SeqCst) {
+                    if let Some(started) = &self.bootstrap_started {
+                        started.notify_one();
+                    }
+                    if let Some(gate) = &self.bootstrap_gate {
+                        gate.notified().await;
+                    }
+                }
+                return Ok(AdapterInvokeResult {
+                    final_text: self.reply_text.clone(),
+                    reasoning_text: None,
+                    session_handle: Some(format!("sess-bad-ready-{}", new_uuid_v7())),
+                    usage: None,
+                    context_metric: ContextMetric::Exact { pct: 5.0 },
+                });
+            }
+            self.inner.invoke(req, cancel, events).await
+        }
+    }
+
+    // Case A (Connected): `HANDOFF_READY: 요약을 읽을 수 없어 준비되지 않았습니다.` MUST be rejected.
+    {
+        let data_dir = make_temp_dir("dnx-e2e-req075-r3a-data");
+        let worktree = make_temp_dir("dnx-e2e-req075-r3a-wt");
+        let (state, http_base, admin_tok, worker_tok, hub_shutdown, hub_handle) =
+            start_hub(data_dir.clone()).await;
+
+        let adapter = Arc::new(MalformedReadyAdapter {
+            inner: HandoffMemoryAdapter::new(),
+            reply_text: "HANDOFF_READY: 요약을 읽을 수 없어 준비되지 않았습니다.".to_owned(),
+            bootstrap_started: None,
+            bootstrap_gate: None,
+            bootstrap_gated_once: AtomicBool::new(false),
+        });
+        let mut cfg = AgentDaemonConfig::with_defaults(
+            &http_base,
+            "w-req075-r3a",
+            AdapterKind::ClaudeCode,
+            &worktree,
+        );
+        cfg.worker_token = Some(worker_tok);
+        let daemon = AgentDaemon::with_adapter(cfg, adapter as Arc<dyn AgentAdapter>);
+        let state_rx = daemon.subscribe_state();
+        let shutdown = CancellationToken::new();
+        let ds = shutdown.clone();
+        let d_clone = daemon.clone();
+        let dh = tokio::spawn(async move { d_clone.run_until(ds).await });
+
+        wait_until(Duration::from_secs(5), || async {
+            state_rx.borrow().connected
+        })
+        .await;
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{http_base}/api/v1/workers/w-req075-r3a/handoff"))
+            .header("Authorization", format!("Bearer {}", admin_tok.expose()))
+            .json(&TriggerHandoffRequest::default())
+            .send()
+            .await
+            .expect("trigger handoff r3a");
+        assert_eq!(resp.status(), reqwest::StatusCode::ACCEPTED);
+
+        wait_until(Duration::from_secs(8), || {
+            let st = Arc::clone(&state);
+            async move {
+                st.store
+                    .read(|conn| {
+                        Ok(conn
+                            .query_row(
+                                "SELECT COUNT(*) FROM handoffs WHERE worker_id = 'w-req075-r3a' AND status = 'failed'",
+                                [],
+                                |r| r.get::<_, i64>(0),
+                            )
+                            .unwrap_or(0)
+                            == 1)
+                    })
+                    .await
+                    .unwrap_or(false)
+            }
+        })
+        .await;
+
+        let (active_gen, hreq, ann_cnt): (i64, i64, i64) = state
+            .store
+            .read(|conn| {
+                let (g, r): (i64, i64) = conn
+                    .query_row(
+                        "SELECT active_generation, handoff_requested FROM workers WHERE worker_id = 'w-req075-r3a'",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .expect("worker r3a");
+                let a: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM messages WHERE room_id = 'general' AND body_md LIKE '%핸드오프 완료%'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .expect("ann r3a");
+                Ok((g, r, a))
+            })
+            .await
+            .expect("verify r3a");
+        assert_eq!(active_gen, 1);
+        assert_eq!(hreq, 0);
+        assert_eq!(ann_cnt, 0);
+
+        shutdown.cancel();
+        let _ = dh.await;
+        hub_shutdown.cancel();
+        let _ = hub_handle.await;
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&worktree);
+    }
+
+    // Case B (Disconnected during Phase 2 -> reconnect): multi-line `HANDOFF_READY\nHANDOFF_NOT_READY`
+    // MUST also fail cleanly on reconnect without advancing generation or posting announcements.
+    {
+        let data_dir = make_temp_dir("dnx-e2e-req075-r3b-data");
+        let worktree = make_temp_dir("dnx-e2e-req075-r3b-wt");
+        let (state, http_base, admin_tok, worker_tok, hub_shutdown, hub_handle) =
+            start_hub(data_dir.clone()).await;
+
+        let hub_addr = http_base
+            .strip_prefix("http://")
+            .expect("http prefix")
+            .to_owned();
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        let proxy_url = format!("http://{proxy_addr}");
+        let drop_conn = Arc::new(tokio::sync::Notify::new());
+        let drop_conn_srv = Arc::clone(&drop_conn);
+        let proxy_shutdown = CancellationToken::new();
+        let ps = proxy_shutdown.clone();
+        let proxy_task = tokio::spawn(async move {
+            let mut conn_idx: usize = 0;
+            loop {
+                tokio::select! {
+                    () = ps.cancelled() => break,
+                    accept_res = proxy_listener.accept() => {
+                        let Ok((mut client_sock, _)) = accept_res else { break; };
+                        conn_idx += 1;
+                        let is_first = conn_idx == 1;
+                        let target = hub_addr.clone();
+                        let drop_sig = Arc::clone(&drop_conn_srv);
+                        tokio::spawn(async move {
+                            let Ok(mut server_sock) = tokio::net::TcpStream::connect(&target).await else {
+                                return;
+                            };
+                            if is_first {
+                                tokio::select! {
+                                    _ = tokio::io::copy_bidirectional(&mut client_sock, &mut server_sock) => {}
+                                    () = drop_sig.notified() => {}
+                                }
+                            } else {
+                                let _ = tokio::io::copy_bidirectional(&mut client_sock, &mut server_sock).await;
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        let bootstrap_started = Arc::new(tokio::sync::Notify::new());
+        let bootstrap_gate = Arc::new(tokio::sync::Notify::new());
+        let adapter = Arc::new(MalformedReadyAdapter {
+            inner: HandoffMemoryAdapter::new(),
+            reply_text: "HANDOFF_READY\nHANDOFF_NOT_READY: context missing".to_owned(),
+            bootstrap_started: Some(Arc::clone(&bootstrap_started)),
+            bootstrap_gate: Some(Arc::clone(&bootstrap_gate)),
+            bootstrap_gated_once: AtomicBool::new(false),
+        });
+        let mut cfg = AgentDaemonConfig::with_defaults(
+            &proxy_url,
+            "w-req075-r3b",
+            AdapterKind::ClaudeCode,
+            &worktree,
+        );
+        cfg.worker_token = Some(worker_tok);
+        cfg.reconnect_initial_backoff = Duration::from_millis(100);
+        cfg.reconnect_max_backoff = Duration::from_millis(250);
+        let daemon = AgentDaemon::with_adapter(cfg, adapter as Arc<dyn AgentAdapter>);
+        let state_rx = daemon.subscribe_state();
+        let shutdown = CancellationToken::new();
+        let ds = shutdown.clone();
+        let d_clone = daemon.clone();
+        let dh = tokio::spawn(async move { d_clone.run_until(ds).await });
+
+        wait_until(Duration::from_secs(5), || async {
+            state_rx.borrow().connected
+        })
+        .await;
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{http_base}/api/v1/workers/w-req075-r3b/handoff"))
+            .header("Authorization", format!("Bearer {}", admin_tok.expose()))
+            .json(&TriggerHandoffRequest::default())
+            .send()
+            .await
+            .expect("trigger handoff r3b");
+        assert_eq!(resp.status(), reqwest::StatusCode::ACCEPTED);
+
+        tokio::time::timeout(Duration::from_secs(5), bootstrap_started.notified())
+            .await
+            .expect("phase 2 started");
+        drop_conn.notify_one();
+        wait_until(Duration::from_secs(5), || async {
+            !state_rx.borrow().connected
+        })
+        .await;
+        bootstrap_gate.notify_one();
+
+        wait_until(Duration::from_secs(10), || {
+            let st = Arc::clone(&state);
+            async move {
+                st.store
+                    .read(|conn| {
+                        Ok(conn
+                            .query_row(
+                                "SELECT COUNT(*) FROM handoffs WHERE worker_id = 'w-req075-r3b' AND status = 'failed'",
+                                [],
+                                |r| r.get::<_, i64>(0),
+                            )
+                            .unwrap_or(0)
+                            == 1)
+                    })
+                    .await
+                    .unwrap_or(false)
+            }
+        })
+        .await;
+
+        let (active_gen, hreq, ann_cnt): (i64, i64, i64) = state
+            .store
+            .read(|conn| {
+                let (g, r): (i64, i64) = conn
+                    .query_row(
+                        "SELECT active_generation, handoff_requested FROM workers WHERE worker_id = 'w-req075-r3b'",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .expect("worker r3b");
+                let a: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM messages WHERE room_id = 'general' AND body_md LIKE '%핸드오프 완료%'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .expect("ann r3b");
+                Ok((g, r, a))
+            })
+            .await
+            .expect("verify r3b");
+        assert_eq!(active_gen, 1);
+        assert_eq!(hreq, 0);
+        assert_eq!(ann_cnt, 0);
+
+        shutdown.cancel();
+        let _ = dh.await;
+        proxy_shutdown.cancel();
+        let _ = proxy_task.await;
+        hub_shutdown.cancel();
+        let _ = hub_handle.await;
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&worktree);
+    }
 }

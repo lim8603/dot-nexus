@@ -2427,11 +2427,19 @@ pub(crate) fn query_all_workers(
 
     let mut stmt = conn
         .prepare(
-            "SELECT worker_id, display_name, mode, adapter_kind, model_id,
-                    supports_readonly_plan, status, active_generation,
-                    context_pct, context_metric_kind, host_name, handoff_requested
-             FROM workers
-             ORDER BY worker_id ASC",
+            "SELECT w.worker_id, w.display_name, w.mode, w.adapter_kind, w.model_id,
+                    w.supports_readonly_plan, w.status, w.active_generation,
+                    w.context_pct, w.context_metric_kind, w.host_name, w.handoff_requested,
+                    CASE WHEN w.handoff_requested != 0 THEN
+                        COALESCE(
+                            w.handoff_requested_id,
+                            (SELECT h.handoff_id FROM handoffs h
+                             WHERE h.worker_id = w.worker_id AND h.status = 'pending'
+                             LIMIT 1)
+                        )
+                    ELSE NULL END
+             FROM workers w
+             ORDER BY w.worker_id ASC",
         )
         .map_err(map_sqlite_err)?;
     let rows = stmt
@@ -2476,6 +2484,7 @@ pub(crate) fn query_all_workers(
                 host_name: r.get(10)?,
                 skills: Vec::new(),
                 handoff_requested: r.get::<_, i64>(11)? != 0,
+                handoff_requested_id: r.get::<_, Option<String>>(12)?,
             })
         })
         .map_err(map_sqlite_err)?;
@@ -2512,11 +2521,19 @@ pub(crate) fn query_worker_by_id(
 
     let worker = conn
         .query_row(
-            "SELECT worker_id, display_name, mode, adapter_kind, model_id,
-                    supports_readonly_plan, status, active_generation,
-                    context_pct, context_metric_kind, host_name, handoff_requested
-             FROM workers
-             WHERE worker_id = ?1",
+            "SELECT w.worker_id, w.display_name, w.mode, w.adapter_kind, w.model_id,
+                    w.supports_readonly_plan, w.status, w.active_generation,
+                    w.context_pct, w.context_metric_kind, w.host_name, w.handoff_requested,
+                    CASE WHEN w.handoff_requested != 0 THEN
+                        COALESCE(
+                            w.handoff_requested_id,
+                            (SELECT h.handoff_id FROM handoffs h
+                             WHERE h.worker_id = w.worker_id AND h.status = 'pending'
+                             LIMIT 1)
+                        )
+                    ELSE NULL END
+             FROM workers w
+             WHERE w.worker_id = ?1",
             params![worker_id],
             |r| {
                 let mode = match r.get::<_, String>(2)?.as_str() {
@@ -2558,6 +2575,7 @@ pub(crate) fn query_worker_by_id(
                     host_name: r.get(10)?,
                     skills: Vec::new(),
                     handoff_requested: r.get::<_, i64>(11)? != 0,
+                    handoff_requested_id: r.get::<_, Option<String>>(12)?,
                 })
             },
         )
