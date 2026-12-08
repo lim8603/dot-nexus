@@ -1089,4 +1089,95 @@ describe("TASK-008 UI panels jsdom rendering & RBAC enforcement", () => {
       container.remove();
     }
   });
+
+  it("ignores delayed POST /handoff 202 response even after reconnect snapshot.init arrives (REQ-074 R7)", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    try {
+      me.value = ALICE;
+      rooms.value = [sampleRoom({ room_id: "general", name: "general" })];
+      activeRoomId.value = "general";
+      workers.value = [
+        sampleWorker({
+          worker_id: "w-claude",
+          status: "idle",
+          active_generation: 1,
+          handoff_requested: false,
+        }),
+      ];
+      workerHandoffStates.value = {};
+      actionNotice.value = null;
+
+      let resolveDelayed202!: (val: {
+        handoff_id: string;
+        status: string;
+        from_generation: number;
+      }) => void;
+      const pendingAction = triggerWorkerHandoffAction(
+        "w-claude",
+        { trigger_kind: "manual", room_id: "general" },
+        () =>
+          new Promise((resolve) => {
+            resolveDelayed202 = resolve;
+          }),
+      );
+
+      // 1. WS delivers completion for `hf-resync-1`.
+      handleWsFrame(
+        {
+          type: "handoff.updated",
+          payload: { worker_id: "w-claude", handoff_id: "hf-resync-1", status: "completed" },
+        },
+        false,
+      );
+      expect(actionNotice.value).toBe("Context handoff completed for @w-claude.");
+
+      // 2. Before HTTP 202 resolves, WS reconnects and delivers a fresh `snapshot.init` showing
+      //    `active_generation: 2, handoff_requested: false`.
+      handleWsFrame(
+        {
+          type: "snapshot.init",
+          payload: {
+            me: ALICE,
+            humans_online: [],
+            rooms: [sampleRoom({ room_id: "general", name: "general" })],
+            workers: [
+              sampleWorker({
+                worker_id: "w-claude",
+                status: "idle",
+                active_generation: 2,
+                context_pct: 0,
+                handoff_requested: false,
+              }),
+            ],
+            locks: [],
+            waiters: [],
+            kill_switch: { global: false, rooms: [], revision: 1 },
+            lock_revision: 1,
+          },
+        },
+        false,
+      );
+
+      // 3. Delayed HTTP 202 now resolves: MUST NOT re-lock button or overwrite completion notice.
+      resolveDelayed202({ handoff_id: "hf-resync-1", status: "pending", from_generation: 1 });
+      await pendingAction;
+
+      expect(workerHandoffStates.value["w-claude"]).toBeUndefined();
+      expect(workers.value.find((w) => w.worker_id === "w-claude")?.active_generation).toBe(2);
+      expect(workers.value.find((w) => w.worker_id === "w-claude")?.handoff_requested).toBe(false);
+      expect(actionNotice.value).toBe("Context handoff completed for @w-claude.");
+
+      render(h(WorkersPanel, { onMentionInserted: vi.fn() }), container);
+      await flushMicrotasks();
+      const handoffBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes("Handoff"),
+      );
+      expect(handoffBtn).toBeDefined();
+      expect(handoffBtn?.disabled).toBe(false);
+    } finally {
+      render(null, container);
+      container.remove();
+    }
+  });
 });

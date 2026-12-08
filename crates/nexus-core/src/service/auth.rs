@@ -2586,6 +2586,10 @@ impl AuthService {
                         tx.execute(
                             "UPDATE workers
                              SET handoff_requested = 0,
+                                 handoff_requested_id = NULL,
+                                 handoff_requested_kind = NULL,
+                                 handoff_requested_room_id = NULL,
+                                 handoff_requested_note = NULL,
                                  updated_at = ?1
                              WHERE worker_id = ?2 AND handoff_requested != 0",
                             params![now_str, target_id],

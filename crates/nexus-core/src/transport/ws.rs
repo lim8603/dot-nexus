@@ -447,19 +447,10 @@ async fn serve_worker_socket(
                                     let rid = payload.run_id.clone();
                                     match state.worker.handle_run_completed(&session, payload).await
                                     {
-                                        Ok(outcome) => {
-                                            if let Some(res) = outcome.threshold_handoff {
-                                                state.handoff.register_threshold_schedule(
-                                                    &session.worker_id,
-                                                    res.room_id,
-                                                    res.from_generation,
-                                                );
-                                            }
-                                            Ok(FrameAction::RunAcked(RunAckedPayload {
-                                                run_id: rid.clone(),
-                                                status: outcome.status,
-                                            }))
-                                        }
+                                        Ok(outcome) => Ok(FrameAction::RunAcked(RunAckedPayload {
+                                            run_id: rid.clone(),
+                                            status: outcome.status,
+                                        })),
                                         Err(err) => Err(attach_run_error_details(err, &rid)),
                                     }
                                 }

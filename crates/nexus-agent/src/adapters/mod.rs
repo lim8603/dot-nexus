@@ -6,15 +6,75 @@ pub mod gemini;
 pub mod generic_command;
 pub mod openai_compatible;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex};
 
 use nexus_protocol::{AdapterKind, ContextMetric, DomainError, ExecutionMode};
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use crate::adapter::{AdapterError, AdapterEvent, AgentAdapter};
 use crate::daemon::AgentDaemonConfig;
+
+/// Resolves a deterministic, durable default session store directory for `OpenAiCompatibleAdapter`
+/// strictly outside both `.nexus/` and `--worktree`, keyed by `(worker_id, canonical_worktree)`
+/// so daemon restarts recover Phase 2 bootstrap history automatically even when
+/// `--session-store-dir` is omitted (`REQ-074 R1`).
+#[must_use]
+pub fn default_openai_session_store_dir(worker_id: &str, worktree_path: &Path) -> PathBuf {
+    let base = default_local_agent_state_root().join("agent_sessions");
+    let canonical_key = std::fs::canonicalize(worktree_path)
+        .unwrap_or_else(|_| worktree_path.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    let digest = Sha256::digest(canonical_key.as_bytes());
+    let short_hash: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let safe_worker: String = worker_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let dir_name = if safe_worker.is_empty() {
+        format!("worker-{short_hash}")
+    } else {
+        format!("{safe_worker}-{short_hash}")
+    };
+    base.join(dir_name)
+}
+
+fn default_local_agent_state_root() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            if !local_app_data.is_empty() {
+                return PathBuf::from(local_app_data).join("dot-nexus");
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg_state) = std::env::var_os("XDG_STATE_HOME") {
+            if !xdg_state.is_empty() {
+                return PathBuf::from(xdg_state).join("dot-nexus");
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            if !home.is_empty() {
+                return PathBuf::from(home)
+                    .join(".local")
+                    .join("state")
+                    .join("dot-nexus");
+            }
+        }
+    }
+    std::env::temp_dir().join("dot-nexus-agent-state")
+}
 
 pub use claude_code::{ClaudeCodeAdapter, ClaudeCodeConfig, DEFAULT_CLAUDE_MODEL_ID};
 pub use codex::{CodexAdapter, CodexConfig, DEFAULT_CODEX_MODEL_ID};
@@ -281,6 +341,9 @@ pub fn build_adapter(config: &AgentDaemonConfig) -> Result<Arc<dyn AgentAdapter>
             })?;
             let model_id =
                 explicit_model.unwrap_or_else(|| DEFAULT_OPENAI_COMPAT_MODEL_ID.to_owned());
+            let session_store_dir = config.session_store_dir.clone().unwrap_or_else(|| {
+                default_openai_session_store_dir(&config.worker_id, &config.worktree_path)
+            });
             let adapter = OpenAiCompatibleAdapter::try_new(OpenAiCompatibleConfig {
                 base_url,
                 model_id,
@@ -289,7 +352,7 @@ pub fn build_adapter(config: &AgentDaemonConfig) -> Result<Arc<dyn AgentAdapter>
                     .context_window_tokens
                     .unwrap_or(DEFAULT_OPENAI_CONTEXT_WINDOW_TOKENS),
                 tls_ca: config.tls_ca.clone(),
-                session_store_dir: config.session_store_dir.clone(),
+                session_store_dir: Some(session_store_dir),
                 ..OpenAiCompatibleConfig::new("", "")
             })?;
             Ok(Arc::new(adapter))

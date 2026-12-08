@@ -28,6 +28,12 @@ use crate::tls::{build_hub_http_url, build_rustls_client_config};
 /// Maximum UTF-8 byte length allowed for a backend session handle (`REQ-073 R4`).
 pub const MAX_HANDOFF_SESSION_HANDLE_BYTES: usize = 512;
 
+/// Explicit machine-parseable readiness prefix required on Phase 2 bootstrap replies (`REQ-074 R5`).
+pub const HANDOFF_READY_MARKER: &str = "HANDOFF_READY";
+
+/// Explicit failure prefix a Phase 2 bootstrap session emits when it could not load context (`REQ-074 R5`).
+pub const HANDOFF_NOT_READY_MARKER: &str = "HANDOFF_NOT_READY";
+
 /// Default automatic handoff context window utilization threshold (`80%`, `ADR-005` §1).
 pub const DEFAULT_HANDOFF_CONTEXT_THRESHOLD_PCT: f32 = 80.0;
 
@@ -292,17 +298,16 @@ pub fn normalize_handoff_summary(raw: &str, max_bytes: usize) -> String {
 }
 
 /// Validates a Phase 2 bootstrap adapter invocation result before persisting or committing it
-/// (`REQ-073 R4`):
-/// - requires a non-empty acknowledgement body (`final_text`),
+/// (`REQ-073 R4`, `REQ-074 R5`):
+/// - requires an explicit machine-parseable `HANDOFF_READY` acknowledgement on the first non-empty
+///   line (rejecting empty output, `HANDOFF_NOT_READY`, and unconfirmed freeform/failure replies),
 /// - requires a non-empty resumable `session_handle` (`<= 512` bytes, no control characters),
 /// - forbids reusing the previous generation's `session_handle`.
 pub fn validate_phase2_bootstrap_result(
     res: &AdapterInvokeResult,
     previous_session_handle: Option<&str>,
 ) -> Result<String, String> {
-    if res.final_text.trim().is_empty() {
-        return Err("Phase 2 bootstrap returned an empty acknowledgement body.".to_owned());
-    }
+    parse_phase2_readiness_ack(&res.final_text)?;
     let Some(raw_handle) = res.session_handle.as_deref() else {
         return Err(
             "Phase 2 bootstrap did not return a resumable session_handle (cannot guarantee generation continuity)."
@@ -332,6 +337,39 @@ pub fn validate_phase2_bootstrap_result(
         );
     }
     Ok(trimmed.to_owned())
+}
+
+fn parse_phase2_readiness_ack(final_text: &str) -> Result<(), String> {
+    let Some(first_line) = final_text.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        return Err("Phase 2 bootstrap returned an empty acknowledgement body.".to_owned());
+    };
+    // Strip harmless leading markdown list/bold/code wrappers (e.g., `**HANDOFF_READY**: ...`).
+    let normalized = first_line.trim_start_matches(['`', '*', '_', '>', '-', ' ']);
+
+    if has_marker_prefix(normalized, HANDOFF_NOT_READY_MARKER) {
+        return Err(format!(
+            "Phase 2 bootstrap explicitly reported not ready: {}",
+            truncate_utf8_clean(first_line, 240)
+        ));
+    }
+    if !has_marker_prefix(normalized, HANDOFF_READY_MARKER) {
+        return Err(format!(
+            "Phase 2 bootstrap reply did not begin with explicit `{HANDOFF_READY_MARKER}` confirmation: {}",
+            truncate_utf8_clean(first_line, 240)
+        ));
+    }
+    Ok(())
+}
+
+fn has_marker_prefix(line: &str, marker: &str) -> bool {
+    let Some(rest) = line.strip_prefix(marker) else {
+        return false;
+    };
+    let rest = rest.trim_start_matches(['`', '*', '_']);
+    match rest.chars().next() {
+        None => true,
+        Some(c) => c.is_whitespace() || matches!(c, ':' | '-' | '.' | '!' | ',' | ';'),
+    }
 }
 
 fn match_required_heading_index(line: &str) -> Option<usize> {
@@ -485,7 +523,11 @@ pub fn build_phase2_bootstrap_prompt(
     }
 
     out.push_str(
-        "\nReply with a concise acknowledgement confirming you have loaded this handoff context and are ready.",
+        "\nIf you have successfully loaded this handoff context and are ready to continue, \
+         start your reply with the exact token `HANDOFF_READY` (for example: \
+         `HANDOFF_READY: loaded handoff summary`). \
+         If you could not load the context or are not ready, start your reply with \
+         `HANDOFF_NOT_READY: <reason>`.",
     );
     out
 }
@@ -839,26 +881,29 @@ mod tests {
                 .is_err()
         );
         assert!(
-            super::validate_phase2_bootstrap_result(&make("ACK ready", None), Some("sess-1"))
-                .is_err()
-        );
-        assert!(
             super::validate_phase2_bootstrap_result(
-                &make("ACK ready", Some("   ")),
+                &make("HANDOFF_READY: ok", None),
                 Some("sess-1")
             )
             .is_err()
         );
         assert!(
             super::validate_phase2_bootstrap_result(
-                &make("ACK ready", Some("sess-1")),
+                &make("HANDOFF_READY: ok", Some("   ")),
                 Some("sess-1")
             )
             .is_err()
         );
         assert!(
             super::validate_phase2_bootstrap_result(
-                &make("ACK ready", Some("bad\nhandle")),
+                &make("HANDOFF_READY: ok", Some("sess-1")),
+                Some("sess-1")
+            )
+            .is_err()
+        );
+        assert!(
+            super::validate_phase2_bootstrap_result(
+                &make("HANDOFF_READY: ok", Some("bad\nhandle")),
                 Some("sess-1")
             )
             .is_err()
@@ -866,18 +911,56 @@ mod tests {
         let oversized = "x".repeat(513);
         assert!(
             super::validate_phase2_bootstrap_result(
-                &make("ACK ready", Some(&oversized)),
+                &make("HANDOFF_READY: ok", Some(&oversized)),
+                Some("sess-1")
+            )
+            .is_err()
+        );
+        // R5: explicit not-ready, failure prose, or unconfirmed freeform text MUST be rejected
+        // even when a valid fresh session_handle is returned.
+        assert!(
+            super::validate_phase2_bootstrap_result(
+                &make("HANDOFF_NOT_READY: summary unreadable", Some("sess-2")),
+                Some("sess-1")
+            )
+            .is_err()
+        );
+        assert!(
+            super::validate_phase2_bootstrap_result(
+                &make("요약을 읽을 수 없어 준비되지 않았습니다.", Some("sess-2")),
+                Some("sess-1")
+            )
+            .is_err()
+        );
+        assert!(
+            super::validate_phase2_bootstrap_result(
+                &make("I am not HANDOFF_READY yet", Some("sess-2")),
+                Some("sess-1")
+            )
+            .is_err()
+        );
+        assert!(
+            super::validate_phase2_bootstrap_result(
+                &make("HANDOFF_READY_FALSE", Some("sess-2")),
                 Some("sess-1")
             )
             .is_err()
         );
         assert_eq!(
             super::validate_phase2_bootstrap_result(
-                &make("ACK ready", Some("  sess-2  ")),
+                &make("HANDOFF_READY: loaded gen #2", Some("  sess-2  ")),
                 Some("sess-1")
             )
-            .expect("valid bootstrap result"),
+            .expect("valid explicit HANDOFF_READY result"),
             "sess-2"
+        );
+        assert_eq!(
+            super::validate_phase2_bootstrap_result(
+                &make("**HANDOFF_READY** - context loaded", Some("sess-3")),
+                Some("sess-2")
+            )
+            .expect("markdown-wrapped HANDOFF_READY"),
+            "sess-3"
         );
     }
 }

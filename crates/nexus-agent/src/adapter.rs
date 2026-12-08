@@ -87,6 +87,13 @@ pub trait AgentAdapter: Send + Sync {
     /// via CLI/API policy or an OS sandbox wrapper (`REQ-003 R1`).
     fn supports_enforced_readonly_plan(&self) -> bool;
 
+    /// Returns `true` when committed session history survives daemon process restarts (e.g.,
+    /// external CLI session store or disk-backed `OpenAiCompatibleAdapter` session store,
+    /// `REQ-074 R1`).
+    fn persists_sessions_durably(&self) -> bool {
+        true
+    }
+
     /// Actively verifies runtime capabilities (such as read-only sandbox enforcement on the
     /// canonicalized target worktree) BEFORE the daemon registers and advertises capabilities
     /// to the hub (`REQ-053 R2/R3`).

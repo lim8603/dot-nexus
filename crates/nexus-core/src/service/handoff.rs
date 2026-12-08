@@ -66,7 +66,6 @@ struct ScheduledHandoff {
     trigger_kind: HandoffTriggerKind,
     note: Option<String>,
     room_id: String,
-    from_generation: u64,
     /// Connection ID to which `handoff.trigger` has already been dispatched, or `None` while
     /// deferred behind an active `Busy` run.
     dispatched_connection_id: Option<String>,
@@ -139,46 +138,6 @@ impl HandoffService {
         )
     }
 
-    /// Registers in-memory schedule metadata for a `threshold` handoff whose `handoff_requested = 1`
-    /// reservation was atomically committed inside `run.completed` (`REQ-073 R2/R6/R7`).
-    pub fn register_threshold_schedule(
-        &self,
-        worker_id: &str,
-        room_id: String,
-        from_generation: u64,
-    ) {
-        let handoff_id = new_uuid_v7();
-        let inserted = {
-            let mut map = self
-                .scheduled
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if map.contains_key(worker_id) {
-                false
-            } else {
-                map.insert(
-                    worker_id.to_owned(),
-                    ScheduledHandoff {
-                        handoff_id: handoff_id.clone(),
-                        trigger_kind: HandoffTriggerKind::Threshold,
-                        note: None,
-                        room_id,
-                        from_generation,
-                        dispatched_connection_id: None,
-                    },
-                );
-                true
-            }
-        };
-        if inserted {
-            self.events.publish(DomainEvent::HandoffUpdated {
-                worker_id: worker_id.to_owned(),
-                handoff_id,
-                status: "scheduled".to_owned(),
-            });
-        }
-    }
-
     /// Returns a reference to the backing `HubStore`.
     #[must_use]
     pub fn store(&self) -> &Arc<HubStore> {
@@ -223,6 +182,7 @@ impl HandoffService {
         let worker_id_owned = worker_id.to_owned();
         let trigger_kind = req.trigger_kind;
         let note_tx = note.clone();
+        let note_post = note.clone();
         let handoff_id = new_uuid_v7();
         let handoff_id_tx = handoff_id.clone();
         let clock_tx = Arc::clone(&self.clock);
@@ -423,9 +383,20 @@ impl HandoffService {
                     tx.execute(
                         "UPDATE workers
                          SET handoff_requested = 1,
-                             updated_at = ?1
-                         WHERE worker_id = ?2",
-                        params![now_str, worker_id_owned],
+                             handoff_requested_id = ?1,
+                             handoff_requested_kind = ?2,
+                             handoff_requested_room_id = ?3,
+                             handoff_requested_note = ?4,
+                             updated_at = ?5
+                         WHERE worker_id = ?6",
+                        params![
+                            handoff_id_tx,
+                            trigger_kind.as_str(),
+                            resolved_room_id,
+                            note_tx,
+                            now_str,
+                            worker_id_owned
+                        ],
                     )
                     .map_err(map_sqlite_err)?;
 
@@ -471,9 +442,8 @@ impl HandoffService {
                             ScheduledHandoff {
                                 handoff_id: commit.handoff_id.clone(),
                                 trigger_kind,
-                                note: note_tx.clone(),
+                                note: note_post.clone(),
                                 room_id: commit.room_id.clone(),
-                                from_generation: commit.from_generation,
                                 dispatched_connection_id: commit
                                     .immediate
                                     .as_ref()
@@ -543,43 +513,65 @@ impl HandoffService {
     /// Returns `Ok(true)` when a `handoff.trigger` was enqueued onto the worker's outbound gate.
     pub async fn dispatch_scheduled_if_idle(&self, worker_id: &str) -> Result<bool, DomainError> {
         let worker_id_owned = worker_id.to_owned();
-        let scheduled_snapshot: Option<ScheduledHandoff> = {
-            let map = self
-                .scheduled
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            map.get(worker_id).cloned()
-        };
 
         struct DeferredCandidate {
             connection_id: String,
             active_generation: u64,
+            handoff_id: String,
+            trigger_kind: HandoffTriggerKind,
+            room_id: String,
+            note: Option<String>,
             recent_context: Vec<serde_json::Value>,
             previous_handoff_id: Option<String>,
         }
 
-        let room_for_context = scheduled_snapshot
-            .as_ref()
-            .map_or_else(|| DEFAULT_ROOM_ID.to_owned(), |s| s.room_id.clone());
-
+        // Read the reservation flag AND its atomically committed `(handoff_id, trigger_kind,
+        // room_id, note)` metadata in ONE SQLite read snapshot so concurrent drain tasks NEVER
+        // fall back to `#general` or `manual` (`REQ-074 R6`).
         let candidate: Option<DeferredCandidate> = self
             .store
             .read(move |conn| {
-                let row: Option<(String, Option<String>, i64, i64)> = conn
+                struct ReservedRow {
+                    status: String,
+                    connection_id: Option<String>,
+                    active_generation: i64,
+                    handoff_requested: i64,
+                    handoff_requested_id: Option<String>,
+                    handoff_requested_kind: Option<String>,
+                    handoff_requested_room_id: Option<String>,
+                    handoff_requested_note: Option<String>,
+                }
+                let row: Option<ReservedRow> = conn
                     .query_row(
-                        "SELECT status, connection_id, active_generation, handoff_requested
+                        "SELECT status, connection_id, active_generation, handoff_requested,
+                                handoff_requested_id, handoff_requested_kind,
+                                handoff_requested_room_id, handoff_requested_note
                          FROM workers
                          WHERE worker_id = ?1",
                         params![worker_id_owned],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        |r| {
+                            Ok(ReservedRow {
+                                status: r.get(0)?,
+                                connection_id: r.get(1)?,
+                                active_generation: r.get(2)?,
+                                handoff_requested: r.get(3)?,
+                                handoff_requested_id: r.get(4)?,
+                                handoff_requested_kind: r.get(5)?,
+                                handoff_requested_room_id: r.get(6)?,
+                                handoff_requested_note: r.get(7)?,
+                            })
+                        },
                     )
                     .optional()
                     .map_err(map_sqlite_err)?;
 
-                let Some((status, Some(conn_id), active_gen_i, handoff_req_i)) = row else {
+                let Some(row) = row else {
                     return Ok(None);
                 };
-                if status == "offline" || handoff_req_i == 0 {
+                let Some(conn_id) = row.connection_id else {
+                    return Ok(None);
+                };
+                if row.status == "offline" || row.handoff_requested == 0 {
                     return Ok(None);
                 }
 
@@ -611,14 +603,29 @@ impl HandoffService {
                     return Ok(None);
                 }
 
+                let handoff_id = row
+                    .handoff_requested_id
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(new_uuid_v7);
+                let trigger_kind = parse_trigger_kind_opt(row.handoff_requested_kind.as_deref())
+                    .unwrap_or(HandoffTriggerKind::Manual);
+                let room_id = row
+                    .handoff_requested_room_id
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| DEFAULT_ROOM_ID.to_owned());
+
                 let recent_context =
-                    load_recent_handoff_context_in_tx(conn, &room_for_context, &worker_id_owned)?;
+                    load_recent_handoff_context_in_tx(conn, &room_id, &worker_id_owned)?;
                 let previous_handoff_id =
                     query_latest_completed_handoff_id_in_tx(conn, &worker_id_owned)?;
 
                 Ok(Some(DeferredCandidate {
                     connection_id: conn_id,
-                    active_generation: u64::try_from(active_gen_i).unwrap_or(1).max(1),
+                    active_generation: u64::try_from(row.active_generation).unwrap_or(1).max(1),
+                    handoff_id,
+                    trigger_kind,
+                    room_id,
+                    note: row.handoff_requested_note,
                     recent_context,
                     previous_handoff_id,
                 }))
@@ -629,29 +636,29 @@ impl HandoffService {
             return Ok(false);
         };
 
-        // Atomically claim dispatch ownership for `(worker_id, connection_id)` so concurrent
-        // completion/event handlers never emit duplicate `handoff.trigger` frames.
+        // Atomically claim dispatch ownership for `(worker_id, handoff_id, connection_id)` so
+        // concurrent completion/event handlers never emit duplicate `handoff.trigger` frames.
         let claimed = {
             let mut map = self
                 .scheduled
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let entry = map
-                .entry(worker_id.to_owned())
-                .or_insert_with(|| ScheduledHandoff {
-                    handoff_id: new_uuid_v7(),
-                    trigger_kind: HandoffTriggerKind::Manual,
-                    note: None,
-                    room_id: DEFAULT_ROOM_ID.to_owned(),
-                    from_generation: cand.active_generation,
-                    dispatched_connection_id: None,
-                });
-            if entry.dispatched_connection_id.as_deref() == Some(cand.connection_id.as_str()) {
+            let already_dispatched = map.get(worker_id).is_some_and(|e| {
+                e.handoff_id == cand.handoff_id
+                    && e.dispatched_connection_id.as_deref() == Some(cand.connection_id.as_str())
+            });
+            if already_dispatched {
                 return Ok(false);
             }
-            entry.from_generation = cand.active_generation;
-            entry.dispatched_connection_id = Some(cand.connection_id.clone());
-            entry.clone()
+            let next_entry = ScheduledHandoff {
+                handoff_id: cand.handoff_id.clone(),
+                trigger_kind: cand.trigger_kind,
+                note: cand.note.clone(),
+                room_id: cand.room_id.clone(),
+                dispatched_connection_id: Some(cand.connection_id.clone()),
+            };
+            map.insert(worker_id.to_owned(), next_entry.clone());
+            next_entry
         };
 
         let previous_summary_md = if let Some(prev_id) = cand.previous_handoff_id {
@@ -844,7 +851,7 @@ impl HandoffService {
             false
         };
 
-        let (resolved_trigger_kind, preferred_room_id) = {
+        let (fallback_trigger_kind, fallback_room_id) = {
             let map = self
                 .scheduled
                 .lock()
@@ -893,14 +900,36 @@ impl HandoffService {
                     )?;
                     let now_str = format_utc_ts(clock_tx.now_utc());
 
-                    let active_gen_i: i64 = tx
+                    let (active_gen_i, db_req_id, db_req_kind, db_req_room): (
+                        i64,
+                        Option<String>,
+                        Option<String>,
+                        Option<String>,
+                    ) = tx
                         .query_row(
-                            "SELECT active_generation FROM workers WHERE worker_id = ?1",
+                            "SELECT active_generation, handoff_requested_id,
+                                    handoff_requested_kind, handoff_requested_room_id
+                             FROM workers
+                             WHERE worker_id = ?1",
                             params![worker_id],
-                            |r| r.get(0),
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                         )
                         .map_err(map_sqlite_err)?;
                     let active_gen = u64::try_from(active_gen_i).unwrap_or(1).max(1);
+                    let db_matches = db_req_id.as_deref() == Some(handoff_id_tx.as_str());
+                    let resolved_trigger_kind = if db_matches {
+                        parse_trigger_kind_opt(db_req_kind.as_deref())
+                            .unwrap_or(fallback_trigger_kind)
+                    } else {
+                        fallback_trigger_kind
+                    };
+                    let preferred_room_id = if db_matches {
+                        db_req_room
+                            .filter(|r| !r.trim().is_empty())
+                            .unwrap_or(fallback_room_id)
+                    } else {
+                        fallback_room_id
+                    };
 
                     // Idempotent re-check inside `BEGIN IMMEDIATE`.
                     let existing: Option<(String, String, i64, String)> = tx
@@ -1259,6 +1288,10 @@ impl HandoffService {
                                  context_pct = 0,
                                  turn_count_in_gen = 0,
                                  handoff_requested = 0,
+                                 handoff_requested_id = NULL,
+                                 handoff_requested_kind = NULL,
+                                 handoff_requested_room_id = NULL,
+                                 handoff_requested_note = NULL,
                                  status = CASE
                                      WHEN EXISTS (
                                          SELECT 1 FROM worker_runs
@@ -1476,20 +1509,36 @@ impl HandoffService {
                         }
                         // `db_status == "failed"`: idempotent retry; do NOT clear another handoff's
                         // `handoff_requested` reservation (`REQ-073 R5`).
-                    } else if scheduled_matches {
-                        let has_other_pending: bool = tx
+                    } else {
+                        let db_req_id: Option<String> = tx
                             .query_row(
-                                "SELECT EXISTS(
-                                     SELECT 1 FROM handoffs
-                                     WHERE worker_id = ?1 AND status = 'pending'
-                                 )",
+                                "SELECT handoff_requested_id
+                                 FROM workers
+                                 WHERE worker_id = ?1 AND handoff_requested != 0",
                                 params![worker_id],
-                                |r| r.get::<_, i64>(0).map(|v| v != 0),
+                                |r| r.get(0),
                             )
-                            .map_err(map_sqlite_err)?;
-                        if !has_other_pending {
-                            owns_reservation = true;
-                            emit_events = true;
+                            .optional()
+                            .map_err(map_sqlite_err)?
+                            .flatten();
+                        let reservation_matches = db_req_id.as_deref()
+                            == Some(handoff_id_tx.as_str())
+                            || (db_req_id.is_none() && scheduled_matches);
+                        if reservation_matches {
+                            let has_other_pending: bool = tx
+                                .query_row(
+                                    "SELECT EXISTS(
+                                         SELECT 1 FROM handoffs
+                                         WHERE worker_id = ?1 AND status = 'pending'
+                                     )",
+                                    params![worker_id],
+                                    |r| r.get::<_, i64>(0).map(|v| v != 0),
+                                )
+                                .map_err(map_sqlite_err)?;
+                            if !has_other_pending {
+                                owns_reservation = true;
+                                emit_events = true;
+                            }
                         }
                     }
 
@@ -1497,6 +1546,10 @@ impl HandoffService {
                         tx.execute(
                             "UPDATE workers
                              SET handoff_requested = 0,
+                                 handoff_requested_id = NULL,
+                                 handoff_requested_kind = NULL,
+                                 handoff_requested_room_id = NULL,
+                                 handoff_requested_note = NULL,
                                  last_heartbeat_at = ?1,
                                  updated_at = ?1
                              WHERE worker_id = ?2
@@ -1586,6 +1639,10 @@ impl HandoffService {
                     tx.execute(
                         "UPDATE workers
                          SET handoff_requested = 0,
+                             handoff_requested_id = NULL,
+                             handoff_requested_kind = NULL,
+                             handoff_requested_room_id = NULL,
+                             handoff_requested_note = NULL,
                              updated_at = ?1
                          WHERE worker_id = ?2
                            AND (connection_id = ?3 OR connection_id IS NULL)
@@ -1678,6 +1735,15 @@ fn resolve_announcement_room_in_tx(
         }
     }
     Ok(None)
+}
+
+fn parse_trigger_kind_opt(raw: Option<&str>) -> Option<HandoffTriggerKind> {
+    match raw? {
+        "boundary" => Some(HandoffTriggerKind::Boundary),
+        "threshold" | "auto" => Some(HandoffTriggerKind::Threshold),
+        "manual" => Some(HandoffTriggerKind::Manual),
+        _ => None,
+    }
 }
 
 fn validate_required_session_handle(input: Option<String>) -> Result<String, DomainError> {

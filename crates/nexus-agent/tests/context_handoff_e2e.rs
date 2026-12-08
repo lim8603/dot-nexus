@@ -209,7 +209,7 @@ impl AgentAdapter for HandoffMemoryAdapter {
                 .unwrap()
                 .insert(fresh_handle.clone(), vec![req.prompt.clone()]);
             return Ok(AdapterInvokeResult {
-                final_text: "ACK: handoff context loaded and ready.".to_owned(),
+                final_text: "HANDOFF_READY: handoff context loaded and ready.".to_owned(),
                 reasoning_text: None,
                 session_handle: Some(fresh_handle),
                 usage: None,
@@ -895,7 +895,7 @@ async fn r1_openai_compatible_bootstrap_persists_before_commit_and_survives_cras
                  ## Next Action\nAnswer recall query from gen #2"
                     .to_owned()
             } else if last_user.contains("[Context Handoff Phase 2 Bootstrap") {
-                "ACK: loaded DECISION_OPENAI_R1_DURABLE into gen #2".to_owned()
+                "HANDOFF_READY: loaded DECISION_OPENAI_R1_DURABLE into gen #2".to_owned()
             } else if last_user.contains("VERIFY_R1_RECALL") {
                 if all_text.contains("DECISION_OPENAI_R1_DURABLE") {
                     "RECALLED_OK: DECISION_OPENAI_R1_DURABLE".to_owned()
@@ -1401,7 +1401,7 @@ async fn r4_r5_phase2_missing_handle_fails_cleanly_via_failed_ack_and_drains_que
             if req.run_id.starts_with("handoff-bootstrap-") {
                 // Simulate plaintext GenericCommandAdapter returning `session_handle: None` (`R4`).
                 return Ok(AdapterInvokeResult {
-                    final_text: "plaintext ack without handle".to_owned(),
+                    final_text: "HANDOFF_READY: plaintext ack without handle".to_owned(),
                     reasoning_text: None,
                     session_handle: None,
                     usage: None,
@@ -1662,6 +1662,1033 @@ async fn r6_threshold_handoff_inherits_previous_summary_snapshot_on_phase1_fallb
         gen3_bootstrap.prompt.contains("SNAPSHOT_ONLY_DECISION_R6"),
         "gen #3 Phase 2 bootstrap prompt must inherit prior snapshot decision"
     );
+
+    shutdown.cancel();
+    let _ = dh.await;
+    hub_shutdown.cancel();
+    let _ = hub_handle.await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&worktree);
+}
+
+#[tokio::test]
+async fn req074_r1_default_openai_config_persists_bootstrap_across_restart_and_nondurable_refuses_commit()
+ {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    let data_dir = make_temp_dir("dnx-e2e-req074-r1-data");
+    let worktree = make_temp_dir("dnx-e2e-req074-r1-wt");
+    let (state, http_base, admin_tok, worker_tok, hub_shutdown, hub_handle) =
+        start_hub(data_dir.clone()).await;
+
+    struct DefaultOaiResponder;
+    impl Respond for DefaultOaiResponder {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let body: serde_json::Value =
+                serde_json::from_slice(&request.body).expect("parse body");
+            let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+            let last_user = msgs
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "user")
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or("");
+            let all_text: String = msgs
+                .iter()
+                .filter_map(|m| m["content"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            let reply = if last_user.contains("[Context Handoff Phase 1") {
+                "## Goal\nDefault OpenAI session persistence\n\n\
+                 ## Confirmed Decisions\n- DECISION_DEFAULT_OAI_R1\n\n\
+                 ## Changed Files & State\n- adapters/mod.rs\n\n\
+                 ## Open Tasks\n- Survive restart without explicit --session-store-dir\n\n\
+                 ## Next Action\nRecall decision"
+                    .to_owned()
+            } else if last_user.contains("[Context Handoff Phase 2 Bootstrap") {
+                "HANDOFF_READY: loaded DECISION_DEFAULT_OAI_R1".to_owned()
+            } else if last_user.contains("CHECK_DEFAULT_RECALL") {
+                if all_text.contains("DECISION_DEFAULT_OAI_R1") {
+                    "DEFAULT_RECALL_OK: DECISION_DEFAULT_OAI_R1".to_owned()
+                } else {
+                    "DEFAULT_RECALL_MISSING".to_owned()
+                }
+            } else {
+                "gen1 ok".to_owned()
+            };
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "chatcmpl-default-r1",
+                "object": "chat.completion",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": reply },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60 }
+            }))
+        }
+    }
+
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(DefaultOaiResponder)
+        .mount(&mock_server)
+        .await;
+
+    let default_store_dir =
+        nexus_agent::adapters::default_openai_session_store_dir("w-oai-def", &worktree);
+    let _ = std::fs::remove_dir_all(&default_store_dir);
+
+    // Part A: `AgentDaemon::try_new(cfg)` with `session_store_dir: None` (exact CLI default).
+    let make_default_cfg = || {
+        let mut cfg = AgentDaemonConfig::with_defaults(
+            &http_base,
+            "w-oai-def",
+            AdapterKind::OpenAiCompatible,
+            &worktree,
+        );
+        cfg.worker_token = Some(worker_tok.clone());
+        cfg.base_url = Some(mock_server.uri());
+        cfg.model_id = Some("local-qwen3".to_owned());
+        assert!(cfg.session_store_dir.is_none());
+        cfg
+    };
+
+    let daemon1 = AgentDaemon::try_new(make_default_cfg()).expect("daemon1 default oai");
+    let state1_rx = daemon1.subscribe_state();
+    let shutdown1 = CancellationToken::new();
+    let s1 = shutdown1.clone();
+    let d1 = daemon1.clone();
+    let h1 = tokio::spawn(async move { d1.run_until(s1).await });
+
+    wait_until(Duration::from_secs(5), || async {
+        state1_rx.borrow().connected
+    })
+    .await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{http_base}/api/v1/workers/w-oai-def/handoff"))
+        .header("Authorization", format!("Bearer {}", admin_tok.expose()))
+        .json(&TriggerHandoffRequest::default())
+        .send()
+        .await
+        .expect("trigger default oai handoff");
+    assert_eq!(resp.status(), reqwest::StatusCode::ACCEPTED);
+
+    // Crash Daemon #1 immediately upon SQLite gen #2 commit.
+    wait_until(Duration::from_secs(8), || {
+        let st = Arc::clone(&state);
+        async move {
+            st.store
+                .read(|conn| {
+                    Ok(conn
+                        .query_row(
+                            "SELECT active_generation FROM workers WHERE worker_id = 'w-oai-def'",
+                            [],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .unwrap_or(1)
+                        == 2)
+                })
+                .await
+                .unwrap_or(false)
+        }
+    })
+    .await;
+    shutdown1.cancel();
+    let _ = h1.await;
+
+    // Restart Daemon #2 with the SAME default config (`session_store_dir: None`).
+    let daemon2 = AgentDaemon::try_new(make_default_cfg()).expect("daemon2 default oai");
+    let state2_rx = daemon2.subscribe_state();
+    let shutdown2 = CancellationToken::new();
+    let s2 = shutdown2.clone();
+    let d2 = daemon2.clone();
+    let h2 = tokio::spawn(async move { d2.run_until(s2).await });
+
+    wait_until(Duration::from_secs(5), || async {
+        state2_rx.borrow().connected && state2_rx.borrow().active_generation == 2
+    })
+    .await;
+
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@w-oai-def CHECK_DEFAULT_RECALL".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post recall");
+    wait_until(Duration::from_secs(5), || {
+        let st = Arc::clone(&state);
+        async move {
+            st.room
+                .list_messages(&admin_actor(), "general", MessageListQuery::default())
+                .await
+                .expect("list")
+                .messages
+                .iter()
+                .any(|m| {
+                    m.body_md
+                        .contains("DEFAULT_RECALL_OK: DECISION_DEFAULT_OAI_R1")
+                })
+        }
+    })
+    .await;
+
+    shutdown2.cancel();
+    let _ = h2.await;
+
+    // Part B: Direct memory-only `OpenAiCompatibleAdapter` (`session_store_dir: None`) MUST refuse
+    // to commit a handoff before advancing hub generation!
+    let mem_adapter = Arc::new(
+        OpenAiCompatibleAdapter::try_new(OpenAiCompatibleConfig::new(
+            mock_server.uri(),
+            "local-qwen3",
+        ))
+        .expect("mem-only oai"),
+    );
+    let mut cfg_mem = AgentDaemonConfig::with_defaults(
+        &http_base,
+        "w-oai-mem",
+        AdapterKind::OpenAiCompatible,
+        &worktree,
+    );
+    cfg_mem.worker_token = Some(worker_tok);
+    let daemon_mem = AgentDaemon::with_adapter(cfg_mem, mem_adapter as Arc<dyn AgentAdapter>);
+    let mem_rx = daemon_mem.subscribe_state();
+    let shutdown_mem = CancellationToken::new();
+    let sm = shutdown_mem.clone();
+    let dm = daemon_mem.clone();
+    let hm = tokio::spawn(async move { dm.run_until(sm).await });
+
+    wait_until(Duration::from_secs(5), || async {
+        mem_rx.borrow().connected
+    })
+    .await;
+
+    let resp_mem = client
+        .post(format!("{http_base}/api/v1/workers/w-oai-mem/handoff"))
+        .header("Authorization", format!("Bearer {}", admin_tok.expose()))
+        .json(&TriggerHandoffRequest::default())
+        .send()
+        .await
+        .expect("trigger mem-only handoff");
+    assert_eq!(resp_mem.status(), reqwest::StatusCode::ACCEPTED);
+
+    wait_until(Duration::from_secs(8), || {
+        let st = Arc::clone(&state);
+        async move {
+            st.store
+                .read(|conn| {
+                    Ok(conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM handoffs WHERE worker_id = 'w-oai-mem' AND status = 'failed'",
+                            [],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .unwrap_or(0)
+                        == 1)
+                })
+                .await
+                .unwrap_or(false)
+        }
+    })
+    .await;
+
+    let (mem_gen, mem_hreq): (i64, i64) = state
+        .store
+        .read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT active_generation, handoff_requested FROM workers WHERE worker_id = 'w-oai-mem'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .expect("mem worker"))
+        })
+        .await
+        .expect("read mem worker");
+    assert_eq!(
+        mem_gen, 1,
+        "memory-only adapter must NEVER advance hub generation"
+    );
+    assert_eq!(mem_hreq, 0, "refused handoff must clear handoff_requested");
+
+    shutdown_mem.cancel();
+    let _ = hm.await;
+    hub_shutdown.cancel();
+    let _ = hub_handle.await;
+    let _ = std::fs::remove_dir_all(&default_store_dir);
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&worktree);
+}
+
+#[tokio::test]
+async fn req074_r2_threshold_handoff_waits_for_pending_turn_session_commit_before_phase1() {
+    struct StagedTurnFlakyCommitAdapter {
+        staged_memory: Arc<Mutex<HashMap<String, (String, String)>>>,
+        committed_memory: Arc<Mutex<HashMap<String, Vec<String>>>>,
+        fail_next_turn_commit: Arc<AtomicBool>,
+        phase1_saw_committed_turn: Arc<AtomicBool>,
+        counter: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl AgentAdapter for StagedTurnFlakyCommitAdapter {
+        fn kind(&self) -> AdapterKind {
+            AdapterKind::OpenAiCompatible
+        }
+        fn model_id(&self) -> &str {
+            "staged-r2"
+        }
+        fn supports_enforced_readonly_plan(&self) -> bool {
+            true
+        }
+        async fn invoke(
+            &self,
+            req: AdapterInvokeRequest,
+            _cancel: CancellationToken,
+            _events: mpsc::Sender<AdapterEvent>,
+        ) -> Result<AdapterInvokeResult, AdapterError> {
+            if req.run_id.starts_with("handoff-summary-") {
+                let handle = req.session_handle.as_deref().unwrap_or("");
+                let hist = self
+                    .committed_memory
+                    .lock()
+                    .unwrap()
+                    .get(handle)
+                    .cloned()
+                    .unwrap_or_default()
+                    .join("\n");
+                if hist.contains("TURN1_SECRET_DECISION_R2") {
+                    self.phase1_saw_committed_turn.store(true, Ordering::SeqCst);
+                }
+                return Ok(AdapterInvokeResult {
+                    final_text: format!(
+                        "## Goal\nG\n\n## Confirmed Decisions\n{hist}\n\n## Changed Files & State\nC\n\n## Open Tasks\nO\n\n## Next Action\nN"
+                    ),
+                    reasoning_text: None,
+                    session_handle: req.session_handle,
+                    usage: None,
+                    context_metric: ContextMetric::Exact { pct: 30.0 },
+                });
+            }
+            if req.run_id.starts_with("handoff-bootstrap-") {
+                let seq = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
+                let fresh = format!("sess-r2-gen2-{seq}");
+                self.staged_memory
+                    .lock()
+                    .unwrap()
+                    .insert(req.run_id.clone(), (fresh.clone(), req.prompt.clone()));
+                return Ok(AdapterInvokeResult {
+                    final_text: "HANDOFF_READY: gen2 loaded".to_owned(),
+                    reasoning_text: None,
+                    session_handle: Some(fresh),
+                    usage: None,
+                    context_metric: ContextMetric::Exact { pct: 5.0 },
+                });
+            }
+            let handle = req.session_handle.unwrap_or_else(|| {
+                let seq = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
+                format!("sess-r2-gen1-{seq}")
+            });
+            self.staged_memory
+                .lock()
+                .unwrap()
+                .insert(req.run_id.clone(), (handle.clone(), req.prompt.clone()));
+            Ok(AdapterInvokeResult {
+                final_text: "turn1 done".to_owned(),
+                reasoning_text: None,
+                session_handle: Some(handle),
+                usage: None,
+                context_metric: ContextMetric::Exact { pct: 86.0 },
+            })
+        }
+
+        async fn commit_run_session(&self, run_id: &str) -> Result<(), AdapterError> {
+            if !run_id.starts_with("handoff-")
+                && self.fail_next_turn_commit.swap(false, Ordering::SeqCst)
+            {
+                return Err(AdapterError::BackendFailure(
+                    "transient disk failure committing turn 1".to_owned(),
+                ));
+            }
+            if let Some((handle, text)) = self.staged_memory.lock().unwrap().remove(run_id) {
+                self.committed_memory
+                    .lock()
+                    .unwrap()
+                    .entry(handle)
+                    .or_default()
+                    .push(text);
+            }
+            Ok(())
+        }
+    }
+
+    let data_dir = make_temp_dir("dnx-e2e-req074-r2-data");
+    let worktree = make_temp_dir("dnx-e2e-req074-r2-wt");
+    let (state, http_base, _admin_tok, worker_tok, hub_shutdown, hub_handle) =
+        start_hub(data_dir.clone()).await;
+
+    let phase1_saw = Arc::new(AtomicBool::new(false));
+    let adapter = Arc::new(StagedTurnFlakyCommitAdapter {
+        staged_memory: Arc::new(Mutex::new(HashMap::new())),
+        committed_memory: Arc::new(Mutex::new(HashMap::new())),
+        fail_next_turn_commit: Arc::new(AtomicBool::new(true)),
+        phase1_saw_committed_turn: Arc::clone(&phase1_saw),
+        counter: AtomicUsize::new(0),
+    });
+
+    let mut cfg = AgentDaemonConfig::with_defaults(
+        &http_base,
+        "w-req074-r2",
+        AdapterKind::OpenAiCompatible,
+        &worktree,
+    );
+    cfg.worker_token = Some(worker_tok);
+    cfg.handoff_context_threshold_pct = 80.0;
+    let daemon = AgentDaemon::with_adapter(cfg, adapter as Arc<dyn AgentAdapter>);
+    let state_rx = daemon.subscribe_state();
+    let shutdown = CancellationToken::new();
+    let ds = shutdown.clone();
+    let d_clone = daemon.clone();
+    let dh = tokio::spawn(async move { d_clone.run_until(ds).await });
+
+    wait_until(Duration::from_secs(5), || async {
+        state_rx.borrow().connected
+    })
+    .await;
+
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@w-req074-r2 confirm TURN1_SECRET_DECISION_R2".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post turn1");
+
+    wait_until(Duration::from_secs(10), || async {
+        state_rx.borrow().active_generation == 2 && state_rx.borrow().active_handoff_id.is_none()
+    })
+    .await;
+
+    assert!(
+        phase1_saw.load(Ordering::SeqCst),
+        "Phase 1 summary MUST wait for pending turn 1 local commit before summarizing"
+    );
+    let completed_id = state_rx
+        .borrow()
+        .last_completed_handoff_id
+        .clone()
+        .expect("completed_id");
+    let summary_text = std::fs::read_to_string(
+        data_dir
+            .join("handoffs")
+            .join("w-req074-r2")
+            .join(format!("{completed_id}.md")),
+    )
+    .expect("read summary");
+    assert!(summary_text.contains("TURN1_SECRET_DECISION_R2"));
+
+    shutdown.cancel();
+    let _ = dh.await;
+    hub_shutdown.cancel();
+    let _ = hub_handle.await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&worktree);
+}
+
+#[tokio::test]
+async fn req074_r3_reconnect_preserves_authoritative_hub_handle_when_another_daemon_committed() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let data_dir = make_temp_dir("dnx-e2e-req074-r3-data");
+    let worktree = make_temp_dir("dnx-e2e-req074-r3-wt");
+    let (state, http_base, admin_tok, worker_tok, hub_shutdown, hub_handle) =
+        start_hub(data_dir.clone()).await;
+
+    let drop_next_commit = Arc::new(AtomicBool::new(true));
+    let commit_dropped = Arc::new(Notify::new());
+    let allow_reconnect = Arc::new(Notify::new());
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+    let hub_ws_url = format!("{}/ws/worker", http_base.replacen("http://", "ws://", 1));
+    let proxy_shutdown = CancellationToken::new();
+    let ps = proxy_shutdown.clone();
+    let drop_flag = Arc::clone(&drop_next_commit);
+    let dropped_notify = Arc::clone(&commit_dropped);
+    let reconnect_gate = Arc::clone(&allow_reconnect);
+    let tok_proxy = worker_tok.clone();
+    let proxy_handle = tokio::spawn(async move {
+        let mut ws_conn_num = 0usize;
+        loop {
+            let accepted = tokio::select! {
+                () = ps.cancelled() => break,
+                res = proxy_listener.accept() => match res {
+                    Ok((stream, _)) => stream,
+                    Err(_) => break,
+                }
+            };
+            let Ok(ws_client) = tokio_tungstenite::accept_async(accepted).await else {
+                // Ignore non-WS HTTP requests such as `GET /api/v1/locks` during handoff renewal.
+                continue;
+            };
+            ws_conn_num += 1;
+            if ws_conn_num >= 2 {
+                reconnect_gate.notified().await;
+            }
+            let mut req = hub_ws_url.as_str().into_client_request().expect("req");
+            req.headers_mut().insert(
+                "Authorization",
+                format!("Bearer {}", tok_proxy.expose()).parse().unwrap(),
+            );
+            let (ws_hub, _) = tokio_tungstenite::connect_async(req)
+                .await
+                .expect("connect hub");
+            let (mut c_tx, mut c_rx) = ws_client.split();
+            let (mut h_tx, mut h_rx) = ws_hub.split();
+            let df = Arc::clone(&drop_flag);
+            let dn = Arc::clone(&dropped_notify);
+            let mut c2h = tokio::spawn(async move {
+                while let Some(Ok(msg)) = c_rx.next().await {
+                    if let WsMessage::Text(ref txt) = msg {
+                        if txt.contains("\"handoff.commit\"") && df.swap(false, Ordering::SeqCst) {
+                            dn.notify_one();
+                            break;
+                        }
+                    }
+                    if h_tx.send(msg).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let mut h2c = tokio::spawn(async move {
+                while let Some(Ok(msg)) = h_rx.next().await {
+                    if c_tx.send(msg).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            tokio::select! {
+                _ = &mut c2h => { h2c.abort(); },
+                _ = &mut h2c => { c2h.abort(); },
+            }
+        }
+    });
+
+    let adapter_a = Arc::new(HandoffMemoryAdapter::new());
+    let invokes_a = Arc::clone(&adapter_a.invokes);
+    let mut cfg_a = AgentDaemonConfig::with_defaults(
+        format!("http://{proxy_addr}"),
+        "w-req074-r3",
+        AdapterKind::ClaudeCode,
+        &worktree,
+    );
+    cfg_a.worker_token = Some(worker_tok.clone());
+    cfg_a.reconnect_initial_backoff = Duration::from_millis(50);
+    let daemon_a = AgentDaemon::with_adapter(cfg_a, adapter_a as Arc<dyn AgentAdapter>);
+    let state_a_rx = daemon_a.subscribe_state();
+    let shutdown_a = CancellationToken::new();
+    let sa = shutdown_a.clone();
+    let da = daemon_a.clone();
+    let ha = tokio::spawn(async move { da.run_until(sa).await });
+
+    wait_until(Duration::from_secs(5), || async {
+        state_a_rx.borrow().connected
+    })
+    .await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{http_base}/api/v1/workers/w-req074-r3/handoff"))
+        .header("Authorization", format!("Bearer {}", admin_tok.expose()))
+        .json(&TriggerHandoffRequest::default())
+        .send()
+        .await
+        .expect("trigger handoff");
+    assert_eq!(resp.status(), reqwest::StatusCode::ACCEPTED);
+
+    tokio::time::timeout(Duration::from_secs(8), commit_dropped.notified())
+        .await
+        .expect("daemon A commit dropped by proxy");
+
+    wait_until(Duration::from_secs(5), || {
+        let st = Arc::clone(&state);
+        async move {
+            st.store
+                .read(|conn| {
+                    Ok(conn
+                        .query_row(
+                            "SELECT status FROM workers WHERE worker_id = 'w-req074-r3'",
+                            [],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .unwrap_or_default()
+                        == "offline")
+                })
+                .await
+                .unwrap_or(false)
+        }
+    })
+    .await;
+
+    let mut req_b = format!("{}/ws/worker", http_base.replacen("http://", "ws://", 1))
+        .into_client_request()
+        .expect("req_b");
+    req_b.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {}", worker_tok.expose()).parse().unwrap(),
+    );
+    let (mut ws_b, _) = tokio_tungstenite::connect_async(req_b)
+        .await
+        .expect("connect ws_b");
+    let reg_b_frame = nexus_protocol::ws::WorkerClientFrame::Register(
+        nexus_protocol::ws::WorkerRegisterPayload {
+            worker_id: "w-req074-r3".to_owned(),
+            display_name: "Worker R3 B".to_owned(),
+            mode: nexus_protocol::WorkerMode::Daemon,
+            adapter_kind: AdapterKind::ClaudeCode,
+            model_id: "claude-sonnet-4-6".to_owned(),
+            supports_readonly_plan: true,
+            host_name: "host-b".to_owned(),
+            os_arch: "windows/x86_64".to_owned(),
+            worktree_path: Some(worktree.to_string_lossy().into_owned()),
+            instance_id: format!("inst-b-{}", new_uuid_v7()),
+            takeover_ticket: None,
+            active_run_ids: Vec::new(),
+        },
+    );
+    ws_b.send(WsMessage::Text(
+        serde_json::to_string(&reg_b_frame).unwrap().into(),
+    ))
+    .await
+    .expect("send reg_b");
+    let reg_b_txt = match ws_b.next().await.expect("reg_b frame").expect("ok") {
+        WsMessage::Text(t) => t.to_string(),
+        other => panic!("unexpected frame: {other:?}"),
+    };
+    let reg_b = match serde_json::from_str::<nexus_protocol::ws::WorkerServerFrame>(&reg_b_txt)
+        .expect("decode reg_b")
+    {
+        nexus_protocol::ws::WorkerServerFrame::Registered(p) => p,
+        other => panic!("expected Registered, got {other:?}"),
+    };
+    let pending_hid = reg_b
+        .pending_handoff
+        .expect("daemon B sees pending handoff")
+        .handoff_id;
+    let commit_b = nexus_protocol::ws::WorkerClientFrame::HandoffCommit {
+        handoff_id: pending_hid,
+        conn_epoch: reg_b.conn_epoch,
+        from_generation: 1,
+        new_session_handle: Some("sess-B-authoritative".to_owned()),
+    };
+    ws_b.send(WsMessage::Text(
+        serde_json::to_string(&commit_b).unwrap().into(),
+    ))
+    .await
+    .expect("send commit_b");
+    let _ = ws_b.next().await;
+    let _ = ws_b.close(None).await;
+    drop(ws_b);
+
+    wait_until(Duration::from_secs(5), || {
+        let st = Arc::clone(&state);
+        async move {
+            st.store
+                .read(|conn| {
+                    Ok(conn
+                        .query_row(
+                            "SELECT status FROM workers WHERE worker_id = 'w-req074-r3'",
+                            [],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .unwrap_or_default()
+                        == "offline")
+                })
+                .await
+                .unwrap_or(false)
+        }
+    })
+    .await;
+    allow_reconnect.notify_one();
+
+    wait_until(Duration::from_secs(8), || async {
+        state_a_rx.borrow().connected
+            && state_a_rx.borrow().active_generation == 2
+            && state_a_rx.borrow().active_handoff_id.is_none()
+    })
+    .await;
+
+    let resp2 = client
+        .post(format!("{http_base}/api/v1/workers/w-req074-r3/handoff"))
+        .header("Authorization", format!("Bearer {}", admin_tok.expose()))
+        .json(&TriggerHandoffRequest::default())
+        .send()
+        .await
+        .expect("trigger gen2->3 handoff");
+    assert_eq!(resp2.status(), reqwest::StatusCode::ACCEPTED);
+
+    wait_until(Duration::from_secs(8), || async {
+        state_a_rx.borrow().active_generation == 3
+            && state_a_rx.borrow().active_handoff_id.is_none()
+    })
+    .await;
+
+    let invs = invokes_a.lock().unwrap().clone();
+    let gen2_phase1 = invs
+        .iter()
+        .find(|i| i.run_id.starts_with("handoff-summary-") && i.generation == 2)
+        .expect("gen2 phase1 invoke");
+    assert_eq!(
+        gen2_phase1.session_handle.as_deref(),
+        Some("sess-B-authoritative"),
+        "Daemon A must keep hub authoritative handle `sess-B-authoritative` after reconnect"
+    );
+
+    shutdown_a.cancel();
+    let _ = ha.await;
+    proxy_shutdown.cancel();
+    let _ = proxy_handle.await;
+    hub_shutdown.cancel();
+    let _ = hub_handle.await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&worktree);
+}
+
+#[tokio::test]
+async fn req074_r4_phase1_definitive_rejection_escalates_to_failed_ack_and_drains_queued_run() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let data_dir = make_temp_dir("dnx-e2e-req074-r4-data");
+    let worktree = make_temp_dir("dnx-e2e-req074-r4-wt");
+    let (state, http_base, admin_tok, worker_tok, hub_shutdown, hub_handle) =
+        start_hub(data_dir.clone()).await;
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+    let hub_ws_url = format!("{}/ws/worker", http_base.replacen("http://", "ws://", 1));
+    let proxy_shutdown = CancellationToken::new();
+    let ps = proxy_shutdown.clone();
+    let tok_proxy = worker_tok.clone();
+    let saw_failed_frame = Arc::new(AtomicBool::new(false));
+    let sf_proxy = Arc::clone(&saw_failed_frame);
+    let proxy_handle = tokio::spawn(async move {
+        let ws_client = loop {
+            let accepted = tokio::select! {
+                () = ps.cancelled() => return,
+                res = proxy_listener.accept() => match res {
+                    Ok((stream, _)) => stream,
+                    Err(_) => return,
+                }
+            };
+            if let Ok(ws) = tokio_tungstenite::accept_async(accepted).await {
+                break ws;
+            }
+        };
+        let mut req = hub_ws_url.as_str().into_client_request().expect("req");
+        req.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {}", tok_proxy.expose()).parse().unwrap(),
+        );
+        let (ws_hub, _) = tokio_tungstenite::connect_async(req)
+            .await
+            .expect("connect hub");
+        let (mut c_tx, mut c_rx) = ws_client.split();
+        let (mut h_tx, mut h_rx) = ws_hub.split();
+        let (inject_tx, mut inject_rx) = mpsc::channel::<WsMessage>(8);
+
+        let mut c2h = tokio::spawn(async move {
+            while let Some(Ok(msg)) = c_rx.next().await {
+                if let WsMessage::Text(ref txt) = msg {
+                    if let Ok(nexus_protocol::ws::WorkerClientFrame::HandoffPhase1Saved {
+                        handoff_id,
+                        ..
+                    }) = serde_json::from_str::<nexus_protocol::ws::WorkerClientFrame>(txt)
+                    {
+                        let err_frame = nexus_protocol::ws::WorkerServerFrame::Error(
+                            nexus_protocol::ErrorBody {
+                                code: nexus_protocol::ErrorCode::ErrValidation,
+                                message: "injected definitive Phase 1 rejection".to_owned(),
+                                details: serde_json::json!({
+                                    "handoff_id": handoff_id,
+                                    "retryable": false,
+                                }),
+                            },
+                        );
+                        let _ = inject_tx
+                            .send(WsMessage::Text(
+                                serde_json::to_string(&err_frame).unwrap().into(),
+                            ))
+                            .await;
+                        continue;
+                    }
+                    if txt.contains("\"handoff.failed\"") {
+                        sf_proxy.store(true, Ordering::SeqCst);
+                    }
+                }
+                if h_tx.send(msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut h2c = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    maybe_inj = inject_rx.recv() => {
+                        if let Some(m) = maybe_inj {
+                            if c_tx.send(m).await.is_err() { break; }
+                        }
+                    }
+                    maybe_hub = h_rx.next() => {
+                        match maybe_hub {
+                            Some(Ok(m)) => {
+                                if c_tx.send(m).await.is_err() { break; }
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+            }
+        });
+        tokio::select! {
+            _ = &mut c2h => { h2c.abort(); },
+            _ = &mut h2c => { c2h.abort(); },
+        }
+    });
+
+    let adapter = Arc::new(HandoffMemoryAdapter::new());
+    let mut cfg = AgentDaemonConfig::with_defaults(
+        format!("http://{proxy_addr}"),
+        "w-req074-r4",
+        AdapterKind::ClaudeCode,
+        &worktree,
+    );
+    cfg.worker_token = Some(worker_tok);
+    let daemon = AgentDaemon::with_adapter(cfg, adapter as Arc<dyn AgentAdapter>);
+    let state_rx = daemon.subscribe_state();
+    let shutdown = CancellationToken::new();
+    let ds = shutdown.clone();
+    let d_clone = daemon.clone();
+    let dh = tokio::spawn(async move { d_clone.run_until(ds).await });
+
+    wait_until(Duration::from_secs(5), || async {
+        state_rx.borrow().connected
+    })
+    .await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{http_base}/api/v1/workers/w-req074-r4/handoff"))
+        .header("Authorization", format!("Bearer {}", admin_tok.expose()))
+        .json(&TriggerHandoffRequest::default())
+        .send()
+        .await
+        .expect("trigger handoff");
+    assert_eq!(resp.status(), reqwest::StatusCode::ACCEPTED);
+
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@w-req074-r4 AFTER_PHASE1_REJECTION".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("queue follow-up mention");
+
+    wait_until(Duration::from_secs(8), || {
+        let st = Arc::clone(&state);
+        async move {
+            st.room
+                .list_messages(&admin_actor(), "general", MessageListQuery::default())
+                .await
+                .expect("list")
+                .messages
+                .iter()
+                .any(|m| m.body_md.contains("Recorded in sess-gen-1-"))
+        }
+    })
+    .await;
+
+    assert!(
+        saw_failed_frame.load(Ordering::SeqCst),
+        "daemon must send handoff.failed after definitive Phase 1 rejection"
+    );
+    let (active_gen, hreq): (i64, i64) = state
+        .store
+        .read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT active_generation, handoff_requested FROM workers WHERE worker_id = 'w-req074-r4'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .expect("worker"))
+        })
+        .await
+        .expect("read worker");
+    assert_eq!(active_gen, 1);
+    assert_eq!(hreq, 0);
+    assert!(state_rx.borrow().active_handoff_id.is_none());
+
+    shutdown.cancel();
+    let _ = dh.await;
+    proxy_shutdown.cancel();
+    let _ = proxy_handle.await;
+    hub_shutdown.cancel();
+    let _ = hub_handle.await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&worktree);
+}
+
+#[tokio::test]
+async fn req074_r5_phase2_explicit_not_ready_prose_refuses_commit_and_keeps_gen1() {
+    struct NotReadyPhase2Adapter {
+        inner: HandoffMemoryAdapter,
+    }
+
+    #[async_trait]
+    impl AgentAdapter for NotReadyPhase2Adapter {
+        fn kind(&self) -> AdapterKind {
+            self.inner.kind()
+        }
+        fn model_id(&self) -> &str {
+            self.inner.model_id()
+        }
+        fn supports_enforced_readonly_plan(&self) -> bool {
+            true
+        }
+        async fn invoke(
+            &self,
+            req: AdapterInvokeRequest,
+            cancel: CancellationToken,
+            events: mpsc::Sender<AdapterEvent>,
+        ) -> Result<AdapterInvokeResult, AdapterError> {
+            if req.run_id.starts_with("handoff-bootstrap-") {
+                return Ok(AdapterInvokeResult {
+                    final_text: "요약을 읽을 수 없어 준비되지 않았습니다.".to_owned(),
+                    reasoning_text: None,
+                    session_handle: Some(format!("sess-unready-{}", new_uuid_v7())),
+                    usage: None,
+                    context_metric: ContextMetric::Exact { pct: 5.0 },
+                });
+            }
+            self.inner.invoke(req, cancel, events).await
+        }
+    }
+
+    let data_dir = make_temp_dir("dnx-e2e-req074-r5-data");
+    let worktree = make_temp_dir("dnx-e2e-req074-r5-wt");
+    let (state, http_base, admin_tok, worker_tok, hub_shutdown, hub_handle) =
+        start_hub(data_dir.clone()).await;
+
+    let adapter = Arc::new(NotReadyPhase2Adapter {
+        inner: HandoffMemoryAdapter::new(),
+    });
+    let mut cfg = AgentDaemonConfig::with_defaults(
+        &http_base,
+        "w-req074-r5",
+        AdapterKind::ClaudeCode,
+        &worktree,
+    );
+    cfg.worker_token = Some(worker_tok);
+    let daemon = AgentDaemon::with_adapter(cfg, adapter as Arc<dyn AgentAdapter>);
+    let state_rx = daemon.subscribe_state();
+    let shutdown = CancellationToken::new();
+    let ds = shutdown.clone();
+    let d_clone = daemon.clone();
+    let dh = tokio::spawn(async move { d_clone.run_until(ds).await });
+
+    wait_until(Duration::from_secs(5), || async {
+        state_rx.borrow().connected
+    })
+    .await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{http_base}/api/v1/workers/w-req074-r5/handoff"))
+        .header("Authorization", format!("Bearer {}", admin_tok.expose()))
+        .json(&TriggerHandoffRequest::default())
+        .send()
+        .await
+        .expect("trigger handoff");
+    assert_eq!(resp.status(), reqwest::StatusCode::ACCEPTED);
+
+    wait_until(Duration::from_secs(8), || {
+        let st = Arc::clone(&state);
+        async move {
+            st.store
+                .read(|conn| {
+                    Ok(conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM handoffs WHERE worker_id = 'w-req074-r5' AND status = 'failed'",
+                            [],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .unwrap_or(0)
+                        == 1)
+                })
+                .await
+                .unwrap_or(false)
+        }
+    })
+    .await;
+
+    let (active_gen, hreq, ann_cnt): (i64, i64, i64) = state
+        .store
+        .read(|conn| {
+            let (g, r): (i64, i64) = conn
+                .query_row(
+                    "SELECT active_generation, handoff_requested FROM workers WHERE worker_id = 'w-req074-r5'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("worker");
+            let a: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE room_id = 'general' AND body_md LIKE '%핸드오프 완료%'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("ann");
+            Ok((g, r, a))
+        })
+        .await
+        .expect("verify r5");
+    assert_eq!(
+        active_gen, 1,
+        "unready Phase 2 reply must NEVER advance generation"
+    );
+    assert_eq!(hreq, 0);
+    assert_eq!(ann_cnt, 0);
+    assert!(state_rx.borrow().active_handoff_id.is_none());
 
     shutdown.cancel();
     let _ = dh.await;

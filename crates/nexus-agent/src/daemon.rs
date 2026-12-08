@@ -493,6 +493,8 @@ impl AgentDaemon {
             last_room_id: "general".to_owned(),
             active_handoff: None,
             deferred_handoff_trigger: None,
+            deferred_handoff_commit_retry_at: None,
+            deferred_handoff_commit_attempts: 0,
             last_completed_handoff_id: None,
         };
 
@@ -907,8 +909,14 @@ struct DaemonRuntime {
     last_room_id: String,
     /// Active two-phase context handoff state machine (`ADR-005`, `TASK-012`).
     active_handoff: Option<ActiveHandoff>,
-    /// Deferred `handoff.trigger` received while an adapter run was still executing locally.
+    /// Deferred `handoff.trigger` received while an adapter run was still executing locally
+    /// or while a prior turn's local session history commit is still pending (`REQ-074 R2`).
     deferred_handoff_trigger: Option<DeferredHandoffTrigger>,
+    /// Next retry deadline for flushing `pending_session_commits` before starting a deferred
+    /// `handoff.trigger` (`REQ-074 R2`).
+    deferred_handoff_commit_retry_at: Option<tokio::time::Instant>,
+    /// Number of failed flush attempts while holding `deferred_handoff_trigger` (`REQ-074 R2`).
+    deferred_handoff_commit_attempts: u32,
     /// Most recently committed handoff ID (exposed in `DaemonStateSnapshot`).
     last_completed_handoff_id: Option<String>,
 }
@@ -999,6 +1007,8 @@ impl DaemonRuntime {
     async fn cancel_all_active_runs(&mut self, reason: &str) {
         self.pending_dispatches.clear();
         self.deferred_handoff_trigger = None;
+        self.deferred_handoff_commit_retry_at = None;
+        self.deferred_handoff_commit_attempts = 0;
         if let Some(handoff) = self.active_handoff.take() {
             handoff.cancel_in_flight();
             match handoff {
@@ -1164,6 +1174,19 @@ impl DaemonRuntime {
                             )
                         });
                         match validated {
+                            Ok(_new_session_handle)
+                                if !self.adapter.persists_sessions_durably() =>
+                            {
+                                self.adapter.discard_run_session(&bootstrap_run_id).await;
+                                self.active_handoff = Some(ActiveHandoff::AwaitingFailedAck {
+                                    handoff_id,
+                                    from_generation,
+                                    error_message: "Adapter does not persist session history durably across restarts (configure session_store_dir); refusing to commit generation handoff.".to_owned(),
+                                    sent_epoch: None,
+                                    attempts_in_epoch: 0,
+                                    next_retry_at: None,
+                                });
+                            }
                             Ok(new_session_handle) => {
                                 // Persist brand-new `#N+1` session history disk-first BEFORE
                                 // queueing `handoff.commit` (`REQ-073 R1`).
@@ -1620,11 +1643,39 @@ async fn run_connected_session(
             .active_handoff
             .as_ref()
             .and_then(ActiveHandoff::next_timer);
+        let next_deferred_commit_retry = if runtime.deferred_handoff_trigger.is_some()
+            && !runtime.is_handoff_in_progress()
+            && runtime.active_runs.is_empty()
+            && !runtime.has_in_flight_adapter()
+        {
+            runtime.deferred_handoff_commit_retry_at
+        } else {
+            None
+        };
         tokio::select! {
             biased;
 
             () = shutdown.cancelled() => {
                 return SessionOutcome::Shutdown;
+            }
+
+            () = wait_for_optional_deadline(next_deferred_commit_retry) => {
+                if !handle_deferred_handoff_commit_retry_tick(
+                    ws_stream,
+                    conn_epoch,
+                    config,
+                    adapter,
+                    runtime,
+                    &conn_token,
+                )
+                .await
+                {
+                    return SessionOutcome::Disconnected(
+                        "handoff.failed send failed after pending session commit exhaustion"
+                            .to_owned(),
+                    );
+                }
+                publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
             }
 
             () = wait_for_optional_deadline(next_handoff_timer) => {
@@ -1896,16 +1947,21 @@ async fn run_connected_session(
                                     adapter,
                                     runtime,
                                     &conn_token,
-                                ) {
-                                    // Deferred handoff not pending; start any queued dispatch.
-                                    if !start_next_pending_dispatch(
-                                        ws_stream,
-                                        conn_epoch,
-                                        config.run_timeout,
-                                        adapter,
-                                        runtime,
-                                    )
-                                    .await
+                                )
+                                .await
+                                {
+                                    // Deferred handoff not started (either none pending or awaiting
+                                    // pending local session commit retry); start queued dispatch only
+                                    // when no deferred handoff is holding the slot.
+                                    if runtime.deferred_handoff_trigger.is_none()
+                                        && !start_next_pending_dispatch(
+                                            ws_stream,
+                                            conn_epoch,
+                                            config.run_timeout,
+                                            adapter,
+                                            runtime,
+                                        )
+                                        .await
                                     {
                                         return SessionOutcome::Disconnected(
                                             "run.started send failed".to_owned(),
@@ -1943,7 +1999,8 @@ async fn run_connected_session(
                                     adapter,
                                     runtime,
                                     &conn_token,
-                                );
+                                )
+                                .await;
                                 publish_connected_state(state_tx, runtime, conn_epoch, &connection_id, &conn_token);
                             }
                             Ok(WorkerServerFrame::HandoffPhase1Acked {
@@ -2859,39 +2916,68 @@ async fn reconcile_handoff_on_register(
 
     match action {
         Some("already_committed") => {
+            // Reconnect reconciliation (`REQ-074 R3`): hub `registered.active_session_handle` is
+            // authoritative. Confirm our local candidate ONLY when target generation AND hub
+            // handle match this daemon's candidate; otherwise discard the unmatched local candidate
+            // without overwriting `runtime.active_session_handle` or queuing into
+            // `pending_session_commits`.
             match runtime.active_handoff.take() {
                 Some(ActiveHandoff::AwaitingCommitAck {
                     handoff_id,
+                    from_generation,
                     new_session_handle,
                     bootstrap_run_id,
                     bootstrap_persisted,
                     ..
                 }) => {
-                    finalize_committed_handoff(
-                        &handoff_id,
-                        runtime.active_generation,
-                        Some(new_session_handle),
-                        Some((bootstrap_run_id, bootstrap_persisted)),
-                        adapter,
-                        runtime,
-                    )
-                    .await;
+                    let matches_hub_commit = runtime.active_generation
+                        == from_generation.saturating_add(1)
+                        && registered.active_session_handle.as_deref()
+                            == Some(new_session_handle.as_str());
+                    if matches_hub_commit {
+                        finalize_committed_handoff(
+                            &handoff_id,
+                            runtime.active_generation,
+                            None,
+                            Some((bootstrap_run_id, bootstrap_persisted)),
+                            adapter,
+                            runtime,
+                        )
+                        .await;
+                    } else {
+                        if !bootstrap_persisted {
+                            adapter.discard_run_session(&bootstrap_run_id).await;
+                        }
+                        runtime.turn_count_in_gen = 0;
+                        runtime.last_context_pct = Some(0.0);
+                    }
                 }
                 Some(ActiveHandoff::AwaitingBootstrapPersist {
                     handoff_id,
+                    from_generation,
                     new_session_handle,
                     bootstrap_run_id,
                     ..
                 }) => {
-                    finalize_committed_handoff(
-                        &handoff_id,
-                        runtime.active_generation,
-                        Some(new_session_handle),
-                        Some((bootstrap_run_id, false)),
-                        adapter,
-                        runtime,
-                    )
-                    .await;
+                    let matches_hub_commit = runtime.active_generation
+                        == from_generation.saturating_add(1)
+                        && registered.active_session_handle.as_deref()
+                            == Some(new_session_handle.as_str());
+                    if matches_hub_commit {
+                        finalize_committed_handoff(
+                            &handoff_id,
+                            runtime.active_generation,
+                            None,
+                            Some((bootstrap_run_id, false)),
+                            adapter,
+                            runtime,
+                        )
+                        .await;
+                    } else {
+                        adapter.discard_run_session(&bootstrap_run_id).await;
+                        runtime.turn_count_in_gen = 0;
+                        runtime.last_context_pct = Some(0.0);
+                    }
                 }
                 _ => {}
             }
@@ -2995,7 +3081,7 @@ async fn reconcile_handoff_on_register(
     }
 }
 
-fn handle_handoff_trigger(
+async fn handle_handoff_trigger(
     trigger: DeferredHandoffTrigger,
     config: &AgentDaemonConfig,
     adapter: &Arc<dyn AgentAdapter>,
@@ -3029,10 +3115,29 @@ fn handle_handoff_trigger(
         runtime.deferred_handoff_trigger = Some(trigger);
         return;
     }
+    // Enforce the EXACT same local session history durability precondition as normal dispatches
+    // before summarizing the source session (`REQ-074 R2`).
+    if runtime.has_pending_commit_in_active_generation() {
+        if let Err(err) = runtime.flush_pending_session_commits().await {
+            tracing::warn!(
+                worker_id = %runtime.worker_id,
+                handoff_id = %trigger.handoff_id,
+                error = %err,
+                "deferring handoff.trigger until pending local session turn commits"
+            );
+            runtime.deferred_handoff_trigger = Some(trigger);
+            runtime.deferred_handoff_commit_attempts = 1;
+            runtime.deferred_handoff_commit_retry_at =
+                Some(tokio::time::Instant::now() + Duration::from_millis(150));
+            return;
+        }
+    }
+    runtime.deferred_handoff_commit_retry_at = None;
+    runtime.deferred_handoff_commit_attempts = 0;
     start_phase1_handoff(trigger, config.run_timeout, adapter, runtime, conn_token);
 }
 
-fn maybe_start_deferred_handoff(
+async fn maybe_start_deferred_handoff(
     config: &AgentDaemonConfig,
     adapter: &Arc<dyn AgentAdapter>,
     runtime: &mut DaemonRuntime,
@@ -3041,11 +3146,26 @@ fn maybe_start_deferred_handoff(
     if !runtime.active_runs.is_empty()
         || runtime.has_in_flight_adapter()
         || runtime.is_handoff_in_progress()
-        || runtime.has_pending_commit_in_active_generation()
     {
         return false;
     }
+    if runtime.deferred_handoff_trigger.is_none() {
+        return false;
+    }
+    if runtime.has_pending_commit_in_active_generation()
+        && runtime.flush_pending_session_commits().await.is_err()
+    {
+        if runtime.deferred_handoff_commit_retry_at.is_none() {
+            runtime.deferred_handoff_commit_attempts =
+                runtime.deferred_handoff_commit_attempts.max(1);
+            runtime.deferred_handoff_commit_retry_at =
+                Some(tokio::time::Instant::now() + Duration::from_millis(150));
+        }
+        return false;
+    }
 
+    runtime.deferred_handoff_commit_retry_at = None;
+    runtime.deferred_handoff_commit_attempts = 0;
     if let Some(deferred) = runtime.deferred_handoff_trigger.take() {
         if deferred.from_generation == runtime.active_generation {
             start_phase1_handoff(deferred, config.run_timeout, adapter, runtime, conn_token);
@@ -3054,6 +3174,89 @@ fn maybe_start_deferred_handoff(
     }
 
     false
+}
+
+/// Retries flushing `pending_session_commits` while a `deferred_handoff_trigger` is waiting for
+/// the preceding turn to persist locally (`REQ-074 R2`). On retry exhaustion, closes the hub
+/// handoff reservation cleanly via `AwaitingFailedAck` instead of summarizing incomplete history.
+async fn handle_deferred_handoff_commit_retry_tick(
+    ws_stream: &mut WsStream,
+    conn_epoch: u64,
+    config: &AgentDaemonConfig,
+    adapter: &Arc<dyn AgentAdapter>,
+    runtime: &mut DaemonRuntime,
+    conn_token: &SecretToken,
+) -> bool {
+    runtime.deferred_handoff_commit_retry_at = None;
+    if runtime.deferred_handoff_trigger.is_none()
+        || !runtime.active_runs.is_empty()
+        || runtime.has_in_flight_adapter()
+        || runtime.is_handoff_in_progress()
+    {
+        return true;
+    }
+
+    match runtime.flush_pending_session_commits().await {
+        Ok(()) => {
+            runtime.deferred_handoff_commit_attempts = 0;
+            if let Some(deferred) = runtime.deferred_handoff_trigger.take() {
+                if deferred.from_generation == runtime.active_generation {
+                    start_phase1_handoff(
+                        deferred,
+                        config.run_timeout,
+                        adapter,
+                        runtime,
+                        conn_token,
+                    );
+                }
+            }
+            true
+        }
+        Err(err) => {
+            let next_attempt = runtime.deferred_handoff_commit_attempts.saturating_add(1);
+            if next_attempt <= 3 {
+                let delay = Duration::from_millis(150)
+                    .saturating_mul(1u32 << runtime.deferred_handoff_commit_attempts.min(3));
+                runtime.deferred_handoff_commit_attempts = next_attempt;
+                runtime.deferred_handoff_commit_retry_at =
+                    Some(tokio::time::Instant::now() + delay);
+                tracing::warn!(
+                    worker_id = %runtime.worker_id,
+                    attempt = next_attempt,
+                    error = %err,
+                    "pending turn session commit still failing before Phase 1; scheduled retry"
+                );
+                return true;
+            }
+            runtime.deferred_handoff_commit_attempts = 0;
+            if let Some(deferred) = runtime.deferred_handoff_trigger.take() {
+                tracing::error!(
+                    worker_id = %runtime.worker_id,
+                    handoff_id = %deferred.handoff_id,
+                    error = %err,
+                    "previous turn session commit exhausted retries before Phase 1; closing handoff via AwaitingFailedAck"
+                );
+                runtime.active_handoff = Some(ActiveHandoff::AwaitingFailedAck {
+                    handoff_id: deferred.handoff_id,
+                    from_generation: deferred.from_generation,
+                    error_message: format!(
+                        "Previous turn session history failed to persist locally before Phase 1: {err}"
+                    ),
+                    sent_epoch: None,
+                    attempts_in_epoch: 0,
+                    next_retry_at: None,
+                });
+                return flush_active_handoff_frame(
+                    ws_stream,
+                    runtime,
+                    conn_epoch,
+                    config.handoff_ack_timeout,
+                )
+                .await;
+            }
+            true
+        }
+    }
 }
 
 fn start_phase1_handoff(
@@ -3371,6 +3574,29 @@ async fn handle_local_handoff_event(
                 validate_phase2_bootstrap_result(&res, runtime.active_session_handle.as_deref())
             });
             match validated {
+                Ok(_new_session_handle) if !adapter.persists_sessions_durably() => {
+                    adapter.discard_run_session(&bootstrap_run_id).await;
+                    tracing::error!(
+                        worker_id = %runtime.worker_id,
+                        handoff_id = %handoff_id,
+                        "adapter does not persist sessions durably across restarts; refusing handoff.commit"
+                    );
+                    runtime.active_handoff = Some(ActiveHandoff::AwaitingFailedAck {
+                        handoff_id,
+                        from_generation,
+                        error_message: "Adapter does not persist session history durably across restarts (configure session_store_dir); refusing to commit generation handoff.".to_owned(),
+                        sent_epoch: None,
+                        attempts_in_epoch: 0,
+                        next_retry_at: None,
+                    });
+                    flush_active_handoff_frame(
+                        ws_stream,
+                        runtime,
+                        conn_epoch,
+                        config.handoff_ack_timeout,
+                    )
+                    .await
+                }
                 Ok(new_session_handle) => {
                     // Persist brand-new `#N+1` bootstrap history disk-first BEFORE sending
                     // `handoff.commit` so a crash right after hub SQLite commit never loses
@@ -3971,9 +4197,38 @@ async fn handle_handoff_error_frame(
             } => {
                 adapter.discard_run_session(&bootstrap_run_id).await;
             }
-            ActiveHandoff::AwaitingPhase1Ack { .. }
-            | ActiveHandoff::AwaitingPhase2Retry { .. }
-            | ActiveHandoff::AwaitingFailedAck { .. } => {}
+            ActiveHandoff::AwaitingPhase1Ack {
+                handoff_id,
+                from_generation,
+                ..
+            } => {
+                // Escalate definitive `handoff.phase1_saved` rejection into durable
+                // `handoff.failed` so hub clears `handoff_requested = 1` and drains queued runs
+                // (`REQ-074 R4`).
+                if err.code != ErrorCode::ErrNotFound {
+                    runtime.active_handoff = Some(ActiveHandoff::AwaitingFailedAck {
+                        handoff_id,
+                        from_generation,
+                        error_message: format!(
+                            "Hub rejected handoff.phase1_saved ({}): {}",
+                            err.code.as_str(),
+                            err.message
+                        ),
+                        sent_epoch: None,
+                        attempts_in_epoch: 0,
+                        next_retry_at: None,
+                    });
+                    return !flush_active_handoff_frame(
+                        ws_stream,
+                        runtime,
+                        conn_epoch,
+                        config.handoff_ack_timeout,
+                    )
+                    .await;
+                }
+            }
+            ActiveHandoff::AwaitingPhase2Retry { .. } | ActiveHandoff::AwaitingFailedAck { .. } => {
+            }
         }
     }
     false

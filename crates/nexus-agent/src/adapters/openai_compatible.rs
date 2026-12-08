@@ -848,6 +848,10 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
         true
     }
 
+    fn persists_sessions_durably(&self) -> bool {
+        self.session_store_dir.is_some()
+    }
+
     async fn invoke(
         &self,
         req: AdapterInvokeRequest,

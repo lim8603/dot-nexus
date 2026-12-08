@@ -1421,3 +1421,214 @@ async fn non_general_room_handoff_persists_room_id_across_hub_restart_and_boot_r
     let _ = h2.await;
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+#[tokio::test]
+async fn threshold_reservation_metadata_commits_atomically_with_run_completed_in_non_general_room_req074_r6()
+ {
+    let data_dir = make_temp_nexus_dir("dnx-handoff-r6-atomic-meta");
+    let (state, _http_base, ws_url, _admin_tok, worker_tok, shutdown, handle) =
+        start_test_hub(data_dir.clone()).await;
+    let worker_tok = worker_tok.expect("worker token");
+
+    let ops_room = state
+        .room
+        .create_room(
+            &admin_actor(),
+            nexus_protocol::CreateRoomRequest {
+                name: "ops-r6".to_owned(),
+                description: Some("non-general threshold room".to_owned()),
+                turn_budget: None,
+            },
+        )
+        .await
+        .expect("create ops room");
+
+    // Seed distinct context messages in `#general` vs `#ops-r6`.
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "GENERAL_NOISE_MUST_NOT_LEAK_R6".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post general noise");
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            &ops_room.room_id,
+            PostMessageRequest {
+                body_md: "OPS_CONTEXT_MARKER_R6".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post ops context");
+
+    let (mut ws, reg) = connect_and_register(
+        &ws_url,
+        &worker_tok,
+        sample_register("w-r6-atomic", WorkerMode::Daemon),
+    )
+    .await;
+
+    // Dispatch a run in `#ops-r6`.
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            &ops_room.room_id,
+            PostMessageRequest {
+                body_md: "@w-r6-atomic run heavy turn in ops".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post ops mention");
+    let run_id = match next_worker_frame(&mut ws).await {
+        WorkerServerFrame::DispatchRequest(req) => req.run_id,
+        other => panic!("expected DispatchRequest, got {other:?}"),
+    };
+
+    // Call `WorkerService::handle_run_completed` directly (NO in-memory `scheduled` map write!)
+    // and immediately invoke `HandoffService::dispatch_scheduled_if_idle`, reproducing the exact
+    // concurrent drain race where another task observes SQLite right after `COMMIT` (`REQ-074 R6`).
+    let session = nexus_core::service::worker::WorkerSessionIdentity {
+        worker_id: "w-r6-atomic".to_owned(),
+        connection_id: reg.connection_id.clone(),
+        conn_epoch: reg.conn_epoch,
+        mode: WorkerMode::Daemon,
+    };
+    let outcome = state
+        .worker
+        .handle_run_completed(
+            &session,
+            RunCompletedPayload {
+                run_id,
+                conn_epoch: reg.conn_epoch,
+                generation: 1,
+                final_text: "ops turn completed".to_owned(),
+                reasoning_text: None,
+                session_handle: Some("sess-ops-1".to_owned()),
+                usage: None,
+                context_pct: Some(88.0),
+                context_metric_kind: Some(ContextMetricKind::Exact),
+                request_handoff: true,
+            },
+        )
+        .await
+        .expect("handle_run_completed");
+    let reserved = outcome
+        .threshold_handoff
+        .expect("threshold handoff reserved atomically");
+    assert_eq!(reserved.room_id, ops_room.room_id);
+
+    // Note: WS loop may also receive `WorkerRunUpdated(Succeeded)` and dispatch concurrently;
+    // either way the single delivered `HandoffTrigger` MUST carry `trigger_kind == "threshold"`,
+    // `reserved.handoff_id`, and `#ops-r6` recent context (NEVER `#general`!).
+    let _ = state
+        .handoff
+        .dispatch_scheduled_if_idle("w-r6-atomic")
+        .await
+        .expect("dispatch_scheduled_if_idle");
+
+    let (trigger_hid, trigger_kind, recent_ctx) = match next_worker_frame(&mut ws).await {
+        WorkerServerFrame::HandoffTrigger {
+            handoff_id,
+            trigger_kind,
+            recent_context,
+            ..
+        } => (handoff_id, trigger_kind, recent_context),
+        other => panic!("expected HandoffTrigger, got {other:?}"),
+    };
+    assert_eq!(trigger_hid, reserved.handoff_id);
+    assert_eq!(trigger_kind, "threshold");
+    let joined_ctx: String = recent_ctx
+        .iter()
+        .filter_map(|v| v.get("body_md").and_then(serde_json::Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined_ctx.contains("OPS_CONTEXT_MARKER_R6"),
+        "threshold trigger must assemble recent_context from originating #ops-r6 room, got: {joined_ctx}"
+    );
+    assert!(
+        !joined_ctx.contains("GENERAL_NOISE_MUST_NOT_LEAK_R6"),
+        "threshold trigger must not leak #general messages into #ops-r6 handoff"
+    );
+
+    // Phase 1 saved without frame `room_id` override + commit -> MUST announce in `#ops-r6`!
+    send_worker_frame(
+        &mut ws,
+        &WorkerClientFrame::HandoffPhase1Saved {
+            handoff_id: trigger_hid.clone(),
+            conn_epoch: reg.conn_epoch,
+            from_generation: 1,
+            summary_rel_path: format!("handoffs/w-r6-atomic/{trigger_hid}.md"),
+            cowork_linked: false,
+            trigger_kind: None,
+            summary_md: Some("## Goal\nOps\n## Confirmed Decisions\nD\n## Changed Files & State\nC\n## Open Tasks\nO\n## Next Action\nN".to_owned()),
+            room_id: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_worker_frame(&mut ws).await,
+        WorkerServerFrame::HandoffPhase1Acked { .. }
+    ));
+
+    send_worker_frame(
+        &mut ws,
+        &WorkerClientFrame::HandoffCommit {
+            handoff_id: trigger_hid,
+            conn_epoch: reg.conn_epoch,
+            from_generation: 1,
+            new_session_handle: Some("sess-ops-2".to_owned()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_worker_frame(&mut ws).await,
+        WorkerServerFrame::HandoffCommitted {
+            active_generation: 2,
+            ..
+        }
+    ));
+
+    let ops_rid = ops_room.room_id.clone();
+    let (ops_anns, gen_anns): (i64, i64) = state
+        .store
+        .read(move |conn| {
+            let o: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE room_id = ?1 AND body_md LIKE '%핸드오프 완료%'",
+                    [ops_rid.as_str()],
+                    |r| r.get(0),
+                )
+                .expect("ops count");
+            let g: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE room_id = 'general' AND body_md LIKE '%핸드오프 완료%'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("general count");
+            Ok((o, g))
+        })
+        .await
+        .expect("verify announcement room");
+    assert_eq!(ops_anns, 1);
+    assert_eq!(gen_anns, 0);
+
+    let _ = ws.close(None).await;
+    shutdown.cancel();
+    let _ = handle.await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}

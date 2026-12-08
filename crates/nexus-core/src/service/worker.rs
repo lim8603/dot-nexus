@@ -75,9 +75,11 @@ pub struct AttachedWorkerSession {
     pub revoke_token: CancellationToken,
 }
 
-/// Atomic threshold handoff reservation committed alongside `run.completed` (`REQ-073 R2/R6`).
+/// Atomic threshold handoff reservation committed alongside `run.completed` (`REQ-073 R2/R6`, `REQ-074 R6`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThresholdHandoffReservation {
+    /// Reserved handoff identifier committed atomically in SQLite `workers.handoff_requested_id`.
+    pub handoff_id: String,
     /// Originating room ID of the completed run.
     pub room_id: String,
     /// Retiring generation `#N` reserved for handoff.
@@ -1190,6 +1192,9 @@ impl WorkerService {
                         } else {
                             false
                         };
+                        let reserved_handoff_id = reserve_threshold.then(new_uuid_v7);
+                        let reserved_room_id =
+                            reserve_threshold.then(|| run.room_id.clone());
                         tx.execute(
                             "UPDATE workers
                              SET status = ?1,
@@ -1198,6 +1203,10 @@ impl WorkerService {
                                  context_metric_kind = COALESCE(?4, context_metric_kind),
                                  turn_count_in_gen = turn_count_in_gen + 1,
                                  handoff_requested = CASE WHEN ?7 != 0 THEN 1 ELSE handoff_requested END,
+                                 handoff_requested_id = CASE WHEN ?7 != 0 THEN ?8 ELSE handoff_requested_id END,
+                                 handoff_requested_kind = CASE WHEN ?7 != 0 THEN 'threshold' ELSE handoff_requested_kind END,
+                                 handoff_requested_room_id = CASE WHEN ?7 != 0 THEN ?9 ELSE handoff_requested_room_id END,
+                                 handoff_requested_note = CASE WHEN ?7 != 0 THEN NULL ELSE handoff_requested_note END,
                                  last_heartbeat_at = ?5,
                                  updated_at = ?5
                              WHERE worker_id = ?6",
@@ -1208,12 +1217,15 @@ impl WorkerService {
                                 metric_kind_sql,
                                 now_str,
                                 worker_id,
-                                i64::from(reserve_threshold)
+                                i64::from(reserve_threshold),
+                                reserved_handoff_id,
+                                reserved_room_id
                             ],
                         )
                         .map_err(map_sqlite_err)?;
-                        if reserve_threshold {
+                        if let Some(hid) = reserved_handoff_id {
                             threshold_handoff = Some(ThresholdHandoffReservation {
+                                handoff_id: hid,
                                 room_id: run.room_id.clone(),
                                 from_generation: active_gen,
                             });
@@ -1256,6 +1268,15 @@ impl WorkerService {
                     }
                     if let Some(worker) = &commit.worker_summary {
                         events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
+                    }
+                    if let Some(res) = &commit.threshold_handoff {
+                        if let Some(worker) = &commit.worker_summary {
+                            events_post.publish(DomainEvent::HandoffUpdated {
+                                worker_id: worker.worker_id.clone(),
+                                handoff_id: res.handoff_id.clone(),
+                                status: "scheduled".to_owned(),
+                            });
+                        }
                     }
                 },
             )

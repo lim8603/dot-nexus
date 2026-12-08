@@ -743,7 +743,9 @@ export function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void 
         : snap.rooms;
       workers.value = snap.workers;
       workerHandoffStates.value = {};
-      handoffStatusRank.clear();
+      // Preserve `handoffStatusRank` across reconnect `snapshot.init` within the same auth session
+      // so a delayed `POST /handoff` HTTP `202` resolving after reconnect cannot resurrect an
+      // already-completed/failed handoff (`REQ-074 R7`). Cleared only on auth session sign-out.
       applyLockSnapshot(snap.locks, snap.waiters, snap.lock_revision, "ws");
       for (const r of snap.rooms) {
         roomSyncVersion.set(r.room_id, (roomSyncVersion.get(r.room_id) ?? 0) + 1);
@@ -1637,9 +1639,20 @@ export async function triggerWorkerHandoffAction(
     };
     const res = await triggerFn(workerId, payload);
     if (authGeneration !== startAuthGen || me.value === null) return null;
+    // Also cross-check the latest synced worker state (e.g. from reconnect `snapshot.init` or
+    // `worker.updated`) in case completion happened while WS was disconnected (`REQ-074 R7`).
+    const workerSyncedSinceStart = (workerSyncVersion.get(workerId) ?? 0) !== startWorkerVer;
+    const latestWorker = workers.value.find((w) => w.worker_id === workerId);
+    const supersededBySyncedWorker =
+      workerSyncedSinceStart &&
+      latestWorker !== undefined &&
+      (!latestWorker.handoff_requested || latestWorker.active_generation > res.from_generation);
+    if (supersededBySyncedWorker) {
+      return res;
+    }
     const applied = applyHandoffStatusUpdate(workerId, res.handoff_id, res.status, "rest");
     if (applied) {
-      if ((workerSyncVersion.get(workerId) ?? 0) === startWorkerVer) {
+      if (!workerSyncedSinceStart) {
         workers.value = workers.value.map((w) =>
           w.worker_id === workerId ? { ...w, handoff_requested: true } : w,
         );
