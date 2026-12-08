@@ -145,6 +145,14 @@ pub struct HandoffService {
     pause_before_immediate_send: Arc<Mutex<Option<TestPauseHook>>>,
     /// Optional one-shot test pause before unsent rollback after send error (`REQ-077 R1`).
     pause_before_revert: Arc<Mutex<Option<TestPauseHook>>>,
+    /// Optional test counter forcing the next N `revert_unsent_trigger_once` SQLite writes to
+    /// fail with `ERR_INTERNAL` (`REQ-078 R2`).
+    fail_next_revert_writes: Arc<std::sync::atomic::AtomicUsize>,
+    /// Deferred `(worker_id, handoff_id)` rollbacks that still need reconciliation after
+    /// transient SQLite write failures (`REQ-078 R2`).
+    pending_unsent_reverts: Arc<Mutex<Vec<(String, String)>>>,
+    /// Single-flight flag ensuring at most one background reconciler task runs at a time.
+    unsent_revert_reconciler_running: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl HandoffService {
@@ -167,7 +175,19 @@ impl HandoffService {
             phase1_locks: Arc::new(Mutex::new(HashMap::new())),
             pause_before_immediate_send: Arc::new(Mutex::new(None)),
             pause_before_revert: Arc::new(Mutex::new(None)),
+            fail_next_revert_writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            pending_unsent_reverts: Arc::new(Mutex::new(Vec::new())),
+            unsent_revert_reconciler_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Test hook: forces the next `count` `revert_unsent_trigger_once` SQLite writes to fail with
+    /// `ERR_INTERNAL` so transient rollback write recovery can be verified deterministically
+    /// (`REQ-078 R2`).
+    #[doc(hidden)]
+    pub fn fail_next_revert_writes_for_test(&self, count: usize) {
+        self.fail_next_revert_writes
+            .store(count, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Test hook: pauses the next immediate `trigger_handoff` right after SQLite reservation
@@ -246,6 +266,33 @@ impl HandoffService {
         worker_id: &str,
         req: TriggerHandoffRequest,
     ) -> Result<TriggerHandoffResponse, DomainError> {
+        // Run the entire reservation -> immediate delivery -> unsent rollback flow inside a
+        // cancellation-safe owned task so an HTTP disconnect at ANY await point (during SQLite
+        // commit, immediate send, or rollback) can never leave an orphaned reservation or miss
+        // post-commit queue drain (`REQ-078 R1`).
+        let svc = self.clone();
+        let actor_owned = actor.clone();
+        let worker_id_owned = worker_id.to_owned();
+        let handle = tokio::spawn(async move {
+            svc.trigger_handoff_inner(&actor_owned, &worker_id_owned, req)
+                .await
+        });
+        handle.await.map_err(|err| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                format!("Handoff trigger task terminated unexpectedly: {err}"),
+            )
+        })?
+    }
+
+    async fn trigger_handoff_inner(
+        &self,
+        actor: &ActorContext,
+        worker_id: &str,
+        req: TriggerHandoffRequest,
+    ) -> Result<TriggerHandoffResponse, DomainError> {
+        self.reconcile_pending_unsent_reverts_for_worker(worker_id)
+            .await;
         validate_worker_id(worker_id)?;
         let note = normalize_optional_text(req.note, MAX_HANDOFF_NOTE_BYTES, "note")?;
         let requested_room_id = req
@@ -623,8 +670,6 @@ impl HandoffService {
                         reached.notify_one();
                         release.notified().await;
                     }
-                    // Decide already-dispatched vs unsent strictly INSIDE the worker outbound
-                    // gate (`REQ-077 R1`) and drain queued runs if unsent was cleared (`REQ-077 R2`).
                     match self
                         .revert_unsent_trigger(
                             &commit.worker_id,
@@ -655,10 +700,6 @@ impl HandoffService {
                         reached.notify_one();
                         release.notified().await;
                     }
-                    // Decide already-dispatched vs unsent strictly INSIDE the worker outbound
-                    // gate (`REQ-077 R1`): if a concurrent deferred task already sent this exact
-                    // `handoff_id`, preserve it and succeed; otherwise clear it and drain queued
-                    // runs (`REQ-077 R2`).
                     match self
                         .revert_unsent_trigger(
                             &commit.worker_id,
@@ -689,12 +730,20 @@ impl HandoffService {
         &self,
         worker_id: &str,
     ) -> Result<Option<DeferredHandoffCandidate>, DomainError> {
+        // Flush any pending rollback for this worker before considering deferred dispatch so an
+        // already-failed immediate reservation can never be lazily sent after SQLite recovers
+        // (`REQ-078 R2`).
+        self.reconcile_pending_unsent_reverts_for_worker(worker_id)
+            .await;
+
         let worker_id_owned = worker_id.to_owned();
+        let pending_reverts_check = Arc::clone(&self.pending_unsent_reverts);
 
         // Read the reservation flag AND its atomically committed `(handoff_id, trigger_kind,
         // room_id, note)` metadata in ONE SQLite read snapshot so concurrent drain tasks NEVER
         // fall back to `#general` or `manual` (`REQ-074 R6`).
-        self.store
+        let candidate = self
+            .store
             .read(move |conn| {
                 struct ReservedRow {
                     status: String,
@@ -810,7 +859,20 @@ impl HandoffService {
                     previous_handoff_id,
                 }))
             })
-            .await
+            .await?;
+
+        if let Some(ref c) = candidate {
+            let is_pending_revert = pending_reverts_check
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .any(|(w, h)| w == &c.worker_id && h == &c.handoff_id);
+            if is_pending_revert {
+                return Ok(None);
+            }
+        }
+
+        Ok(candidate)
     }
 
     /// Re-verifies a prepared deferred candidate inside `DispatchFence.read() ->
@@ -1946,18 +2008,18 @@ impl HandoffService {
         .flatten()
     }
 
-    async fn revert_unsent_trigger(
+    async fn revert_unsent_trigger_once(
         &self,
         worker_id: &str,
         handoff_id: &str,
-        _connection_id: &str,
-    ) -> RevertUnsentOutcome {
+    ) -> Result<RevertUnsentOutcome, DomainError> {
         let wid = worker_id.to_owned();
         let hid = handoff_id.to_owned();
         let clock_tx = Arc::clone(&self.clock);
         let events_post = Arc::clone(&self.events);
         let scheduled_check = Arc::clone(&self.scheduled);
         let scheduled_post = Arc::clone(&self.scheduled);
+        let fail_counter = Arc::clone(&self.fail_next_revert_writes);
 
         struct RevertResult {
             worker_id: String,
@@ -1970,8 +2032,14 @@ impl HandoffService {
         // critical section used by `enqueue_handoff_trigger_if_reserved` and `handle_failed` so
         // the "already dispatched vs unsent vs superseded" check is completely atomic with
         // concurrent deferred dispatchers (`REQ-076 R1/R2`, `REQ-077 R1`).
-        let (outcome, reverted_worker_summary) = self
-            .dispatch
+        //
+        // Publish BOTH `WorkerPresenceChanged` and `HandoffUpdated(failed)` inside SQLite's
+        // serialized `post_commit` hook (`REQ-078 R1/R3`):
+        // - `WorkerPresenceChanged` is strictly ordered with subsequent reservations in SQLite
+        //   commit order, so an older rollback can never overwrite a newer reservation in the UI.
+        // - `HandoffUpdated(failed)` wakes `WS /ws/worker`'s asynchronous `spawn_drain_next_queued_run`
+        //   task even if the HTTP caller drops/cancels mid-flight.
+        self.dispatch
             .serialize_worker_handoff(worker_id, || async {
                 let already_dispatched_in_mem = {
                     let map = scheduled_check
@@ -1982,10 +2050,38 @@ impl HandoffService {
                     })
                 };
                 if already_dispatched_in_mem {
-                    return (RevertUnsentOutcome::AlreadyDispatched, None);
+                    return Ok(RevertUnsentOutcome::AlreadyDispatched);
                 }
 
-                match self
+                // Optional deterministic fault injection for transient rollback write failures
+                // (`REQ-078 R2`).
+                let mut inject_write_failure = false;
+                loop {
+                    let remaining = fail_counter.load(std::sync::atomic::Ordering::SeqCst);
+                    if remaining == 0 {
+                        break;
+                    }
+                    if fail_counter
+                        .compare_exchange(
+                            remaining,
+                            remaining - 1,
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::SeqCst,
+                        )
+                        .is_ok()
+                    {
+                        inject_write_failure = true;
+                        break;
+                    }
+                }
+                if inject_write_failure {
+                    return Err(DomainError::new(
+                        ErrorCode::ErrInternal,
+                        "Simulated SQLite write error during unsent handoff rollback.",
+                    ));
+                }
+
+                let res = self
                     .store
                     .write_with_post_commit(
                         move |tx| -> Result<RevertResult, DomainError> {
@@ -2039,41 +2135,185 @@ impl HandoffService {
                         },
                         move |res| {
                             if res.outcome == RevertUnsentOutcome::Reverted {
-                                let mut map = scheduled_post
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                if map
-                                    .get(&res.worker_id)
-                                    .is_some_and(|s| s.handoff_id == res.handoff_id)
                                 {
-                                    map.remove(&res.worker_id);
+                                    let mut map = scheduled_post
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    if map
+                                        .get(&res.worker_id)
+                                        .is_some_and(|s| s.handoff_id == res.handoff_id)
+                                    {
+                                        map.remove(&res.worker_id);
+                                    }
                                 }
+                                if let Some(worker) = &res.worker_summary {
+                                    events_post.publish(DomainEvent::WorkerPresenceChanged(
+                                        worker.clone(),
+                                    ));
+                                }
+                                events_post.publish(DomainEvent::HandoffUpdated {
+                                    worker_id: res.worker_id.clone(),
+                                    handoff_id: res.handoff_id.clone(),
+                                    status: "failed".to_owned(),
+                                });
                             }
                         },
                     )
-                    .await
-                {
-                    Ok(res) => (res.outcome, res.worker_summary),
-                    Err(_) => (RevertUnsentOutcome::NoOp, None),
-                }
+                    .await?;
+                Ok(res.outcome)
             })
-            .await;
+            .await
+    }
 
-        // Release the worker gate FIRST, then publish `HandoffUpdated(failed)` so the worker WS
-        // subscriber immediately runs `spawn_drain_next_queued_run` without lock contention
-        // (`REQ-077 R2`).
-        if outcome == RevertUnsentOutcome::Reverted {
-            if let Some(worker) = reverted_worker_summary {
-                events_post.publish(DomainEvent::WorkerPresenceChanged(worker));
+    async fn revert_unsent_trigger(
+        &self,
+        worker_id: &str,
+        handoff_id: &str,
+        _connection_id: &str,
+    ) -> RevertUnsentOutcome {
+        const RETRY_BACKOFFS_MS: [u64; 3] = [0, 40, 80];
+        for (attempt, delay_ms) in RETRY_BACKOFFS_MS.iter().copied().enumerate() {
+            if delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
             }
-            events_post.publish(DomainEvent::HandoffUpdated {
-                worker_id: worker_id.to_owned(),
-                handoff_id: handoff_id.to_owned(),
-                status: "failed".to_owned(),
-            });
+            match self.revert_unsent_trigger_once(worker_id, handoff_id).await {
+                Ok(outcome) => return outcome,
+                Err(err) => {
+                    tracing::warn!(
+                        worker_id = %worker_id,
+                        handoff_id = %handoff_id,
+                        attempt = attempt + 1,
+                        error = %err,
+                        "transient SQLite error rolling back unsent handoff reservation"
+                    );
+                }
+            }
         }
 
-        outcome
+        // All immediate retries failed: enqueue for background reconciliation on the live hub so
+        // the unsent reservation is cleaned up and queued runs resume as soon as SQLite recovers
+        // (`REQ-078 R2`).
+        self.enqueue_pending_unsent_revert(worker_id, handoff_id);
+        RevertUnsentOutcome::NoOp
+    }
+
+    async fn reconcile_pending_unsent_reverts_for_worker(&self, worker_id: &str) {
+        let matching: Vec<(String, String)> = {
+            let q = self
+                .pending_unsent_reverts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            q.iter().filter(|(w, _)| w == worker_id).cloned().collect()
+        };
+        if matching.is_empty() {
+            return;
+        }
+        let mut settled = Vec::new();
+        for (wid, hid) in matching {
+            if self.revert_unsent_trigger_once(&wid, &hid).await.is_ok() {
+                settled.push((wid, hid));
+            }
+        }
+        if !settled.is_empty() {
+            let mut q = self
+                .pending_unsent_reverts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            q.retain(|pair| !settled.contains(pair));
+        }
+    }
+
+    fn enqueue_pending_unsent_revert(&self, worker_id: &str, handoff_id: &str) {
+        {
+            let mut q = self
+                .pending_unsent_reverts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !q.iter().any(|(w, h)| w == worker_id && h == handoff_id) {
+                q.push((worker_id.to_owned(), handoff_id.to_owned()));
+            }
+        }
+        if self
+            .unsent_revert_reconciler_running
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            let svc = self.clone();
+            tokio::spawn(async move {
+                svc.run_unsent_revert_reconciler().await;
+            });
+        }
+    }
+
+    async fn run_unsent_revert_reconciler(&self) {
+        let mut backoff_ms: u64 = 120;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+            let batch: Vec<(String, String)> = {
+                let q = self
+                    .pending_unsent_reverts
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                q.clone()
+            };
+            if batch.is_empty() {
+                self.unsent_revert_reconciler_running
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                // Re-check once after clearing the flag to avoid losing a concurrent enqueue.
+                let still_empty = self
+                    .pending_unsent_reverts
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_empty();
+                if still_empty {
+                    return;
+                }
+                if self
+                    .unsent_revert_reconciler_running
+                    .compare_exchange(
+                        false,
+                        true,
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                    )
+                    .is_err()
+                {
+                    return;
+                }
+                backoff_ms = 120;
+                continue;
+            }
+
+            let mut settled = Vec::new();
+            for (wid, hid) in batch {
+                match self.revert_unsent_trigger_once(&wid, &hid).await {
+                    Ok(_) => settled.push((wid, hid)),
+                    Err(err) => {
+                        tracing::debug!(
+                            worker_id = %wid,
+                            handoff_id = %hid,
+                            error = %err,
+                            "deferred unsent handoff rollback still retrying"
+                        );
+                    }
+                }
+            }
+            if !settled.is_empty() {
+                let mut q = self
+                    .pending_unsent_reverts
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                q.retain(|pair| !settled.contains(pair));
+                backoff_ms = 120;
+            } else {
+                backoff_ms = (backoff_ms.saturating_mul(2)).min(1_000);
+            }
+        }
     }
 }
 

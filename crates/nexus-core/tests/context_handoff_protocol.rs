@@ -2257,3 +2257,240 @@ async fn req077_r2_unsent_rollback_drains_queued_run_without_new_events() {
     let _ = handle.await;
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+#[tokio::test]
+async fn req078_r1_cancelled_http_caller_still_rolls_back_and_drains_queued_run() {
+    let data_dir = make_temp_nexus_dir("dnx-handoff-req078-r1");
+    let (state, _http_base, ws_url, _admin_tok, worker_tok, shutdown, handle) =
+        start_test_hub(data_dir.clone()).await;
+    let worker_tok = worker_tok.expect("worker token");
+
+    let (mut ws, _reg) = connect_and_register(
+        &ws_url,
+        &worker_tok,
+        sample_register("w-req078-r1", WorkerMode::Daemon),
+    )
+    .await;
+
+    let (send_reached, send_release) = state.handoff.pause_next_before_immediate_send_for_test();
+    state.dispatch.fail_next_handoff_recheck_for_test();
+
+    // Simulate an HTTP handler task calling `trigger_handoff`.
+    let handoff_bg = state.handoff.clone();
+    let http_caller = tokio::spawn(async move {
+        handoff_bg
+            .trigger_handoff(
+                &admin_actor(),
+                "w-req078-r1",
+                TriggerHandoffRequest {
+                    trigger_kind: HandoffTriggerKind::Manual,
+                    note: Some("caller will cancel".to_owned()),
+                    room_id: Some("general".to_owned()),
+                },
+            )
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), send_reached.notified())
+        .await
+        .expect("reached pre-send pause");
+
+    // Enqueue a normal mention while `handoff_requested = 1` holds it back.
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@w-req078-r1 must drain despite http cancel".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post mention");
+    assert_eq!(
+        state
+            .worker
+            .drain_next_queued_run("w-req078-r1")
+            .await
+            .expect("drain while reserved"),
+        nexus_core::service::dispatch::DispatchNextOutcome::Busy
+    );
+
+    // Abort the HTTP caller BEFORE rollback completes (`REQ-078 R1`).
+    http_caller.abort();
+    let _ = http_caller.await;
+
+    // Release the owned delivery/rollback task -> MUST still finish rollback, publish
+    // `HandoffUpdated(failed)` from SQLite `post_commit`, and deliver the queued run!
+    send_release.notify_one();
+
+    match next_worker_frame(&mut ws).await {
+        WorkerServerFrame::DispatchRequest(req) => {
+            assert_eq!(req.generation, 1);
+            assert!(
+                req.prompt_md.contains("must drain despite http cancel"),
+                "unexpected prompt: {}",
+                req.prompt_md
+            );
+        }
+        other => panic!(
+            "expected queued dispatch.request after cancelled caller rollback, got {other:?}"
+        ),
+    }
+
+    let hreq: i64 = state
+        .store
+        .read(|conn| {
+            conn.query_row(
+                "SELECT handoff_requested FROM workers WHERE worker_id = 'w-req078-r1'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| nexus_protocol::DomainError::new(ErrorCode::ErrInternal, e.to_string()))
+        })
+        .await
+        .expect("query hreq");
+    assert_eq!(hreq, 0);
+
+    let _ = ws.close(None).await;
+    shutdown.cancel();
+    let _ = handle.await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn req078_r2_r3_rollback_write_failure_retries_and_publishes_worker_events_in_commit_order() {
+    let data_dir = make_temp_nexus_dir("dnx-handoff-req078-r2r3");
+    let (state, _http_base, ws_url, _admin_tok, worker_tok, shutdown, handle) =
+        start_test_hub(data_dir.clone()).await;
+    let worker_tok = worker_tok.expect("worker token");
+
+    let (mut ws, _reg) = connect_and_register(
+        &ws_url,
+        &worker_tok,
+        sample_register("w-req078-r2r3", WorkerMode::Daemon),
+    )
+    .await;
+
+    // Subscribe to hub domain events to verify strict SQLite commit ordering (`REQ-078 R3`).
+    let mut events_rx = state
+        .events
+        .subscribe_events()
+        .expect("broadcast event receiver");
+
+    // Part A (REQ-078 R2): Force the immediate recheck read to fail once AND force ALL 3 inline
+    // rollback attempts + 1 background reconciler attempt (total 4 writes) to fail before SQLite
+    // recovers on the 5th attempt!
+    let (send_reached, send_release) = state.handoff.pause_next_before_immediate_send_for_test();
+    state.dispatch.fail_next_handoff_recheck_for_test();
+    state.handoff.fail_next_revert_writes_for_test(4);
+
+    let handoff_bg = state.handoff.clone();
+    let trigger_task = tokio::spawn(async move {
+        handoff_bg
+            .trigger_handoff(
+                &admin_actor(),
+                "w-req078-r2r3",
+                TriggerHandoffRequest {
+                    trigger_kind: HandoffTriggerKind::Manual,
+                    note: Some("rollback write will fail 4x".to_owned()),
+                    room_id: Some("general".to_owned()),
+                },
+            )
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), send_reached.notified())
+        .await
+        .expect("reached pre-send pause");
+
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@w-req078-r2r3 queued across transient rollback write faults".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .expect("post mention");
+    assert_eq!(
+        state
+            .worker
+            .drain_next_queued_run("w-req078-r2r3")
+            .await
+            .expect("drain while reserved"),
+        nexus_core::service::dispatch::DispatchNextOutcome::Busy
+    );
+
+    send_release.notify_one();
+    let err = trigger_task
+        .await
+        .expect("join trigger_task")
+        .expect_err("simulated read error returns ErrInternal");
+    assert_eq!(err.code, ErrorCode::ErrInternal);
+
+    // Background reconciler MUST recover once transient write failures clear, clear the unsent
+    // reservation, and automatically deliver the queued run on the SAME connection!
+    match next_worker_frame(&mut ws).await {
+        WorkerServerFrame::DispatchRequest(req) => {
+            assert_eq!(req.generation, 1);
+            assert!(
+                req.prompt_md
+                    .contains("queued across transient rollback write faults"),
+                "unexpected prompt: {}",
+                req.prompt_md
+            );
+        }
+        other => panic!("expected queued run after background rollback recovery, got {other:?}"),
+    }
+
+    // Part B (REQ-078 R3): Issue a fresh reservation B immediately after rollback recovery and
+    // assert that `WorkerPresenceChanged` events observed on the broadcast stream NEVER emit A's
+    // `handoff_requested = false` AFTER B's `handoff_requested = true, handoff_requested_id = B`.
+    let trigger_b = state
+        .handoff
+        .trigger_handoff(
+            &admin_actor(),
+            "w-req078-r2r3",
+            TriggerHandoffRequest {
+                trigger_kind: HandoffTriggerKind::Manual,
+                note: Some("fresh reservation B".to_owned()),
+                room_id: Some("general".to_owned()),
+            },
+        )
+        .await
+        .expect("reservation B must succeed once rollback recovered");
+
+    let mut seen_b_reserved = false;
+    while let Ok(ev) = events_rx.try_recv() {
+        if let nexus_core::domain::model::DomainEvent::WorkerPresenceChanged(w) = ev {
+            if w.worker_id == "w-req078-r2r3" {
+                if w.handoff_requested
+                    && w.handoff_requested_id.as_deref() == Some(trigger_b.handoff_id.as_str())
+                {
+                    seen_b_reserved = true;
+                } else if seen_b_reserved {
+                    assert!(
+                        w.handoff_requested,
+                        "stale rollback WorkerPresenceChanged(handoff_requested=false) MUST NOT arrive after reservation B"
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        seen_b_reserved,
+        "must observe reservation B WorkerPresenceChanged event"
+    );
+
+    let _ = ws.close(None).await;
+    shutdown.cancel();
+    let _ = handle.await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
