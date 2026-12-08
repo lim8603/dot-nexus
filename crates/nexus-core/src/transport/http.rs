@@ -21,15 +21,17 @@ use cap_std::fs::Dir;
 use nexus_protocol::{
     AcquireLockRequest, AcquireLockResponse, AttachmentDto, AuthModeResponse,
     CancelLockWaitResponse, ConfirmLockDeliveryRequest, ConfirmLockDeliveryResponse,
-    CreateHumanRequest, CreateRoomRequest, DomainError, ErrorCode, HealthResponse, HumanAccountDto,
-    HumanIdentity, HumanListResponse, HumanWithTokenResponse, HumansPresenceResponse,
-    KillSwitchRequest, KillSwitchResponse, KillSwitchStateDto, LockListResponse, LoginRequest,
-    LogoutResponse, MessageDto, MessageListResponse, NoAuthSessionRequest, PostMessageRequest,
-    ReleaseLockRequest, ReleaseLockResponse, RenewLockRequest, ResourceLockDto,
-    ResumeKillSwitchRequest, RevokeHumanResponse, RoomListResponse, RoomSummary, SecretToken,
-    SetRoomBudgetRequest, SetRoomLeaderRequest, TakeoverTicketResponse, TransferLeaderRequest,
-    TriggerHandoffRequest, TriggerHandoffResponse, UpdateHumanRequest, WorkerKickResponse,
-    WorkerListResponse, WorkerTokenResponse, new_uuid_v7,
+    CreateHumanRequest, CreateRoomRequest, CreateThreadRequest, CreateThreadResponse, DomainError,
+    ErrorCode, HealthResponse, HumanAccountDto, HumanIdentity, HumanListResponse,
+    HumanWithTokenResponse, HumansPresenceResponse, KillSwitchRequest, KillSwitchResponse,
+    KillSwitchStateDto, LockListResponse, LoginRequest, LogoutResponse, MessageDto,
+    MessageListResponse, NoAuthSessionRequest, PostMessageRequest, ReleaseLockRequest,
+    ReleaseLockResponse, RenewLockRequest, ResourceLockDto, ResumeKillSwitchRequest,
+    RevokeHumanResponse, RoomListResponse, RoomSummary, SecretToken, SetRoomBudgetRequest,
+    SetRoomLeaderRequest, TakeoverTicketResponse, ThreadDetailResponse, ThreadListResponse,
+    ThreadStatus, ThreadSummary, TransferLeaderRequest, TriggerHandoffRequest,
+    TriggerHandoffResponse, UpdateHumanRequest, WorkerKickResponse, WorkerListResponse,
+    WorkerTokenResponse, new_uuid_v7,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -193,6 +195,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/v1/rooms/{room_id}/messages",
             get(list_messages_handler).post(post_message_handler),
+        )
+        .route(
+            "/api/v1/rooms/{room_id}/threads",
+            get(list_threads_handler).post(create_thread_handler),
+        )
+        .route("/api/v1/threads/{thread_id}", get(read_thread_handler))
+        .route(
+            "/api/v1/threads/{thread_id}/conclude",
+            post(conclude_thread_handler),
         )
         .route(
             "/api/v1/rooms/{room_id}/leader/transfer",
@@ -496,6 +507,64 @@ async fn post_message_handler(
 ) -> Result<(StatusCode, Json<MessageDto>), ApiError> {
     let message = state.room.post_message(&auth.actor, &room_id, req).await?;
     Ok((StatusCode::CREATED, Json(message)))
+}
+
+#[derive(Debug, Deserialize)]
+struct ListThreadsQuery {
+    status: Option<ThreadStatus>,
+}
+
+async fn list_threads_handler(
+    State(state): State<Arc<AppState>>,
+    SharedActor(auth): SharedActor,
+    Path(room_id): Path<String>,
+    Query(params): Query<ListThreadsQuery>,
+) -> Result<Json<ThreadListResponse>, ApiError> {
+    Ok(Json(
+        state
+            .orchestrator
+            .list_threads(&auth.actor, &room_id, params.status)
+            .await?,
+    ))
+}
+
+async fn create_thread_handler(
+    State(state): State<Arc<AppState>>,
+    HumanActor(auth): HumanActor,
+    Path(room_id): Path<String>,
+    Json(req): Json<CreateThreadRequest>,
+) -> Result<(StatusCode, Json<CreateThreadResponse>), ApiError> {
+    let response = state
+        .orchestrator
+        .create_thread(&auth.actor, &room_id, req)
+        .await?;
+    Ok((StatusCode::CREATED, Json(response)))
+}
+
+async fn read_thread_handler(
+    State(state): State<Arc<AppState>>,
+    SharedActor(auth): SharedActor,
+    Path(thread_id): Path<String>,
+) -> Result<Json<ThreadDetailResponse>, ApiError> {
+    Ok(Json(
+        state
+            .orchestrator
+            .read_thread(&auth.actor, &thread_id)
+            .await?,
+    ))
+}
+
+async fn conclude_thread_handler(
+    State(state): State<Arc<AppState>>,
+    HumanActor(auth): HumanActor,
+    Path(thread_id): Path<String>,
+) -> Result<Json<ThreadSummary>, ApiError> {
+    Ok(Json(
+        state
+            .dispatch
+            .conclude_parallel_ask(&auth.actor, &thread_id)
+            .await?,
+    ))
 }
 
 async fn list_workers_handler(

@@ -14,8 +14,9 @@ use nexus_protocol::ws::{
 };
 use nexus_protocol::{
     AcquireLockRequest, AdapterKind, ContextMetricKind, ErrorCode, HumanRole, KillSwitchRequest,
-    KillSwitchScope, PostMessageRequest, ReleaseLockRequest, SecretToken, WorkerListResponse,
-    WorkerMode, WorkerStatus, new_uuid_v7,
+    KillSwitchScope, PostMessageRequest, ReleaseLockRequest, SecretToken, ThreadDetailResponse,
+    ThreadResponseStatus, ThreadStatus, WorkerListResponse, WorkerMode, WorkerRunStatus,
+    WorkerStatus, new_uuid_v7,
 };
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -128,6 +129,310 @@ fn sample_register(worker_id: &str, instance_id: &str) -> WorkerRegisterPayload 
         takeover_ticket: None,
         active_run_ids: Vec::new(),
     }
+}
+
+#[tokio::test]
+async fn parallel_ask_dispatches_and_only_releases_peer_answers_at_conclusion() {
+    let dir = make_temp_nexus_dir("dot-nexus-parallel-ask");
+    let (state, http_base, ws_url, admin_token, worker_token, shutdown, server) =
+        start_test_hub(dir, true).await;
+    let admin_token = admin_token.unwrap();
+    let worker_token = worker_token.unwrap();
+    let client = reqwest::Client::new();
+    #[cfg(feature = "embedded-ui")]
+    {
+        let page = client
+            .get(&http_base)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let script = page
+            .split("src=\"/assets/")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        let bundle = client
+            .get(format!("{http_base}/assets/{script}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(bundle.contains("Open Parallel Ask"));
+    }
+    let mut workers = Vec::new();
+    for id in ["ask-alpha", "ask-beta", "ask-offline"] {
+        let mut req = ws_url.as_str().into_client_request().unwrap();
+        req.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {}", worker_token.expose()).parse().unwrap(),
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        send_worker_frame(
+            &mut ws,
+            &WorkerClientFrame::Register(sample_register(id, id)),
+        )
+        .await;
+        let WorkerServerFrame::Registered(registration) = next_worker_frame(&mut ws).await else {
+            panic!("expected worker registration");
+        };
+        workers.push((ws, registration));
+    }
+    let (mut offline, _) = workers.pop().unwrap();
+    offline.close(None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let workers = state.worker.list_workers(&admin_actor()).await.unwrap();
+            if workers.iter().any(|worker| {
+                worker.worker_id == "ask-offline" && worker.status == WorkerStatus::Offline
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (mut beta, beta_session) = workers.pop().unwrap();
+    let (mut alpha, alpha_session) = workers.pop().unwrap();
+
+    // Keep Beta busy so its question payload is assembled after Alpha answers.
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "Hold this slot @ask-beta".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let WorkerServerFrame::DispatchRequest(busy) = next_worker_frame(&mut beta).await else {
+        panic!("expected dispatch occupying Beta");
+    };
+    let created: nexus_protocol::CreateThreadResponse = client
+        .post(format!("{http_base}/api/v1/rooms/general/threads"))
+        .bearer_auth(admin_token.expose())
+        .json(&serde_json::json!({
+            "kind": "parallel_ask", "prompt_md": "Shared question",
+            "participant_worker_ids": ["ask-alpha", "ask-beta", "ask-offline"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = &created.thread.summary.thread_id;
+    assert!(created.thread.blind_mode);
+    assert_eq!(created.thread.summary.status, ThreadStatus::Open);
+    let offline = created
+        .thread
+        .participants
+        .iter()
+        .find(|p| p.worker_id == "ask-offline")
+        .unwrap();
+    assert_eq!(offline.response_status, ThreadResponseStatus::Failed);
+    assert!(offline.error_message.is_some());
+    let WorkerServerFrame::DispatchRequest(alpha_run) = next_worker_frame(&mut alpha).await else {
+        panic!("expected question dispatch");
+    };
+    assert_eq!(alpha_run.thread_id.as_deref(), Some(id.as_str()));
+    assert!(alpha_run.blind_mode);
+    assert_eq!(alpha_run.prompt_md, "Shared question");
+
+    let response = |run: &nexus_protocol::ws::DispatchRequestPayload, conn_epoch, text: &str| {
+        WorkerClientFrame::RunCompleted(RunCompletedPayload {
+            run_id: run.run_id.clone(),
+            conn_epoch,
+            generation: run.generation,
+            final_text: text.to_owned(),
+            reasoning_text: None,
+            session_handle: None,
+            usage: None,
+            context_pct: None,
+            context_metric_kind: None,
+            request_handoff: false,
+        })
+    };
+    send_worker_frame(
+        &mut alpha,
+        &response(&alpha_run, alpha_session.conn_epoch, "Private Alpha answer"),
+    )
+    .await;
+    assert!(matches!(next_worker_frame(&mut alpha).await,
+        WorkerServerFrame::RunAcked(ack) if ack.status == WorkerRunStatus::Succeeded));
+    let detail = |token: &SecretToken| {
+        client
+            .get(format!("{http_base}/api/v1/threads/{id}"))
+            .bearer_auth(token.expose())
+    };
+    let human: ThreadDetailResponse = detail(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let peer: ThreadDetailResponse = detail(&beta_session.conn_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(human.messages[0].body_md, "Private Alpha answer");
+    assert!(peer.messages.is_empty());
+    assert_eq!(peer.root_message.unwrap().body_md, "Shared question");
+
+    send_worker_frame(
+        &mut beta,
+        &response(&busy, beta_session.conn_epoch, "finished busy slot"),
+    )
+    .await;
+    let beta_run = loop {
+        match next_worker_frame(&mut beta).await {
+            WorkerServerFrame::RunAcked(_) => {}
+            WorkerServerFrame::DispatchRequest(run) => break run,
+            other => panic!("unexpected worker frame: {other:?}"),
+        }
+    };
+    assert_eq!(beta_run.thread_id.as_deref(), Some(id.as_str()));
+    assert!(beta_run.blind_mode);
+    assert!(beta_run.recent_context.is_empty());
+
+    // Concluding releases existing answers while cancelling the outstanding run in the worker FIFO.
+    let concluded: nexus_protocol::ThreadSummary = client
+        .post(format!("{http_base}/api/v1/threads/{id}/conclude"))
+        .bearer_auth(admin_token.expose())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(concluded.status, ThreadStatus::Completed);
+    assert!(matches!(next_worker_frame(&mut beta).await,
+        WorkerServerFrame::DispatchCancel(cancel) if cancel.run_id == beta_run.run_id));
+    let released: ThreadDetailResponse = detail(&beta_session.conn_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(released.messages[0].body_md, "Private Alpha answer");
+    assert_eq!(
+        released
+            .thread
+            .participants
+            .iter()
+            .find(|p| p.worker_id == "ask-beta")
+            .unwrap()
+            .response_status,
+        ThreadResponseStatus::Cancelled
+    );
+
+    let next: nexus_protocol::CreateThreadResponse = client
+        .post(format!("{http_base}/api/v1/rooms/general/threads"))
+        .bearer_auth(admin_token.expose())
+        .json(&serde_json::json!({ "kind": "parallel_ask", "prompt_md": "Second question" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let WorkerServerFrame::DispatchRequest(alpha_run) = next_worker_frame(&mut alpha).await else {
+        panic!("expected second dispatch to Alpha");
+    };
+    assert!(matches!(
+        next_worker_frame(&mut beta).await,
+        WorkerServerFrame::DispatchRequest(_)
+    ));
+    beta.close(None).await.unwrap();
+    let detail_url = format!(
+        "{http_base}/api/v1/threads/{}",
+        next.thread.summary.thread_id
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let detail: ThreadDetailResponse = client
+                .get(&detail_url)
+                .bearer_auth(admin_token.expose())
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if detail.thread.participants.iter().any(|p| {
+                p.worker_id == "ask-beta" && p.response_status == ThreadResponseStatus::Failed
+            }) {
+                assert_eq!(detail.thread.summary.status, ThreadStatus::Open);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    state
+        .dispatch
+        .trigger_kill_switch(
+            &admin_actor(),
+            KillSwitchRequest {
+                scope: KillSwitchScope::Room,
+                room_id: Some("general".to_owned()),
+                reason: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(next_worker_frame(&mut alpha).await,
+        WorkerServerFrame::DispatchCancel(cancel) if cancel.run_id == alpha_run.run_id));
+    let stopped: ThreadDetailResponse = client
+        .get(detail_url)
+        .bearer_auth(admin_token.expose())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stopped.thread.summary.status, ThreadStatus::Cancelled);
+    assert_eq!(
+        stopped.thread.participants[0].response_status,
+        ThreadResponseStatus::Cancelled
+    );
+    assert_eq!(
+        stopped.thread.participants[1].response_status,
+        ThreadResponseStatus::Failed
+    );
+
+    alpha.close(None).await.unwrap();
+    shutdown.cancel();
+    server.await.unwrap();
 }
 
 #[tokio::test]

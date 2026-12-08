@@ -274,6 +274,7 @@ impl McpClientHarness {
 async fn mcp_stdio_protocol_boundaries_and_staged_tool_gating() {
     let hub = TestHub::start(false).await;
     let mut cfg = McpServerConfig::with_defaults(hub.base_url(), "mcp-proto");
+    cfg.active_gate = nexus_protocol::mcp::McpMilestoneGate::V0_1Base;
     cfg.worker_token = Some(hub.worker_token.clone());
 
     let mut client = McpClientHarness::spawn(cfg).await;
@@ -401,6 +402,99 @@ async fn mcp_stdio_protocol_boundaries_and_staged_tool_gating() {
     assert_eq!(bad_wait["error"]["code"], JSONRPC_ERR_INVALID_PARAMS);
 
     client.close_stdin_and_join().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_parallel_ask_tools_hide_peer_replies_until_all_workers_answer() {
+    let hub = TestHub::start(false).await;
+    let mut first = McpServerConfig::with_defaults(hub.base_url(), "ask-first");
+    first.worker_token = Some(hub.worker_token.clone());
+    let mut second = McpServerConfig::with_defaults(hub.base_url(), "ask-second");
+    second.worker_token = Some(hub.worker_token.clone());
+    let mut first = McpClientHarness::spawn(first).await;
+    let mut second = McpClientHarness::spawn(second).await;
+    first.wait_connected().await;
+    second.wait_connected().await;
+
+    first
+        .send_json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+        .await;
+    let tools = first.recv_json().await;
+    let tools = tools["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 12);
+    assert!(tools.iter().any(|tool| tool["name"] == "read_thread"));
+
+    let client = reqwest::Client::new();
+    let created: nexus_protocol::CreateThreadResponse = client
+        .post(format!("{}/api/v1/rooms/general/threads", hub.base_url()))
+        .bearer_auth(&hub.admin_token)
+        .json(&json!({ "kind": "parallel_ask", "prompt_md": "Question for both workers" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created.thread.summary.thread_id;
+
+    let listed = second
+        .call_tool(
+            json!(2),
+            "list_threads",
+            json!({ "room_id": "general", "status": "open" }),
+        )
+        .await;
+    assert_eq!(
+        listed["result"]["structuredContent"]["threads"][0]["thread_id"],
+        id
+    );
+    let answer = first
+        .call_tool(
+            json!(3),
+            "post",
+            json!({ "room_id": "general", "thread_id": id, "body_md": "First private reply" }),
+        )
+        .await;
+    assert_eq!(answer["result"]["isError"], false);
+    let thread = second
+        .call_tool(json!(4), "read_thread", json!({ "thread_id": id }))
+        .await;
+    let detail = &thread["result"]["structuredContent"];
+    assert_eq!(
+        detail["root_message"]["body_md"],
+        "Question for both workers"
+    );
+    assert_eq!(detail["messages"], json!([]));
+    let inbox = second
+        .call_tool(
+            json!(5),
+            "read_inbox",
+            json!({ "room_id": "general", "thread_id": id }),
+        )
+        .await;
+    assert_eq!(inbox["result"]["structuredContent"]["messages"], json!([]));
+
+    let answer = second
+        .call_tool(
+            json!(6),
+            "post",
+            json!({ "room_id": "general", "thread_id": id, "body_md": "Second private reply" }),
+        )
+        .await;
+    assert_eq!(answer["result"]["isError"], false);
+    let thread = second
+        .call_tool(json!(7), "read_thread", json!({ "thread_id": id }))
+        .await;
+    let detail = &thread["result"]["structuredContent"];
+    assert_eq!(detail["thread"]["status"], "completed");
+    assert_eq!(detail["messages"][0]["body_md"], "First private reply");
+    assert_eq!(detail["messages"][1]["body_md"], "Second private reply");
+
+    first.close_stdin_and_join().await;
+    second.close_stdin_and_join().await;
     hub.shutdown().await;
 }
 

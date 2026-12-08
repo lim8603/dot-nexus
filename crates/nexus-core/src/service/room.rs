@@ -1299,6 +1299,36 @@ impl RoomService {
                             }
                         };
 
+                    let mcp_answer_run: Option<String> = if let (Some(tid), SenderType::Worker) =
+                        (thread_id.as_deref(), sender_type)
+                    {
+                        let managed_thread: bool = tx.query_row(
+                            "SELECT kind = 'parallel_ask' AND root_message_id IS NOT NULL
+                             FROM threads WHERE thread_id = ?1",
+                            params![tid],
+                            |row| row.get(0),
+                        ).map_err(map_sqlite_err)?;
+                        if managed_thread {
+                            let run_id = tx.query_row(
+                                "SELECT r.run_id FROM worker_runs r
+                                 JOIN workers w ON w.worker_id = r.worker_id
+                                 JOIN threads t ON t.thread_id = r.thread_id
+                                 WHERE r.thread_id = ?1 AND r.worker_id = ?2
+                                   AND r.trigger_kind = 'parallel_ask' AND r.status = 'queued'
+                                   AND t.status = 'open' AND w.mode = 'mcp_only'",
+                                params![tid, sender_id],
+                                |row| row.get(0),
+                            ).optional().map_err(map_sqlite_err)?;
+                            Some(run_id.ok_or_else(|| DomainError::validation(
+                                "This worker has no pending MCP answer for the thread.",
+                            ))?)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
                     struct AttachmentLinkRow {
                         room_id: String,
                         existing_msg_id: Option<String>,
@@ -1450,6 +1480,19 @@ impl RoomService {
                     let mut run_updates = Vec::new();
                     let mut system_message = None;
                     let mut room_changed = false;
+
+                    if let Some(run_id) = mcp_answer_run {
+                        tx.execute(
+                            "UPDATE worker_runs SET status = 'succeeded', result_message_id = ?1,
+                                 connection_id = (SELECT connection_id FROM workers WHERE worker_id = ?2),
+                                 finished_at = ?3
+                             WHERE run_id = ?4",
+                            params![message_id, sender_id, created_at_str, run_id],
+                        ).map_err(map_sqlite_err)?;
+                        if let Some(run) = query_worker_run_dto_in_tx(tx, &run_id)? {
+                            run_updates.push(run);
+                        }
+                    }
 
                     // Main-timeline turn budget and mention dispatch reservation (`BR-006`, `ADR-006`).
                     if thread_id.is_none() {
@@ -1905,11 +1948,12 @@ impl RoomService {
     /// HTTP `Range` downloads (`GET /api/v1/files/{attachment_id}`, `NFR-005`).
     pub async fn open_attachment_for_download(
         &self,
-        _actor: &ActorContext,
+        actor: &ActorContext,
         attachment_id: &str,
     ) -> Result<OpenedAttachmentDownload, DomainError> {
         NexusDataDir::validate_single_segment(attachment_id, "attachment_id")?;
         let target_id = attachment_id.to_owned();
+        let actor = actor.clone();
 
         struct AttachmentDownloadRow {
             att_id: String,
@@ -1925,13 +1969,28 @@ impl RoomService {
         let (metadata, stored_rel_path) = self
             .store
             .read(move |conn| {
+                let viewer = if let ActorContext::Worker {
+                    worker_id,
+                    connection_id,
+                    conn_epoch,
+                } = &actor {
+                    verify_active_worker_connection_in_tx(conn, worker_id, connection_id, *conn_epoch)?;
+                    Some(worker_id.as_str())
+                } else {
+                    None
+                };
                 let row: Option<AttachmentDownloadRow> = conn
                     .query_row(
-                        "SELECT attachment_id, room_id, original_filename, stored_rel_path,
-                                mime_type, byte_size, sha256, is_inline_safe
-                         FROM attachments
-                         WHERE attachment_id = ?1",
-                        params![target_id],
+                        "SELECT a.attachment_id, a.room_id, a.original_filename, a.stored_rel_path,
+                                a.mime_type, a.byte_size, a.sha256, a.is_inline_safe
+                         FROM attachments a
+                         WHERE a.attachment_id = ?1 AND (?2 IS NULL OR NOT EXISTS (
+                             SELECT 1 FROM messages m JOIN threads t ON t.thread_id = m.thread_id
+                             WHERE m.message_id = a.message_id AND m.room_id = a.room_id
+                               AND m.sender_type = 'worker' AND m.sender_id != ?2
+                               AND t.kind = 'parallel_ask' AND t.status = 'open' AND t.blind_mode = 1
+                         ))",
+                        params![target_id, viewer],
                         |r| {
                             Ok(AttachmentDownloadRow {
                                 att_id: r.get(0)?,
@@ -2374,7 +2433,7 @@ pub(crate) fn query_messages_page(
     Ok((raw_messages, has_more))
 }
 
-fn map_message_row(row: &rusqlite::Row<'_>) -> Result<MessageDto, rusqlite::Error> {
+pub(super) fn map_message_row(row: &rusqlite::Row<'_>) -> Result<MessageDto, rusqlite::Error> {
     let sender_type_str: String = row.get(4)?;
     let sender_type = match sender_type_str.as_str() {
         "human" => SenderType::Human,
@@ -2739,7 +2798,7 @@ fn verify_leader_target_in_tx(
 }
 
 pub(crate) fn verify_active_worker_connection_in_tx(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &rusqlite::Connection,
     worker_id: &str,
     connection_id: &str,
     conn_epoch: u64,

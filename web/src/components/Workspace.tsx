@@ -1,3 +1,4 @@
+import { Fragment } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { ApiClientError } from "../lib/api";
 import {
@@ -23,17 +24,20 @@ import {
   rooms,
   selectRoom,
   sendComposerMessage,
+  sendParallelAsk,
   setRoomDraft,
   signOut,
   theme,
   toggleTheme,
   uploadFilesForRoom,
+  workers,
   wsState,
 } from "../state/store";
 import type { AttachmentDto, MessageDto } from "../types";
 import { AdminUsersModal } from "./AdminUsersModal";
 import { GuardrailBanners, GuardrailBar } from "./GuardrailBar";
 import { LocksPanel } from "./LocksPanel";
+import { ParallelAskOptions, ParallelAskThread, useRoomThreads } from "./ParallelAsk";
 import { WorkersPanel } from "./WorkersPanel";
 
 type MobileTab = "rooms" | "chat" | "workers";
@@ -135,6 +139,10 @@ export function Workspace() {
   const [roomDesc, setRoomDesc] = useState("");
   const [creatingRoom, setCreatingRoom] = useState(false);
   const [dragActive, setDragActive] = useState(false);
+  const [parallelAsk, setParallelAsk] = useState(false);
+  const [blindAsk, setBlindAsk] = useState(true);
+  const [askWorkers, setAskWorkers] = useState<string[]>();
+  const [selectedThread, setSelectedThread] = useState<{ roomId: string; threadId: string }>();
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const composerInputRef = useRef<HTMLTextAreaElement>(null);
@@ -148,6 +156,11 @@ export function Workspace() {
   const composer = activeComposer.value;
   const mode = authMode.value;
   const ks = killSwitch.value;
+  const roomThreads = useRoomThreads(currentRoomId, currentMe !== null);
+  const threadByRoot = new Map(roomThreads.map((thread) => [thread.root_message_id, thread]));
+  const askTargetCount = askWorkers?.length
+    ?? workers.value.filter((worker) => worker.status !== "offline").length;
+  const askStopped = ks.global || ks.rooms.includes(currentRoomId) || currentRoom?.kill_switch;
 
   // Auto-scroll to bottom when a newer message arrives in the active room.
   useEffect(() => {
@@ -187,6 +200,12 @@ export function Workspace() {
 
   const handleSend = async (e?: Event) => {
     if (e) e.preventDefault();
+    if (parallelAsk) {
+      if (askTargetCount < 2 || askStopped || composer.stagedAttachments.length > 0) return;
+      const threadId = await sendParallelAsk(currentRoomId, askWorkers, blindAsk);
+      if (threadId !== null) setSelectedThread({ roomId: currentRoomId, threadId });
+      return;
+    }
     await sendComposerMessage(currentRoomId);
   };
 
@@ -375,7 +394,7 @@ export function Workspace() {
           onDrop={(e) => {
             e.preventDefault();
             setDragActive(false);
-            if (e.dataTransfer?.files?.length) {
+            if (!parallelAsk && e.dataTransfer?.files?.length) {
               void uploadFilesForRoom(currentRoomId, e.dataTransfer.files);
             }
           }}
@@ -402,10 +421,34 @@ export function Workspace() {
                 below.
               </p>
             ) : (
-              timeline.messages.map((msg) => <MessageRow key={msg.message_id} msg={msg} />)
+              timeline.messages.map((msg) => {
+                const thread = threadByRoot.get(msg.message_id);
+                return (
+                  <Fragment key={msg.message_id}>
+                    <MessageRow msg={msg} />
+                    {thread && (
+                      <button
+                        class="btn btn-ghost btn-sm thread-link"
+                        onClick={() => setSelectedThread({ roomId: currentRoomId, threadId: thread.thread_id })}
+                      >
+                        Open Parallel Ask · {thread.participants.filter((p) =>
+                          p.response_status !== "pending").length}/{thread.participants.length} settled
+                      </button>
+                    )}
+                  </Fragment>
+                );
+              })
             )}
             <div ref={feedEndRef} />
           </div>
+
+          {selectedThread?.roomId === currentRoomId && (
+            <ParallelAskThread
+              key={selectedThread.threadId}
+              threadId={selectedThread.threadId}
+              onClose={() => setSelectedThread(undefined)}
+            />
+          )}
 
           <div class="composer">
             {composer.error && (
@@ -455,6 +498,25 @@ export function Workspace() {
               </div>
             )}
 
+            <label class="composer-mode">
+              <input
+                type="checkbox"
+                checked={parallelAsk}
+                disabled={composer.sending}
+                onChange={(e) => setParallelAsk(e.currentTarget.checked)}
+              />
+              Parallel Ask
+            </label>
+            {parallelAsk && (
+              <ParallelAskOptions
+                blind={blindAsk}
+                setBlind={setBlindAsk}
+                selectedWorkers={askWorkers}
+                setSelectedWorkers={setAskWorkers}
+                disabled={composer.sending}
+                targetCount={askTargetCount}
+              />
+            )}
             <form class="composer-form" onSubmit={handleSend}>
               <input
                 ref={fileInputRef}
@@ -472,6 +534,7 @@ export function Workspace() {
               <button
                 type="button"
                 class="btn btn-ghost"
+                disabled={parallelAsk}
                 onClick={() => fileInputRef.current?.click()}
                 title="Attach files (streaming upload)"
               >
@@ -481,7 +544,9 @@ export function Workspace() {
                 ref={composerInputRef}
                 class="composer-input"
                 rows={2}
-                placeholder={`Message #${currentRoom?.name ?? "general"} (Markdown supported, Enter to send)...`}
+                placeholder={parallelAsk
+                  ? "Ask the selected workers a question…"
+                  : `Message #${currentRoom?.name ?? "general"} (Markdown supported, Enter to send)...`}
                 value={composer.draft}
                 onInput={(e) =>
                   setRoomDraft(currentRoomId, (e.currentTarget as HTMLTextAreaElement).value)
@@ -495,10 +560,13 @@ export function Workspace() {
                 disabled={
                   composer.sending ||
                   composer.activeUploads.length > 0 ||
-                  (!composer.draft.trim() && composer.stagedAttachments.length === 0)
+                  (parallelAsk
+                    ? !composer.draft.trim() || askTargetCount < 2 || askStopped
+                      || composer.stagedAttachments.length > 0
+                    : !composer.draft.trim() && composer.stagedAttachments.length === 0)
                 }
               >
-                {composer.sending ? "Sending..." : "Send"}
+                {composer.sending ? "Sending..." : parallelAsk ? "Ask workers" : "Send"}
               </button>
             </form>
           </div>

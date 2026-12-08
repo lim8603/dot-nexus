@@ -1900,6 +1900,144 @@ impl DispatchService {
         })?
     }
 
+    /// Ends a Parallel Ask and atomically cancels its outstanding work before releasing the fence.
+    pub async fn conclude_parallel_ask(
+        &self,
+        actor: &ActorContext,
+        thread_id: &str,
+    ) -> Result<ThreadSummary, DomainError> {
+        actor.require_human()?;
+        NexusDataDir::validate_single_segment(thread_id, "thread_id")?;
+        let actor = actor.clone();
+        let thread_id = thread_id.to_owned();
+        let svc = self.clone();
+        let task = tokio::spawn(async move {
+            let _fence = svc.dispatch_fence.write().await;
+            let clock = Arc::clone(&svc.clock);
+            let events = Arc::clone(&svc.events);
+            let reason = CancelReason::ThreadCancelled;
+            let (summary, cancelled, _, _) = svc
+                .store
+                .write_with_post_commit(
+                    move |tx| {
+                        let summary = query_thread_summary(tx, &thread_id)?
+                            .ok_or_else(|| DomainError::not_found("Thread was not found."))?;
+                        actor.require_owner_or_admin(&summary.created_by)?;
+                        if summary.kind != ThreadKind::ParallelAsk {
+                            return Err(DomainError::feature_not_enabled(
+                                "This thread kind is not available.",
+                            ));
+                        }
+                        if summary.status != ThreadStatus::Open {
+                            return Ok((summary, Vec::new(), Vec::new(), Vec::new()));
+                        }
+                        let now = format_utc_ts(clock.now_utc());
+                        let mut stmt = tx
+                            .prepare(
+                                "SELECT worker_id, run_id, status = 'running'
+                         FROM worker_runs WHERE thread_id = ?1 AND status IN ('queued', 'running')
+                         ORDER BY worker_id, run_id",
+                            )
+                            .map_err(map_sqlite_err)?;
+                        let cancelled = stmt
+                            .query_map(params![thread_id], |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, bool>(2)?,
+                                ))
+                            })
+                            .map_err(map_sqlite_err)?
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(map_sqlite_err)?;
+                        let (runs, workers) = record_cancelled_runs(tx, &cancelled, reason, &now)?;
+                        tx.execute(
+                            "UPDATE thread_participants SET response_status = 'cancelled'
+                         WHERE thread_id = ?1 AND response_status = 'pending'",
+                            params![thread_id],
+                        )
+                        .map_err(map_sqlite_err)?;
+                        tx.execute(
+                            "UPDATE threads SET status = 'completed', updated_at = ?2
+                         WHERE thread_id = ?1",
+                            params![thread_id, now],
+                        )
+                        .map_err(map_sqlite_err)?;
+                        Ok((
+                            ThreadSummary {
+                                status: ThreadStatus::Completed,
+                                ..summary
+                            },
+                            cancelled,
+                            runs,
+                            workers,
+                        ))
+                    },
+                    move |(thread, _, runs, workers)| {
+                        events.publish(DomainEvent::ThreadStateChanged(thread.clone()));
+                        for run in runs {
+                            events.publish(DomainEvent::WorkerRunUpdated(run.clone()));
+                        }
+                        for worker in workers {
+                            events.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
+                        }
+                    },
+                )
+                .await?;
+            svc.send_committed_cancellations(&cancelled, reason).await;
+            Ok(summary)
+        });
+        task.await.map_err(|err| {
+            DomainError::new(
+                ErrorCode::ErrInternal,
+                format!("Thread conclusion task failed: {err}"),
+            )
+        })?
+    }
+
+    // Callers retain the write fence until committed cancellations are registered in each FIFO.
+    async fn send_committed_cancellations(
+        &self,
+        cancelled: &[(String, String, bool)],
+        reason: CancelReason,
+    ) {
+        let cancelled_run_set: HashSet<&str> =
+            cancelled.iter().map(|(_, rid, _)| rid.as_str()).collect();
+        let mut touched_workers = BTreeSet::new();
+        for (worker_id, run_id, was_running) in cancelled {
+            let gate_arc = self.gates.gate_for(worker_id);
+            let mut gate = gate_arc.lock().await;
+            gate.mark_cancelled(run_id);
+            if *was_running {
+                let frame = WorkerServerFrame::DispatchCancel(DispatchCancelPayload {
+                    run_id: run_id.clone(),
+                    reason,
+                });
+                gate.enqueue_cancel_or_disconnect(frame, &cancelled_run_set);
+            }
+            touched_workers.insert(worker_id);
+        }
+        let mut any_flush_failed = false;
+        for worker_id in touched_workers {
+            let gate_arc = self.gates.gate_for(worker_id);
+            let mut gate = gate_arc.lock().await;
+            if let Err(err) =
+                flush_gate_pending_send_failures(&mut gate, &self.store, &self.clock, &self.events)
+                    .await
+            {
+                tracing::warn!(
+                    worker_id = %worker_id,
+                    error = %err,
+                    "purged unsent run cleanup failed after cancellation; retained for reconciliation"
+                );
+                any_flush_failed = true;
+            }
+        }
+        if any_flush_failed {
+            self.spawn_pending_send_failure_retry_on(&tokio::runtime::Handle::current());
+        }
+    }
+
     /// Activates room-scoped or global Kill Switch (`POST /api/v1/admin/kill-switch`, `Admin` ONLY,
     /// `BR-006`, `BR-007`, `REQ-009 R2`, `REQ-010 R1`).
     ///
@@ -2004,51 +2142,8 @@ impl DispatchService {
 
                         // 1. Collect and cancel all `queued` and `running` worker_runs in scope.
                         let cancelled_runs = collect_active_runs_in_tx(tx, target_room.as_deref())?;
-                        let mut updated_run_dtos = Vec::with_capacity(cancelled_runs.len());
-                        let mut affected_running_workers = BTreeSet::new();
-                        for (wid, run_id, was_running) in &cancelled_runs {
-                            tx.execute(
-                                "UPDATE worker_runs
-                                 SET status = 'cancelled',
-                                     finished_at = ?1,
-                                     error_message = 'kill_switch'
-                                 WHERE run_id = ?2 AND status IN ('queued', 'running')",
-                                params![now_str, run_id],
-                            )
-                            .map_err(map_sqlite_err)?;
-                            if *was_running {
-                                affected_running_workers.insert(wid.clone());
-                            }
-                            if let Some(dto) = query_worker_run_dto_in_tx(tx, run_id)? {
-                                updated_run_dtos.push(dto);
-                            }
-                        }
-                        let mut updated_workers = Vec::new();
-                        for wid in affected_running_workers {
-                            let remaining_running: i64 = tx
-                                .query_row(
-                                    "SELECT COUNT(*) FROM worker_runs
-                                     WHERE worker_id = ?1 AND status = 'running'",
-                                    params![wid],
-                                    |r| r.get(0),
-                                )
-                                .map_err(map_sqlite_err)?;
-                            if remaining_running == 0 {
-                                let changed = tx
-                                    .execute(
-                                        "UPDATE workers
-                                         SET status = 'idle', updated_at = ?1
-                                         WHERE worker_id = ?2 AND status = 'busy'",
-                                        params![now_str, wid],
-                                    )
-                                    .map_err(map_sqlite_err)?;
-                                if changed > 0 {
-                                    if let Some(summary) = query_worker_by_id(tx, &wid)? {
-                                        updated_workers.push(summary);
-                                    }
-                                }
-                            }
-                        }
+                        let (updated_run_dtos, updated_workers) =
+                            record_cancelled_runs(tx, &cancelled_runs, CancelReason::KillSwitch, &now_str)?;
 
                         // 2. Collect and cancel all non-terminal threads (including `summarizing`, `R7`).
                         let active_thread_ids =
@@ -2072,7 +2167,7 @@ impl DispatchService {
                                 params![tid],
                             )
                             .map_err(map_sqlite_err)?;
-                            if let Some(dto) = query_thread_summary_in_tx(tx, tid)? {
+                            if let Some(dto) = query_thread_summary(tx, tid)? {
                                 updated_thread_dtos.push(dto);
                             }
                         }
@@ -2147,44 +2242,8 @@ impl DispatchService {
             // MUST NOT turn this committed Kill Switch response into an API error (nor roll back
             // other workers' gates); affected run IDs stay retained in their worker gate and are
             // recovered by background/explicit reconciliation.
-            let cancelled_run_set: HashSet<&str> = commit
-                .cancelled_runs
-                .iter()
-                .map(|(_, rid, _)| rid.as_str())
-                .collect();
-            let mut touched_workers = BTreeSet::new();
-            for (worker_id, run_id, was_running) in &commit.cancelled_runs {
-                let gate_arc = svc.gates.gate_for(worker_id);
-                let mut gate = gate_arc.lock().await;
-                gate.mark_cancelled(run_id);
-                if *was_running {
-                    let frame = WorkerServerFrame::DispatchCancel(DispatchCancelPayload {
-                        run_id: run_id.clone(),
-                        reason: CancelReason::KillSwitch,
-                    });
-                    gate.enqueue_cancel_or_disconnect(frame, &cancelled_run_set);
-                }
-                touched_workers.insert(worker_id.clone());
-            }
-            let mut any_flush_failed = false;
-            for worker_id in touched_workers {
-                let gate_arc = svc.gates.gate_for(&worker_id);
-                let mut gate = gate_arc.lock().await;
-                if let Err(err) =
-                    flush_gate_pending_send_failures(&mut gate, &svc.store, &svc.clock, &svc.events)
-                        .await
-                {
-                    tracing::warn!(
-                        worker_id = %worker_id,
-                        error = %err,
-                        "purged unsent run cleanup failed after kill switch commit; retained in worker gate for reconciliation"
-                    );
-                    any_flush_failed = true;
-                }
-            }
-            if any_flush_failed {
-                svc.spawn_pending_send_failure_retry_on(&tokio::runtime::Handle::current());
-            }
+            svc.send_committed_cancellations(&commit.cancelled_runs, CancelReason::KillSwitch)
+                .await;
 
             Ok(KillSwitchResponse {
                 state: commit.state,
@@ -2490,6 +2549,48 @@ pub(crate) fn query_kill_switch_state(
     })
 }
 
+fn record_cancelled_runs(
+    tx: &Transaction<'_>,
+    cancelled: &[(String, String, bool)],
+    reason: CancelReason,
+    now: &str,
+) -> Result<(Vec<WorkerRunDto>, Vec<WorkerSummary>), DomainError> {
+    let mut updated_runs = Vec::with_capacity(cancelled.len());
+    let mut affected_workers = BTreeSet::new();
+    for (worker_id, run_id, was_running) in cancelled {
+        tx.execute(
+            "UPDATE worker_runs SET status = 'cancelled', finished_at = ?1, error_message = ?2
+             WHERE run_id = ?3 AND status IN ('queued', 'running')",
+            params![now, cancel_reason_str(reason), run_id],
+        )
+        .map_err(map_sqlite_err)?;
+        if *was_running {
+            affected_workers.insert(worker_id);
+        }
+        if let Some(run) = query_worker_run_dto_in_tx(tx, run_id)? {
+            updated_runs.push(run);
+        }
+    }
+    let mut updated_workers = Vec::new();
+    for worker_id in affected_workers {
+        let changed = tx
+            .execute(
+                "UPDATE workers SET status = 'idle', updated_at = ?1
+             WHERE worker_id = ?2 AND status = 'busy' AND NOT EXISTS (
+                 SELECT 1 FROM worker_runs WHERE worker_id = ?2 AND status = 'running'
+             )",
+                params![now, worker_id],
+            )
+            .map_err(map_sqlite_err)?;
+        if changed > 0 {
+            if let Some(worker) = query_worker_by_id(tx, worker_id)? {
+                updated_workers.push(worker);
+            }
+        }
+    }
+    Ok((updated_runs, updated_workers))
+}
+
 fn collect_active_runs_in_tx(
     tx: &Transaction<'_>,
     room_id: Option<&str>,
@@ -2627,8 +2728,8 @@ pub(crate) fn query_worker_run_dto_in_tx(
     Ok(row)
 }
 
-fn query_thread_summary_in_tx(
-    tx: &Transaction<'_>,
+pub(super) fn query_thread_summary(
+    tx: &rusqlite::Connection,
     thread_id: &str,
 ) -> Result<Option<ThreadSummary>, DomainError> {
     let row = tx

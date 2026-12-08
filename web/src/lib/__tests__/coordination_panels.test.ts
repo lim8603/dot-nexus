@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 import { h, render } from "preact";
+import { act } from "preact/test-utils";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GuardrailBanners, GuardrailBar } from "../../components/GuardrailBar";
 import { LocksPanel } from "../../components/LocksPanel";
+import { ParallelAskThread } from "../../components/ParallelAsk";
 import { WorkersPanel } from "../../components/WorkersPanel";
 import { ApiClientError } from "../api";
 import {
@@ -38,6 +40,7 @@ import {
   setRoomLeaderAction,
   signInWithHumanToken,
   signOut,
+  threadStreams,
   transferRoomLeaderAction,
   triggerKillSwitchAction,
   triggerWorkerHandoffAction,
@@ -52,6 +55,47 @@ import type {
   RoomSummary,
   WorkerSummary,
 } from "../../types";
+
+it("shows live Parallel Ask replies and refreshes progress after a worker settles", async () => {
+  const container = document.createElement("div");
+  const detail = {
+    thread: {
+      thread_id: "thread", room_id: "general", kind: "parallel_ask", status: "open",
+      created_by: "admin", blind_mode: true, root_message_id: "question",
+      participants: [
+        { worker_id: "alpha", display_name: "Alpha", response_status: "pending", error_message: null },
+        { worker_id: "beta", display_name: "Beta", response_status: "failed", error_message: "Offline" },
+      ],
+    },
+    root_message: { body_md: "Compare these options" },
+    messages: [],
+  };
+  const fetchThread = vi.fn(async () => Response.json(detail));
+  vi.stubGlobal("fetch", fetchThread);
+  try {
+    await act(async () => render(h(ParallelAskThread, { threadId: "thread", onClose: vi.fn() }), container));
+    await vi.waitFor(() => expect(container.textContent).toContain("1/2 settled"));
+    expect(container.textContent).toContain("Offline");
+    await act(async () => handleWsFrame({
+      type: "message.stream_delta",
+      payload: { run_id: "run", thread_id: "thread", worker_id: "alpha", delta: "Live answer" },
+    }, false));
+    expect(container.textContent).toContain("Live answer");
+    detail.thread.status = "completed";
+    detail.thread.participants[0].response_status = "responded";
+    await act(async () => handleWsFrame({
+      type: "worker_run.updated",
+      payload: { run_id: "run", thread_id: "thread", trigger_kind: "parallel_ask", status: "succeeded" },
+    }, false));
+    await vi.waitFor(() => expect(container.textContent).toContain("2/2 settled"));
+    expect(container.textContent).not.toContain("Live answer");
+    expect(fetchThread).toHaveBeenCalledTimes(2);
+  } finally {
+    render(null, container);
+    threadStreams.value = {};
+    vi.unstubAllGlobals();
+  }
+});
 
 function sampleRoom(overrides: Partial<RoomSummary> = {}): RoomSummary {
   return {

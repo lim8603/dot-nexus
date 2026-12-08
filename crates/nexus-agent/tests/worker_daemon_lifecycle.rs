@@ -3030,8 +3030,8 @@ async fn daemon_clears_stale_context_metrics_after_legacy_id_only_reconnect_ack(
 
         // Connection 1:
         // - Run A completes (`pct = 25.0`, `handle = "sess-a"`) and receives live `run.acked(Succeeded)`.
-        // - Run B completes (`pct = 62.0`, `handle = "sess-b"`) and the legacy hub drops the socket
-        //   right before sending `run.acked`.
+        // - Run B completes (`pct = 62.0`, `handle = "sess-b"`). The hub waits for a heartbeat
+        //   before dropping the socket without sending `run.acked`.
         {
             let (stream, _) = listener.accept().await.expect("accept 1");
             let mut ws = tokio_tungstenite::accept_async(stream).await.expect("ws 1");
@@ -3062,6 +3062,7 @@ async fn daemon_clears_stale_context_metrics_after_legacy_id_only_reconnect_ack(
 
             let mut acked_a = false;
             let mut dispatched_b = false;
+            let mut completed_b = false;
             while let Some(Ok(msg)) = ws.next().await {
                 if let WsMessage::Text(t) = msg {
                     match serde_json::from_str::<WorkerClientFrame>(&t).expect("decode 1") {
@@ -3086,7 +3087,14 @@ async fn daemon_clears_stale_context_metrics_after_legacy_id_only_reconnect_ack(
                             dispatched_b = true;
                         }
                         WorkerClientFrame::RunCompleted(p) if p.run_id == "legacy-run-b" => {
-                            // Drop socket BEFORE sending `run.acked` for B.
+                            completed_b = true;
+                        }
+                        WorkerClientFrame::Heartbeat(hb) if completed_b => {
+                            observed_heartbeats.push((
+                                hb.turn_count_in_gen,
+                                hb.context_pct,
+                                hb.context_metric_kind,
+                            ));
                             break;
                         }
                         _ => {}
@@ -3222,18 +3230,20 @@ async fn daemon_clears_stale_context_metrics_after_legacy_id_only_reconnect_ack(
         .expect("legacy id-only ack scenario completed")
         .expect("recv heartbeats");
 
-    assert_eq!(heartbeats.len(), 3);
+    assert_eq!(heartbeats.len(), 4);
     // After live Succeeded ack for A: 1 turn, 25%.
     assert_eq!(
         heartbeats[0],
         (1, Some(25.0), Some(ContextMetricKind::Exact))
     );
+    // Between B's completion and its ack the previous turn's metric would overwrite the hub's.
+    assert_eq!(heartbeats[1], (1, None, None));
     // After legacy ID-only ack for B: daemon does NOT speculate success (turns stays 1) AND clears
     // stale cached context_pct to None so hub's committed 62% is NOT overwritten by stale 25%.
-    assert_eq!(heartbeats[1], (1, None, None));
+    assert_eq!(heartbeats[2], (1, None, None));
     // After live Succeeded ack for C: fresh metric 74% is reported cleanly.
     assert_eq!(
-        heartbeats[2],
+        heartbeats[3],
         (2, Some(74.0), Some(ContextMetricKind::Exact))
     );
 

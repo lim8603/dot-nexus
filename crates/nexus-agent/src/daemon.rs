@@ -1778,10 +1778,13 @@ async fn run_connected_session(
                 } else {
                     WorkerStatus::Busy
                 };
-                // While a hub-confirmed turn in the active generation is awaiting local history
-                // persistence retry, omit the stale pre-turn context metric so the hub's
-                // `COALESCE(?, context_pct)` preserves the newly committed hub metric (`REQ-054 R3`).
-                let omit_stale_context = runtime.has_pending_commit_in_active_generation();
+                // The hub may commit the new metric before its ack reaches this socket.
+                // Omit pre-turn metrics until both the outcome ack and local commit have settled.
+                let omit_stale_context = runtime.has_pending_commit_in_active_generation()
+                    || runtime.active_runs.values().any(|run| {
+                        run.generation == runtime.active_generation
+                            && matches!(run.pending_outcome, Some(LocalRunOutcome::Completed(_)))
+                    });
                 let hb = WorkerClientFrame::Heartbeat(WorkerHeartbeatPayload {
                     conn_epoch,
                     generation: runtime.active_generation,

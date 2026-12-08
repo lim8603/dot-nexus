@@ -285,7 +285,9 @@ pub enum DomainEvent {
         /// Incremental text chunk.
         delta: String,
     },
-    /// Thread created or transitioned.
+    /// Thread created with its initial state.
+    ThreadCreated(ThreadSummary),
+    /// Thread transitioned.
     ThreadStateChanged(ThreadSummary),
     /// Worker connectivity or metrics updated.
     WorkerPresenceChanged(WorkerSummary),

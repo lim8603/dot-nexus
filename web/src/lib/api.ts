@@ -14,6 +14,8 @@ import type {
   LockListResponse,
   MessageDto,
   MessageListResponse,
+  ParallelAskRequest,
+  ParallelAskResponse,
   PostMessageRequest,
   ReleaseLockResponse,
   ResumeKillSwitchRequest,
@@ -22,6 +24,9 @@ import type {
   RoomSummary,
   SetRoomBudgetRequest,
   SetRoomLeaderRequest,
+  ThreadDetail,
+  ThreadDto,
+  ThreadSummary,
   TransferLeaderRequest,
   TriggerHandoffRequest,
   TriggerHandoffResponse,
@@ -161,6 +166,31 @@ export function postMessage(
   return requestJson<MessageDto>(`/api/v1/rooms/${encodeURIComponent(roomId)}/messages`, {
     method: "POST",
     body: JSON.stringify(req),
+  });
+}
+
+export function createParallelAsk(
+  roomId: string,
+  req: ParallelAskRequest,
+): Promise<ParallelAskResponse> {
+  return requestJson(`/api/v1/rooms/${encodeURIComponent(roomId)}/threads`, {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+export function listRoomThreads(roomId: string, signal: AbortSignal): Promise<{ threads: ThreadDto[] }> {
+  return requestJson(`/api/v1/rooms/${encodeURIComponent(roomId)}/threads`, { signal });
+}
+
+export function readThread(threadId: string, signal: AbortSignal): Promise<ThreadDetail> {
+  return requestJson(`/api/v1/threads/${encodeURIComponent(threadId)}`, { signal });
+}
+
+export function concludeThread(threadId: string, signal: AbortSignal): Promise<ThreadSummary> {
+  return requestJson(`/api/v1/threads/${encodeURIComponent(threadId)}/conclude`, {
+    method: "POST",
+    signal,
   });
 }
 

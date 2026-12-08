@@ -934,6 +934,73 @@ pre {
   gap: 8px;
 }
 
+.composer-mode,
+.ask-options label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ask-options,
+.ask-thread {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 12px;
+}
+
+.ask-options,
+.composer-mode {
+  margin-bottom: 8px;
+}
+
+.ask-options label {
+  margin-right: 12px;
+}
+
+.ask-targets,
+.ask-thread-header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.thread-link {
+  margin: 0 0 8px 8px;
+}
+
+.ask-thread {
+  flex: 0 1 auto;
+  max-height: 45vh;
+  overflow: auto;
+}
+
+.ask-thread-header h2 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.ask-question {
+  overflow-wrap: anywhere;
+}
+
+.ask-answers {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 8px;
+}
+
+.ask-answer {
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+
+.ask-answer summary {
+  cursor: pointer;
+}
+
 .composer-input {
   flex: 1;
   resize: vertical;

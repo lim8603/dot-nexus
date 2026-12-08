@@ -1346,10 +1346,11 @@ impl WorkerService {
                         thread_id: Option<String>,
                         status: String,
                         started_at: Option<String>,
+                        trigger_kind: String,
                     }
                     let run_row: Option<FailedRunRow> = tx
                         .query_row(
-                            "SELECT worker_id, generation, connection_id, room_id, thread_id, status, started_at
+                            "SELECT worker_id, generation, connection_id, room_id, thread_id, status, started_at, trigger_kind
                              FROM worker_runs
                              WHERE run_id = ?1",
                             params![run_id_owned],
@@ -1362,6 +1363,7 @@ impl WorkerService {
                                     thread_id: r.get(4)?,
                                     status: r.get(5)?,
                                     started_at: r.get(6)?,
+                                    trigger_kind: r.get(7)?,
                                 })
                             },
                         )
@@ -1376,6 +1378,7 @@ impl WorkerService {
                         thread_id,
                         status: db_status,
                         started_at,
+                        trigger_kind,
                     }) = run_row
                     else {
                         return Err(DomainError::not_found(format!(
@@ -1440,9 +1443,12 @@ impl WorkerService {
                     .map_err(map_sqlite_err)?;
 
                     // Post a failure summary to the room/thread (`US-005 AC-3`).
-                    let sys_body = format!(
-                        "Worker @{worker_id} failed run `{run_id_owned}`: {err_display}"
-                    );
+                    let sys_body = if trigger_kind == "parallel_ask" {
+                        // Adapter errors may embed generated text. Keep the detail in run progress.
+                        format!("Worker @{worker_id} failed to answer.")
+                    } else {
+                        format!("Worker @{worker_id} failed run `{run_id_owned}`: {err_display}")
+                    };
                     let sys_msg_id = new_uuid_v7();
                     tx.execute(
                         "INSERT INTO messages (

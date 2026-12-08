@@ -12,7 +12,7 @@ use nexus_protocol::{
     ConfirmLockDeliveryResponse, ConfirmLockStage, DomainError, ErrorCode, LeaderType,
     LockListResponse, MessageDto, MessageListResponse, PostMessageRequest, ReleaseLockRequest,
     ReleaseLockResponse, RenewLockRequest, ResourceLockDto, RoomListResponse, RoomSummary,
-    SecretToken, TransferLeaderRequest, WorkerListResponse, new_uuid_v7,
+    SecretToken, ThreadStatus, TransferLeaderRequest, WorkerListResponse, new_uuid_v7,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1536,9 +1536,41 @@ pub(crate) enum ToolExecError {
 /// Future-milestone tools (`list_threads`, `read_thread`, `upsert_mission_task`,
 /// `conclude_thread`, `list_skills`) and all Human/Admin controls (`BR-007`) are strictly absent.
 pub fn build_v0_1_base_registry() -> Result<McpToolRegistry, DomainError> {
-    let mut registry = McpToolRegistry::new(McpMilestoneGate::V0_1Base);
+    build_tool_registry(McpMilestoneGate::V0_1Base)
+}
+
+pub(crate) fn build_tool_registry(gate: McpMilestoneGate) -> Result<McpToolRegistry, DomainError> {
+    let mut registry = McpToolRegistry::new(gate);
     for def in v0_1_base_tool_definitions() {
         registry.register(def)?;
+    }
+    if gate >= McpMilestoneGate::V0_1Threads {
+        registry.register(McpToolDefinition {
+            name: "list_threads".to_owned(),
+            description: "List Parallel Ask threads and visible participant progress.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "room_id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": SLUG_JSON_PATTERN },
+                    "status": { "type": "string", "enum": [
+                        "open", "planning", "awaiting_approval", "executing", "summarizing",
+                        "paused", "completed", "budget_exhausted", "timed_out", "cancelled"
+                    ] }
+                },
+                "required": ["room_id"],
+                "additionalProperties": false
+            }),
+        })?;
+        registry.register(McpToolDefinition {
+            name: "read_thread".to_owned(),
+            description: "Read a thread question and replies visible to this worker.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "thread_id": { "type": "string", "minLength": 1 } },
+                "required": ["thread_id"],
+                "additionalProperties": false
+            }),
+        })?;
     }
     Ok(registry)
 }
@@ -1713,6 +1745,19 @@ pub(crate) struct ReadInboxArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct ListThreadsArgs {
+    room_id: String,
+    status: Option<ThreadStatus>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadThreadArgs {
+    thread_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct AcquireLockArgs {
     resource: String,
     #[serde(default)]
@@ -1862,6 +1907,17 @@ pub(crate) fn parse_and_validate_tool_call(
             let _: EmptyArgs = parse_args(raw_args)?;
             Ok(ValidatedToolCall::ListRooms)
         }
+        "list_threads" => {
+            let args: ListThreadsArgs = parse_args(raw_args)?;
+            validate_slug_param("room_id", &args.room_id)?;
+            Ok(ValidatedToolCall::ListThreads(args))
+        }
+        "read_thread" => {
+            let args: ReadThreadArgs = parse_args(raw_args)?;
+            validate_path_segment(&args.thread_id)
+                .map_err(|err| ToolExecError::InvalidParams(err.message))?;
+            Ok(ValidatedToolCall::ReadThread(args.thread_id))
+        }
         "acquire_lock" => {
             let args: AcquireLockArgs = parse_args(raw_args)?;
             validate_slug_param("resource", &args.resource)?;
@@ -1954,6 +2010,8 @@ pub(crate) enum ValidatedToolCall {
     Post(PostArgs),
     ReadInbox(ReadInboxArgs),
     ListRooms,
+    ListThreads(ListThreadsArgs),
+    ReadThread(String),
     AcquireLock(AcquireLockArgs),
     CancelLockWait(CancelLockWaitArgs),
     RenewLock(RenewLockArgs),
@@ -2060,6 +2118,38 @@ pub(crate) async fn execute_validated_tool_call(
                 ))
             })?;
             Ok((val, None))
+        }
+        ValidatedToolCall::ListThreads(args) => {
+            let status = json!(args.status);
+            let query: Vec<_> = status
+                .as_str()
+                .map(|status| ("status", status.to_owned()))
+                .into_iter()
+                .collect();
+            let result = rest
+                .get_json(
+                    &["api", "v1", "rooms", &args.room_id, "threads"],
+                    &query,
+                    conn_token,
+                    DEFAULT_REST_TIMEOUT,
+                    req_cancel,
+                )
+                .await
+                .map_err(ToolExecError::HubError)?;
+            Ok((result, None))
+        }
+        ValidatedToolCall::ReadThread(thread_id) => {
+            let result = rest
+                .get_json(
+                    &["api", "v1", "threads", &thread_id],
+                    &[],
+                    conn_token,
+                    DEFAULT_REST_TIMEOUT,
+                    req_cancel,
+                )
+                .await
+                .map_err(ToolExecError::HubError)?;
+            Ok((result, None))
         }
         ValidatedToolCall::AcquireLock(args) => {
             execute_acquire_lock_with_request_id(

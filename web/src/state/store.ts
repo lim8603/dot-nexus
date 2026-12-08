@@ -10,6 +10,7 @@ import {
   adminSetRoomLeader,
   adminTriggerKillSwitch,
   createNoAuthSession,
+  createParallelAsk,
   createRoom,
   getAuthMe,
   getAuthMode,
@@ -46,6 +47,8 @@ import type {
   ResumeKillSwitchRequest,
   RoomSummary,
   SetRoomLeaderRequest,
+  ThreadRunUpdate,
+  ThreadStreamDelta,
   TransferLeaderRequest,
   TriggerHandoffRequest,
   TriggerHandoffResponse,
@@ -366,6 +369,8 @@ export const timelines = signal<Record<string, RoomTimelineState>>({});
 export const composers = signal<Record<string, RoomComposerState>>({});
 export const humansOnline = signal<HumanPresenceDto[]>([]);
 export const workers = signal<WorkerSummary[]>([]);
+export const threadRevision = signal(0);
+export const threadStreams = signal<Record<string, ThreadStreamDelta>>({});
 export const workerHandoffStates = signal<
   Record<string, { handoff_id: string; status: string }>
 >({});
@@ -599,6 +604,8 @@ function clearSessionSignals(notice: string | null): void {
   timelines.value = {};
   humansOnline.value = [];
   workers.value = [];
+  threadStreams.value = {};
+  threadRevision.value += 1;
   locks.value = [];
   waiters.value = [];
   killSwitch.value = { global: false, rooms: [], revision: 0 };
@@ -752,6 +759,8 @@ export function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void 
           })
         : snap.rooms;
       workers.value = snap.workers;
+      threadStreams.value = {};
+      threadRevision.value += 1;
       workerHandoffStates.value = {};
       // Preserve `handoffStatusRank` across reconnect `snapshot.init` within the same auth session
       // so a delayed `POST /handoff` HTTP `202` resolving after reconnect cannot resurrect an
@@ -805,6 +814,35 @@ export function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void 
       updateTimeline(msg.room_id, (prev) => applyLiveMessageToTimeline(prev, msg));
       break;
     }
+    case "thread.created":
+    case "thread.updated":
+      threadRevision.value += 1;
+      break;
+    case "message.stream_delta": {
+      const stream = frame.payload as ThreadStreamDelta;
+      if (stream.thread_id) {
+        const previous = threadStreams.value[stream.run_id]?.delta ?? "";
+        threadStreams.value = {
+          ...threadStreams.value,
+          [stream.run_id]: { ...stream, delta: (previous + stream.delta).slice(0, 256 * 1024) },
+        };
+      }
+      break;
+    }
+    case "worker_run.updated": {
+      const run = frame.payload as ThreadRunUpdate;
+      if (run.thread_id && run.trigger_kind === "parallel_ask") {
+        if (run.status !== "queued" && run.status !== "running") {
+          if (threadStreams.value[run.run_id]) {
+            const streams = { ...threadStreams.value };
+            delete streams[run.run_id];
+            threadStreams.value = streams;
+          }
+          threadRevision.value += 1;
+        }
+      }
+      break;
+    }
     case "worker.updated": {
       const updated = frame.payload as WorkerSummary;
       workerSyncVersion.set(
@@ -813,6 +851,12 @@ export function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void 
       );
       const list = workers.value;
       const idx = list.findIndex((w) => w.worker_id === updated.worker_id);
+      if (updated.status === "offline" && idx !== -1 && list[idx].status !== "offline") {
+        threadStreams.value = Object.fromEntries(
+          Object.entries(threadStreams.value).filter(([, stream]) => stream.worker_id !== updated.worker_id),
+        );
+        threadRevision.value += 1;
+      }
       if (idx === -1) {
         workers.value = [...list, updated];
       } else {
@@ -1302,6 +1346,49 @@ export async function sendComposerMessage(
     if (err instanceof ApiClientError && err.status === 401) {
       handleForcedSignOut("Session expired or revoked. Please sign in again.");
     }
+  }
+}
+
+export async function sendParallelAsk(
+  roomId: string,
+  workerIds: string[] | undefined,
+  blindMode: boolean,
+): Promise<string | null> {
+  if (me.value === null) return null;
+  const current = composers.value[roomId] ?? EMPTY_COMPOSER;
+  if (current.sending || current.activeUploads.length > 0 || !current.draft.trim()) return null;
+  if (current.stagedAttachments.length > 0) {
+    updateComposer(roomId, (prev) => ({
+      ...prev,
+      error: "Remove attachments from this draft before sending a Parallel Ask.",
+    }));
+    return null;
+  }
+  const startAuthGen = authGeneration;
+  updateComposer(roomId, (prev) => ({ ...prev, sending: true, error: null }));
+  try {
+    const response = await createParallelAsk(roomId, {
+      kind: "parallel_ask",
+      prompt_md: current.draft,
+      participant_worker_ids: workerIds,
+      blind_mode: blindMode,
+    });
+    if (authGeneration !== startAuthGen) return null;
+    updateTimeline(roomId, (prev) => applyRestPostedMessageToTimeline(prev, response.root_message));
+    composers.value = clearSentComposerStateForRoom(composers.value, roomId, []);
+    threadRevision.value += 1;
+    return response.thread.thread_id;
+  } catch (err) {
+    if (authGeneration !== startAuthGen) return null;
+    updateComposer(roomId, (prev) => ({
+      ...prev,
+      sending: false,
+      error: err instanceof ApiClientError ? err.message : "Failed to send the question.",
+    }));
+    if (err instanceof ApiClientError && err.status === 401) {
+      handleForcedSignOut("Session expired or revoked. Please sign in again.");
+    }
+    return null;
   }
 }
 

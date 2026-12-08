@@ -136,6 +136,59 @@ export interface MessageListResponse {
   has_more: boolean;
 }
 
+export interface ThreadSummary {
+  thread_id: string;
+  room_id: string;
+  kind: "parallel_ask";
+  status: "open" | "completed" | "cancelled";
+  created_by: string;
+}
+
+export interface ThreadParticipant {
+  worker_id: string;
+  display_name: string;
+  response_status: "pending" | "responded" | "failed" | "cancelled";
+  error_message: string | null;
+}
+
+export interface ThreadDto extends ThreadSummary {
+  root_message_id: string | null;
+  blind_mode: boolean;
+  participants: ThreadParticipant[];
+}
+
+export interface ThreadDetail {
+  thread: ThreadDto;
+  root_message: MessageDto | null;
+  messages: MessageDto[];
+}
+
+export interface ParallelAskRequest {
+  kind: "parallel_ask";
+  prompt_md: string;
+  participant_worker_ids?: string[];
+  blind_mode: boolean;
+}
+
+export interface ParallelAskResponse {
+  thread: ThreadDto;
+  root_message: MessageDto;
+}
+
+export interface ThreadStreamDelta {
+  run_id: string;
+  thread_id: string | null;
+  worker_id: string;
+  delta: string;
+}
+
+export interface ThreadRunUpdate {
+  run_id: string;
+  thread_id: string | null;
+  trigger_kind: string;
+  status: string;
+}
+
 export interface WorkerSummary {
   worker_id: string;
   display_name: string;

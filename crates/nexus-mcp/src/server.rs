@@ -28,9 +28,9 @@ use crate::session::{
 };
 use crate::tools::{
     BatchConfirmOutcome, ConfirmOutcome, LockDeliveryLedger, PendingLockAcquisition,
-    PublishFinalizerPool, ToolExecError, build_v0_1_base_registry,
-    confirm_delivered_lock_acquisition, confirm_many_locks_strict, execute_validated_tool_call,
-    parse_and_validate_tool_call, rollback_many_pending_locks, rollback_pending_lock_acquisition,
+    PublishFinalizerPool, ToolExecError, build_tool_registry, confirm_delivered_lock_acquisition,
+    confirm_many_locks_strict, execute_validated_tool_call, parse_and_validate_tool_call,
+    rollback_many_pending_locks, rollback_pending_lock_acquisition,
 };
 
 /// Default maximum accepted single NDJSON request line over stdio (`2 MiB`).
@@ -316,7 +316,7 @@ pub struct McpServerConfig {
     pub tls_pin: Option<String>,
     /// Explicitly allow plaintext HTTP/WS to non-loopback hub hosts.
     pub allow_insecure_http: bool,
-    /// Active milestone feature gate (`REQ-002 R10`, defaults to `V0_1Base`).
+    /// Active milestone feature gate (`REQ-002 R10`, defaults to `V0_1Threads`).
     pub active_gate: McpMilestoneGate,
     /// WS Ping interval (defaults to `5s`).
     pub ws_ping_interval: Duration,
@@ -331,7 +331,7 @@ pub struct McpServerConfig {
 }
 
 impl McpServerConfig {
-    /// Constructs a configuration with standard contract defaults (`V0_1Base`, `5s`/`15s`/`30s`).
+    /// Constructs a configuration with standard contract defaults (`V0_1Threads`, `5s`/`15s`/`30s`).
     #[must_use]
     pub fn with_defaults(hub_url: impl Into<String>, worker_id: impl Into<String>) -> Self {
         Self {
@@ -342,7 +342,7 @@ impl McpServerConfig {
             tls_ca: None,
             tls_pin: None,
             allow_insecure_http: false,
-            active_gate: McpMilestoneGate::V0_1Base,
+            active_gate: McpMilestoneGate::V0_1Threads,
             ws_ping_interval: DEFAULT_WS_PING_INTERVAL,
             ws_pong_timeout: DEFAULT_WS_PONG_TIMEOUT,
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
@@ -363,7 +363,7 @@ pub struct McpServer {
 
 impl McpServer {
     /// Validates worker ID, hub URL/TLS policy, CA/pin material, and builds the staged tool
-    /// registry (`V0_1Base`: 10 tools).
+    /// registry for the selected milestone.
     pub fn try_new(config: McpServerConfig) -> Result<Self, DomainError> {
         validate_worker_id(&config.worker_id)?;
         if config.max_concurrent_tool_calls == 0 {
@@ -378,18 +378,7 @@ impl McpServer {
             config.tls_ca.as_deref(),
             config.tls_pin.as_deref(),
         )?;
-        let registry = match config.active_gate {
-            McpMilestoneGate::V0_1Base => build_v0_1_base_registry()?,
-            other => {
-                // Future milestone tools are registered in TASK-013/017/019; until implemented,
-                // keep the active toolset strictly pinned to the implemented `V0_1Base` 10 tools.
-                let mut reg = McpToolRegistry::new(other);
-                for def in crate::tools::v0_1_base_tool_definitions() {
-                    reg.register(def)?;
-                }
-                reg
-            }
-        };
+        let registry = build_tool_registry(config.active_gate)?;
 
         Ok(Self {
             config,

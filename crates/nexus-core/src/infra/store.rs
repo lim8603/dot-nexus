@@ -3389,6 +3389,17 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), DomainError> {
             .map_err(map_sqlite_error)?;
         }
 
+        if !applied.contains(&15) {
+            tx.execute_batch(include_str!("migrations/0015_parallel_ask_progress.sql"))
+                .map_err(map_sqlite_error)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at)
+                 VALUES (15, '0015_parallel_ask_progress', ?1)",
+                params![now_str],
+            )
+            .map_err(map_sqlite_error)?;
+        }
+
         let fk_violations: usize = tx
             .prepare("PRAGMA foreign_key_check")
             .map_err(map_sqlite_error)?
@@ -3980,7 +3991,7 @@ mod tests {
 
             assert!(journal_mode.eq_ignore_ascii_case("wal"));
             assert_eq!(foreign_keys, 1);
-            assert_eq!(mig_count, 14);
+            assert_eq!(mig_count, 15);
 
             let writer_sync: i64 = store
                 .write(|tx| {
@@ -4001,7 +4012,7 @@ mod tests {
                 })
                 .await
                 .expect("read migration count after reopen");
-            assert_eq!(mig_count, 14);
+            assert_eq!(mig_count, 15);
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -4270,7 +4281,7 @@ mod tests {
                 })
                 .await
                 .expect("migration count");
-            assert_eq!(mig_count, 14);
+            assert_eq!(mig_count, 15);
 
             // Existing quarantined row metadata (attempts=3, last_error) must be preserved.
             let (q_attempts, q_err): (i64, String) = store
@@ -4332,7 +4343,7 @@ mod tests {
                 })
                 .await
                 .expect("verify idempotent reopen");
-            assert_eq!(mig_count, 14);
+            assert_eq!(mig_count, 15);
             assert_eq!(row_count, 1, "only preserved quarantined row remains");
         }
 
@@ -5837,7 +5848,7 @@ mod tests {
             })
             .await
             .expect("read migration count");
-        assert_eq!(mig_count, 14);
+        assert_eq!(mig_count, 15);
 
         seed_base_fixtures(&store).await;
         let t0 = Utc.with_ymd_and_hms(2026, 11, 27, 14, 30, 0).unwrap();

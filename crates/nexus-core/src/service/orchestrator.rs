@@ -1,9 +1,24 @@
 //! Thread orchestrator service (`Parallel Ask`, `Debate`, `Mission` — `TASK-013`, `TASK-016`, `TASK-017`).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use crate::infra::store::HubStore;
+use nexus_protocol::{
+    CreateThreadRequest, CreateThreadResponse, DomainError, ErrorCode, MessageDto, SenderType,
+    ThreadDetailResponse, ThreadDto, ThreadKind, ThreadListResponse, ThreadParticipantDto,
+    ThreadResponseStatus, ThreadStatus, ThreadSummary, new_uuid_v7,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::domain::blind_guard::is_blind_active;
+use crate::domain::model::{ActorContext, DomainEvent, MAX_MESSAGE_BYTES};
+use crate::infra::fs::NexusDataDir;
+use crate::infra::store::{HubStore, format_utc_ts, map_sqlite_error};
 use crate::ports::{Clock, EventPublisher};
+use crate::service::dispatch::{query_thread_summary, query_worker_run_dto_in_tx};
+use crate::service::room::{
+    map_message_row, query_messages_page, query_room_by_id, verify_active_worker_connection_in_tx,
+};
 
 /// Service coordinating structured multi-agent thread workflows.
 #[derive(Clone)]
@@ -45,4 +60,350 @@ impl OrchestratorService {
     pub fn events(&self) -> &Arc<dyn EventPublisher> {
         &self.events
     }
+
+    /// Atomically stores the question, thread, participants and individual run reservations.
+    pub async fn create_thread(
+        &self,
+        actor: &ActorContext,
+        room_id: &str,
+        req: CreateThreadRequest,
+    ) -> Result<CreateThreadResponse, DomainError> {
+        let human = actor.human_identity()?;
+        NexusDataDir::validate_single_segment(room_id, "room_id")?;
+        require_parallel_ask(req.kind)?;
+        if req.prompt_md.trim().is_empty() || req.prompt_md.len() > MAX_MESSAGE_BYTES {
+            return Err(DomainError::validation(format!(
+                "A non-empty prompt of at most {MAX_MESSAGE_BYTES} bytes is required."
+            )));
+        }
+        let selected = req
+            .participant_worker_ids
+            .map(|workers| workers.into_iter().collect::<BTreeSet<_>>());
+        if let Some(workers) = &selected {
+            for worker_id in workers {
+                NexusDataDir::validate_single_segment(worker_id, "worker_id")?;
+            }
+        }
+        let room_id = room_id.to_owned();
+        let clock = Arc::clone(&self.clock);
+        let events = Arc::clone(&self.events);
+        let actor = actor.clone();
+
+        let (response, _) = self
+            .store
+            .write_with_post_commit(
+                move |tx| {
+                    let room = query_room_by_id(tx, &room_id)?
+                        .ok_or_else(|| DomainError::not_found("Room was not found."))?;
+                    let global_stop: bool = tx
+                        .query_row(
+                            "SELECT global_kill_switch FROM hub_state WHERE id = 1",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .map_err(map_sqlite_error)?;
+                    if global_stop || room.kill_switch {
+                        return Err(DomainError::new(
+                            ErrorCode::ErrKillSwitchActive,
+                            "The Kill Switch is active.",
+                        ));
+                    }
+
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT worker_id, active_generation, adapter_kind, model_id,
+                                    status != 'offline' AND connection_id IS NOT NULL
+                             FROM workers ORDER BY worker_id",
+                        )
+                        .map_err(map_sqlite_error)?;
+                    let rows = stmt
+                        .query_map([], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, bool>(4)?,
+                            ))
+                        })
+                        .map_err(map_sqlite_error)?;
+                    let mut participants = Vec::new();
+                    for row in rows {
+                        let worker = row.map_err(map_sqlite_error)?;
+                        if selected.as_ref().map_or(worker.4, |ids| ids.contains(&worker.0)) {
+                            participants.push(worker);
+                        }
+                    }
+                    if selected.as_ref().is_some_and(|ids| ids.len() != participants.len()) {
+                        return Err(DomainError::not_found("A selected worker was not found."));
+                    }
+                    if participants.len() < 2 {
+                        return Err(DomainError::validation("Select at least two distinct workers."));
+                    }
+
+                    let now = clock.now_utc();
+                    let timestamp = format_utc_ts(now);
+                    let thread_id = new_uuid_v7();
+                    let message_id = new_uuid_v7();
+                    let status = if participants.iter().any(|worker| worker.4) {
+                        "open"
+                    } else {
+                        "completed"
+                    };
+                    let prompt_preview: String = req.prompt_md.chars().take(240).collect();
+                    tx.execute(
+                        "INSERT INTO threads (
+                             thread_id, room_id, kind, status, blind_mode, created_by, created_at, updated_at
+                         ) VALUES (?1, ?2, 'parallel_ask', ?3, ?4, ?5, ?6, ?6)",
+                        params![thread_id, room_id, status, req.blind_mode.unwrap_or(true),
+                                human.human_id, timestamp],
+                    ).map_err(map_sqlite_error)?;
+                    tx.execute(
+                        "INSERT INTO messages (
+                             message_id, room_id, sender_type, sender_id, kind, body_md, created_at
+                         ) VALUES (?1, ?2, 'human', ?3, 'parallel_ask_root', ?4, ?5)",
+                        params![message_id, room_id, human.human_id, req.prompt_md, timestamp],
+                    ).map_err(map_sqlite_error)?;
+                    let seq_id = tx.last_insert_rowid();
+                    tx.execute(
+                        "UPDATE threads SET root_message_id = ?1 WHERE thread_id = ?2",
+                        params![message_id, thread_id],
+                    ).map_err(map_sqlite_error)?;
+
+                    let mut runs = Vec::with_capacity(participants.len());
+                    for (worker_id, generation, adapter_kind, model_id, active) in participants {
+                        let response_status = if active { "pending" } else { "failed" };
+                        tx.execute(
+                            "INSERT INTO thread_participants (
+                                 thread_id, worker_id, role, response_status, joined_at
+                             ) VALUES (?1, ?2, 'participant', ?3, ?4)",
+                            params![thread_id, worker_id, response_status, timestamp],
+                        ).map_err(map_sqlite_error)?;
+                        let run_id = new_uuid_v7();
+                        let run_status = if active { "queued" } else { "failed" };
+                        let finished_at = (!active).then_some(timestamp.as_str());
+                        let error = (!active).then_some("Worker was offline when the question was sent.");
+                        tx.execute(
+                            "INSERT INTO worker_runs (
+                                 run_id, worker_id, generation, adapter_kind, model_id, room_id,
+                                 thread_id, trigger_message_id, trigger_kind, origin_actor_type,
+                                 status, prompt_preview, created_at, finished_at, error_message
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'parallel_ask', 'human',
+                                       ?9, ?10, ?11, ?12, ?13)",
+                            params![run_id, worker_id, generation, adapter_kind, model_id, room_id,
+                                    thread_id, message_id, run_status, prompt_preview, timestamp,
+                                    finished_at, error],
+                        ).map_err(map_sqlite_error)?;
+                        if let Some(run) = query_worker_run_dto_in_tx(tx, &run_id)? {
+                            runs.push(run);
+                        }
+                    }
+
+                    let summary = find_thread(tx, &thread_id)?;
+                    let thread = read_thread_metadata(tx, &actor, summary)?;
+                    let root_message = MessageDto {
+                        message_id,
+                        room_id,
+                        thread_id: None,
+                        seq_id,
+                        sender_type: SenderType::Human,
+                        sender_id: human.human_id,
+                        sender_display_name: human.display_name,
+                        body_md: req.prompt_md,
+                        attachments: Vec::new(),
+                        created_at: now,
+                    };
+                    Ok((CreateThreadResponse { thread, root_message }, runs))
+                },
+                move |(response, runs)| {
+                    events.publish(DomainEvent::ThreadCreated(response.thread.summary.clone()));
+                    events.publish(DomainEvent::MessagePosted(response.root_message.clone()));
+                    for run in runs {
+                        events.publish(DomainEvent::WorkerRunUpdated(run.clone()));
+                    }
+                },
+            )
+            .await?;
+        Ok(response)
+    }
+
+    /// Lists room threads and progress visible to the authenticated actor.
+    pub async fn list_threads(
+        &self,
+        actor: &ActorContext,
+        room_id: &str,
+        status: Option<ThreadStatus>,
+    ) -> Result<ThreadListResponse, DomainError> {
+        NexusDataDir::validate_single_segment(room_id, "room_id")?;
+        let actor = actor.clone();
+        let room_id = room_id.to_owned();
+        self.store
+            .read(move |conn| {
+                verify_thread_viewer(conn, &actor)?;
+                if query_room_by_id(conn, &room_id)?.is_none() {
+                    return Err(DomainError::not_found("Room was not found."));
+                }
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT thread_id FROM threads WHERE room_id = ?1 AND kind = 'parallel_ask'
+                 ORDER BY updated_at DESC, thread_id DESC",
+                    )
+                    .map_err(map_sqlite_error)?;
+                let ids = stmt
+                    .query_map(params![room_id], |row| row.get::<_, String>(0))
+                    .map_err(map_sqlite_error)?;
+                let mut threads = Vec::new();
+                for id in ids {
+                    let summary = find_thread(conn, &id.map_err(map_sqlite_error)?)?;
+                    if status.is_none_or(|status| status == summary.status) {
+                        threads.push(read_thread_metadata(conn, &actor, summary)?);
+                    }
+                }
+                Ok(ThreadListResponse { threads })
+            })
+            .await
+    }
+
+    /// Reads the question and participant replies from a consistent, actor-filtered snapshot.
+    pub async fn read_thread(
+        &self,
+        actor: &ActorContext,
+        thread_id: &str,
+    ) -> Result<ThreadDetailResponse, DomainError> {
+        NexusDataDir::validate_single_segment(thread_id, "thread_id")?;
+        let actor = actor.clone();
+        let thread_id = thread_id.to_owned();
+        self.store
+            .read(move |conn| {
+                let viewer = verify_thread_viewer(conn, &actor)?;
+                let summary = find_thread(conn, &thread_id)?;
+                require_parallel_ask(summary.kind)?;
+                let thread = read_thread_metadata(conn, &actor, summary)?;
+                let room_id = &thread.summary.room_id;
+                let root_message = conn.query_row(
+                "SELECT m.message_id, m.room_id, m.thread_id, m.seq_id, m.sender_type, m.sender_id,
+                        COALESCE(h.display_name, m.sender_id), m.body_md, m.created_at
+                 FROM messages m LEFT JOIN humans h ON h.human_id = m.sender_id
+                 WHERE m.room_id = ?1 AND m.message_id = ?2 AND m.thread_id IS NULL
+                   AND m.sender_type = 'human'",
+                params![room_id, thread.root_message_id],
+                map_message_row,
+            ).optional().map_err(map_sqlite_error)?;
+                let blind = is_blind_active(
+                    actor.scope(),
+                    thread.summary.kind,
+                    thread.summary.status,
+                    thread.blind_mode,
+                );
+                let (messages, _) = query_messages_page(
+                    conn,
+                    room_id,
+                    Some(&thread_id),
+                    false,
+                    None,
+                    None,
+                    i64::MAX,
+                    blind,
+                    viewer,
+                )?;
+                Ok(ThreadDetailResponse {
+                    thread,
+                    tasks: Vec::new(),
+                    root_message,
+                    messages,
+                })
+            })
+            .await
+    }
+}
+
+fn require_parallel_ask(kind: ThreadKind) -> Result<(), DomainError> {
+    if kind == ThreadKind::ParallelAsk {
+        Ok(())
+    } else {
+        Err(DomainError::feature_not_enabled(
+            "This thread kind is not available.",
+        ))
+    }
+}
+
+fn find_thread(conn: &Connection, thread_id: &str) -> Result<ThreadSummary, DomainError> {
+    query_thread_summary(conn, thread_id)?
+        .ok_or_else(|| DomainError::not_found("Thread was not found."))
+}
+
+fn verify_thread_viewer<'a>(
+    conn: &Connection,
+    actor: &'a ActorContext,
+) -> Result<Option<&'a str>, DomainError> {
+    if let ActorContext::Worker {
+        worker_id,
+        connection_id,
+        conn_epoch,
+    } = actor
+    {
+        verify_active_worker_connection_in_tx(conn, worker_id, connection_id, *conn_epoch)?;
+        Ok(Some(worker_id))
+    } else {
+        Ok(None)
+    }
+}
+
+fn read_thread_metadata(
+    conn: &Connection,
+    actor: &ActorContext,
+    summary: ThreadSummary,
+) -> Result<ThreadDto, DomainError> {
+    let (root_message_id, blind_mode): (Option<String>, bool) = conn
+        .query_row(
+            "SELECT root_message_id, blind_mode FROM threads WHERE thread_id = ?1",
+            params![summary.thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(map_sqlite_error)?;
+    let hidden_peer = match actor {
+        ActorContext::Worker { worker_id, .. }
+            if is_blind_active(actor.scope(), summary.kind, summary.status, blind_mode) =>
+        {
+            Some(worker_id.as_str())
+        }
+        _ => None,
+    };
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.worker_id, w.display_name, p.response_status,
+                (SELECT r.error_message FROM worker_runs r
+                 WHERE r.thread_id = p.thread_id AND r.worker_id = p.worker_id
+                   AND r.trigger_kind = 'parallel_ask'
+                 ORDER BY r.created_at DESC, r.run_id DESC LIMIT 1)
+         FROM thread_participants p JOIN workers w ON w.worker_id = p.worker_id
+         WHERE p.thread_id = ?1 ORDER BY p.worker_id",
+        )
+        .map_err(map_sqlite_error)?;
+    let rows = stmt
+        .query_map(params![summary.thread_id], |row| {
+            let worker_id: String = row.get(0)?;
+            let status: String = row.get(2)?;
+            let owns_answer = hidden_peer.is_none_or(|viewer| viewer == worker_id);
+            let response_status = match (owns_answer, status.as_str()) {
+                (true, "responded") => ThreadResponseStatus::Responded,
+                (true, "failed") => ThreadResponseStatus::Failed,
+                (true, "cancelled") => ThreadResponseStatus::Cancelled,
+                _ => ThreadResponseStatus::Pending,
+            };
+            Ok(ThreadParticipantDto {
+                worker_id,
+                display_name: row.get(1)?,
+                response_status,
+                error_message: if owns_answer { row.get(3)? } else { None },
+            })
+        })
+        .map_err(map_sqlite_error)?;
+    let participants = rows.collect::<Result<_, _>>().map_err(map_sqlite_error)?;
+    Ok(ThreadDto {
+        summary,
+        root_message_id,
+        blind_mode,
+        participants,
+    })
 }

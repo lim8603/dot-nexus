@@ -502,6 +502,91 @@ pub struct ThreadSummary {
     pub used_turns: u32,
 }
 
+/// Response progress for a worker participating in a Parallel Ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadResponseStatus {
+    /// The worker has not reached a terminal outcome.
+    Pending,
+    /// The worker submitted an answer.
+    Responded,
+    /// The worker could not complete its run.
+    Failed,
+    /// The run was cancelled.
+    Cancelled,
+}
+
+/// Worker progress as seen by a thread viewer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadParticipantDto {
+    /// Stable worker identifier.
+    pub worker_id: String,
+    /// Current display name.
+    pub display_name: String,
+    /// The worker's answer state.
+    pub response_status: ThreadResponseStatus,
+    /// Failure or cancellation reason, when visible to the viewer.
+    pub error_message: Option<String>,
+}
+
+/// Thread metadata and visible participant progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadDto {
+    /// Shared thread summary.
+    #[serde(flatten)]
+    pub summary: ThreadSummary,
+    /// Question card on the main timeline.
+    pub root_message_id: Option<String>,
+    /// Whether peer answers are hidden from workers while the thread is open.
+    pub blind_mode: bool,
+    /// Participants visible to the requesting actor.
+    pub participants: Vec<ThreadParticipantDto>,
+}
+
+/// Input for creating a room thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateThreadRequest {
+    /// Thread workflow.
+    pub kind: ThreadKind,
+    /// Shared question in Markdown.
+    pub prompt_md: String,
+    /// Selected workers. Omit to target all active workers.
+    #[serde(default)]
+    pub participant_worker_ids: Option<Vec<String>>,
+    /// Defaults to true for Parallel Ask.
+    #[serde(default)]
+    pub blind_mode: Option<bool>,
+}
+
+/// Result of creating a thread and its question card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateThreadResponse {
+    /// Created thread.
+    pub thread: ThreadDto,
+    /// Root message displayed on the main timeline.
+    pub root_message: MessageDto,
+}
+
+/// Room thread list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadListResponse {
+    /// Threads matching the requested status.
+    pub threads: Vec<ThreadDto>,
+}
+
+/// Thread details as visible to the requesting actor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadDetailResponse {
+    /// Thread metadata and visible progress.
+    pub thread: ThreadDto,
+    /// Mission checklist, empty for Parallel Ask.
+    pub tasks: Vec<MissionTaskDto>,
+    /// Shared question, if present.
+    pub root_message: Option<MessageDto>,
+    /// Visible replies ordered by sequence.
+    pub messages: Vec<MessageDto>,
+}
+
 /// Autonomous mission checklist task DTO.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MissionTaskDto {
