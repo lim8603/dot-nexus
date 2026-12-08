@@ -522,7 +522,8 @@ erDiagram
 | `v7` (`0007_lock_revision`) | `hub_state.lock_revision` (`INTEGER NOT NULL DEFAULT 0 CHECK (lock_revision >= 0)`) 추가 — 모든 락/FIFO 대기자 변경(획득·갱신·해제·강제 해제·만료 스윕·단절/강퇴 정리·부팅 복구) 커밋마다 트랜잭션 내에서 단조 증가시켜 REST `GET /locks`·WS `lock.updated`·`snapshot.init` 간 엄격한 전순서를 보장 (`REQ-045 R2`) | Forward-compatible |
 | `v8`~`v12` (`0008`~`0012`) | MCP 락 전달 확인 및 요청 귀속(`lock_waiters.origin_request_id`, `locks.acquired_request_id`/`delivery_confirmed`/`confirmed_by_request_id`/`delivery_state`/`publish_grace_until`, `lock_cancelled_requests`, `lock_request_refs`, `TASK-011` `REQ-057`~`061`) | Forward-compatible |
 | `v13` (`0013_handoff_room_id`) | `handoffs.room_id` (`TEXT NOT NULL DEFAULT 'general'`) 추가 — Phase 1 저장 시 요청/발생 방 ID를 SQLite에 영속화해 허브 재기동 후 커밋 공지와 부팅 복구 미공지 보정이 모두 원래 방(방 삭제 시 `#general` 폴백)에 게시되도록 보장 (`REQ-073 R7`) | Forward-compatible |
-| 향후 `v14+` | `nexus-core` 내장 SQL 파일(`include_str!`) 및 전진 전용 마이그레이션을 부팅 시 트랜잭션 내 순차 적용, `schema_migrations`로 버전 추적. 파괴적 컬럼 삭제 없이 Additive 마이그레이션 원칙 준수 | Forward-compatible |
+| `v14` (`0014_worker_handoff_reservation_meta`) | `workers.handoff_requested_{id,kind,room_id,note}` (`TEXT NULL`) 4컬럼 추가 — `handle_run_completed`와 `trigger_handoff`가 `handoff_requested = 1`과 예약 메타데이터를 단일 SQLite 트랜잭션에 원자 기록하고 `dispatch_scheduled_if_idle`·`handle_failed`가 DB 단일 원천으로 문맥 조립·소유권 검증 수행 (`REQ-074 R4/R6`) | Forward-compatible |
+| 향후 `v15+` | `nexus-core` 내장 SQL 파일(`include_str!`) 및 전진 전용 마이그레이션을 부팅 시 트랜잭션 내 순차 적용, `schema_migrations`로 버전 추적. 파괴적 컬럼 삭제 없이 Additive 마이그레이션 원칙 준수 | Forward-compatible |
 
 ---
 
