@@ -261,7 +261,7 @@
 | `to_generation` | `INTEGER` | `NOT NULL` | 교체 후 세대 `#N+1` |
 | `trigger_kind` | `TEXT` | `NOT NULL CHECK (trigger_kind IN ('boundary','threshold','manual'))` | 트리거 유형 |
 | `status` | `TEXT` | `NOT NULL CHECK (status IN ('pending','completed','failed'))` | 2단계 상태 |
-| `summary_rel_path` | `TEXT` | `NOT NULL` | `.nexus/handoffs/<worker_id>/<handoff_id>.md` |
+| `summary_rel_path` | `TEXT` | `NOT NULL` | Phase 1 완료(`pending`/`completed`/Phase 1 이후 `failed`) 행은 `.nexus/handoffs/<worker_id>/<handoff_id>.md`; Phase 1 이전 실패(`status = 'failed'`) 영속 툼스톤 행에 한해 빈 문자열(`''`)을 허용하며 이 경우 요약 파일이 없으므로 소비처는 파일을 읽지 않는다 (`REQ-075 R1`, `REQ-076 R5`) |
 | `cowork_linked` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (cowork_linked IN (0,1))` | `.cowork/` 감지 연계 여부 (`OQ-004`) |
 | `room_id` | `TEXT` | `NOT NULL DEFAULT 'general'` | 핸드오프 요청/임계치 발생 원래 방 ID (`v13`, 허브 재기동·부팅 복구 시에도 원래 방 공지 유지, 삭제 시 `#general` 폴백, `REQ-073 R7`) |
 | `announced_at` | `TEXT` | `NULL` | 방 완료 메시지 멱등 게시 시각 |
