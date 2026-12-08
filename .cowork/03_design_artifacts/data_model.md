@@ -524,7 +524,9 @@ erDiagram
 | `v13` (`0013_handoff_room_id`) | `handoffs.room_id` (`TEXT NOT NULL DEFAULT 'general'`) 추가 — Phase 1 저장 시 요청/발생 방 ID를 SQLite에 영속화해 허브 재기동 후 커밋 공지와 부팅 복구 미공지 보정이 모두 원래 방(방 삭제 시 `#general` 폴백)에 게시되도록 보장 (`REQ-073 R7`) | Forward-compatible |
 | `v14` (`0014_worker_handoff_reservation_meta`) | `workers.handoff_requested_{id,kind,room_id,note}` (`TEXT NULL`) 4컬럼 추가 — `handle_run_completed`와 `trigger_handoff`가 `handoff_requested = 1`과 예약 메타데이터를 단일 SQLite 트랜잭션에 원자 기록하고 `dispatch_scheduled_if_idle`·`handle_failed`가 DB 단일 원천으로 문맥 조립·소유권 검증 수행 (`REQ-074 R4/R6`) | Forward-compatible |
 | `v15` (`0015_parallel_ask_progress`) | 개별 응답 실행의 종결을 참여자 상태에 반영하고 마지막 참여자 종결 시 스레드를 완료하는 트리거 추가. Kill Switch는 기존 서비스가 스레드를 취소한다. 워커가 오프라인으로 바뀌면 그 워커의 진행 중 개별 응답 실행을 실패로 종결한다. | Forward-compatible |
-| 향후 `v15+` | `nexus-core` 내장 SQL 파일(`include_str!`) 및 전진 전용 마이그레이션을 부팅 시 트랜잭션 내 순차 적용, `schema_migrations`로 버전 추적. 파괴적 컬럼 삭제 없이 Additive 마이그레이션 원칙 준수 | Forward-compatible |
+| 향후 `v16+` | `nexus-core` 내장 SQL 파일(`include_str!`) 및 전진 전용 마이그레이션을 부팅 시 트랜잭션 내 순차 적용, `schema_migrations`로 버전 추적. 파괴적 컬럼 삭제 없이 Additive 마이그레이션 원칙 준수 | Forward-compatible |
+
+개별 응답의 완료 스레드와 오프라인 전환으로 실패한 실행의 ID는 SQLite 쓰기 연결의 임시 테이블에 같은 트랜잭션으로 기록한다. 허브는 커밋 전에 변경된 상태를 읽고, 커밋 성공 뒤 다음 쓰기 작업 전에 WebSocket 이벤트를 발행한다. 롤백 시 이벤트 기록도 되돌아간다.
 
 ---
 

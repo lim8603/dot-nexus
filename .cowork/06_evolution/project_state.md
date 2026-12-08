@@ -19,7 +19,7 @@
 | 현재 Phase | Build |
 | 활성 Intent | `INT-001` |
 | 활성 Milestone | `MS-4` 진행 중 (`v0.1` 완성 — `TASK-013`~`TASK-015`) |
-| 활성 Task | `TASK-013` `Review` — 개별 응답 구현 `797fdd2`, `REQ-081` 독립 리뷰 결과 대기 |
+| 활성 Task | `TASK-013` `Review` — `REQ-081` 지적 3건 수정 `422a9fe`, `REQ-082` 재검증 결과 대기 |
 | 상태 | Green |
 | 대화 언어 | 한국어 |
 | 작업 문서 언어 | 한국어 |
@@ -29,7 +29,7 @@
 | 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-12-05_002.md` |
 
 ### 한 줄 상태
-- **`MS-4` 첫 작업 `TASK-013` 독립 리뷰 중.** 질문·참여자·워커 실행 예약, 블라인드 답변 수집, 조기 종료, 웹 진행 표시와 MCP 조회 도구 2종을 `797fdd2`에 구현하고 로컬에서 검증했다. `REQ-081` 리뷰 결과를 기다린다.
+- **`TASK-013` `REQ-081` 지적 3건 수정.** 블라인드 실패 알림 격리, 완료·오프라인 실패 이벤트 발행, 스레드 API의 `401` 처리를 `422a9fe`에 반영했다. `REQ-082` 재검증 결과를 기다린다.
 
 ### 현재 작업 스트림
 - **`MS-3` (`v0.1` 에이전트) 완료:** `TASK-009`(`WS /ws/worker` + `dot-nexus agent` 데몬) `Done` → `TASK-010`(`AgentAdapter` 5종 + 프로세스/워크트리 격리) `Done` → `TASK-011`(`dot-nexus mcp` stdio 서버 + 10종 MCP 툴) `Done` → `TASK-012`(2단계 원자적 컨텍스트 핸드오프 + UI/CLI 연계) `Done` (`REQ-080` 0/0/0 사인오프). 다음 스트림: **`MS-4` (`v0.1` 완성 — `TASK-013`~`TASK-015`)**.
@@ -42,13 +42,13 @@
 | Task ID | 제목 | 담당 | 상태 | 마지막 갱신일 | 다음 액션 |
 |---|---|---|---|---|---|
 | `TASK-012` | 2단계 원자적 컨텍스트 핸드오프(`generation` 귀속 · `turn_count_in_gen` 초기화 · ACK 멱등 재응답 · `.cowork/` 연계) 구현 | AI | Done | 2026-12-08 | `REQ-080` 통과 권고(0/0/0 · 기준점 `717bb08` 전진 · Rust 292/292 · Web 32/32 · 양 feature `fmt`/`clippy` 경고 0건) 수락 및 `MS-3` 완료 |
-| `TASK-013` | 스레드 기반 `개별 응답(Parallel Ask)` · 전 경로 `BlindGuard`(프롬프트/REST/MCP/WS) · MCP 스레드 2종 툴(`list_threads`/`read_thread`) 구현 | AI | Review | 2026-12-08 | 구현·검증 `797fdd2`. 리뷰 세션(`a4475eba`, Antigravity)에서 `REQ-081` 결과 수신 후 반입 |
+| `TASK-013` | 스레드 기반 `개별 응답(Parallel Ask)` · 전 경로 `BlindGuard`(프롬프트/REST/MCP/WS) · MCP 스레드 2종 툴(`list_threads`/`read_thread`) 구현 | AI | Review | 2026-12-08 | `REQ-081` R1~R3 수정 `422a9fe`. 리뷰 세션(`a4475eba`, Antigravity)에서 `REQ-082` 결과 수신 후 반입 |
 
 ---
 
 ## 다음 시작점
 
-1. **`REQ-081` 리뷰 결과 수신 및 반입.** 구현 기준 `797fdd2`에서 기본 구성과 `--no-default-features` 각각 코어 129개, 에이전트 86개, MCP 55개, CLI 14개, 프로토콜 10개가 통과했다. 양 구성 Clippy 경고 0건, Web Vitest 33개, 내장 Web 번들 서빙을 확인했다. 하트비트 지표 역행을 재현하고 수정했다. 실제 브라우저 조작은 미확인이다. 착수 전부터 있던 `my_state.md` 변경은 보존했다.
+1. **`REQ-082` 결과 수신 및 반입.** `REQ-081` 보고서(`review_2026-12-08_007.md`)를 반입하고 세 지적을 `422a9fe`에서 해소했다. 기본 구성과 `--no-default-features`에서 각각 코어 130개, 에이전트 86개, MCP 55개, CLI 14개, 프로토콜 10개가 통과했다. 두 구성의 Clippy, Web Vitest 34개 및 내장 Web 번들 서빙을 확인했다. 실제 브라우저 조작은 미확인이다. 기존 `my_state.md` 변경은 보존했다.
 2. **리뷰 왕복 자동화(Orca):** `REQ-NNN` 커밋·푸시 후 활성 리뷰어 세션(`orca_session_id:a4475eba-f97c-4663-b175-2f3b1d363856`, `dot-nexus-review` `sage/reviews`)에게 `orca.exe orchestration send --to "orca_session_id:a4475eba-f97c-4663-b175-2f3b1d363856" --type question --body-file <파일>`로 리뷰를 요청하고, 응답 수신 후 `uv run --no-project python .cowork/tools/review.py pull`로 보고서를 반입한다. (기존 `TASK-012`까지 담당한 개발 세션 `2fd63797` 및 리뷰 세션 `a47b8229`는 `MS-3` 마감과 함께 종료한다.)
 
 ### 이번 작업에서 다음에 읽을 문서
