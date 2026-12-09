@@ -77,10 +77,17 @@ export function ParallelAskOptions({
 
 interface ThreadPanelProps {
   threadId: string;
+  focusMessageId?: string | null;
+  focusWorkerId?: string | null;
   onClose: () => void;
 }
 
-export function ParallelAskThread({ threadId, onClose }: ThreadPanelProps) {
+export function ParallelAskThread({
+  threadId,
+  focusMessageId,
+  focusWorkerId,
+  onClose,
+}: ThreadPanelProps) {
   const [detail, setDetail] = useState<ThreadDetail>();
   const [error, setError] = useState<string>();
   const [closing, setClosing] = useState(false);
@@ -101,6 +108,21 @@ export function ParallelAskThread({ threadId, onClose }: ThreadPanelProps) {
     });
     return () => request.abort();
   }, [threadId, revision]);
+
+  useEffect(() => {
+    if (!detail || (!focusMessageId && !focusWorkerId)) return;
+    const raf = window.requestAnimationFrame(() => {
+      const target =
+        (focusMessageId ? document.getElementById(`thread-msg-${focusMessageId}`) : null) ??
+        (focusWorkerId ? document.getElementById(`thread-worker-${focusWorkerId}`) : null);
+      if (target) {
+        const detailsEl = target.closest("details");
+        if (detailsEl) detailsEl.open = true;
+        target.scrollIntoView?.({ behavior: "smooth", block: "center" });
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [detail, focusMessageId, focusWorkerId]);
 
   const thread = detail?.thread;
   const open = thread?.status === "open";
@@ -151,15 +173,33 @@ export function ParallelAskThread({ threadId, onClose }: ThreadPanelProps) {
           const stream = live.find((run) => run.worker_id === participant.worker_id);
           const status = participant.response_status === "pending" && stream
             ? "Responding" : participant.response_status;
+          const isFocusedCard =
+            (focusMessageId != null && answers.some((m) => m.message_id === focusMessageId)) ||
+            (focusWorkerId != null && participant.worker_id === focusWorkerId);
           return (
-            <details open class="ask-answer" key={participant.worker_id}>
+            <details
+              open
+              id={`thread-worker-${participant.worker_id}`}
+              data-worker-id={participant.worker_id}
+              class={`ask-answer ${isFocusedCard ? "ask-answer-focused" : ""}`}
+              key={participant.worker_id}
+            >
               <summary>{participant.display_name} <span class="muted">{status}</span></summary>
               {participant.error_message && <p>{participant.error_message}</p>}
-              {answers.map((message) => (
-                <div class="msg-body" key={message.message_id} dangerouslySetInnerHTML={{
-                  __html: renderSafeMarkdown(message.body_md),
-                }} />
-              ))}
+              {answers.map((message) => {
+                const isFocusedMsg = focusMessageId === message.message_id;
+                return (
+                  <div
+                    id={`thread-msg-${message.message_id}`}
+                    data-message-id={message.message_id}
+                    class={`msg-body ${isFocusedMsg ? "ask-answer-msg-focused" : ""}`}
+                    key={message.message_id}
+                    dangerouslySetInnerHTML={{
+                      __html: renderSafeMarkdown(message.body_md),
+                    }}
+                  />
+                );
+              })}
               {open && participant.response_status === "pending" && stream && (
                 <div class="msg-body" dangerouslySetInnerHTML={{
                   __html: renderSafeMarkdown(stream.delta),

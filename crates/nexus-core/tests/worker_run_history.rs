@@ -478,7 +478,11 @@ async fn worker_run_history_filters_pagination_telemetry_and_ws_projection() {
     for bad_qs in [
         "status=unknown_state",
         "limit=0",
+        "limit=-1",
+        "limit=abc",
+        "limit=999999999999999999999999",
         "limit=201",
+        "hide_no_reply=maybe",
         "before_run_id=does-not-exist",
     ] {
         let res = client

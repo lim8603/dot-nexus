@@ -65,6 +65,12 @@ import type {
   WorkerSummary,
 } from "../types";
 
+export interface RoomJumpFocusWindow {
+  targetMessageId: string;
+  targetSeqId: number;
+  messages: MessageDto[];
+}
+
 export interface RoomTimelineState {
   messages: MessageDto[];
   loaded: boolean;
@@ -82,6 +88,11 @@ export interface RoomTimelineState {
   resyncCursor: number | null;
   resyncInProgress: boolean;
   resyncError: string | null;
+  /**
+   * Detached archived slice rendered when jumping directly to an old message whose sequence window
+   * is not yet contiguous with the room's latest loaded timeline (`REQ-083 R3`).
+   */
+  jumpFocusWindow: RoomJumpFocusWindow | null;
 }
 
 export interface ActiveUpload {
@@ -114,6 +125,7 @@ export const EMPTY_TIMELINE: RoomTimelineState = {
   resyncCursor: null,
   resyncInProgress: false,
   resyncError: null,
+  jumpFocusWindow: null,
 };
 
 export const EMPTY_COMPOSER: RoomComposerState = {
@@ -559,6 +571,15 @@ let appliedKillSwitchRevision = 0;
 let hasAuthoritativeKillSwitch = false;
 const roomSyncVersion = new Map<string, number>();
 const workerSyncVersion = new Map<string, number>();
+/** Synchronous subscribers notified on every `worker_run.updated` WS frame without microtask coalescing (`REQ-083 R1`). */
+const workerRunUpdateListeners = new Set<(run: WorkerRunDto) => void>();
+
+export function subscribeWorkerRunUpdates(listener: (run: WorkerRunDto) => void): () => void {
+  workerRunUpdateListeners.add(listener);
+  return () => {
+    workerRunUpdateListeners.delete(listener);
+  };
+}
 /** Batch-level AbortControllers for every active multi-file upload loop (`REQ-031 R2`). */
 const activeUploadBatchAborts = new Set<AbortController>();
 /** Shared in-flight initial room load promises so reconnect resyncs await completion instead of dropping (`REQ-032 R1`). */
@@ -852,6 +873,9 @@ export function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void 
     case "worker_run.updated": {
       const run = frame.payload as WorkerRunDto;
       latestWorkerRunEvent.value = run;
+      for (const listener of workerRunUpdateListeners) {
+        listener(run);
+      }
       if (run.thread_id && run.trigger_kind === "parallel_ask") {
         if (run.status !== "queued" && run.status !== "running") {
           if (threadStreams.value[run.run_id]) {
@@ -1039,6 +1063,9 @@ export async function selectRoom(
   roomId: string,
   fetchPage: FetchMessagesPageFn = listMessages,
 ): Promise<void> {
+  if (timelines.value[roomId]?.jumpFocusWindow) {
+    updateTimeline(roomId, (prev) => ({ ...prev, jumpFocusWindow: null }));
+  }
   activeRoomId.value = roomId;
   wsClient.subscribeRoom(roomId);
   await ensureRoomLoaded(roomId, fetchPage);
@@ -1359,7 +1386,10 @@ export async function sendComposerMessage(
       return;
     }
     // Render the newly posted message immediately WITHOUT advancing `lastRoomSeq` or `resyncCursor` (`REQ-031 R1`).
-    updateTimeline(roomId, (prev) => applyRestPostedMessageToTimeline(prev, msg));
+    updateTimeline(roomId, (prev) => ({
+      ...applyRestPostedMessageToTimeline(prev, msg),
+      jumpFocusWindow: null,
+    }));
     composers.value = clearSentComposerStateForRoom(composers.value, roomId, attIds);
   } catch (err) {
     if (authGeneration !== startAuthGen) {
@@ -1401,7 +1431,10 @@ export async function sendParallelAsk(
       blind_mode: blindMode,
     });
     if (authGeneration !== startAuthGen) return null;
-    updateTimeline(roomId, (prev) => applyRestPostedMessageToTimeline(prev, response.root_message));
+    updateTimeline(roomId, (prev) => ({
+      ...applyRestPostedMessageToTimeline(prev, response.root_message),
+      jumpFocusWindow: null,
+    }));
     composers.value = clearSentComposerStateForRoom(composers.value, roomId, []);
     threadRevision.value += 1;
     return response.thread.thread_id;
@@ -1467,6 +1500,13 @@ export function clearHighlightedMessage(): void {
   pendingMessageJump.value = null;
 }
 
+export function clearRoomJumpFocusWindow(roomId: string): void {
+  if (timelines.value[roomId]?.jumpFocusWindow) {
+    updateTimeline(roomId, (prev) => ({ ...prev, jumpFocusWindow: null }));
+  }
+  pendingMessageJump.value = null;
+}
+
 export type ListWorkerRunsFn = typeof listWorkerRuns;
 
 /**
@@ -1496,10 +1536,18 @@ export async function loadWorkerRunsAction(
 }
 
 const MAX_JUMP_BACKFILL_PAGES = 10;
+const JUMP_CONTEXT_HALF_WINDOW = 25;
 
 /**
- * Switches to `roomId` and loads older timeline pages as needed until `messageId` is present in
- * the main room feed, then marks it as highlighted for smooth scroll (`FR-016`, `SCR-004`).
+ * Switches to `roomId` and focuses `messageId` in the main room feed (`FR-016`, `SCR-004`,
+ * `REQ-083 R3`):
+ * - If already loaded in the room's latest timeline, highlights immediately.
+ * - If `seqId` is known, fetches the direct surrounding slice (`before_seq = seqId + 1` and
+ *   `after_seq = seqId`) in parallel so arbitrarily old messages (well beyond 550 messages) are
+ *   reached immediately in one round-trip. When contiguous with the latest timeline, merges
+ *   seamlessly; otherwise renders as a detached `jumpFocusWindow` without corrupting
+ *   `oldestCursor` or `resyncCursor`.
+ * - Falls back to sequential backfill only when `seqId` is unavailable.
  */
 export async function jumpToRoomMessage(
   roomId: string,
@@ -1522,6 +1570,84 @@ export async function jumpToRoomMessage(
     return { found: false };
   }
 
+  const currentTl = timelines.value[roomId];
+  if (currentTl?.messages.some((m) => m.message_id === messageId)) {
+    updateTimeline(roomId, (prev) => ({ ...prev, jumpFocusWindow: null }));
+    highlightedMessageId.value = messageId;
+    pendingMessageJump.value = { roomId, messageId, seqId };
+    return { found: true };
+  }
+
+  // Direct sequence-cursor jump for arbitrary history depth (`REQ-083 R3`).
+  if (seqId !== null) {
+    try {
+      const [beforePage, afterPage] = await Promise.all([
+        fetchPage(roomId, { beforeSeq: seqId + 1, limit: JUMP_CONTEXT_HALF_WINDOW }),
+        fetchPage(roomId, { afterSeq: seqId, limit: JUMP_CONTEXT_HALF_WINDOW }),
+      ]);
+      if (authGeneration !== startAuthGen || me.value === null) {
+        return { found: false };
+      }
+
+      const windowMessages = mergeMessagesAsc(beforePage.messages, afterPage.messages);
+      if (!windowMessages.some((m) => m.message_id === messageId)) {
+        pendingMessageJump.value = null;
+        return {
+          found: false,
+          reason: "Target message was not found in the room's main timeline.",
+        };
+      }
+
+      updateTimeline(roomId, (prev) => {
+        const prevOldestSeq = prev.messages[0]?.seq_id ?? null;
+        const windowNewestSeq = windowMessages[windowMessages.length - 1]?.seq_id ?? null;
+        const connectedToLatest =
+          prev.messages.length === 0 ||
+          !afterPage.has_more ||
+          (prevOldestSeq !== null && windowNewestSeq !== null && windowNewestSeq >= prevOldestSeq);
+
+        if (connectedToLatest) {
+          const merged = mergeMessagesAsc(prev.messages, windowMessages);
+          const mergedOldestSeq = merged[0]?.seq_id ?? null;
+          const nextHasMore =
+            prevOldestSeq !== null && mergedOldestSeq !== null && mergedOldestSeq < prevOldestSeq
+              ? beforePage.has_more
+              : prev.hasMore && beforePage.has_more;
+          return {
+            ...prev,
+            messages: merged,
+            hasMore: nextHasMore,
+            oldestCursor: nextHasMore
+              ? (beforePage.next_seq ?? mergedOldestSeq)
+              : null,
+            lastRoomSeq: computeMaxSeq(prev.lastRoomSeq, windowMessages),
+            jumpFocusWindow: null,
+          };
+        }
+
+        return {
+          ...prev,
+          jumpFocusWindow: {
+            targetMessageId: messageId,
+            targetSeqId: seqId,
+            messages: windowMessages,
+          },
+        };
+      });
+
+      highlightedMessageId.value = messageId;
+      pendingMessageJump.value = { roomId, messageId, seqId };
+      return { found: true };
+    } catch (err) {
+      pendingMessageJump.value = null;
+      handleApiFailure(err, startAuthGen);
+      return {
+        found: false,
+        reason: err instanceof ApiClientError ? err.message : "Failed to jump to target message.",
+      };
+    }
+  }
+
   for (let page = 0; page <= MAX_JUMP_BACKFILL_PAGES; page += 1) {
     const tl = timelines.value[roomId];
     if (tl?.messages.some((m) => m.message_id === messageId)) {
@@ -1532,17 +1658,11 @@ export async function jumpToRoomMessage(
     if (!tl || !tl.hasMore || tl.oldestCursor === null) {
       break;
     }
-    if (seqId !== null && tl.oldestCursor <= seqId) {
-      break;
-    }
     if (page === MAX_JUMP_BACKFILL_PAGES) {
       pendingMessageJump.value = null;
       return {
         found: false,
-        reason:
-          seqId !== null
-            ? `Message #${seqId} is further back in history. Use "Load older messages" to browse further.`
-            : `Message is further back in history. Use "Load older messages" to browse further.`,
+        reason: "Message is further back in history. Use \"Load older messages\" to browse further.",
       };
     }
     const prevCursor = tl.oldestCursor;

@@ -9,6 +9,7 @@ use std::io::SeekFrom;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use axum::body::Body;
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Multipart, Path, Query, Request, State};
 use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::request::Parts;
@@ -594,8 +595,13 @@ async fn list_worker_runs_handler(
     State(state): State<Arc<AppState>>,
     SharedActor(auth): SharedActor,
     Path(worker_id): Path<String>,
-    Query(params): Query<ListWorkerRunsQueryParams>,
+    params: Result<Query<ListWorkerRunsQueryParams>, QueryRejection>,
 ) -> Result<Json<WorkerRunListResponse>, ApiError> {
+    let Query(params) = params.map_err(|err| {
+        ApiError(DomainError::validation(format!(
+            "Invalid query parameters: {err}"
+        )))
+    })?;
     let status = match params.status {
         Some(raw) => {
             let trimmed = raw.trim();
@@ -2408,9 +2414,51 @@ mod tests {
                     assert!(body.contains("\"standalone\""));
                     assert!(body.contains("\"start_url\""));
                 } else if uri == "/sw.js" {
+                    assert!(!body.contains("__DOT_NEXUS_SW_CACHE__"));
+                    assert!(!body.contains("__DOT_NEXUS_SW_ASSETS__"));
                     assert!(body.contains("url.pathname.startsWith(\"/api/\")"));
                     assert!(body.contains("url.pathname.startsWith(\"/ws/\")"));
                     assert!(body.contains("req.mode === \"navigate\""));
+                    // Verify every JS/CSS asset referenced by embedded `index.html` is listed in
+                    // `SHELL_ASSETS` so first-install offline reload works without a second online load (`REQ-083 R2`).
+                    let mut referenced_assets = Vec::new();
+                    for prefix in ["src=\"/assets/", "href=\"/assets/"] {
+                        let mut rest = html.as_str();
+                        while let Some(idx) = rest.find(prefix) {
+                            let after = &rest[idx + prefix.len()..];
+                            if let Some(end) = after.find('"') {
+                                referenced_assets.push(format!("/assets/{}", &after[..end]));
+                                rest = &after[end + 1..];
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    assert!(
+                        referenced_assets.len() >= 2,
+                        "expected index.html to reference at least entry JS and CSS assets, found {referenced_assets:?}"
+                    );
+                    for asset_path in &referenced_assets {
+                        assert!(
+                            body.contains(asset_path),
+                            "embedded /sw.js SHELL_ASSETS missing {asset_path}"
+                        );
+                        let asset_res = app
+                            .clone()
+                            .oneshot(
+                                Request::builder()
+                                    .uri(asset_path)
+                                    .body(Body::empty())
+                                    .expect("asset req"),
+                            )
+                            .await
+                            .expect("asset res");
+                        assert_eq!(
+                            asset_res.status(),
+                            StatusCode::OK,
+                            "precached asset {asset_path} must be served with 200 OK"
+                        );
+                    }
                 }
             }
 

@@ -2,6 +2,7 @@
 import { h, render } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ParallelAskThread } from "../../components/ParallelAsk";
 import { WorkerRunsDrawer } from "../../components/WorkerRunsDrawer";
 import { WorkersPanel } from "../../components/WorkersPanel";
 import { Workspace } from "../../components/Workspace";
@@ -13,10 +14,12 @@ import {
   formatRunStatusBadge,
   formatTokenCount,
   mergeWorkerRunsNewestFirst,
+  reconcileWorkerRunsPage,
 } from "../workerRuns";
 import {
   activeRoomId,
   clearHighlightedMessage,
+  clearRoomJumpFocusWindow,
   closeWorkerHistory,
   handleWsFrame,
   highlightedMessageId,
@@ -253,24 +256,242 @@ describe("loadWorkerRunsAction & jumpToRoomMessage store behavior", () => {
     expect(me.value).toBeNull();
   });
 
-  it("backfills older timeline pages when jumping to an earlier message in another room", async () => {
+  it("reconciles delayed initial, refresh, and older-page REST responses against newer WS completions (REQ-083 R1)", async () => {
+    const runningRun = makeRun({
+      run_id: "run-race-1",
+      status: "running",
+      duration_ms: null,
+      result_message_id: null,
+      result_message_seq_id: null,
+    });
+    const succeededRun = makeRun({
+      run_id: "run-race-1",
+      status: "succeeded",
+      duration_ms: 1500,
+      result_message_id: "msg-done-1",
+      result_message_seq_id: 42,
+    });
+    const olderRun = makeRun({
+      run_id: "run-older-2",
+      status: "succeeded",
+      created_at: "2026-12-09T07:00:00Z",
+    });
+
+    // Pure helper checks: delayed REST replace/append never reverts newer WS state or re-adds filtered-out run.
+    const overrides = new Map<string, WorkerRunDto>([["run-race-1", succeededRun]]);
+    expect(
+      reconcileWorkerRunsPage(
+        [],
+        [runningRun],
+        overrides,
+        "alpha",
+        DEFAULT_WORKER_RUN_FILTERS,
+        "replace",
+      )[0].status,
+    ).toBe("succeeded");
+    expect(
+      reconcileWorkerRunsPage(
+        [],
+        [runningRun],
+        overrides,
+        "alpha",
+        { status: "running", roomId: "", hideNoReply: false },
+        "replace",
+      ),
+    ).toEqual([]);
+    expect(
+      reconcileWorkerRunsPage(
+        [succeededRun],
+        [runningRun, olderRun],
+        overrides,
+        "alpha",
+        DEFAULT_WORKER_RUN_FILTERS,
+        "append",
+      ).map((r) => `${r.run_id}:${r.status}`),
+    ).toEqual(["run-race-1:succeeded", "run-older-2:succeeded"]);
+
+    // End-to-end drawer component test for delayed first page, refresh, and older page.
+    await signInWithHumanToken("dnx_h_admin_r1", async () => ADMIN);
+    rooms.value = [GENERAL_ROOM];
+    workers.value = [ALPHA_WORKER];
+
+    let resolveFirst!: (res: Response) => void;
+    let resolveRefresh!: (res: Response) => void;
+    let resolveOlder!: (res: Response) => void;
+    let callCount = 0;
+    const fetchMock = vi.fn(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      if (callCount === 2) {
+        return new Promise<Response>((resolve) => {
+          resolveRefresh = resolve;
+        });
+      }
+      return new Promise<Response>((resolve) => {
+        resolveOlder = resolve;
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = document.createElement("div");
+    openWorkerHistory("alpha");
+    await act(async () => {
+      render(
+        h(WorkerRunsDrawer, {
+          onJumpToMessage: vi.fn(async () => {}),
+          onOpenThread: vi.fn(async () => {}),
+        }),
+        container,
+      );
+    });
+
+    // 1. While first page is in flight, WS delivers `Succeeded`.
+    await act(async () => {
+      handleWsFrame({ type: "worker_run.updated", payload: succeededRun }, false);
+    });
+    await act(async () => {
+      resolveFirst(
+        Response.json({
+          runs: [runningRun],
+          has_more: true,
+          next_before_run_id: "run-race-1",
+        } satisfies WorkerRunListResponse),
+      );
+    });
+    await vi.waitFor(() => expect(container.textContent).toContain("Succeeded"));
+    expect(container.textContent).not.toContain("Running\n");
+
+    // 2. Filter to `running` (triggers call #2), deliver `Succeeded` before refresh resolves -> must stay empty!
+    const statusSelect = container.querySelector("select") as HTMLSelectElement;
+    await act(async () => {
+      statusSelect.value = "running";
+      statusSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => {
+      handleWsFrame({ type: "worker_run.updated", payload: succeededRun }, false);
+    });
+    await act(async () => {
+      resolveRefresh(
+        Response.json({
+          runs: [runningRun],
+          has_more: true,
+          next_before_run_id: "run-race-1",
+        } satisfies WorkerRunListResponse),
+      );
+    });
+    await vi.waitFor(() =>
+      expect(container.textContent).toContain("No runs match the current filters"),
+    );
+
+    // 3. Load older runs (call #3) while still on `running` filter; delayed older page containing
+    //    `run-race-1: running` MUST NOT re-add it, while keeping server pagination cursor intact.
+    const loadMoreBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Load older runs"),
+    );
+    expect(loadMoreBtn).toBeDefined();
+    await act(async () => {
+      loadMoreBtn!.click();
+    });
+    await act(async () => {
+      resolveOlder(
+        Response.json({
+          runs: [runningRun],
+          has_more: false,
+          next_before_run_id: null,
+        } satisfies WorkerRunListResponse),
+      );
+    });
+    await vi.waitFor(() =>
+      expect(container.textContent).toContain("No runs match the current filters"),
+    );
+
+    render(null, container);
+  });
+
+  it("jumps directly to messages older than 550 entries via detached archive window without corrupting latest cursors (REQ-083 R3)", async () => {
+    await signInWithHumanToken("dnx_h_admin_jump_deep", async () => ADMIN);
+    rooms.value = [GENERAL_ROOM, OPS_ROOM];
+    activeRoomId.value = "general";
+
+    const fetchPage = vi.fn(
+      async (
+        _roomId: string,
+        opts: { beforeSeq?: number; afterSeq?: number; limit?: number },
+      ): Promise<MessageListResponse> => {
+        if (opts.beforeSeq === undefined && opts.afterSeq === undefined) {
+          return {
+            messages: [makeMessage(1151, "ops"), makeMessage(1200, "ops")],
+            next_seq: 1151,
+            has_more: true,
+          };
+        }
+        if (opts.beforeSeq === 16) {
+          return {
+            messages: [makeMessage(10, "ops"), makeMessage(15, "ops", "msg-ancient-15")],
+            next_seq: 10,
+            has_more: true,
+          };
+        }
+        if (opts.afterSeq === 15) {
+          return {
+            messages: [makeMessage(16, "ops"), makeMessage(25, "ops")],
+            next_seq: 25,
+            has_more: true,
+          };
+        }
+        return { messages: [], next_seq: null, has_more: false };
+      },
+    );
+
+    const res = await jumpToRoomMessage("ops", "msg-ancient-15", 15, fetchPage);
+    expect(res).toEqual({ found: true });
+    expect(activeRoomId.value).toBe("ops");
+    expect(highlightedMessageId.value).toBe("msg-ancient-15");
+    // Detached archive focus window holds the surrounding context while preserving latest timeline & oldestCursor.
+    expect(timelines.value.ops.jumpFocusWindow?.targetMessageId).toBe("msg-ancient-15");
+    expect(timelines.value.ops.jumpFocusWindow?.messages.map((m) => m.seq_id)).toEqual([
+      10, 15, 16, 25,
+    ]);
+    expect(timelines.value.ops.oldestCursor).toBe(1151);
+    expect(timelines.value.ops.messages.map((m) => m.seq_id)).toEqual([1151, 1200]);
+
+    clearRoomJumpFocusWindow("ops");
+    expect(timelines.value.ops.jumpFocusWindow).toBeNull();
+    expect(timelines.value.ops.messages.map((m) => m.seq_id)).toEqual([1151, 1200]);
+  });
+
+  it("merges seamlessly into main timeline when jumping to a nearby older message in another room", async () => {
     await signInWithHumanToken("dnx_h_admin_jump", async () => ADMIN);
     rooms.value = [GENERAL_ROOM, OPS_ROOM];
     activeRoomId.value = "general";
 
     const fetchPage = vi.fn(
-      async (_roomId: string, opts: { beforeSeq?: number }): Promise<MessageListResponse> => {
-        if (opts.beforeSeq === undefined) {
+      async (
+        _roomId: string,
+        opts: { beforeSeq?: number; afterSeq?: number },
+      ): Promise<MessageListResponse> => {
+        if (opts.beforeSeq === undefined && opts.afterSeq === undefined) {
           return {
             messages: [makeMessage(51, "ops"), makeMessage(52, "ops")],
             next_seq: 51,
             has_more: true,
           };
         }
-        if (opts.beforeSeq === 51) {
+        if (opts.beforeSeq === 11) {
           return {
-            messages: [makeMessage(10, "ops", "msg-target-10"), makeMessage(11, "ops")],
+            messages: [makeMessage(10, "ops", "msg-target-10")],
             next_seq: null,
+            has_more: false,
+          };
+        }
+        if (opts.afterSeq === 10) {
+          return {
+            messages: [makeMessage(11, "ops"), makeMessage(51, "ops")],
+            next_seq: 51,
             has_more: false,
           };
         }
@@ -282,6 +503,7 @@ describe("loadWorkerRunsAction & jumpToRoomMessage store behavior", () => {
     expect(res).toEqual({ found: true });
     expect(activeRoomId.value).toBe("ops");
     expect(highlightedMessageId.value).toBe("msg-target-10");
+    expect(timelines.value.ops.jumpFocusWindow).toBeNull();
     expect(timelines.value.ops.messages.map((m) => m.message_id)).toContain("msg-target-10");
 
     const missingRoom = await jumpToRoomMessage("deleted-room", "msg-x", 1, fetchPage);
@@ -395,16 +617,86 @@ describe("WorkerRunsDrawer, WorkersPanel & Mobile SCR-005 UI", () => {
     expect(onJumpToMessage).toHaveBeenCalledWith("general", "msg-res-99", 99);
 
     const openThreadBtn = Array.from(drawerContainer.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("Open Thread"),
+      b.textContent?.includes("Jump to Result (#11)"),
     );
     expect(openThreadBtn).toBeDefined();
     await act(async () => {
       openThreadBtn!.click();
     });
-    expect(onOpenThread).toHaveBeenCalledWith("ops", "thr-42");
+    expect(onOpenThread).toHaveBeenCalledWith("ops", "thr-42", {
+      messageId: "msg-res-1",
+      workerId: "alpha",
+    });
 
     render(null, container);
     render(null, drawerContainer);
+  });
+
+  it("focuses the targeted worker result message inside multi-worker ParallelAskThread (REQ-083 R3)", async () => {
+    const container = document.createElement("div");
+    await signInWithHumanToken("dnx_h_admin_thread_focus", async () => ADMIN);
+
+    const detail = {
+      thread: {
+        thread_id: "thr-multi",
+        room_id: "ops",
+        kind: "parallel_ask",
+        status: "completed",
+        created_by: "admin",
+        blind_mode: true,
+        root_message_id: "msg-root",
+        participants: [
+          { worker_id: "alpha", display_name: "Alpha", response_status: "responded", error_message: null },
+          { worker_id: "beta", display_name: "Beta", response_status: "responded", error_message: null },
+        ],
+      },
+      root_message: makeMessage(100, "ops", "msg-root"),
+      messages: [
+        {
+          ...makeMessage(101, "ops", "msg-alpha-ans"),
+          thread_id: "thr-multi",
+          sender_type: "worker" as const,
+          sender_id: "alpha",
+          sender_display_name: "Alpha",
+          body_md: "Alpha opinion",
+        },
+        {
+          ...makeMessage(102, "ops", "msg-beta-ans"),
+          thread_id: "thr-multi",
+          sender_type: "worker" as const,
+          sender_id: "beta",
+          sender_display_name: "Beta",
+          body_md: "Beta opinion",
+        },
+      ],
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Response.json(detail)),
+    );
+
+    await act(async () => {
+      render(
+        h(ParallelAskThread, {
+          threadId: "thr-multi",
+          focusMessageId: "msg-beta-ans",
+          focusWorkerId: "beta",
+          onClose: vi.fn(),
+        }),
+        container,
+      );
+    });
+
+    await vi.waitFor(() => expect(container.textContent).toContain("Beta opinion"));
+    const focusedCard = container.querySelector("#thread-worker-beta");
+    const otherCard = container.querySelector("#thread-worker-alpha");
+    const focusedMsg = container.querySelector("#thread-msg-msg-beta-ans");
+    expect(focusedCard?.classList.contains("ask-answer-focused")).toBe(true);
+    expect(otherCard?.classList.contains("ask-answer-focused")).toBe(false);
+    expect(focusedMsg?.classList.contains("ask-answer-msg-focused")).toBe(true);
+
+    render(null, container);
   });
 
   it("renders SCR-005 mobile bottom tabs with live counters and collapsible mobile header menu", async () => {

@@ -1,7 +1,14 @@
 // Minimal PWA shell service worker for dot-nexus (`ui_spec.md` SCR-005).
 // Strictly caches only static UI shell assets; API, WebSocket, and media routes always bypass cache.
-const CACHE_NAME = "dot-nexus-shell-v2";
-const SHELL_ASSETS = ["/", "/manifest.webmanifest", "/icons/icon.svg"];
+// The Vite build hook injects the exact build hash and emitted JS/CSS bundle paths into `dist/sw.js`.
+const CACHE_NAME = "dot-nexus-shell-eaf4c228921b";
+const SHELL_ASSETS = [
+  "/",
+  "/manifest.webmanifest",
+  "/icons/icon.svg",
+  "/assets/index-C5tZrdbn.js",
+  "/assets/index-CxuOK8NW.css",
+];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(

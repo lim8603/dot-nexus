@@ -7,22 +7,27 @@ import {
   formatRunStatusBadge,
   formatRunTriggerLabel,
   formatTokenCount,
-  mergeWorkerRunsNewestFirst,
+  reconcileWorkerRunsPage,
   type WorkerRunFilterState,
 } from "../lib/workerRuns";
 import {
   closeWorkerHistory,
-  latestWorkerRunEvent,
   loadWorkerRunsAction,
   rooms,
+  subscribeWorkerRunUpdates,
   workerHistoryTargetId,
   workers,
 } from "../state/store";
 import type { WorkerRunDto, WorkerRunStatus } from "../types";
 
+export interface ThreadJumpFocus {
+  messageId?: string | null;
+  workerId?: string | null;
+}
+
 export interface WorkerRunsDrawerProps {
   onJumpToMessage: (roomId: string, messageId: string, seqId: number | null) => Promise<void>;
-  onOpenThread: (roomId: string, threadId: string) => Promise<void>;
+  onOpenThread: (roomId: string, threadId: string, focus?: ThreadJumpFocus) => Promise<void>;
 }
 
 const RUN_STATUS_OPTIONS: Array<{ value: WorkerRunStatus | "all"; label: string }> = [
@@ -56,7 +61,6 @@ function formatRunTimestamp(iso: string): string {
  */
 export function WorkerRunsDrawer({ onJumpToMessage, onOpenThread }: WorkerRunsDrawerProps) {
   const targetWorkerId = workerHistoryTargetId.value;
-  const liveEvent = latestWorkerRunEvent.value;
   const roomList = rooms.value;
   const workerSummary = targetWorkerId
     ? workers.value.find((w) => w.worker_id === targetWorkerId) ?? null
@@ -73,17 +77,27 @@ export function WorkerRunsDrawer({ onJumpToMessage, onOpenThread }: WorkerRunsDr
   const [jumpingKey, setJumpingKey] = useState<string | null>(null);
 
   const loadMoreAbortRef = useRef<AbortController | null>(null);
-  const lastLiveEventRef = useRef<WorkerRunDto | null>(liveEvent);
+  const filtersRef = useRef<WorkerRunFilterState>(filters);
+  filtersRef.current = filters;
+  /**
+   * Per-request-generation overlay of live `worker_run.updated` events observed since the active
+   * worker/filter/refresh query began (`REQ-083 R1`). Re-applied on both first-page/refresh and
+   * older-page REST responses so delayed HTTP snapshots never revert newer WS transitions.
+   */
+  const liveOverridesRef = useRef<Map<string, WorkerRunDto>>(new Map());
+  const requestGenRef = useRef<number>(0);
 
   // Reset filters when switching target worker or closing drawer.
   useEffect(() => {
     setFilters(DEFAULT_WORKER_RUN_FILTERS);
+    filtersRef.current = DEFAULT_WORKER_RUN_FILTERS;
     setRuns([]);
     setHasMore(false);
     setNextCursor(null);
     setError(null);
     setJumpingKey(null);
-    lastLiveEventRef.current = latestWorkerRunEvent.value;
+    liveOverridesRef.current = new Map();
+    requestGenRef.current += 1;
   }, [targetWorkerId]);
 
   // Close drawer on Escape key.
@@ -98,6 +112,19 @@ export function WorkerRunsDrawer({ onJumpToMessage, onOpenThread }: WorkerRunsDr
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [targetWorkerId]);
 
+  // Subscribe synchronously to live `worker_run.updated` frames so every transition is recorded
+  // in `liveOverridesRef` without microtask coalescing (`REQ-083 R1`).
+  useEffect(() => {
+    if (!targetWorkerId) return;
+    return subscribeWorkerRunUpdates((liveRun) => {
+      if (liveRun.worker_id !== targetWorkerId) return;
+      liveOverridesRef.current.set(liveRun.run_id, liveRun);
+      setRuns((prev) =>
+        applyLiveWorkerRunUpdate(prev, liveRun, targetWorkerId, filtersRef.current),
+      );
+    });
+  }, [targetWorkerId]);
+
   // Fetch initial page whenever target worker, filters, or manual refresh changes.
   useEffect(() => {
     if (!targetWorkerId) return;
@@ -106,47 +133,58 @@ export function WorkerRunsDrawer({ onJumpToMessage, onOpenThread }: WorkerRunsDr
     loadMoreAbortRef.current = null;
     setLoadingMore(false);
 
+    const requestGen = requestGenRef.current + 1;
+    requestGenRef.current = requestGen;
+    liveOverridesRef.current = new Map();
+
+    const activeFilters: WorkerRunFilterState = {
+      status: filters.status,
+      roomId: filters.roomId,
+      hideNoReply: filters.hideNoReply,
+    };
+
     const controller = new AbortController();
     setLoading(true);
     setError(null);
 
     void loadWorkerRunsAction(targetWorkerId, {
-      status: filters.status === "all" ? undefined : filters.status,
-      roomId: filters.roomId || undefined,
-      hideNoReply: filters.hideNoReply,
+      status: activeFilters.status === "all" ? undefined : activeFilters.status,
+      roomId: activeFilters.roomId || undefined,
+      hideNoReply: activeFilters.hideNoReply,
       limit: 50,
       signal: controller.signal,
     })
       .then((res) => {
-        if (controller.signal.aborted || res === null) return;
-        setRuns(res.runs);
+        if (controller.signal.aborted || res === null || requestGenRef.current !== requestGen) {
+          return;
+        }
+        setRuns((prev) =>
+          reconcileWorkerRunsPage(
+            prev,
+            res.runs,
+            liveOverridesRef.current,
+            targetWorkerId,
+            activeFilters,
+            "replace",
+          ),
+        );
         setHasMore(res.has_more);
         setNextCursor(res.next_before_run_id ?? null);
       })
       .catch((err) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || requestGenRef.current !== requestGen) return;
         setError(
           err instanceof ApiClientError ? err.message : "Failed to load worker run history.",
         );
       })
       .finally(() => {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && requestGenRef.current === requestGen) {
           setLoading(false);
         }
       });
 
     return () => controller.abort();
   }, [targetWorkerId, filters.status, filters.roomId, filters.hideNoReply, refreshNonce]);
-
-  // Apply live `worker_run.updated` WS events without mutating stale pre-open events.
-  useEffect(() => {
-    if (!targetWorkerId || !liveEvent || liveEvent === lastLiveEventRef.current) {
-      return;
-    }
-    lastLiveEventRef.current = liveEvent;
-    if (liveEvent.worker_id !== targetWorkerId) return;
-    setRuns((prev) => applyLiveWorkerRunUpdate(prev, liveEvent, targetWorkerId, filters));
-  }, [liveEvent, targetWorkerId, filters.status, filters.roomId, filters.hideNoReply]);
 
   if (!targetWorkerId) {
     return null;
@@ -157,27 +195,40 @@ export function WorkerRunsDrawer({ onJumpToMessage, onOpenThread }: WorkerRunsDr
     loadMoreAbortRef.current?.abort();
     const controller = new AbortController();
     loadMoreAbortRef.current = controller;
+    const requestGen = requestGenRef.current;
+    const activeFilters = { ...filtersRef.current };
     setLoadingMore(true);
     setError(null);
     try {
       const res = await loadWorkerRunsAction(targetWorkerId, {
-        status: filters.status === "all" ? undefined : filters.status,
-        roomId: filters.roomId || undefined,
-        hideNoReply: filters.hideNoReply,
+        status: activeFilters.status === "all" ? undefined : activeFilters.status,
+        roomId: activeFilters.roomId || undefined,
+        hideNoReply: activeFilters.hideNoReply,
         beforeRunId: nextCursor,
         limit: 50,
         signal: controller.signal,
       });
-      if (controller.signal.aborted || res === null) return;
-      setRuns((prev) => mergeWorkerRunsNewestFirst(prev, res.runs));
+      if (controller.signal.aborted || res === null || requestGenRef.current !== requestGen) {
+        return;
+      }
+      setRuns((prev) =>
+        reconcileWorkerRunsPage(
+          prev,
+          res.runs,
+          liveOverridesRef.current,
+          targetWorkerId,
+          activeFilters,
+          "append",
+        ),
+      );
       setHasMore(res.has_more);
       setNextCursor(res.next_before_run_id ?? null);
     } catch (err) {
-      if (!controller.signal.aborted) {
+      if (!controller.signal.aborted && requestGenRef.current === requestGen) {
         setError(err instanceof ApiClientError ? err.message : "Failed to load older runs.");
       }
     } finally {
-      if (!controller.signal.aborted) {
+      if (!controller.signal.aborted && requestGenRef.current === requestGen) {
         setLoadingMore(false);
       }
     }
@@ -197,10 +248,15 @@ export function WorkerRunsDrawer({ onJumpToMessage, onOpenThread }: WorkerRunsDr
     }
   };
 
-  const triggerOpenThread = async (key: string, roomId: string, threadId: string) => {
+  const triggerOpenThread = async (
+    key: string,
+    roomId: string,
+    threadId: string,
+    focus?: ThreadJumpFocus,
+  ) => {
     setJumpingKey(key);
     try {
-      await onOpenThread(roomId, threadId);
+      await onOpenThread(roomId, threadId, focus);
     } finally {
       setJumpingKey(null);
     }
@@ -440,13 +496,35 @@ export function WorkerRunsDrawer({ onJumpToMessage, onOpenThread }: WorkerRunsDr
                         </button>
                       )}
 
-                      {run.thread_id && (
+                      {run.thread_id && run.result_message_id && (
                         <button
                           type="button"
                           class="btn btn-ghost btn-xs"
                           disabled={jumpingKey !== null}
                           onClick={() =>
-                            void triggerOpenThread(threadKey, run.room_id, run.thread_id!)
+                            void triggerOpenThread(resultKey, run.room_id, run.thread_id!, {
+                              messageId: run.result_message_id,
+                              workerId: run.worker_id,
+                            })
+                          }
+                        >
+                          {jumpingKey === resultKey
+                            ? "Opening..."
+                            : run.result_message_seq_id !== null
+                              ? `Jump to Result (#${run.result_message_seq_id})`
+                              : "Jump to Result"}
+                        </button>
+                      )}
+
+                      {run.thread_id && !run.result_message_id && (
+                        <button
+                          type="button"
+                          class="btn btn-ghost btn-xs"
+                          disabled={jumpingKey !== null}
+                          onClick={() =>
+                            void triggerOpenThread(threadKey, run.room_id, run.thread_id!, {
+                              workerId: run.worker_id,
+                            })
                           }
                         >
                           {jumpingKey === threadKey ? "Opening..." : "Open Thread"}

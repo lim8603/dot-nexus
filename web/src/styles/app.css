@@ -1009,6 +1009,22 @@ pre {
   overflow-wrap: anywhere;
 }
 
+.ask-answer-focused {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-bg);
+}
+
+.ask-answer-msg-focused {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--accent-bg);
+}
+
+.archive-jump-banner {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
 .ask-answer summary {
   cursor: pointer;
 }

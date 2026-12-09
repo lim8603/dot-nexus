@@ -85,6 +85,55 @@ export function applyLiveWorkerRunUpdate(
 }
 
 /**
+ * Reconciles a REST page response (`replace` for initial load/refresh, `append` for older pages)
+ * against live `worker_run.updated` events observed since the request generation started
+ * (`REQ-083 R1`).
+ *
+ * Guarantees that:
+ * - A delayed REST snapshot never regresses a run whose newer WS update already arrived.
+ * - A run removed from the active filter by a live WS transition (e.g. `running` -> `succeeded`
+ *   while filtered to `running`) never reappears when a delayed REST page resolves.
+ * - During `append`, already-loaded rows take precedence over older-page duplicates.
+ */
+export function reconcileWorkerRunsPage(
+  existing: readonly WorkerRunDto[],
+  incomingPage: readonly WorkerRunDto[],
+  liveOverrides: ReadonlyMap<string, WorkerRunDto>,
+  workerId: string,
+  filters: WorkerRunFilterState,
+  mode: "replace" | "append",
+): WorkerRunDto[] {
+  const byId = new Map<string, WorkerRunDto>();
+  if (mode === "append") {
+    for (const run of existing) {
+      byId.set(run.run_id, run);
+    }
+    for (const run of incomingPage) {
+      if (!byId.has(run.run_id) && matchesWorkerRunFilters(run, workerId, filters)) {
+        byId.set(run.run_id, run);
+      }
+    }
+  } else {
+    for (const run of incomingPage) {
+      if (matchesWorkerRunFilters(run, workerId, filters)) {
+        byId.set(run.run_id, run);
+      }
+    }
+  }
+
+  for (const [runId, liveRun] of liveOverrides.entries()) {
+    if (liveRun.worker_id !== workerId) continue;
+    if (matchesWorkerRunFilters(liveRun, workerId, filters)) {
+      byId.set(runId, liveRun);
+    } else {
+      byId.delete(runId);
+    }
+  }
+
+  return Array.from(byId.values()).sort(compareWorkerRunsNewestFirst);
+}
+
+/**
  * Formats an elapsed run duration in milliseconds (`ui_spec.md` §3 `SCR-004`).
  */
 export function formatRunDuration(durationMs: number | null): string {

@@ -16,6 +16,7 @@ import {
   authMode,
   cancelRoomUpload,
   clearHighlightedMessage,
+  clearRoomJumpFocusWindow,
   closeWorkerHistory,
   createNewRoom,
   globalError,
@@ -45,7 +46,7 @@ import { AdminUsersModal } from "./AdminUsersModal";
 import { GuardrailBanners, GuardrailBar } from "./GuardrailBar";
 import { LocksPanel } from "./LocksPanel";
 import { ParallelAskOptions, ParallelAskThread, useRoomThreads } from "./ParallelAsk";
-import { WorkerRunsDrawer } from "./WorkerRunsDrawer";
+import { WorkerRunsDrawer, type ThreadJumpFocus } from "./WorkerRunsDrawer";
 import { WorkersPanel } from "./WorkersPanel";
 
 type MobileTab = "rooms" | "chat" | "workers";
@@ -155,7 +156,12 @@ export function Workspace() {
   const [parallelAsk, setParallelAsk] = useState(false);
   const [blindAsk, setBlindAsk] = useState(true);
   const [askWorkers, setAskWorkers] = useState<string[]>();
-  const [selectedThread, setSelectedThread] = useState<{ roomId: string; threadId: string }>();
+  const [selectedThread, setSelectedThread] = useState<{
+    roomId: string;
+    threadId: string;
+    focusMessageId?: string | null;
+    focusWorkerId?: string | null;
+  }>();
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const composerInputRef = useRef<HTMLTextAreaElement>(null);
@@ -224,9 +230,18 @@ export function Workspace() {
     }
   };
 
-  const handleOpenThreadFromHistory = async (roomId: string, threadId: string) => {
+  const handleOpenThreadFromHistory = async (
+    roomId: string,
+    threadId: string,
+    focus?: ThreadJumpFocus,
+  ) => {
     await selectRoom(roomId);
-    setSelectedThread({ roomId, threadId });
+    setSelectedThread({
+      roomId,
+      threadId,
+      focusMessageId: focus?.messageId ?? null,
+      focusWorkerId: focus?.workerId ?? null,
+    });
     closeWorkerHistory();
     setMobileTab("chat");
   };
@@ -465,28 +480,53 @@ export function Workspace() {
           }}
         >
           <div class="timeline-feed">
-            {timeline.hasMore && (
-              <div class="load-older-wrap">
+            {timeline.jumpFocusWindow ? (
+              <div class="banner banner-muted archive-jump-banner" role="status">
+                <span>
+                  Viewing archived history around #{timeline.jumpFocusWindow.targetSeqId}.
+                </span>
                 <button
                   type="button"
-                  class="btn btn-ghost btn-sm"
-                  disabled={timeline.loadingOlder}
-                  onClick={() => void loadOlderMessages(currentRoomId)}
+                  class="btn btn-ghost btn-xs"
+                  onClick={() => {
+                    clearRoomJumpFocusWindow(currentRoomId);
+                    clearHighlightedMessage();
+                  }}
                 >
-                  {timeline.loadingOlder ? "Loading..." : "Load older messages"}
+                  Return to latest messages
                 </button>
               </div>
+            ) : (
+              timeline.hasMore && (
+                <div class="load-older-wrap">
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    disabled={timeline.loadingOlder}
+                    onClick={() => void loadOlderMessages(currentRoomId)}
+                  >
+                    {timeline.loadingOlder ? "Loading..." : "Load older messages"}
+                  </button>
+                </div>
+              )
             )}
 
-            {timeline.loading && timeline.messages.length === 0 ? (
-              <p class="muted empty-feed">Loading messages...</p>
-            ) : timeline.messages.length === 0 ? (
-              <p class="muted empty-feed">
-                No messages in #{currentRoom?.name ?? currentRoomId} yet. Start the conversation
-                below.
-              </p>
-            ) : (
-              timeline.messages.map((msg) => {
+            {(() => {
+              const displayedMessages = timeline.jumpFocusWindow
+                ? timeline.jumpFocusWindow.messages
+                : timeline.messages;
+              if (timeline.loading && displayedMessages.length === 0) {
+                return <p class="muted empty-feed">Loading messages...</p>;
+              }
+              if (displayedMessages.length === 0) {
+                return (
+                  <p class="muted empty-feed">
+                    No messages in #{currentRoom?.name ?? currentRoomId} yet. Start the conversation
+                    below.
+                  </p>
+                );
+              }
+              return displayedMessages.map((msg) => {
                 const thread = threadByRoot.get(msg.message_id);
                 return (
                   <Fragment key={msg.message_id}>
@@ -494,23 +534,28 @@ export function Workspace() {
                     {thread && (
                       <button
                         class="btn btn-ghost btn-sm thread-link"
-                        onClick={() => setSelectedThread({ roomId: currentRoomId, threadId: thread.thread_id })}
+                        onClick={() =>
+                          setSelectedThread({ roomId: currentRoomId, threadId: thread.thread_id })
+                        }
                       >
-                        Open Parallel Ask · {thread.participants.filter((p) =>
-                          p.response_status !== "pending").length}/{thread.participants.length} settled
+                        Open Parallel Ask ·{" "}
+                        {thread.participants.filter((p) => p.response_status !== "pending").length}/
+                        {thread.participants.length} settled
                       </button>
                     )}
                   </Fragment>
                 );
-              })
-            )}
+              });
+            })()}
             <div ref={feedEndRef} />
           </div>
 
           {selectedThread?.roomId === currentRoomId && (
             <ParallelAskThread
-              key={selectedThread.threadId}
+              key={`${selectedThread.threadId}:${selectedThread.focusMessageId ?? ""}:${selectedThread.focusWorkerId ?? ""}`}
               threadId={selectedThread.threadId}
+              focusMessageId={selectedThread.focusMessageId}
+              focusWorkerId={selectedThread.focusWorkerId}
               onClose={() => setSelectedThread(undefined)}
             />
           )}
