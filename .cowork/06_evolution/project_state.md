@@ -19,7 +19,7 @@
 | 현재 Phase | Build |
 | 활성 Intent | `INT-001` |
 | 활성 Milestone | `MS-4` 진행 중 (`v0.1` 완성 — `TASK-013`~`TASK-015`) |
-| 활성 Task | `TASK-014` `Review` — `REQ-084` R1~R2 수정·검증 완료, `REQ-085` 재검증 커밋·발송 대기 |
+| 활성 Task | `TASK-014` `Done` — `REQ-085` 통과 권고(0/0/1) 수락 및 Minor R1 보완 완료. 다음 `TASK-015` 착수 대기(`T3` 도래) |
 | 상태 | Green |
 | 대화 언어 | 한국어 |
 | 작업 문서 언어 | 한국어 |
@@ -29,7 +29,7 @@
 | 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-12-08_001.md` |
 
 ### 한 줄 상태
-- **`TASK-014` `REQ-084` 지적 2건(R1~R2) 전수 해소(`Review`).** 미로드 방 과거 점프 시 아카이브 격리 및 복귀 재조회(R1), 아카이브 열람 중 실시간 수신 자동 하단 스크롤 차단(R2)을 완료하고 양 feature Rust 297/297 · Web Vitest 45/45 · 오프라인 SW 시뮬레이션을 통과했다. `REQ-085` 재검증 커밋·발송 대기 중.
+- **`TASK-014` 완료(`Done`).** `REQ-085` 재검증에서 통과 권고(Critical 0 · Major 0 · Minor 1 · 기준점 `a329267` 전진)를 받아 Minor R1까지 즉시 보완·검증했다(Web Vitest 46/46 · `web/dist/` JS 56.21 kB gzip · 양 feature Rust 297/297 · Clippy 경고 0건). 다음 작업은 `MS-4` 마지막 태스크이자 `v0.1` 릴리즈 게이트인 `TASK-015`다(**이월 트리거 `T3` 도래**).
 
 ### 현재 작업 스트림
 - **`MS-3` (`v0.1` 에이전트) 완료:** `TASK-009`(`WS /ws/worker` + `dot-nexus agent` 데몬) `Done` → `TASK-010`(`AgentAdapter` 5종 + 프로세스/워크트리 격리) `Done` → `TASK-011`(`dot-nexus mcp` stdio 서버 + 10종 MCP 툴) `Done` → `TASK-012`(2단계 원자적 컨텍스트 핸드오프 + UI/CLI 연계) `Done` (`REQ-080` 0/0/0 사인오프). 다음 스트림: **`MS-4` (`v0.1` 완성 — `TASK-013`~`TASK-015`)**.
@@ -43,13 +43,13 @@
 |---|---|---|---|---|---|
 | `TASK-012` | 2단계 원자적 컨텍스트 핸드오프(`generation` 귀속 · `turn_count_in_gen` 초기화 · ACK 멱등 재응답 · `.cowork/` 연계) 구현 | AI | Done | 2026-12-08 | `REQ-080` 통과 권고(0/0/0 · 기준점 `717bb08` 전진 · Rust 292/292 · Web 32/32 · 양 feature `fmt`/`clippy` 경고 0건) 수락 및 `MS-3` 완료 |
 | `TASK-013` | 스레드 기반 `개별 응답(Parallel Ask)` · 전 경로 `BlindGuard`(프롬프트/REST/MCP/WS) · MCP 스레드 2종 툴(`list_threads`/`read_thread`) 구현 | AI | Done | 2026-12-09 | `REQ-082` 지적 0건 통과 및 보고서 `review_2026-12-08_008.md`(`f7ba93d`) 반입·수락 완료 |
-| `TASK-014` | 워커 업무 이력(`worker_runs`) 조회 API 및 Web UI 워커 이력 드로어(`SCR-004`) · 모바일 반응형(`SCR-005`) 구현 | AI | Review | 2026-12-09 | `REQ-084` R1~R2 전수 해소·검증 완료(Rust 297/297 · Clippy 경고 0건 · Web Vitest 45/45 · `web/dist/` JS 56.20 kB gzip · 오프라인 SW 시뮬레이션 통과). Human 지시 후 분리 커밋·푸시 및 `REQ-085` 재검증 요청 |
+| `TASK-014` | 워커 업무 이력(`worker_runs`) 조회 API 및 Web UI 워커 이력 드로어(`SCR-004`) · 모바일 반응형(`SCR-005`) 구현 | AI | Done | 2026-12-09 | `REQ-085` 통과 권고(0/0/1 · 기준점 `a329267` 전진 · `e224cb3`) 수락 및 Minor R1 보완 완료(Vitest 46/46 · `web/dist/` JS 56.21 kB gzip · 양 feature Rust 297/297 · Clippy 경고 0건). 다음 `TASK-015`(`T3` 도래) 착수 대기 |
 
 ---
 
 ## 다음 시작점
 
-1. **`TASK-014` `REQ-084` R1~R2 수정분 분리 커밋·푸시 및 `REQ-085` 재검증 발송.** 소스 변경과 `.cowork/` 문서 변경을 분리 커밋·푸시한 뒤 리뷰어 세션(`51ef4398-d999-4913-a1fc-60a2d728329e`, `"dot-nexus · 리뷰 세션 브리핑"`)에 `REQ-085` 재검증을 요청한다. 검증 결과: 기본 구성 및 `--no-default-features` 양쪽에서 `nexus-core` 132, `nexus-agent` 86, `nexus-mcp` 55, `nexus-cli` 14, `nexus-protocol` 10(각 297/297) 통과, `fmt`/양 feature `clippy --locked -D warnings` 경고 0건, Web `tsc --noEmit` 및 Vitest 45/45 통과, `web/dist/`(JS 56.20 kB gzip, CSS 4.00 kB gzip, 외부 URL 0건) 내장 서빙 및 빈 캐시 오프라인 SW 시뮬레이션 통과. 실제 브라우저 수동 조작 및 실기기 모바일 PWA 설치는 미확인이다. 기존 `my_state.md` 변경은 보존했다.
+1. **`TASK-014` 마감 커밋·푸시 후 `TASK-015`(`v0.1` 폐쇄망 종단 검증 · 크로스 플랫폼 CI/릴리즈 게이트) 착수 — 이월 트리거 `T3`(macOS `macos-latest` CI·릴리즈 매트릭스) 도래.** `TASK-014`는 `REQ-083`~`085`를 거쳐 통과 권고(0/0/1) 수락 및 Minor R1 보완까지 마쳤다(Web Vitest 46/46, `web/dist/` JS 56.21 kB gzip · CSS 4.00 kB gzip · 외부 URL 0건, 빈 캐시 오프라인 SW 시뮬레이션 통과, 양 feature Rust 297/297 · `fmt`/`clippy` 경고 0건; 실제 브라우저 조작 및 실기기 모바일 PWA 설치는 미확인). 기존 `my_state.md` 변경은 보존했다.
 2. **리뷰 왕복 자동화(Orca):** `REQ-NNN` 커밋·푸시 후 활성 리뷰어 세션(`orca_session_id:51ef4398-d999-4913-a1fc-60a2d728329e`, `dot-nexus-review` `sage/reviews`, Codex)에게 `orca.exe orchestration send --to "orca_session_id:51ef4398-d999-4913-a1fc-60a2d728329e" --type question --body-file <파일>`로 리뷰를 요청하고, 응답 수신 후 `uv run --no-project python .cowork/tools/review.py pull`로 보고서를 반입한다.
 
 ### 이번 작업에서 다음에 읽을 문서
