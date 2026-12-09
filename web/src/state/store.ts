@@ -1500,11 +1500,18 @@ export function clearHighlightedMessage(): void {
   pendingMessageJump.value = null;
 }
 
-export function clearRoomJumpFocusWindow(roomId: string): void {
+export async function clearRoomJumpFocusWindow(
+  roomId: string,
+  fetchPage: FetchMessagesPageFn = listMessages,
+): Promise<void> {
   if (timelines.value[roomId]?.jumpFocusWindow) {
     updateTimeline(roomId, (prev) => ({ ...prev, jumpFocusWindow: null }));
   }
   pendingMessageJump.value = null;
+  const tl = timelines.value[roomId];
+  if (me.value !== null && (!tl || !tl.loaded)) {
+    await ensureRoomLoaded(roomId, fetchPage);
+  }
 }
 
 export type ListWorkerRunsFn = typeof listWorkerRuns;
@@ -1601,24 +1608,33 @@ export async function jumpToRoomMessage(
       updateTimeline(roomId, (prev) => {
         const prevOldestSeq = prev.messages[0]?.seq_id ?? null;
         const windowNewestSeq = windowMessages[windowMessages.length - 1]?.seq_id ?? null;
+        // Never treat an unloaded room (e.g. after transient initial fetch failure) as connected
+        // to the latest timeline; keep the historical slice detached until latest load succeeds
+        // (`REQ-084 R1`).
         const connectedToLatest =
-          prev.messages.length === 0 ||
-          !afterPage.has_more ||
-          (prevOldestSeq !== null && windowNewestSeq !== null && windowNewestSeq >= prevOldestSeq);
+          prev.loaded &&
+          (prev.messages.length === 0
+            ? !afterPage.has_more
+            : !afterPage.has_more ||
+              (prevOldestSeq !== null &&
+                windowNewestSeq !== null &&
+                windowNewestSeq >= prevOldestSeq));
 
         if (connectedToLatest) {
           const merged = mergeMessagesAsc(prev.messages, windowMessages);
           const mergedOldestSeq = merged[0]?.seq_id ?? null;
-          const nextHasMore =
-            prevOldestSeq !== null && mergedOldestSeq !== null && mergedOldestSeq < prevOldestSeq
-              ? beforePage.has_more
-              : prev.hasMore && beforePage.has_more;
+          const extendedOlder =
+            prevOldestSeq === null ||
+            (mergedOldestSeq !== null && mergedOldestSeq < prevOldestSeq);
+          const nextHasMore = extendedOlder ? beforePage.has_more : prev.hasMore;
           return {
             ...prev,
             messages: merged,
             hasMore: nextHasMore,
             oldestCursor: nextHasMore
-              ? (beforePage.next_seq ?? mergedOldestSeq)
+              ? extendedOlder
+                ? (beforePage.next_seq ?? mergedOldestSeq)
+                : prev.oldestCursor
               : null,
             lastRoomSeq: computeMaxSeq(prev.lastRoomSeq, windowMessages),
             jumpFocusWindow: null,

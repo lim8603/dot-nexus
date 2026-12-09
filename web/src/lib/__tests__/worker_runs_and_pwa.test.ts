@@ -459,9 +459,145 @@ describe("loadWorkerRunsAction & jumpToRoomMessage store behavior", () => {
     expect(timelines.value.ops.oldestCursor).toBe(1151);
     expect(timelines.value.ops.messages.map((m) => m.seq_id)).toEqual([1151, 1200]);
 
-    clearRoomJumpFocusWindow("ops");
+    await clearRoomJumpFocusWindow("ops", fetchPage);
     expect(timelines.value.ops.jumpFocusWindow).toBeNull();
     expect(timelines.value.ops.messages.map((m) => m.seq_id)).toEqual([1151, 1200]);
+  });
+
+  it("keeps archive slice detached when initial latest-page load fails and retries latest on return (REQ-084 R1)", async () => {
+    await signInWithHumanToken("dnx_h_admin_r1_unloaded", async () => ADMIN);
+    rooms.value = [GENERAL_ROOM, OPS_ROOM];
+    activeRoomId.value = "general";
+
+    let initialAttempts = 0;
+    const fetchPage = vi.fn(
+      async (
+        _roomId: string,
+        opts: { beforeSeq?: number; afterSeq?: number; limit?: number },
+      ): Promise<MessageListResponse> => {
+        if (opts.beforeSeq === undefined && opts.afterSeq === undefined) {
+          initialAttempts += 1;
+          if (initialAttempts === 1) {
+            throw new ApiClientError(503, "ERR_UNAVAILABLE", "Transient hub hiccup");
+          }
+          return {
+            messages: [makeMessage(1151, "ops"), makeMessage(1200, "ops")],
+            next_seq: 1151,
+            has_more: true,
+          };
+        }
+        if (opts.beforeSeq === 602) {
+          return {
+            messages: [makeMessage(577, "ops"), makeMessage(601, "ops", "msg-old-601")],
+            next_seq: 577,
+            has_more: true,
+          };
+        }
+        if (opts.afterSeq === 601) {
+          return {
+            messages: [makeMessage(602, "ops"), makeMessage(626, "ops")],
+            next_seq: 626,
+            has_more: true,
+          };
+        }
+        return { messages: [], next_seq: null, has_more: false };
+      },
+    );
+
+    const res = await jumpToRoomMessage("ops", "msg-old-601", 601, fetchPage);
+    expect(res).toEqual({ found: true });
+    // Unloaded room MUST NOT absorb the historical slice into `messages` or advance `lastRoomSeq`.
+    expect(timelines.value.ops.loaded).toBe(false);
+    expect(timelines.value.ops.messages).toEqual([]);
+    expect(timelines.value.ops.lastRoomSeq).toBe(0);
+    expect(timelines.value.ops.oldestCursor).toBeNull();
+    expect(timelines.value.ops.jumpFocusWindow?.targetMessageId).toBe("msg-old-601");
+    expect(timelines.value.ops.jumpFocusWindow?.messages.map((m) => m.seq_id)).toEqual([
+      577, 601, 602, 626,
+    ]);
+
+    // Returning to latest retries the unloaded room cleanly without mixing in 577..626.
+    await clearRoomJumpFocusWindow("ops", fetchPage);
+    expect(timelines.value.ops.jumpFocusWindow).toBeNull();
+    expect(timelines.value.ops.loaded).toBe(true);
+    expect(timelines.value.ops.oldestCursor).toBe(1151);
+    expect(timelines.value.ops.messages.map((m) => m.seq_id)).toEqual([1151, 1200]);
+  });
+
+  it("does not auto-scroll archive window to bottom on incoming live messages after highlight clears (REQ-084 R2)", async () => {
+    const container = document.createElement("div");
+    await signInWithHumanToken("dnx_h_admin_r2_archive_scroll", async () => ADMIN);
+    rooms.value = [GENERAL_ROOM];
+    activeRoomId.value = "general";
+
+    const scrollSpy = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      configurable: true,
+      writable: true,
+      value: scrollSpy,
+    });
+
+    timelines.value = {
+      general: {
+        messages: [makeMessage(1151, "general"), makeMessage(1200, "general")],
+        loaded: true,
+        loading: false,
+        loadingOlder: false,
+        hasMore: true,
+        oldestCursor: 1151,
+        lastRoomSeq: 1200,
+        stale: false,
+        staleEpoch: 0,
+        resyncCursor: null,
+        resyncInProgress: false,
+        resyncError: null,
+        jumpFocusWindow: {
+          targetMessageId: "msg-arch-601",
+          targetSeqId: 601,
+          messages: [makeMessage(600, "general"), makeMessage(601, "general", "msg-arch-601")],
+        },
+      },
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Response.json({ threads: [] })),
+    );
+
+    await act(async () => {
+      render(h(Workspace, {}), container);
+    });
+    // Highlight timer ends while user stays on the archive view.
+    await act(async () => {
+      clearHighlightedMessage();
+    });
+    scrollSpy.mockClear();
+
+    // Live message arrives in the active room -> archive scroll position MUST NOT jump to bottom.
+    await act(async () => {
+      handleWsFrame(
+        {
+          type: "message.created",
+          payload: makeMessage(1201, "general", "msg-live-1201"),
+        },
+        false,
+      );
+    });
+    expect(scrollSpy).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("Viewing archived history around #601");
+
+    // Clicking "Return to latest messages" closes the archive and scrolls once to the latest feed.
+    const returnBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Return to latest messages"),
+    );
+    expect(returnBtn).toBeDefined();
+    await act(async () => {
+      returnBtn!.click();
+    });
+    await vi.waitFor(() => expect(timelines.value.general.jumpFocusWindow).toBeNull());
+    expect(scrollSpy).toHaveBeenCalledTimes(1);
+
+    render(null, container);
   });
 
   it("merges seamlessly into main timeline when jumping to a nearby older message in another room", async () => {

@@ -167,6 +167,7 @@ export function Workspace() {
   const composerInputRef = useRef<HTMLTextAreaElement>(null);
   const feedEndRef = useRef<HTMLDivElement>(null);
   const lastRenderedSeqRef = useRef<number>(0);
+  const wasViewingArchiveRef = useRef<boolean>(false);
 
   const currentRoomId = activeRoomId.value;
   const currentMe = me.value;
@@ -184,17 +185,34 @@ export function Workspace() {
     ?? workers.value.filter((worker) => worker.status !== "offline").length;
   const askStopped = ks.global || ks.rooms.includes(currentRoomId) || currentRoom?.kill_switch;
 
+  const isViewingArchive = timeline.jumpFocusWindow !== null;
+
   // Auto-scroll to bottom when a newer message arrives in the active room,
-  // unless an explicit jump-to-message navigation is currently focusing a target row.
+  // unless the user is reading a detached archive window or focusing a jumped message (`REQ-084 R2`).
   useEffect(() => {
     const newest = timeline.messages[timeline.messages.length - 1]?.seq_id ?? 0;
+    if (isViewingArchive) {
+      wasViewingArchiveRef.current = true;
+      return;
+    }
+    const returnedFromArchive = wasViewingArchiveRef.current;
+    wasViewingArchiveRef.current = false;
+
+    if (returnedFromArchive) {
+      lastRenderedSeqRef.current = newest;
+      if (pendingMessageJump.value === null) {
+        feedEndRef.current?.scrollIntoView({ behavior: "smooth" });
+      }
+      return;
+    }
+
     if (newest > lastRenderedSeqRef.current) {
       lastRenderedSeqRef.current = newest;
       if (pendingMessageJump.value === null) {
         feedEndRef.current?.scrollIntoView({ behavior: "smooth" });
       }
     }
-  }, [timeline.messages.length, currentRoomId]);
+  }, [timeline.messages.length, currentRoomId, isViewingArchive]);
 
   // Scroll smoothly to a jumped message (from Worker Run History) and clear highlight after a brief pulse.
   useEffect(() => {
@@ -489,8 +507,8 @@ export function Workspace() {
                   type="button"
                   class="btn btn-ghost btn-xs"
                   onClick={() => {
-                    clearRoomJumpFocusWindow(currentRoomId);
                     clearHighlightedMessage();
+                    void clearRoomJumpFocusWindow(currentRoomId);
                   }}
                 >
                   Return to latest messages
