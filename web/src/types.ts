@@ -182,6 +182,61 @@ export interface ThreadStreamDelta {
   delta: string;
 }
 
+export type RunTriggerKind =
+  | "mention"
+  | "parallel_ask"
+  | "debate"
+  | "mission"
+  | "ambient"
+  | "handoff";
+
+export type WorkerRunStatus =
+  | "queued"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "cancelled"
+  | "blocked_budget";
+
+export type MissionPhase = "planning" | "executing" | "summarizing";
+export type MissionTaskOutcome = "done" | "in_progress" | "blocked" | "invalid";
+
+export interface WorkerRunDto {
+  run_id: string;
+  worker_id: string;
+  generation: number;
+  room_id: string;
+  thread_id: string | null;
+  trigger_message_id: string | null;
+  trigger_message_seq_id: number | null;
+  result_message_id: string | null;
+  result_message_seq_id: number | null;
+  trigger_kind: RunTriggerKind;
+  mission_phase: MissionPhase | null;
+  mission_task_id: string | null;
+  mission_task_revision: number | null;
+  mission_task_outcome: MissionTaskOutcome | null;
+  origin_actor_type: string;
+  suppressed_no_reply: boolean;
+  status: WorkerRunStatus;
+  adapter_kind: AdapterKind;
+  model_id: string;
+  prompt_preview: string;
+  started_at: string | null;
+  finished_at: string | null;
+  duration_ms: number | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  error_message: string | null;
+  created_at: string;
+}
+
+export interface WorkerRunListResponse {
+  runs: WorkerRunDto[];
+  has_more: boolean;
+  next_before_run_id?: string | null;
+}
+
 export interface ThreadRunUpdate {
   run_id: string;
   thread_id: string | null;
@@ -316,6 +371,7 @@ export type UiServerFrame =
   | { type: "ambient.updated"; payload: { room_id: string; ambient_worker_count: number } }
   | { type: "message.created"; payload: MessageDto }
   | { type: "worker.updated"; payload: WorkerSummary }
+  | { type: "worker_run.updated"; payload: WorkerRunDto }
   | {
       type: "lock.updated";
       payload: { locks: ResourceLockDto[]; waiters: LockWaiterDto[] };

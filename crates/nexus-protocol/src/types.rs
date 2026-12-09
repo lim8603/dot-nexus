@@ -247,6 +247,33 @@ impl WorkerRunStatus {
             Self::Succeeded | Self::Failed | Self::Cancelled | Self::BlockedBudget
         )
     }
+
+    /// Returns the canonical snake_case SQL/wire representation of this status.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::BlockedBudget => "blocked_budget",
+        }
+    }
+
+    /// Parses a canonical snake_case wire/SQL status string.
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw {
+            "queued" => Some(Self::Queued),
+            "running" => Some(Self::Running),
+            "succeeded" => Some(Self::Succeeded),
+            "failed" => Some(Self::Failed),
+            "cancelled" => Some(Self::Cancelled),
+            "blocked_budget" => Some(Self::BlockedBudget),
+            _ => None,
+        }
+    }
 }
 
 /// Two-phase context handoff state (`ADR-005`).
@@ -648,7 +675,15 @@ pub struct WorkerSummary {
     pub handoff_requested_id: Option<String>,
 }
 
-/// Worker run history record DTO (`FR-016`).
+fn default_origin_actor_type() -> String {
+    "human".to_owned()
+}
+
+fn default_unix_epoch() -> DateTime<Utc> {
+    DateTime::UNIX_EPOCH
+}
+
+/// Worker run history record DTO (`FR-016`, `data_model.md` §1.10).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerRunDto {
     /// Run identifier (UUID v7).
@@ -661,6 +696,18 @@ pub struct WorkerRunDto {
     pub room_id: String,
     /// Optional thread identifier.
     pub thread_id: Option<String>,
+    /// Triggering message identifier, when originating from a room/thread message.
+    #[serde(default)]
+    pub trigger_message_id: Option<String>,
+    /// Sequence ID of the triggering message within the room, when still present.
+    #[serde(default)]
+    pub trigger_message_seq_id: Option<i64>,
+    /// Result reply message identifier, when a reply message was posted.
+    #[serde(default)]
+    pub result_message_id: Option<String>,
+    /// Sequence ID of the result message within the room, when still present.
+    #[serde(default)]
+    pub result_message_seq_id: Option<i64>,
     /// Trigger kind.
     pub trigger_kind: RunTriggerKind,
     /// Immutable mission phase snapshot, if part of a mission.
@@ -671,6 +718,9 @@ pub struct WorkerRunDto {
     pub mission_task_revision: Option<u32>,
     /// Persisted structured outcome for mission task execution (`REQ-009 R1`).
     pub mission_task_outcome: Option<MissionTaskOutcome>,
+    /// Actor category that initiated the run (`human`, `worker`, `orchestrator`).
+    #[serde(default = "default_origin_actor_type")]
+    pub origin_actor_type: String,
     /// Whether an ambient run resolved to `[[NO_REPLY]]` and was suppressed (`FR-020`).
     pub suppressed_no_reply: bool,
     /// Current run status.
@@ -679,6 +729,30 @@ pub struct WorkerRunDto {
     pub adapter_kind: AdapterKind,
     /// Model identifier snapshot at run start.
     pub model_id: String,
+    /// Truncated instruction preview (up to 240 chars) for run history timelines.
+    #[serde(default)]
+    pub prompt_preview: String,
+    /// Execution start timestamp, once dispatched.
+    #[serde(default)]
+    pub started_at: Option<DateTime<Utc>>,
+    /// Terminal completion/failure/cancellation timestamp.
+    #[serde(default)]
+    pub finished_at: Option<DateTime<Utc>>,
+    /// Elapsed execution duration in milliseconds.
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    /// Reported input token count.
+    #[serde(default)]
+    pub input_tokens: Option<u64>,
+    /// Reported output token count.
+    #[serde(default)]
+    pub output_tokens: Option<u64>,
+    /// Failure or cancellation reason summary, if any.
+    #[serde(default)]
+    pub error_message: Option<String>,
+    /// Enqueue timestamp (RFC 3339 UTC).
+    #[serde(default = "default_unix_epoch")]
+    pub created_at: DateTime<Utc>,
 }
 
 /// Active shared resource lock DTO (`ADR-004`).
@@ -1021,6 +1095,18 @@ pub struct RoomListResponse {
 pub struct WorkerListResponse {
     /// Registered workers (idle, busy, and offline) ordered by `worker_id`.
     pub workers: Vec<WorkerSummary>,
+}
+
+/// Response body for `GET /api/v1/workers/{worker_id}/runs` (`interface_contract.md` §2.5, `FR-016`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerRunListResponse {
+    /// Matching worker runs ordered newest-first (`created_at DESC, run_id DESC`).
+    pub runs: Vec<WorkerRunDto>,
+    /// Whether older runs exist beyond the returned page.
+    pub has_more: bool,
+    /// Keyset pagination cursor (`run_id` of the last returned item) when `has_more` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before_run_id: Option<String>,
 }
 
 /// Request body for `POST /api/v1/rooms` (`interface_contract.md` §2.2).

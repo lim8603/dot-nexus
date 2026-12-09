@@ -32,6 +32,8 @@ import type {
   TriggerHandoffResponse,
   UpdateHumanRequest,
   WorkerKickResponse,
+  WorkerRunListResponse,
+  WorkerRunStatus,
 } from "../types";
 
 export class ApiClientError extends Error {
@@ -420,5 +422,34 @@ export function triggerWorkerHandoff(
       method: "POST",
       body: JSON.stringify(req),
     },
+  );
+}
+
+export interface ListWorkerRunsOptions {
+  status?: WorkerRunStatus;
+  roomId?: string;
+  hideNoReply?: boolean;
+  beforeRunId?: string;
+  limit?: number;
+  signal?: AbortSignal;
+}
+
+/**
+ * Fetches newest-first worker run history (`GET /api/v1/workers/{worker_id}/runs`, `FR-016`).
+ */
+export function listWorkerRuns(
+  workerId: string,
+  opts: ListWorkerRunsOptions = {},
+): Promise<WorkerRunListResponse> {
+  const params = new URLSearchParams();
+  if (opts.status) params.set("status", opts.status);
+  if (opts.roomId) params.set("room_id", opts.roomId);
+  if (opts.hideNoReply) params.set("hide_no_reply", "true");
+  if (opts.beforeRunId) params.set("before_run_id", opts.beforeRunId);
+  if (opts.limit !== undefined) params.set("limit", String(opts.limit));
+  const qs = params.toString();
+  return requestJson<WorkerRunListResponse>(
+    `/api/v1/workers/${encodeURIComponent(workerId)}/runs${qs ? `?${qs}` : ""}`,
+    opts.signal ? { signal: opts.signal } : {},
   );
 }

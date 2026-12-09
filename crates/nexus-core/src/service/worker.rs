@@ -17,7 +17,7 @@ use nexus_protocol::ws::{
 use nexus_protocol::{
     ContextMetricKind, DomainError, ErrorCode, ExecutionMode, MessageDto, MissionPhase,
     RoomSummary, RunTriggerKind, SecretToken, SenderType, WorkerMode, WorkerRunDto,
-    WorkerRunStatus, WorkerStatus, WorkerSummary, new_uuid_v7,
+    WorkerRunListResponse, WorkerRunStatus, WorkerStatus, WorkerSummary, new_uuid_v7,
 };
 use rusqlite::{OptionalExtension, params};
 use tokio_util::sync::CancellationToken;
@@ -28,7 +28,9 @@ use crate::domain::model::{
     ActorContext, DEFAULT_ROOM_TURN_BUDGET, DomainEvent, MAX_AUTO_FANOUT, MAX_MESSAGE_BYTES,
 };
 use crate::infra::fs::NexusDataDir;
-use crate::infra::orchestration::query_worker_run_dto_in_tx;
+use crate::infra::orchestration::{
+    WorkerRunsSqlFilter, query_worker_run_dto_in_tx, query_worker_runs_page,
+};
 use crate::infra::store::{HubStore, format_utc_ts};
 use crate::ports::{Clock, EventPublisher};
 use crate::service::auth::{AuthService, load_verified_worker_skills_in_tx};
@@ -96,6 +98,27 @@ pub struct RunCompletedOutcome {
     pub threshold_handoff: Option<ThresholdHandoffReservation>,
 }
 
+/// Default page size for `GET /api/v1/workers/{worker_id}/runs` (`interface_contract.md` §2.5).
+pub const DEFAULT_WORKER_RUNS_LIMIT: usize = 50;
+
+/// Maximum page size for `GET /api/v1/workers/{worker_id}/runs`.
+pub const MAX_WORKER_RUNS_LIMIT: usize = 200;
+
+/// Query filter for [`WorkerService::list_worker_runs`] (`FR-016`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkerRunListQuery {
+    /// Optional status filter (`queued`, `running`, `succeeded`, `failed`, `cancelled`, `blocked_budget`).
+    pub status: Option<WorkerRunStatus>,
+    /// Optional room identifier filter.
+    pub room_id: Option<String>,
+    /// When `true`, omits ambient runs suppressed via `[[NO_REPLY]]` (`SCR-004`).
+    pub hide_no_reply: bool,
+    /// Optional keyset cursor (`run_id` from previous page's `next_before_run_id`).
+    pub before_run_id: Option<String>,
+    /// Maximum number of runs to return (`1..=200`, default `50`).
+    pub limit: Option<usize>,
+}
+
 /// Service orchestrating `WS /ws/worker` registration, heartbeat, run lifecycle, and dispatch
 /// payload assembly (`ADR-001`, `TASK-009`).
 #[derive(Clone)]
@@ -135,6 +158,89 @@ impl WorkerService {
         _actor: &ActorContext,
     ) -> Result<Vec<WorkerSummary>, DomainError> {
         self.store.read(query_all_workers).await
+    }
+
+    /// Lists newest-first run history records for a worker (`GET /api/v1/workers/{worker_id}/runs`,
+    /// `FR-016`, `interface_contract.md` §2.5).
+    ///
+    /// Applies `BlindGuard` (`R8`): while a blind `parallel_ask` thread is `open`, a peer worker
+    /// querying another worker's run history cannot observe that peer's open blind runs (nor probe
+    /// them via `status` or `before_run_id` cursor).
+    pub async fn list_worker_runs(
+        &self,
+        actor: &ActorContext,
+        worker_id: &str,
+        query: WorkerRunListQuery,
+    ) -> Result<WorkerRunListResponse, DomainError> {
+        validate_worker_id(worker_id)?;
+        let limit = query.limit.unwrap_or(DEFAULT_WORKER_RUNS_LIMIT);
+        if limit == 0 || limit > MAX_WORKER_RUNS_LIMIT {
+            return Err(DomainError::validation(format!(
+                "Query parameter 'limit' must be between 1 and {MAX_WORKER_RUNS_LIMIT}."
+            )));
+        }
+
+        let room_id = match query.room_id {
+            Some(raw) => {
+                let trimmed = raw.trim().to_owned();
+                if trimmed.is_empty() {
+                    return Err(DomainError::validation(
+                        "Query parameter 'room_id' must not be empty.",
+                    ));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+
+        let before_run_id = match query.before_run_id {
+            Some(raw) => {
+                let trimmed = raw.trim().to_owned();
+                if trimmed.is_empty() {
+                    return Err(DomainError::validation(
+                        "Query parameter 'before_run_id' must not be empty.",
+                    ));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+
+        let hide_open_blind_parallel_ask = match actor {
+            ActorContext::Worker {
+                worker_id: actor_worker_id,
+                ..
+            } => actor_worker_id != worker_id,
+            ActorContext::Human { .. } => false,
+        };
+
+        let worker_id_owned = worker_id.to_owned();
+        let status = query.status;
+        let hide_no_reply = query.hide_no_reply;
+
+        let (runs, has_more, next_before_run_id) = self
+            .store
+            .read(move |conn| {
+                query_worker_runs_page(
+                    conn,
+                    &WorkerRunsSqlFilter {
+                        worker_id: &worker_id_owned,
+                        status,
+                        room_id: room_id.as_deref(),
+                        hide_no_reply,
+                        before_run_id: before_run_id.as_deref(),
+                        hide_open_blind_parallel_ask,
+                        limit,
+                    },
+                )
+            })
+            .await?;
+
+        Ok(WorkerRunListResponse {
+            runs,
+            has_more,
+            next_before_run_id,
+        })
     }
 
     /// Atomically registers a worker connection and attaches its single-FIFO `WorkerOutboundGate`
@@ -439,7 +545,7 @@ impl WorkerService {
                         events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
                     }
                     if let Some(run) = run_dto {
-                        events_post.publish(DomainEvent::WorkerRunUpdated(run.clone()));
+                        events_post.publish(DomainEvent::WorkerRunUpdated(Box::new(run.clone())));
                     }
                 },
             )
@@ -1264,7 +1370,7 @@ impl WorkerService {
                         events_post.publish(DomainEvent::RoomUpdated(room.clone()));
                     }
                     for run in &commit.run_updates {
-                        events_post.publish(DomainEvent::WorkerRunUpdated(run.clone()));
+                        events_post.publish(DomainEvent::WorkerRunUpdated(Box::new(run.clone())));
                     }
                     if let Some(worker) = &commit.worker_summary {
                         events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
@@ -1502,7 +1608,7 @@ impl WorkerService {
                 },
                 move |commit| {
                     if let Some(run) = &commit.run_dto {
-                        events_post.publish(DomainEvent::WorkerRunUpdated(run.clone()));
+                        events_post.publish(DomainEvent::WorkerRunUpdated(Box::new(run.clone())));
                     }
                     if let Some(sys) = &commit.system_message {
                         events_post.publish(DomainEvent::MessagePosted(sys.clone()));

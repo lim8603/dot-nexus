@@ -6,6 +6,7 @@ import {
   insertWorkerMention,
   kickWorkerAction,
   me,
+  openWorkerHistory,
   pendingControlAction,
   rooms,
   setRoomLeaderAction,
@@ -175,6 +176,15 @@ export function WorkersPanel({ onMentionInserted }: WorkersPanelProps) {
                       title={`Insert @${w.worker_id} into message composer`}
                     >
                       @Mention
+                    </button>
+
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-xs"
+                      onClick={() => openWorkerHistory(w.worker_id)}
+                      title={`Inspect run history for @${w.worker_id}`}
+                    >
+                      History
                     </button>
 
                     {w.status !== "offline" && (

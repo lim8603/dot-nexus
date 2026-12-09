@@ -31,7 +31,7 @@ use nexus_protocol::{
     SetRoomLeaderRequest, TakeoverTicketResponse, ThreadDetailResponse, ThreadListResponse,
     ThreadStatus, ThreadSummary, TransferLeaderRequest, TriggerHandoffRequest,
     TriggerHandoffResponse, UpdateHumanRequest, WorkerKickResponse, WorkerListResponse,
-    WorkerTokenResponse, new_uuid_v7,
+    WorkerRunListResponse, WorkerRunStatus, WorkerTokenResponse, new_uuid_v7,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -52,6 +52,7 @@ use crate::service::auth::{AuthHeaders, AuthenticatedRequest, RouteAuthTier};
 use crate::service::room::{
     MessageListQuery, PublishedAttachmentCleanup, RoomService, UploadedAttachmentCommit,
 };
+use crate::service::worker::WorkerRunListQuery;
 use crate::state::AppState;
 use crate::transport::ui::serve_embedded_ui;
 use crate::transport::ws::{WS_UI_PATH, WS_WORKER_PATH, ws_ui_handler, ws_worker_handler};
@@ -184,6 +185,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(WS_WORKER_PATH, get(ws_worker_handler))
         // Shared Worker (`dnx_c_`) + Human routes (`interface_contract.md` §2.2, §2.5)
         .route("/api/v1/workers", get(list_workers_handler))
+        .route(
+            "/api/v1/workers/{worker_id}/runs",
+            get(list_worker_runs_handler),
+        )
         .route(
             "/api/v1/workers/{worker_id}/handoff",
             post(trigger_handoff_handler),
@@ -573,6 +578,55 @@ async fn list_workers_handler(
 ) -> Result<Json<WorkerListResponse>, ApiError> {
     let workers = state.worker.list_workers(&auth.actor).await?;
     Ok(Json(WorkerListResponse { workers }))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ListWorkerRunsQueryParams {
+    status: Option<String>,
+    room_id: Option<String>,
+    #[serde(default)]
+    hide_no_reply: bool,
+    before_run_id: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn list_worker_runs_handler(
+    State(state): State<Arc<AppState>>,
+    SharedActor(auth): SharedActor,
+    Path(worker_id): Path<String>,
+    Query(params): Query<ListWorkerRunsQueryParams>,
+) -> Result<Json<WorkerRunListResponse>, ApiError> {
+    let status = match params.status {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(WorkerRunStatus::parse_str(trimmed).ok_or_else(|| {
+                    DomainError::validation(format!(
+                        "Invalid status filter '{trimmed}'. Expected one of: queued, running, succeeded, failed, cancelled, blocked_budget."
+                    ))
+                })?)
+            }
+        }
+        None => None,
+    };
+
+    let response = state
+        .worker
+        .list_worker_runs(
+            &auth.actor,
+            &worker_id,
+            WorkerRunListQuery {
+                status,
+                room_id: params.room_id,
+                hide_no_reply: params.hide_no_reply,
+                before_run_id: params.before_run_id,
+                limit: params.limit,
+            },
+        )
+        .await?;
+    Ok(Json(response))
 }
 
 async fn trigger_handoff_handler(
@@ -2334,6 +2388,30 @@ mod tests {
                     got_ct.starts_with(expected_prefix),
                     "expected {expected_prefix} for {uri}, got {got_ct}"
                 );
+                let body = String::from_utf8(
+                    axum::body::to_bytes(res.into_body(), 1024 * 1024)
+                        .await
+                        .expect("asset bytes")
+                        .to_vec(),
+                )
+                .expect("utf8 asset");
+                let sanitized = if uri == "/icons/icon.svg" {
+                    body.replace("xmlns=\"http://www.w3.org/2000/svg\"", "")
+                } else {
+                    body.clone()
+                };
+                assert!(
+                    !sanitized.contains("http://") && !sanitized.contains("https://"),
+                    "embedded asset {uri} must contain zero external URLs"
+                );
+                if uri == "/manifest.webmanifest" {
+                    assert!(body.contains("\"standalone\""));
+                    assert!(body.contains("\"start_url\""));
+                } else if uri == "/sw.js" {
+                    assert!(body.contains("url.pathname.startsWith(\"/api/\")"));
+                    assert!(body.contains("url.pathname.startsWith(\"/ws/\")"));
+                    assert!(body.contains("req.mode === \"navigate\""));
+                }
             }
 
             // SPA client-side route falls back to index.html (`200`).

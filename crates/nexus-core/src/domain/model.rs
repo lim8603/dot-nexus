@@ -292,7 +292,7 @@ pub enum DomainEvent {
     /// Worker connectivity or metrics updated.
     WorkerPresenceChanged(WorkerSummary),
     /// Worker run updated.
-    WorkerRunUpdated(WorkerRunDto),
+    WorkerRunUpdated(Box<WorkerRunDto>),
     /// Shared resource lock ownership or FIFO waiter queue changed (`ADR-004`, `TASK-006`).
     LockStateChanged {
         /// All active shared resource locks.

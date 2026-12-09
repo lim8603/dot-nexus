@@ -2660,7 +2660,7 @@ impl AuthService {
                         events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
                     }
                     for run in &res.updated_runs {
-                        events_post.publish(DomainEvent::WorkerRunUpdated(run.clone()));
+                        events_post.publish(DomainEvent::WorkerRunUpdated(Box::new(run.clone())));
                     }
                     if let Some(snap) = &res.lock_snapshot {
                         events_post.publish(DomainEvent::LockStateChanged {

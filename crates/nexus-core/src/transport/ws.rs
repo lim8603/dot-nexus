@@ -1394,7 +1394,7 @@ fn domain_event_to_ui_frame(event: DomainEvent) -> Option<UiServerFrame> {
         DomainEvent::ThreadCreated(thread) => Some(UiServerFrame::ThreadCreated(thread)),
         DomainEvent::ThreadStateChanged(thread) => Some(UiServerFrame::ThreadUpdated(thread)),
         DomainEvent::WorkerPresenceChanged(worker) => Some(UiServerFrame::WorkerUpdated(worker)),
-        DomainEvent::WorkerRunUpdated(run) => Some(UiServerFrame::WorkerRunUpdated(run)),
+        DomainEvent::WorkerRunUpdated(run) => Some(UiServerFrame::WorkerRunUpdated(*run)),
         DomainEvent::LockStateChanged {
             locks,
             waiters,

@@ -219,7 +219,7 @@ impl OrchestratorService {
                     events.publish(DomainEvent::ThreadCreated(response.thread.summary.clone()));
                     events.publish(DomainEvent::MessagePosted(response.root_message.clone()));
                     for run in runs {
-                        events.publish(DomainEvent::WorkerRunUpdated(run.clone()));
+                        events.publish(DomainEvent::WorkerRunUpdated(Box::new(run.clone())));
                     }
                 },
             )

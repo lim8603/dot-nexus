@@ -18,6 +18,7 @@ import {
   listLocks,
   listMessages,
   listRoomThreads,
+  listWorkerRuns,
   loginWithToken,
   logoutSession,
   postMessage,
@@ -26,6 +27,7 @@ import {
   triggerWorkerHandoff,
   uploadRoomFile,
   type ListMessagesOptions,
+  type ListWorkerRunsOptions,
 } from "../lib/api";
 import {
   appendWorkerMentionToDraft,
@@ -52,13 +54,14 @@ import type {
   SetRoomLeaderRequest,
   ThreadDetail,
   ThreadDto,
-  ThreadRunUpdate,
   ThreadStreamDelta,
   TransferLeaderRequest,
   TriggerHandoffRequest,
   TriggerHandoffResponse,
   UiServerFrame,
   WorkerKickResponse,
+  WorkerRunDto,
+  WorkerRunListResponse,
   WorkerSummary,
 } from "../types";
 
@@ -466,6 +469,14 @@ export const waiters = signal<LockWaiterDto[]>([]);
 export const killSwitch = signal<KillSwitchStateDto>({ global: false, rooms: [], revision: 0 });
 
 export const adminUsersModalOpen = signal<boolean>(false);
+export const workerHistoryTargetId = signal<string | null>(null);
+export const latestWorkerRunEvent = signal<WorkerRunDto | null>(null);
+export const highlightedMessageId = signal<string | null>(null);
+export const pendingMessageJump = signal<{
+  roomId: string;
+  messageId: string;
+  seqId: number | null;
+} | null>(null);
 export const globalError = signal<string | null>(null);
 export const actionNotice = signal<string | null>(null);
 export const pendingControlAction = signal<string | null>(null);
@@ -620,6 +631,10 @@ function clearSessionSignals(notice: string | null): void {
   workerHandoffStates.value = {};
   handoffStatusRank.clear();
   adminUsersModalOpen.value = false;
+  workerHistoryTargetId.value = null;
+  latestWorkerRunEvent.value = null;
+  highlightedMessageId.value = null;
+  pendingMessageJump.value = null;
   sessionNotice.value = notice;
 }
 
@@ -835,7 +850,8 @@ export function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void 
       break;
     }
     case "worker_run.updated": {
-      const run = frame.payload as ThreadRunUpdate;
+      const run = frame.payload as WorkerRunDto;
+      latestWorkerRunEvent.value = run;
       if (run.thread_id && run.trigger_kind === "parallel_ask") {
         if (run.status !== "queued" && run.status !== "running") {
           if (threadStreams.value[run.run_id]) {
@@ -1019,10 +1035,13 @@ export async function signOut(
   }
 }
 
-export async function selectRoom(roomId: string): Promise<void> {
+export async function selectRoom(
+  roomId: string,
+  fetchPage: FetchMessagesPageFn = listMessages,
+): Promise<void> {
   activeRoomId.value = roomId;
   wsClient.subscribeRoom(roomId);
-  await ensureRoomLoaded(roomId);
+  await ensureRoomLoaded(roomId, fetchPage);
 }
 
 export async function ensureRoomLoaded(
@@ -1124,7 +1143,10 @@ export async function ensureRoomLoaded(
   }
 }
 
-export async function loadOlderMessages(roomId: string): Promise<void> {
+export async function loadOlderMessages(
+  roomId: string,
+  fetchPage: FetchMessagesPageFn = listMessages,
+): Promise<void> {
   const current = timelines.value[roomId];
   if (!current || !current.hasMore || current.loadingOlder || current.oldestCursor === null) {
     return;
@@ -1133,7 +1155,7 @@ export async function loadOlderMessages(roomId: string): Promise<void> {
   const startAuthGen = authGeneration;
   updateTimeline(roomId, (prev) => ({ ...prev, loadingOlder: true }));
   try {
-    const page = await listMessages(roomId, {
+    const page = await fetchPage(roomId, {
       beforeSeq: current.oldestCursor,
       limit: 50,
     });
@@ -1428,6 +1450,117 @@ export function loadThread(threadId: string, signal: AbortSignal): Promise<Threa
 export async function endParallelAsk(threadId: string, signal: AbortSignal): Promise<void> {
   const response = await runThreadRequest(signal, () => concludeThread(threadId, signal));
   if (response !== null) threadRevision.value += 1;
+}
+
+// --- Worker Run History drawer & jump-to-message actions (`TASK-014`, `FR-016`, `SCR-004`) ---
+
+export function openWorkerHistory(workerId: string): void {
+  workerHistoryTargetId.value = workerId;
+}
+
+export function closeWorkerHistory(): void {
+  workerHistoryTargetId.value = null;
+}
+
+export function clearHighlightedMessage(): void {
+  highlightedMessageId.value = null;
+  pendingMessageJump.value = null;
+}
+
+export type ListWorkerRunsFn = typeof listWorkerRuns;
+
+/**
+ * Fetches worker run history with `authGeneration` isolation and unified `401` forced sign-out
+ * (`REQ-044 R3`, `REQ-081 R3`, `FR-016`).
+ */
+export async function loadWorkerRunsAction(
+  workerId: string,
+  opts: ListWorkerRunsOptions = {},
+  fetchRunsFn: ListWorkerRunsFn = listWorkerRuns,
+): Promise<WorkerRunListResponse | null> {
+  if (me.value === null || opts.signal?.aborted) return null;
+  const startAuthGen = authGeneration;
+  try {
+    const response = await fetchRunsFn(workerId, opts);
+    return opts.signal?.aborted || authGeneration !== startAuthGen || me.value === null
+      ? null
+      : response;
+  } catch (err) {
+    if (opts.signal?.aborted || authGeneration !== startAuthGen) return null;
+    if (err instanceof ApiClientError && err.status === 401) {
+      handleSecondaryAuthFailure(err, startAuthGen);
+      return null;
+    }
+    throw err;
+  }
+}
+
+const MAX_JUMP_BACKFILL_PAGES = 10;
+
+/**
+ * Switches to `roomId` and loads older timeline pages as needed until `messageId` is present in
+ * the main room feed, then marks it as highlighted for smooth scroll (`FR-016`, `SCR-004`).
+ */
+export async function jumpToRoomMessage(
+  roomId: string,
+  messageId: string,
+  seqId: number | null,
+  fetchPage: FetchMessagesPageFn = listMessages,
+): Promise<{ found: boolean; reason?: string }> {
+  if (me.value === null) {
+    return { found: false, reason: "Not signed in." };
+  }
+  const startAuthGen = authGeneration;
+  const roomExists = rooms.value.some((r) => r.room_id === roomId);
+  if (!roomExists) {
+    return { found: false, reason: `Room '${roomId}' is no longer available.` };
+  }
+
+  pendingMessageJump.value = { roomId, messageId, seqId };
+  await selectRoom(roomId, fetchPage);
+  if (authGeneration !== startAuthGen || me.value === null) {
+    return { found: false };
+  }
+
+  for (let page = 0; page <= MAX_JUMP_BACKFILL_PAGES; page += 1) {
+    const tl = timelines.value[roomId];
+    if (tl?.messages.some((m) => m.message_id === messageId)) {
+      highlightedMessageId.value = messageId;
+      pendingMessageJump.value = { roomId, messageId, seqId };
+      return { found: true };
+    }
+    if (!tl || !tl.hasMore || tl.oldestCursor === null) {
+      break;
+    }
+    if (seqId !== null && tl.oldestCursor <= seqId) {
+      break;
+    }
+    if (page === MAX_JUMP_BACKFILL_PAGES) {
+      pendingMessageJump.value = null;
+      return {
+        found: false,
+        reason:
+          seqId !== null
+            ? `Message #${seqId} is further back in history. Use "Load older messages" to browse further.`
+            : `Message is further back in history. Use "Load older messages" to browse further.`,
+      };
+    }
+    const prevCursor = tl.oldestCursor;
+    await loadOlderMessages(roomId, fetchPage);
+    if (authGeneration !== startAuthGen || me.value === null) {
+      return { found: false };
+    }
+    const after = timelines.value[roomId];
+    if (after?.oldestCursor === prevCursor && !after.messages.some((m) => m.message_id === messageId)) {
+      break;
+    }
+  }
+
+  pendingMessageJump.value = null;
+  return {
+    found: false,
+    reason: "Target message was not found in the room's main timeline.",
+  };
 }
 
 export async function createNewRoom(req: CreateRoomRequest): Promise<RoomSummary> {

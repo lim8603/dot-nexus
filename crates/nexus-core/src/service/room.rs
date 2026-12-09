@@ -1008,7 +1008,7 @@ impl RoomService {
                 move |(room, blocked_runs)| {
                     events.publish(DomainEvent::RoomUpdated(room.clone()));
                     for run in blocked_runs {
-                        events.publish(DomainEvent::WorkerRunUpdated(run.clone()));
+                        events.publish(DomainEvent::WorkerRunUpdated(Box::new(run.clone())));
                     }
                 },
             )
@@ -1794,7 +1794,7 @@ impl RoomService {
                         events.publish(DomainEvent::RoomUpdated(room.clone()));
                     }
                     for run in &commit.run_updates {
-                        events.publish(DomainEvent::WorkerRunUpdated(run.clone()));
+                        events.publish(DomainEvent::WorkerRunUpdated(Box::new(run.clone())));
                     }
                 },
             )

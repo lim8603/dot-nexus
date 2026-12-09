@@ -7,6 +7,7 @@ import {
   renderSafeMarkdown,
 } from "../lib/markdown";
 import {
+  actionNotice,
   activeComposer,
   activeRoom,
   activeRoomId,
@@ -14,11 +15,17 @@ import {
   adminUsersModalOpen,
   authMode,
   cancelRoomUpload,
+  clearHighlightedMessage,
+  closeWorkerHistory,
   createNewRoom,
   globalError,
+  highlightedMessageId,
+  jumpToRoomMessage,
   killSwitch,
   loadOlderMessages,
+  locks,
   me,
+  pendingMessageJump,
   removeStagedAttachment,
   resyncRoomAfterLag,
   rooms,
@@ -38,6 +45,7 @@ import { AdminUsersModal } from "./AdminUsersModal";
 import { GuardrailBanners, GuardrailBar } from "./GuardrailBar";
 import { LocksPanel } from "./LocksPanel";
 import { ParallelAskOptions, ParallelAskThread, useRoomThreads } from "./ParallelAsk";
+import { WorkerRunsDrawer } from "./WorkerRunsDrawer";
 import { WorkersPanel } from "./WorkersPanel";
 
 type MobileTab = "rooms" | "chat" | "workers";
@@ -89,7 +97,7 @@ function AttachmentView({ att }: { att: AttachmentDto }) {
   );
 }
 
-function MessageRow({ msg }: { msg: MessageDto }) {
+function MessageRow({ msg, highlighted }: { msg: MessageDto; highlighted?: boolean }) {
   const html = renderSafeMarkdown(msg.body_md);
   const senderBadgeClass =
     msg.sender_type === "worker"
@@ -99,7 +107,11 @@ function MessageRow({ msg }: { msg: MessageDto }) {
         : "sender-human";
 
   return (
-    <article class="msg-row">
+    <article
+      id={`msg-${msg.message_id}`}
+      data-message-id={msg.message_id}
+      class={`msg-row ${highlighted ? "msg-row-highlighted" : ""}`}
+    >
       <header class="msg-meta">
         <span class={`msg-sender ${senderBadgeClass}`}>
           {msg.sender_type === "worker" ? `@${msg.sender_id}` : msg.sender_display_name}
@@ -134,6 +146,7 @@ function MessageRow({ msg }: { msg: MessageDto }) {
  */
 export function Workspace() {
   const [mobileTab, setMobileTab] = useState<MobileTab>("chat");
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [showCreateRoom, setShowCreateRoom] = useState(false);
   const [roomSlug, setRoomSlug] = useState("");
   const [roomDesc, setRoomDesc] = useState("");
@@ -156,24 +169,67 @@ export function Workspace() {
   const composer = activeComposer.value;
   const mode = authMode.value;
   const ks = killSwitch.value;
+  const highlightedId = highlightedMessageId.value;
+  const activeLockCount = locks.value.length;
+  const onlineWorkerCount = workers.value.filter((w) => w.status !== "offline").length;
   const roomThreads = useRoomThreads(currentRoomId, currentMe !== null);
   const threadByRoot = new Map(roomThreads.map((thread) => [thread.root_message_id, thread]));
   const askTargetCount = askWorkers?.length
     ?? workers.value.filter((worker) => worker.status !== "offline").length;
   const askStopped = ks.global || ks.rooms.includes(currentRoomId) || currentRoom?.kill_switch;
 
-  // Auto-scroll to bottom when a newer message arrives in the active room.
+  // Auto-scroll to bottom when a newer message arrives in the active room,
+  // unless an explicit jump-to-message navigation is currently focusing a target row.
   useEffect(() => {
     const newest = timeline.messages[timeline.messages.length - 1]?.seq_id ?? 0;
     if (newest > lastRenderedSeqRef.current) {
       lastRenderedSeqRef.current = newest;
-      feedEndRef.current?.scrollIntoView({ behavior: "smooth" });
+      if (pendingMessageJump.value === null) {
+        feedEndRef.current?.scrollIntoView({ behavior: "smooth" });
+      }
     }
   }, [timeline.messages.length, currentRoomId]);
 
+  // Scroll smoothly to a jumped message (from Worker Run History) and clear highlight after a brief pulse.
+  useEffect(() => {
+    if (!highlightedId) return;
+    const raf = window.requestAnimationFrame(() => {
+      const target = document.getElementById(`msg-${highlightedId}`);
+      target?.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+    const timer = window.setTimeout(() => {
+      clearHighlightedMessage();
+    }, 2800);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearTimeout(timer);
+    };
+  }, [highlightedId, currentRoomId, timeline.messages.length]);
+
   useEffect(() => {
     lastRenderedSeqRef.current = 0;
+    setMobileMenuOpen(false);
   }, [currentRoomId]);
+
+  const handleJumpToMessage = async (
+    roomId: string,
+    messageId: string,
+    seqId: number | null,
+  ) => {
+    const result = await jumpToRoomMessage(roomId, messageId, seqId);
+    closeWorkerHistory();
+    setMobileTab("chat");
+    if (!result.found && result.reason) {
+      actionNotice.value = result.reason;
+    }
+  };
+
+  const handleOpenThreadFromHistory = async (roomId: string, threadId: string) => {
+    await selectRoom(roomId);
+    setSelectedThread({ roomId, threadId });
+    closeWorkerHistory();
+    setMobileTab("chat");
+  };
 
   const handleCreateRoom = async (e: Event) => {
     e.preventDefault();
@@ -225,7 +281,7 @@ export function Workspace() {
 
   return (
     <div class="workspace-shell">
-      <header class="topbar">
+      <header class={`topbar ${mobileMenuOpen ? "topbar-mobile-open" : ""}`}>
         <div class="topbar-left">
           <img src="/icons/icon.svg" alt="dot-nexus" class="topbar-logo" />
           <strong class="topbar-brand">dot-nexus</strong>
@@ -236,9 +292,18 @@ export function Workspace() {
               <GuardrailBar />
             </>
           )}
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm topbar-mobile-toggle"
+            aria-expanded={mobileMenuOpen}
+            aria-label={mobileMenuOpen ? "Hide menu" : "Show session menu"}
+            onClick={() => setMobileMenuOpen((v) => !v)}
+          >
+            {mobileMenuOpen ? "Done" : "Menu"}
+          </button>
         </div>
 
-        <div class="topbar-right">
+        <div class={`topbar-right ${mobileMenuOpen ? "topbar-right-open" : ""}`}>
           {!mode.auth_enabled && <span class="badge badge-warn">--no-auth Mode</span>}
           {mode.is_up_mode && (
             <span
@@ -425,7 +490,7 @@ export function Workspace() {
                 const thread = threadByRoot.get(msg.message_id);
                 return (
                   <Fragment key={msg.message_id}>
-                    <MessageRow msg={msg} />
+                    <MessageRow msg={msg} highlighted={highlightedId === msg.message_id} />
                     {thread && (
                       <button
                         class="btn btn-ghost btn-sm thread-link"
@@ -584,30 +649,42 @@ export function Workspace() {
       </main>
 
       {/* Mobile (<1024px) Bottom 3-Tab Navigation (`SCR-005`) */}
-      <nav class="mobile-tabs" aria-label="Workspace navigation">
+      <nav class="mobile-tabs" role="tablist" aria-label="Workspace navigation">
         <button
           type="button"
+          role="tab"
+          aria-selected={mobileTab === "rooms"}
           class={`mobile-tab ${mobileTab === "rooms" ? "mobile-tab-active" : ""}`}
           onClick={() => setMobileTab("rooms")}
         >
-          Rooms & Locks
+          <span>Rooms & Locks</span>
+          {activeLockCount > 0 && <span class="badge badge-warn">{activeLockCount}</span>}
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={mobileTab === "chat"}
           class={`mobile-tab ${mobileTab === "chat" ? "mobile-tab-active" : ""}`}
           onClick={() => setMobileTab("chat")}
         >
-          Chat
+          <span>{currentRoom ? `#${currentRoom.name}` : "Chat"}</span>
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={mobileTab === "workers"}
           class={`mobile-tab ${mobileTab === "workers" ? "mobile-tab-active" : ""}`}
           onClick={() => setMobileTab("workers")}
         >
-          People & Workers
+          <span>Workers</span>
+          <span class="badge badge-muted">{onlineWorkerCount}</span>
         </button>
       </nav>
 
+      <WorkerRunsDrawer
+        onJumpToMessage={handleJumpToMessage}
+        onOpenThread={handleOpenThreadFromHistory}
+      />
       <AdminUsersModal />
     </div>
   );

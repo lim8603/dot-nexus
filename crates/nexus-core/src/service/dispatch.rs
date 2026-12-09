@@ -1243,7 +1243,7 @@ impl DispatchService {
                     },
                     move |(_, maybe_dto)| {
                         if let Some(dto) = maybe_dto {
-                            events_post.publish(DomainEvent::WorkerRunUpdated(dto.clone()));
+                            events_post.publish(DomainEvent::WorkerRunUpdated(Box::new(dto.clone())));
                         }
                     },
                 )
@@ -1560,7 +1560,8 @@ impl DispatchService {
                     },
                     move |res| {
                         for dto in &res.run_updates {
-                            events_post.publish(DomainEvent::WorkerRunUpdated(dto.clone()));
+                            events_post
+                                .publish(DomainEvent::WorkerRunUpdated(Box::new(dto.clone())));
                         }
                         if let Some(worker) = &res.worker_summary {
                             events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
@@ -1865,7 +1866,7 @@ impl DispatchService {
                     },
                     move |(_, _, _, maybe_dto, maybe_worker)| {
                         if let Some(dto) = maybe_dto {
-                            events_post.publish(DomainEvent::WorkerRunUpdated(dto.clone()));
+                            events_post.publish(DomainEvent::WorkerRunUpdated(Box::new(dto.clone())));
                         }
                         if let Some(worker) = maybe_worker {
                             events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
@@ -1976,7 +1977,7 @@ impl DispatchService {
                     },
                     move |(_, _, runs, workers)| {
                         for run in runs {
-                            events.publish(DomainEvent::WorkerRunUpdated(run.clone()));
+                            events.publish(DomainEvent::WorkerRunUpdated(Box::new(run.clone())));
                         }
                         for worker in workers {
                             events.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
@@ -2219,7 +2220,7 @@ impl DispatchService {
                             events_post.publish(DomainEvent::ThreadStateChanged(thread.clone()));
                         }
                         for run in &env.updated_run_dtos {
-                            events_post.publish(DomainEvent::WorkerRunUpdated(run.clone()));
+                            events_post.publish(DomainEvent::WorkerRunUpdated(Box::new(run.clone())));
                         }
                         for worker in &env.updated_workers {
                             events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
@@ -2470,7 +2471,7 @@ async fn mark_purged_runs_send_failed(
             },
             move |(dtos, workers)| {
                 for dto in dtos {
-                    events_post.publish(DomainEvent::WorkerRunUpdated(dto.clone()));
+                    events_post.publish(DomainEvent::WorkerRunUpdated(Box::new(dto.clone())));
                 }
                 for worker in workers {
                     events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
