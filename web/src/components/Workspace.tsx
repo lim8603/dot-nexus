@@ -199,6 +199,11 @@ export function Workspace() {
     wasViewingArchiveRef.current = false;
 
     if (returnedFromArchive) {
+      if (!timeline.loaded) {
+        // Hold return-to-latest scroll until the unloaded room finishes loading (`REQ-085 R1`).
+        wasViewingArchiveRef.current = true;
+        return;
+      }
       lastRenderedSeqRef.current = newest;
       if (pendingMessageJump.value === null) {
         feedEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -212,7 +217,7 @@ export function Workspace() {
         feedEndRef.current?.scrollIntoView({ behavior: "smooth" });
       }
     }
-  }, [timeline.messages.length, currentRoomId, isViewingArchive]);
+  }, [timeline.messages.length, timeline.loaded, currentRoomId, isViewingArchive]);
 
   // Scroll smoothly to a jumped message (from Worker Run History) and clear highlight after a brief pulse.
   useEffect(() => {

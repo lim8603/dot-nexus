@@ -600,6 +600,89 @@ describe("loadWorkerRunsAction & jumpToRoomMessage store behavior", () => {
     render(null, container);
   });
 
+  it("defers return-to-latest scroll on unloaded rooms until delayed retry fetch resolves once (REQ-085 R1)", async () => {
+    const container = document.createElement("div");
+    await signInWithHumanToken("dnx_h_admin_r1_delayed_return", async () => ADMIN);
+    rooms.value = [GENERAL_ROOM];
+    activeRoomId.value = "general";
+
+    const scrollSpy = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      configurable: true,
+      writable: true,
+      value: scrollSpy,
+    });
+
+    timelines.value = {
+      general: {
+        messages: [],
+        loaded: false,
+        loading: false,
+        loadingOlder: false,
+        hasMore: false,
+        oldestCursor: null,
+        lastRoomSeq: 0,
+        stale: false,
+        staleEpoch: 0,
+        resyncCursor: null,
+        resyncInProgress: false,
+        resyncError: null,
+        jumpFocusWindow: {
+          targetMessageId: "msg-arch-601",
+          targetSeqId: 601,
+          messages: [makeMessage(600, "general"), makeMessage(601, "general", "msg-arch-601")],
+        },
+      },
+    };
+
+    let resolveLatest!: (res: Response) => void;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/threads")) {
+          return Promise.resolve(Response.json({ threads: [] }));
+        }
+        return new Promise<Response>((resolve) => {
+          resolveLatest = resolve;
+        });
+      }),
+    );
+
+    await act(async () => {
+      render(h(Workspace, {}), container);
+    });
+    scrollSpy.mockClear();
+
+    const returnBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Return to latest messages"),
+    );
+    expect(returnBtn).toBeDefined();
+    await act(async () => {
+      returnBtn!.click();
+    });
+
+    // While delayed latest fetch is still pending, loading view MUST NOT scroll (0 calls).
+    expect(timelines.value.general.jumpFocusWindow).toBeNull();
+    expect(timelines.value.general.loaded).toBe(false);
+    expect(scrollSpy).toHaveBeenCalledTimes(0);
+
+    // Once delayed latest page resolves, Workspace scrolls to bottom exactly once.
+    await act(async () => {
+      resolveLatest(
+        Response.json({
+          messages: [makeMessage(1151, "general"), makeMessage(1200, "general")],
+          next_seq: 1151,
+          has_more: true,
+        } satisfies MessageListResponse),
+      );
+    });
+    await vi.waitFor(() => expect(timelines.value.general.loaded).toBe(true));
+    expect(scrollSpy).toHaveBeenCalledTimes(1);
+
+    render(null, container);
+  });
+
   it("merges seamlessly into main timeline when jumping to a nearby older message in another room", async () => {
     await signInWithHumanToken("dnx_h_admin_jump", async () => ADMIN);
     rooms.value = [GENERAL_ROOM, OPS_ROOM];
