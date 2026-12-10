@@ -1316,6 +1316,7 @@ dependencies = [
  "nexus-mcp",
  "nexus-protocol",
  "reqwest",
+ "rusqlite",
  "rustls",
  "rustls-pemfile",
  "rustls-pki-types",

@@ -719,9 +719,12 @@ async fn run_hub_server<W: Write>(
         opts.tls_key,
         opts.allow_insecure_http,
     )?;
-    let tls_bundle = prepare_tls_runtime(&layout, &tls_cfg, &opts.host)?;
 
+    // Acquire OS-level exclusive data-directory ownership (`.nexus.lock`) BEFORE initializing or
+    // renewing auto-TLS keys/certificates so a rejected second hub cannot mutate `.nexus/tls/`
+    // or interleave certificate/key publication (`REQ-086 R1`).
     let store = HubStore::open_file(layout.db_path())?;
+    let tls_bundle = prepare_tls_runtime(&layout, &tls_cfg, &opts.host)?;
     let clock = SystemClock;
     let recovery = store.recover_on_boot(clock.now_utc()).await?;
     if recovery.offlined_workers > 0

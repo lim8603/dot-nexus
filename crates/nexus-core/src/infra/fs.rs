@@ -511,6 +511,104 @@ pub(crate) fn open_root_dir_handle(root: &Path) -> Result<Option<Dir>, DomainErr
     }
 }
 
+/// Opens `dir` as a capability handle while refusing to follow a symlink or Windows reparse point
+/// on the final path component (`open_dir_nofollow`, `REQ-086 R6`).
+pub(crate) fn open_dir_no_link_handle(dir: &Path) -> Result<Option<Dir>, DomainError> {
+    if let Some(file_name) = dir.file_name() {
+        let name_str = file_name.to_str().ok_or_else(|| {
+            DomainError::validation("Directory path must end with a valid UTF-8 segment.")
+        })?;
+        let parent = match dir.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let Some(parent_handle) = open_root_dir_handle(parent)? else {
+            return Ok(None);
+        };
+        return open_child_dir_no_link(&parent_handle, name_str);
+    }
+
+    let canon = match std::fs::canonicalize(dir) {
+        Ok(p) => p,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(map_cap_dir_error(err)),
+    };
+    if let Some(file_name) = canon.file_name() {
+        let name_str = file_name.to_str().ok_or_else(|| {
+            DomainError::validation("Directory path must end with a valid UTF-8 segment.")
+        })?;
+        let parent = match canon.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let Some(parent_handle) = open_root_dir_handle(parent)? else {
+            return Ok(None);
+        };
+        return open_child_dir_no_link(&parent_handle, name_str);
+    }
+    open_root_dir_handle(&canon)
+}
+
+#[cfg(test)]
+type PathHook = Box<dyn FnOnce(&Path) + Send>;
+
+#[cfg(test)]
+static BEFORE_DIR_OPEN_HOOK: std::sync::Mutex<Option<PathHook>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+static BEFORE_FILE_OPEN_HOOK: std::sync::Mutex<Option<PathHook>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+static BEFORE_LOCK_OPEN_HOOK: std::sync::Mutex<Option<PathHook>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn run_before_dir_open_hook(path: &Path) {
+    if let Some(hook) = BEFORE_DIR_OPEN_HOOK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take()
+    {
+        hook(path);
+    }
+}
+
+#[cfg(test)]
+fn run_before_file_open_hook(path: &Path) {
+    if let Some(hook) = BEFORE_FILE_OPEN_HOOK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take()
+    {
+        hook(path);
+    }
+}
+
+#[cfg(test)]
+fn run_before_lock_open_hook(path: &Path) {
+    if let Some(hook) = BEFORE_LOCK_OPEN_HOOK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take()
+    {
+        hook(path);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_before_lock_open_hook(hook: impl FnOnce(&Path) + Send + 'static) {
+    *BEFORE_LOCK_OPEN_HOOK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(Box::new(hook));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_before_lock_open_hook() {
+    let _ = BEFORE_LOCK_OPEN_HOOK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+}
+
 /// Candidate orphaned upload files and scan failures observed while inspecting `files/` during
 /// boot recovery or post-boot background rescan (`REQ-028 R1`).
 #[derive(Debug, Default)]
@@ -1397,7 +1495,7 @@ pub(crate) fn write_file_atomic_safe(
 /// Ensures `dir` exists as a real non-link directory with owner-only OS permissions
 /// (`0700` on Unix, protected owner-only inheriting DACL `D:P(A;OICI;FA;;;<SID>)` on Windows)
 /// so Tier 2 separate-OS-user workers receive `EACCES` / `ERROR_ACCESS_DENIED` when attempting
-/// direct filesystem reads under `.nexus/` (`NFR-005`, `REQ-003 R7`).
+/// direct filesystem reads under `.nexus/` (`NFR-005`, `REQ-003 R7`, `REQ-086 R6`).
 pub fn ensure_owner_only_dir(dir: &Path) -> Result<(), DomainError> {
     #[cfg(unix)]
     {
@@ -1405,19 +1503,36 @@ pub fn ensure_owner_only_dir(dir: &Path) -> Result<(), DomainError> {
         if !dir.exists() {
             let mut builder = std::fs::DirBuilder::new();
             builder.recursive(true).mode(0o700);
-            builder.create(dir).map_err(map_cap_dir_error)?;
+            match builder.create(dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(map_cap_dir_error(err)),
+            }
         }
-        ensure_dir_not_link(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(map_cap_dir_error)?;
-        let meta = std::fs::symlink_metadata(dir).map_err(map_cap_dir_error)?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        #[cfg(test)]
+        run_before_dir_open_hook(dir);
+
+        // Open the target directory without following symlinks (`O_DIRECTORY | O_NOFOLLOW`) and
+        // apply + verify `0700` directly on that single file descriptor (`fchmod`/`fstat`).
+        let Some(dir_handle) = open_dir_no_link_handle(dir)? else {
+            return Err(DomainError::new(
+                ErrorCode::ErrInternal,
+                "Hub data directory disappeared before owner-only permissions could be applied.",
+            ));
+        };
+        let dir_fd = dir_handle.as_filelike_view::<std::fs::File>();
+        let pre_meta = dir_fd.metadata().map_err(map_cap_dir_error)?;
+        if !pre_meta.file_type().is_dir() {
             return Err(DomainError::new(
                 ErrorCode::ErrPathTraversal,
-                "Hub data directory is a symlink or non-directory.",
+                "Hub data directory handle is not a directory.",
             ));
         }
-        if (meta.mode() & 0o077) != 0 {
+        dir_fd
+            .set_permissions(std::fs::Permissions::from_mode(0o700))
+            .map_err(map_cap_dir_error)?;
+        let post_meta = dir_fd.metadata().map_err(map_cap_dir_error)?;
+        if (post_meta.mode() & 0o077) != 0 {
             return Err(DomainError::new(
                 ErrorCode::ErrInternal,
                 "Failed to enforce owner-only POSIX permissions (0700) on hub directory.",
@@ -1441,8 +1556,11 @@ pub fn ensure_owner_only_dir(dir: &Path) -> Result<(), DomainError> {
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
-        std::fs::create_dir_all(dir).map_err(map_cap_dir_error)?;
-        ensure_dir_not_link(dir)?;
+        if !dir.exists() {
+            std::fs::create_dir_all(dir).map_err(map_cap_dir_error)?;
+        }
+        #[cfg(test)]
+        run_before_dir_open_hook(dir);
 
         let mut access = FILE_LIST_DIRECTORY
             | FILE_ADD_FILE
@@ -1465,19 +1583,37 @@ pub fn ensure_owner_only_dir(dir: &Path) -> Result<(), DomainError> {
 }
 
 /// Restricts an existing regular non-link file (e.g., `nexus.db`, `-wal`, `-shm`, `.nexus.lock`)
-/// to owner-only OS permissions (`0600` on Unix, protected owner-only DACL on Windows).
-/// Missing (`NotFound`) paths are ignored (`NFR-005`, `REQ-003 R7`).
+/// to owner-only OS permissions (`0600` on Unix via `fchmod`, protected owner-only DACL on Windows)
+/// strictly on a single no-follow handle opened relative to a pinned parent directory (`NFR-005`,
+/// `REQ-003 R7`, `REQ-086 R6`). Missing (`NotFound`) paths are ignored.
 pub fn restrict_owner_only_file(path: &Path) -> Result<(), DomainError> {
-    ensure_regular_non_link_file_path(path)?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| DomainError::validation("Target file path must have a valid UTF-8 name."))?;
+    NexusDataDir::validate_single_segment(file_name, "file_name")?;
+
+    let Some(parent_handle) = open_dir_no_link_handle(parent)? else {
+        return Ok(());
+    };
+    #[cfg(test)]
+    run_before_file_open_hook(path);
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let file = match std::fs::OpenOptions::new().read(true).open(path) {
+        let mut cap_opts = CapOpenOptions::new();
+        cap_opts.read(true).follow(FollowSymlinks::No);
+        let cap_file = match parent_handle.open_with(file_name, &cap_opts) {
             Ok(f) => f,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(map_cap_dir_error(err)),
         };
+        let file = cap_file.into_std();
         ensure_opened_file_non_link(&file)?;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))
             .map_err(map_cap_dir_error)?;
@@ -1486,7 +1622,7 @@ pub fn restrict_owner_only_file(path: &Path) -> Result<(), DomainError> {
 
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt as StdWinOpenOptionsExt;
+        use cap_std::fs::OpenOptionsExt as CapWinOpenOptionsExt;
 
         const READ_CONTROL: u32 = 0x0002_0000;
         const WRITE_DAC: u32 = 0x0004_0000;
@@ -1498,18 +1634,74 @@ pub fn restrict_owner_only_file(path: &Path) -> Result<(), DomainError> {
         if is_windows_elevated_admin_token() {
             access |= WRITE_OWNER;
         }
-        let mut file = match std::fs::OpenOptions::new()
+        let mut cap_opts = CapOpenOptions::new();
+        cap_opts
+            .read(true)
+            .follow(FollowSymlinks::No)
             .access_mode(access)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-        {
-            Ok(f) => f,
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let mut file = match parent_handle.open_with(file_name, &cap_opts) {
+            Ok(f) => f.into_std(),
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(map_cap_dir_error(err)),
         };
         ensure_opened_file_non_link(&file)?;
         apply_and_verify_windows_owner_only_handle(&mut file)
     }
+}
+
+/// Opens `<canonical_root>/.nexus.lock` relative to a pinned no-follow handle on `canonical_root`
+/// without following symlinks or Windows reparse points (`O_NOFOLLOW` / `FollowSymlinks::No`),
+/// verifies regular single-link metadata (`nlink == 1`) on that opened handle, and applies `0600`
+/// on Unix before returning the handle for `fs4::FileExt::try_lock` (`REQ-086 R6`).
+pub(crate) fn open_owner_lock_file_no_link(
+    canonical_root: &Path,
+) -> Result<std::fs::File, DomainError> {
+    let Some(root_handle) = open_dir_no_link_handle(canonical_root)? else {
+        return Err(DomainError::new(
+            ErrorCode::ErrInternal,
+            "Hub data directory disappeared before owner lock could be acquired.",
+        ));
+    };
+    #[cfg(test)]
+    run_before_lock_open_hook(&canonical_root.join(".nexus.lock"));
+
+    let mut cap_opts = CapOpenOptions::new();
+    cap_opts
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .follow(FollowSymlinks::No);
+
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt as CapUnixOpenOptionsExt;
+        cap_opts.mode(0o600);
+    }
+
+    #[cfg(windows)]
+    {
+        use cap_std::fs::OpenOptionsExt as CapWinOpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        cap_opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let file = root_handle
+        .open_with(".nexus.lock", &cap_opts)
+        .map_err(map_cap_dir_error)?
+        .into_std();
+    ensure_opened_file_non_link(&file)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(map_cap_dir_error)?;
+        verify_owner_only_permissions(&file)?;
+    }
+
+    Ok(file)
 }
 
 /// Verifies that an existing file or directory enforces owner-only OS permissions
@@ -2459,6 +2651,112 @@ mod tests {
                 let _ = std::fs::remove_dir(&staging_path);
                 let _ = std::fs::remove_dir_all(&moved_staging);
             }
+        }
+
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn r6_toctou_link_swap_is_rejected_for_dir_and_file_owner_only_helpers() {
+        use std::path::Path;
+
+        let base_tmp = std::env::temp_dir().join(format!("dot-nexus-r6-toctou-{}", new_uuid_v7()));
+        let target_dir = base_tmp.join("hub-root");
+        let outside_dir = base_tmp.join("outside-dir");
+        let outside_file = outside_dir.join("victim.txt");
+        std::fs::create_dir_all(&target_dir).expect("create target dir");
+        std::fs::create_dir_all(&outside_dir).expect("create outside dir");
+        std::fs::write(&outside_file, b"untouched").expect("write outside file");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            std::fs::set_permissions(&outside_dir, std::fs::Permissions::from_mode(0o755))
+                .expect("set outside dir 0755");
+            std::fs::set_permissions(&outside_file, std::fs::Permissions::from_mode(0o644))
+                .expect("set outside file 0644");
+
+            let outside_dir_clone = outside_dir.clone();
+            *super::BEFORE_DIR_OPEN_HOOK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(Box::new(move |dir_path: &Path| {
+                std::fs::remove_dir(dir_path).expect("remove real target dir");
+                std::os::unix::fs::symlink(&outside_dir_clone, dir_path)
+                    .expect("swap target dir with symlink");
+            }));
+            let dir_err = super::ensure_owner_only_dir(&target_dir)
+                .expect_err("swapped symlink dir must be rejected by open_dir_nofollow");
+            assert_eq!(dir_err.code, ErrorCode::ErrPathTraversal);
+            let outside_dir_mode = std::fs::metadata(&outside_dir).expect("stat").mode() & 0o777;
+            assert_eq!(
+                outside_dir_mode, 0o755,
+                "outside symlink target dir permissions must remain untouched"
+            );
+
+            // File swap TOCTOU: real directory + target file swapped to symlink before open.
+            let real_dir = base_tmp.join("real-hub");
+            std::fs::create_dir_all(&real_dir).expect("create real-hub");
+            let secret_file = real_dir.join("nexus.db");
+            std::fs::write(&secret_file, b"db").expect("write secret file");
+            let outside_file_clone = outside_file.clone();
+            *super::BEFORE_FILE_OPEN_HOOK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(Box::new(move |file_path: &Path| {
+                std::fs::remove_file(file_path).expect("remove real file");
+                std::os::unix::fs::symlink(&outside_file_clone, file_path)
+                    .expect("swap file with symlink");
+            }));
+            let file_err = super::restrict_owner_only_file(&secret_file)
+                .expect_err("swapped symlink file must be rejected by FollowSymlinks::No");
+            assert_eq!(file_err.code, ErrorCode::ErrPathTraversal);
+            let outside_file_mode = std::fs::metadata(&outside_file).expect("stat").mode() & 0o777;
+            assert_eq!(
+                outside_file_mode, 0o644,
+                "outside symlink target file permissions must remain untouched"
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            // Directory swap TOCTOU via NTFS junction before open.
+            let outside_dir_clone = outside_dir.clone();
+            *super::BEFORE_DIR_OPEN_HOOK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(Box::new(move |dir_path: &Path| {
+                std::fs::remove_dir(dir_path).expect("remove real target dir");
+                let status = std::process::Command::new("cmd")
+                    .args([
+                        "/C",
+                        "mklink",
+                        "/J",
+                        &dir_path.to_string_lossy(),
+                        &outside_dir_clone.to_string_lossy(),
+                    ])
+                    .status()
+                    .expect("mklink /J");
+                assert!(status.success(), "mklink /J must succeed");
+            }));
+            let dir_err = super::ensure_owner_only_dir(&target_dir)
+                .expect_err("swapped junction dir must be rejected");
+            assert_eq!(dir_err.code, ErrorCode::ErrPathTraversal);
+            let _ = std::fs::remove_dir(&target_dir);
+
+            // File swap TOCTOU via hard link (`nlink == 2`) before open.
+            let real_dir = base_tmp.join("real-hub");
+            std::fs::create_dir_all(&real_dir).expect("create real-hub");
+            let secret_file = real_dir.join("nexus.db");
+            std::fs::write(&secret_file, b"db").expect("write secret file");
+            let outside_file_clone = outside_file.clone();
+            *super::BEFORE_FILE_OPEN_HOOK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(Box::new(move |file_path: &Path| {
+                std::fs::remove_file(file_path).expect("remove real file");
+                std::fs::hard_link(&outside_file_clone, file_path)
+                    .expect("swap file with hard link");
+            }));
+            let file_err = super::restrict_owner_only_file(&secret_file)
+                .expect_err("swapped hard-link file must be rejected");
+            assert_eq!(file_err.code, ErrorCode::ErrPathTraversal);
         }
 
         let _ = std::fs::remove_dir_all(&base_tmp);

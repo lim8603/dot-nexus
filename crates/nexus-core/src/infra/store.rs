@@ -23,8 +23,8 @@ use tokio::sync::oneshot;
 use crate::domain::model::DomainEvent;
 use crate::infra::fs::{
     NexusDataDir, collect_boot_orphan_candidates_from_root, delete_attachment_file_from_root,
-    delete_room_dir_from_root, ensure_owner_only_dir, open_root_dir_handle,
-    remove_boot_orphan_files_from_root, restrict_owner_only_file,
+    delete_room_dir_from_root, ensure_owner_only_dir, open_owner_lock_file_no_link,
+    open_root_dir_handle, remove_boot_orphan_files_from_root, restrict_owner_only_file,
 };
 use crate::infra::orchestration::{take_parallel_ask_changes, track_parallel_ask_changes};
 use crate::ports::EventPublisher;
@@ -395,17 +395,11 @@ impl DataDirOwnerLock {
             active.insert(root_key.clone());
         }
 
-        let lock_path = canonical_root.join(".nexus.lock");
         let open_and_lock = (|| -> Result<std::fs::File, DomainError> {
-            ensure_regular_non_link_file(&lock_path)?;
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&lock_path)
-                .map_err(map_io_error)?;
-            ensure_regular_non_link_file(&lock_path)?;
+            // Open `<canonical_root>/.nexus.lock` via a pinned no-follow directory handle
+            // (`O_NOFOLLOW` / `FollowSymlinks::No`), verify regular single-link metadata on the
+            // opened handle, and acquire the OS exclusive lock on that exact handle (`REQ-086 R6`).
+            let file = open_owner_lock_file_no_link(canonical_root)?;
             match fs4::FileExt::try_lock(&file) {
                 Ok(()) => Ok(file),
                 Err(fs4::TryLockError::WouldBlock) => Err(DomainError::new(
@@ -6439,6 +6433,40 @@ mod tests {
         );
 
         drop(reopened);
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn r6_owner_lock_rejects_toctou_link_swap_before_open() {
+        let base_tmp = std::env::temp_dir().join(format!("dot-nexus-r6-lock-{}", new_uuid_v7()));
+        let data_root = base_tmp.join("hub-data");
+        let outside_file = base_tmp.join("outside-victim.txt");
+        std::fs::create_dir_all(&data_root).expect("create data_root");
+        std::fs::write(&outside_file, b"keep-untouched").expect("write outside file");
+
+        let outside_clone = outside_file.clone();
+        crate::infra::fs::set_before_lock_open_hook(move |lock_path| {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside_clone, lock_path)
+                    .expect("inject symlink .nexus.lock");
+            }
+            #[cfg(windows)]
+            {
+                std::fs::hard_link(&outside_clone, lock_path)
+                    .expect("inject hard-link .nexus.lock");
+            }
+        });
+
+        let err = HubStore::open_file(data_root.join("nexus.db"))
+            .expect_err("link-swapped .nexus.lock must be rejected on open");
+        crate::infra::fs::clear_before_lock_open_hook();
+        assert_eq!(err.code, ErrorCode::ErrPathTraversal);
+        assert_eq!(
+            std::fs::read(&outside_file).expect("read outside file"),
+            b"keep-untouched"
+        );
+
         let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }

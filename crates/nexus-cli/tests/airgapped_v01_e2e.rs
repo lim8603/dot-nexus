@@ -208,6 +208,9 @@ if ($inputText -match 'Context Handoff Phase 1') {
     Write-Output 'Continue verification.'
     exit 0
 }
+if ($inputText -match 'BLIND_SLOW_ALPHA' -and ((Get-Location).Path -like '*wt-alpha')) {
+    Start-Sleep -Milliseconds 1800
+}
 Write-Output 'Air-gapped generic worker response OK.'
 exit 0
 "#;
@@ -256,6 +259,13 @@ Complete v0.1 release gate.
 Continue verification.
 EOF
     exit 0
+    ;;
+esac
+case "$input" in
+  *"BLIND_SLOW_ALPHA"*)
+    case "$(pwd)" in
+      *wt-alpha) sleep 2 ;;
+    esac
     ;;
 esac
 printf 'Air-gapped generic worker response OK.\n'
@@ -486,6 +496,37 @@ async fn nfr001_up_boots_under_10s_with_embedded_ui_zero_external_urls() {
         assert!(
             all_findings.is_empty(),
             "BR-005 violated: disallowed external URLs found in embedded UI: {all_findings:#?}"
+        );
+    }
+
+    // When compiled with `--no-default-features` (`T2`, `REQ-086 R4`), `/` must return the
+    // documented JSON `404 ERR_NOT_FOUND` disabled-UI contract rather than embedded HTML.
+    #[cfg(not(feature = "embedded-ui"))]
+    {
+        let disabled_resp = client
+            .get(format!("{}/", hub.base_url))
+            .send()
+            .await
+            .expect("GET / without embedded-ui");
+        assert_eq!(disabled_resp.status(), reqwest::StatusCode::NOT_FOUND);
+        let ct = disabled_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            ct.starts_with("application/json"),
+            "expected JSON content-type when embedded-ui is disabled; got {ct}"
+        );
+        let body: Value = disabled_resp.json().await.expect("disabled UI JSON");
+        assert_eq!(body["error"]["code"], "ERR_NOT_FOUND");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("embedded-ui"),
+            "expected disabled embedded-ui error message; got {body}"
         );
     }
 
@@ -872,13 +913,14 @@ async fn nfr002_airgapped_v01_full_e2e_with_generic_adapter_and_mcp() {
     })
     .await;
 
-    // 5. Blind `Parallel Ask` thread across `alpha` and `beta` completes and reveals both answers (`FR-014`).
+    // 5. Blind `Parallel Ask` thread across `alpha` and `beta`: verify pre-reveal blind isolation
+    //    while `beta` finishes first (`status == "open"`), then reveal of both answers (`FR-014`, `REQ-086 R3`).
     let thread_resp = client
         .post(format!("{}/api/v1/rooms/{room_id}/threads", hub.base_url))
         .bearer_auth(admin_token)
         .json(&CreateThreadRequest {
             kind: ThreadKind::ParallelAsk,
-            prompt_md: "Independently report your offline status.".to_owned(),
+            prompt_md: "BLIND_SLOW_ALPHA: Independently report your offline status.".to_owned(),
             participant_worker_ids: Some(vec!["alpha".to_owned(), "beta".to_owned()]),
             blind_mode: Some(true),
         })
@@ -888,6 +930,58 @@ async fn nfr002_airgapped_v01_full_e2e_with_generic_adapter_and_mcp() {
     assert_eq!(thread_resp.status(), reqwest::StatusCode::CREATED);
     let created_thread: CreateThreadResponse = thread_resp.json().await.expect("thread json");
     let thread_id = created_thread.thread.summary.thread_id;
+
+    // Wait until fast worker `beta` completes while slow worker `alpha` is still running,
+    // and assert `BlindGuard` hides `beta`'s unrevealed answer from another worker (`mcp-peer`).
+    wait_until(Duration::from_secs(15), || async {
+        let Ok(resp) = client
+            .get(format!("{}/api/v1/workers/beta/runs", hub.base_url))
+            .bearer_auth(admin_token)
+            .send()
+            .await
+        else {
+            return false;
+        };
+        let Ok(page) = resp.json::<WorkerRunListResponse>().await else {
+            return false;
+        };
+        page.runs
+            .iter()
+            .any(|r| r.room_id == room_id && r.status == nexus_protocol::WorkerRunStatus::Succeeded)
+    })
+    .await;
+
+    let mid_read = mcp_call(
+        &mut mcp_stdin,
+        &mut mcp_stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "read_thread",
+                "arguments": { "thread_id": thread_id }
+            }
+        }),
+    );
+    let mid_text = mid_read["result"]["content"][0]["text"]
+        .as_str()
+        .expect("read_thread content text");
+    let mid_detail: Value = serde_json::from_str(mid_text).expect("read_thread json");
+    if mid_detail["thread"]["status"].as_str() == Some("open") {
+        let leaked_worker_msgs = mid_detail["messages"]
+            .as_array()
+            .map(|arr| arr.iter().filter(|m| m["sender_type"] == "worker").count())
+            .unwrap_or(0);
+        assert_eq!(
+            leaked_worker_msgs, 0,
+            "BlindGuard violation: unrevealed parallel_ask worker answer leaked to mcp-peer while status=open: {mid_detail}"
+        );
+    } else {
+        panic!(
+            "expected blind thread to still be open when beta finished before slow alpha; got: {mid_detail}"
+        );
+    }
 
     wait_until(Duration::from_secs(20), || async {
         let Ok(resp) = client
@@ -1431,6 +1525,11 @@ async fn nfr006_forced_kill_and_restart_preserves_wal_and_clears_expired_locks_a
         .await
         .expect("holder acquire");
     assert_eq!(acq1.status(), reqwest::StatusCode::OK);
+    let acq1_json: Value = acq1.json().await.expect("holder acquire json");
+    assert_eq!(acq1_json["status"], "acquired");
+    let crash_lease_id = acq1_json["lock"]["lease_id"]
+        .as_i64()
+        .expect("holder lease_id");
 
     let acq2 = client
         .post(format!("{}/api/v1/locks/crash-rig/acquire", hub1.base_url))
@@ -1442,6 +1541,33 @@ async fn nfr006_forced_kill_and_restart_preserves_wal_and_clears_expired_locks_a
     assert_eq!(acq2.status(), reqwest::StatusCode::OK);
     let acq2_json: Value = acq2.json().await.expect("waiter queue json");
     assert_eq!(acq2_json["status"], "queued");
+
+    // Verify both the active lock and FIFO waiter exist BEFORE simulating power loss (`REQ-086 R5`).
+    let pre_kill_locks: LockListResponse = client
+        .get(format!("{}/api/v1/locks", hub1.base_url))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .expect("list locks before kill")
+        .json()
+        .await
+        .expect("pre-kill locks json");
+    assert!(
+        pre_kill_locks
+            .locks
+            .iter()
+            .any(|l| l.resource_name == "crash-rig" && l.owner_worker_id == "lock-holder"),
+        "active lock must exist before kill: {:?}",
+        pre_kill_locks.locks
+    );
+    assert!(
+        pre_kill_locks
+            .waiters
+            .iter()
+            .any(|w| w.resource_name == "crash-rig" && w.worker_id == "lock-waiter"),
+        "FIFO waiter must exist before kill: {:?}",
+        pre_kill_locks.waiters
+    );
 
     // Abruptly terminate the hub process (`SIGKILL` / `TerminateProcess`) to simulate power loss.
     hub1._guard.0.kill().expect("force kill hub1");
@@ -1466,6 +1592,42 @@ async fn nfr006_forced_kill_and_restart_preserves_wal_and_clears_expired_locks_a
         ],
         false,
     );
+
+    // BEFORE calling `GET /api/v1/locks` (which itself runs `sweep_expired_in_tx`), query the
+    // SQLite WAL database read-only to prove `recover_on_boot` itself cleared the expired lock,
+    // marked its lease `expired`, and purged all orphaned FIFO waiters (`REQ-086 R5`).
+    {
+        let ro_conn = rusqlite::Connection::open_with_flags(
+            data_dir.join("nexus.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .expect("open nexus.db read-only after restart");
+        let remaining_locks: i64 = ro_conn
+            .query_row("SELECT COUNT(*) FROM locks", [], |r| r.get(0))
+            .expect("count locks");
+        let remaining_waiters: i64 = ro_conn
+            .query_row("SELECT COUNT(*) FROM lock_waiters", [], |r| r.get(0))
+            .expect("count lock_waiters");
+        let lease_status: String = ro_conn
+            .query_row(
+                "SELECT status FROM lock_leases WHERE lease_id = ?1",
+                [crash_lease_id],
+                |r| r.get(0),
+            )
+            .expect("query lock_leases status");
+        assert_eq!(
+            remaining_locks, 0,
+            "recover_on_boot itself must clear expired locks before any API call"
+        );
+        assert_eq!(
+            remaining_waiters, 0,
+            "recover_on_boot itself must clear orphaned FIFO waiters before any API call"
+        );
+        assert_eq!(
+            lease_status, "expired",
+            "expired lock lease history must be marked 'expired' by recover_on_boot"
+        );
+    }
 
     // 1. Committed room, message, and attachment survived intact.
     let rooms: RoomListResponse = client
@@ -1511,7 +1673,7 @@ async fn nfr006_forced_kill_and_restart_preserves_wal_and_clears_expired_locks_a
     assert_eq!(dl.status(), reqwest::StatusCode::OK);
     assert_eq!(dl.bytes().await.expect("dl bytes").as_ref(), file_payload);
 
-    // 2. Expired lock and orphaned FIFO waiter were 100% cleared on boot (`NFR-006`).
+    // 2. Expired lock and orphaned FIFO waiter are both empty in the API response (`NFR-006`, `REQ-086 R5`).
     let locks: LockListResponse = client
         .get(format!("{}/api/v1/locks", hub2.base_url))
         .bearer_auth(&admin_token)
@@ -1526,4 +1688,277 @@ async fn nfr006_forced_kill_and_restart_preserves_wal_and_clears_expired_locks_a
         "expired lock must be cleared on boot recovery; remaining: {:?}",
         locks.locks
     );
+    assert!(
+        locks.waiters.is_empty(),
+        "orphaned FIFO waiter must be cleared on boot recovery; remaining: {:?}",
+        locks.waiters
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 6. REQ-086 R1: Auto-TLS initialization/renewal happens strictly AFTER `.nexus.lock` ownership
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn r1_non_loopback_second_hub_does_not_mutate_tls_and_concurrent_first_boot_produces_consistent_ca()
+ {
+    let tmp = TempDirGuard::new("dot-nexus-r1-tls-lock");
+
+    // Part A: An active loopback hub owns `data_dir_a` (no `.nexus/tls` directory exists).
+    // A second non-loopback hub pointing at the same `--data-dir` MUST fail on `.nexus.lock`
+    // BEFORE creating or mutating `.nexus/tls`, leaving the first hub healthy.
+    let data_dir_a = tmp.path().join("hub-a");
+    let data_dir_a_str = data_dir_a.to_string_lossy().to_string();
+    let hub_a = spawn_hub_cli(
+        &[
+            "hub",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--data-dir",
+            &data_dir_a_str,
+            "--no-mdns",
+        ],
+        true,
+    );
+    assert!(
+        !data_dir_a.join("tls").exists(),
+        "loopback hub must not have auto-TLS directory"
+    );
+
+    let contender_out = Command::new(BIN_PATH)
+        .args([
+            "hub",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "0",
+            "--data-dir",
+            &data_dir_a_str,
+            "--no-mdns",
+        ])
+        .output()
+        .expect("run contending non-loopback hub");
+    assert!(
+        !contender_out.status.success(),
+        "second non-loopback hub must be rejected while first hub holds .nexus.lock"
+    );
+    assert!(
+        !data_dir_a.join("tls").exists(),
+        "rejected second non-loopback hub must NEVER create or mutate .nexus/tls before acquiring .nexus.lock"
+    );
+
+    let plain_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("plain client");
+    let health = plain_client
+        .get(format!("{}/api/v1/health", hub_a.base_url))
+        .send()
+        .await
+        .expect("first hub remains healthy");
+    assert_eq!(health.status(), reqwest::StatusCode::OK);
+    drop(hub_a);
+
+    // Part B: Two concurrent first-boot non-loopback hubs race on a fresh `--data-dir`.
+    // Exactly one wins `.nexus.lock` and initializes `.nexus/tls` atomically; the loser fails.
+    // Restarting after exporting the winner's CA must allow full CA-trusted HTTPS + WSS login.
+    let data_dir_b = tmp.path().join("hub-b");
+    let data_dir_b_str = data_dir_b.to_string_lossy().to_string();
+
+    let spawn_racer = |dir: String| {
+        std::thread::spawn(move || {
+            let mut child = Command::new(BIN_PATH)
+                .args([
+                    "hub",
+                    "--host",
+                    "0.0.0.0",
+                    "--port",
+                    "0",
+                    "--data-dir",
+                    &dir,
+                    "--no-mdns",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn racing non-loopback hub");
+            let stdout = child.stdout.take().expect("stdout");
+            let stderr = child.stderr.take().expect("stderr");
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stderr);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    line.clear();
+                }
+            });
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines().map_while(Result::ok) {
+                    let _ = tx.send(line);
+                }
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(12);
+            let mut base_url: Option<String> = None;
+            let mut admin_token: Option<String> = None;
+            let mut expect_admin = false;
+            while Instant::now() < deadline {
+                if let Ok(line) = rx.recv_timeout(Duration::from_millis(50)) {
+                    if expect_admin {
+                        expect_admin = false;
+                        admin_token = Some(line.trim().to_owned());
+                    } else if let Some(idx) = line.find(" listening on ") {
+                        let raw = line[idx + " listening on ".len()..].trim();
+                        base_url = Some(raw.replace("://0.0.0.0:", "://127.0.0.1:"));
+                    } else if line.starts_with("Initial Admin token (") {
+                        expect_admin = true;
+                    }
+                    if let (Some(u), Some(tok)) = (base_url.as_ref(), admin_token.as_ref()) {
+                        let u = u.clone();
+                        let tok = tok.clone();
+                        std::thread::spawn(move || while rx.recv().is_ok() {});
+                        return Ok((ChildGuard(child), u, tok));
+                    }
+                }
+                if let Ok(Some(status)) = child.try_wait() {
+                    return Err(format!("racer exited early with status {status}"));
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            Err("racer timed out before printing startup banner".to_owned())
+        })
+    };
+
+    let t1 = spawn_racer(data_dir_b_str.clone());
+    let t2 = spawn_racer(data_dir_b_str.clone());
+    let r1 = t1.join().expect("join racer 1");
+    let r2 = t2.join().expect("join racer 2");
+
+    let (mut winner_guard, _winner_url, admin_token) = match (r1, r2) {
+        (Ok(w), Err(_)) | (Err(_), Ok(w)) => w,
+        (Ok(_), Ok(_)) => panic!("both concurrent hubs succeeded on the same --data-dir"),
+        (Err(e1), Err(e2)) => {
+            panic!("neither concurrent hub won .nexus.lock: r1={e1}; r2={e2}")
+        }
+    };
+
+    // Export the winner's CA, stop the winner cleanly, and restart a fresh non-loopback hub.
+    let exported_ca_path = tmp.path().join("r1-winner-ca.pem");
+    let export_out = Command::new(BIN_PATH)
+        .args([
+            "admin",
+            "tls",
+            "export-ca",
+            "--data-dir",
+            &data_dir_b_str,
+            "--out",
+            &exported_ca_path.to_string_lossy(),
+        ])
+        .output()
+        .expect("export winner CA");
+    assert!(
+        export_out.status.success(),
+        "export-ca failed: {}",
+        String::from_utf8_lossy(&export_out.stderr)
+    );
+    let ca_pem_bytes = std::fs::read(&exported_ca_path).expect("read exported winner CA");
+
+    let _ = winner_guard.0.kill();
+    let _ = winner_guard.0.wait();
+    drop(winner_guard);
+
+    let restarted = spawn_hub_cli(
+        &[
+            "hub",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "0",
+            "--data-dir",
+            &data_dir_b_str,
+            "--no-mdns",
+        ],
+        false,
+    );
+    assert!(restarted.base_url.starts_with("https://"));
+
+    let ca_cert = reqwest::Certificate::from_pem(&ca_pem_bytes).expect("parse reqwest ca cert");
+    let trusted_client = reqwest::Client::builder()
+        .use_rustls_tls()
+        .add_root_certificate(ca_cert)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("trusted client");
+    let login = trusted_client
+        .post(format!("{}/api/v1/auth/login", restarted.base_url))
+        .json(&json!({ "token": admin_token }))
+        .send()
+        .await
+        .expect("HTTPS login after restart using winner CA");
+    assert_eq!(login.status(), reqwest::StatusCode::OK);
+    let set_cookie = login
+        .headers()
+        .get(SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("Set-Cookie header")
+        .to_owned();
+    assert!(set_cookie.contains("Secure"));
+    let cookie_pair = set_cookie
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .trim()
+        .to_owned();
+
+    let mut root_store = rustls::RootCertStore::empty();
+    let mut ca_cursor = std::io::Cursor::new(&ca_pem_bytes);
+    for cert in rustls_pemfile::certs(&mut ca_cursor)
+        .collect::<Result<Vec<_>, _>>()
+        .expect("parse rustls ca certs")
+    {
+        root_store.add(cert).expect("add ca to root store");
+    }
+    let tls_client_cfg = rustls::ClientConfig::builder()
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    let wss_url = format!(
+        "{}/ws/ui",
+        restarted.base_url.replacen("https://", "wss://", 1)
+    );
+    let mut ws_req = wss_url.into_client_request().expect("wss request");
+    ws_req
+        .headers_mut()
+        .insert(COOKIE, cookie_pair.parse().expect("cookie header"));
+    ws_req
+        .headers_mut()
+        .insert("Origin", restarted.base_url.parse().expect("origin header"));
+
+    let (mut wss, _) = connect_async_tls_with_config(
+        ws_req,
+        None,
+        false,
+        Some(Connector::Rustls(Arc::new(tls_client_cfg))),
+    )
+    .await
+    .expect("WSS /ws/ui with winner CA must succeed after restart");
+    let first_frame = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = wss.next().await {
+            if let WsMessage::Text(txt) = msg {
+                return txt.to_string();
+            }
+        }
+        panic!("WSS closed before snapshot.init");
+    })
+    .await
+    .expect("WSS snapshot.init timeout");
+    assert!(
+        first_frame.contains("snapshot.init"),
+        "expected snapshot.init after restart, got: {first_frame}"
+    );
+    let _ = wss.close(None).await;
 }
