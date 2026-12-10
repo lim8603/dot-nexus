@@ -6234,6 +6234,23 @@ async fn mcp_req064_r1_publish_finalizer_pool_saturation_queues_65th_lock_and_dr
 
     client.close_stdin_and_join().await;
 
+    // Wait briefly for the proxy's background `copy_bidirectional` task to finish recording
+    // `r64-r1-64` after the upstream 200 OK already returned to the MCP client before shutdown.
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let notified = confirmed_notify.notified();
+            if confirmed_resources
+                .lock()
+                .expect("set")
+                .contains("r64-r1-64")
+            {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await;
+
     assert!(
         confirmed_resources
             .lock()

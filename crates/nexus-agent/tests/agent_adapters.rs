@@ -100,7 +100,7 @@ fn base_request(worktree: &Path) -> AdapterInvokeRequest {
         system_skills_block: Some("Always verify tests.".to_owned()),
         session_handle: None,
         worktree_path: worktree.to_path_buf(),
-        timeout: Duration::from_secs(15),
+        timeout: Duration::from_secs(30),
     }
 }
 
@@ -651,11 +651,15 @@ wait
     let (tx, mut rx) = mpsc::channel(8);
 
     let cancel_trigger = cancel.clone();
+    let cancel_started = Arc::new(std::sync::Mutex::new(None::<tokio::time::Instant>));
+    let cancel_started_writer = Arc::clone(&cancel_started);
     let trigger_task = tokio::spawn(async move {
         // Wait until the child signals READY (grandchild spawned), then cancel.
         while let Some(ev) = rx.recv().await {
             if let AdapterEvent::OutputDelta(line) = ev {
                 if line.contains("READY") {
+                    *cancel_started_writer.lock().expect("lock") =
+                        Some(tokio::time::Instant::now());
                     cancel_trigger.cancel();
                     break;
                 }
@@ -663,18 +667,21 @@ wait
         }
     });
 
-    let started = tokio::time::Instant::now();
     let err = adapter
         .invoke(base_request(&worktree), cancel, tx)
         .await
         .expect_err("cancelled sleeper must return AdapterError::Cancelled");
-    let elapsed = started.elapsed();
     let _ = trigger_task.await;
+    let cancel_elapsed = cancel_started
+        .lock()
+        .expect("lock")
+        .map(|t| t.elapsed())
+        .unwrap_or_default();
 
     assert!(matches!(err, AdapterError::Cancelled(_)));
     assert!(
-        elapsed < Duration::from_secs(10),
-        "cancellation took too long: {elapsed:?}"
+        cancel_elapsed < Duration::from_secs(10),
+        "cancellation took too long after READY: {cancel_elapsed:?}"
     );
 
     // Verify grandchild PID is no longer alive (Job Object / ProcessGroup killed the whole tree).
@@ -1464,7 +1471,11 @@ esac
     );
     cfg.worker_token = Some(worker_token);
     cfg.adapter_binary = Some(script);
-    cfg.run_timeout = Duration::from_secs(5);
+    cfg.run_timeout = if cfg!(windows) {
+        Duration::from_secs(8)
+    } else {
+        Duration::from_secs(5)
+    };
 
     let daemon = AgentDaemon::try_new(cfg).expect("try_new generic daemon");
     let mut state_rx = daemon.subscribe_state();

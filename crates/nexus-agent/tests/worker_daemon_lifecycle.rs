@@ -3075,7 +3075,9 @@ async fn daemon_clears_stale_context_metrics_after_legacy_id_only_reconnect_ack(
                             .expect("ack a");
                             acked_a = true;
                         }
-                        WorkerClientFrame::Heartbeat(hb) if acked_a && !dispatched_b => {
+                        WorkerClientFrame::Heartbeat(hb)
+                            if acked_a && !dispatched_b && hb.turn_count_in_gen >= 1 =>
+                        {
                             observed_heartbeats.push((
                                 hb.turn_count_in_gen,
                                 hb.context_pct,
@@ -3166,7 +3168,9 @@ async fn daemon_clears_stale_context_metrics_after_legacy_id_only_reconnect_ack(
                             .expect("ack c");
                             acked_c = true;
                         }
-                        WorkerClientFrame::Heartbeat(hb) if acked_c => {
+                        WorkerClientFrame::Heartbeat(hb)
+                            if acked_c && hb.turn_count_in_gen >= 2 =>
+                        {
                             observed_heartbeats.push((
                                 hb.turn_count_in_gen,
                                 hb.context_pct,

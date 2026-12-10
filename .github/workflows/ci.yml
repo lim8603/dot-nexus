@@ -148,10 +148,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run workspace tests (default embedded-ui)
-        run: cargo test --workspace --locked
+        run: ${{ matrix.os == 'windows-latest' && 'cargo test --workspace --locked -- --test-threads=2' || 'cargo test --workspace --locked' }}
 
       - name: Run workspace tests (--no-default-features)
-        run: cargo test --workspace --no-default-features --locked
+        run: ${{ matrix.os == 'windows-latest' && 'cargo test --workspace --no-default-features --locked -- --test-threads=2' || 'cargo test --workspace --no-default-features --locked' }}
 
       - name: Cross-build macOS Intel (x86_64-apple-darwin)
         if: matrix.cross_macos_x64

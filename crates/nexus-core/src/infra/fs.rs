@@ -912,18 +912,17 @@ pub(crate) fn delete_children_from_room_handle(room_handle: &Dir) -> Result<(), 
 
 /// Returns `true` for POSIX symlinks, Windows symlinks, and Windows NTFS junctions/reparse points.
 fn is_cap_link_or_reparse(meta: &Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use cap_std::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
-    false
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 fn map_cap_dir_error(err: std::io::Error) -> DomainError {
