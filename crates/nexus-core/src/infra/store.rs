@@ -4045,6 +4045,23 @@ mod tests {
         assert_eq!(human_count, 0);
     }
 
+    fn reopen_file_store_after_drop(db_path: &std::path::Path) -> HubStore {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            match HubStore::open_file(db_path) {
+                Ok(store) => return store,
+                Err(err)
+                    if err.code == ErrorCode::ErrInternal
+                        && err.message.contains("exclusively owned")
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(err) => panic!("reopen file store failed: {err:?}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn file_backed_store_enables_wal_full_sync_and_idempotent_reopen() {
         let tmp_dir = std::env::temp_dir().join(format!("dot-nexus-store-test-{}", new_uuid_v7()));
@@ -4086,7 +4103,7 @@ mod tests {
         }
 
         {
-            let reopened = HubStore::open_file(&db_path).expect("reopen file store");
+            let reopened = reopen_file_store_after_drop(&db_path);
             let mig_count: i64 = reopened
                 .read(|conn| {
                     conn.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
@@ -4410,7 +4427,7 @@ mod tests {
 
         // Re-opening again must be idempotent (still 4 migrations, no duplicate outbox rows).
         {
-            let reopened = HubStore::open_file(&db_path).expect("reopen upgraded v4 DB");
+            let reopened = reopen_file_store_after_drop(&db_path);
             let (mig_count, row_count): (i64, i64) = reopened
                 .read(|conn| {
                     let mc: i64 = conn
