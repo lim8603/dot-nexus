@@ -75,6 +75,7 @@ struct SpawnedHub {
     admin_token: Option<String>,
     worker_token: Option<String>,
     tls_pin: Option<String>,
+    stdout_lines: Vec<String>,
 }
 
 fn ensure_rustls_provider() {
@@ -86,6 +87,7 @@ fn ensure_rustls_provider() {
 fn spawn_hub_cli(args: &[&str], expect_initial_tokens: bool) -> SpawnedHub {
     let mut cmd = Command::new(BIN_PATH);
     cmd.args(args)
+        .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -176,6 +178,7 @@ fn spawn_hub_cli(args: &[&str], expect_initial_tokens: bool) -> SpawnedHub {
         admin_token,
         worker_token,
         tls_pin,
+        stdout_lines: captured_lines,
     }
 }
 
@@ -208,8 +211,12 @@ if ($inputText -match 'Context Handoff Phase 1') {
     Write-Output 'Continue verification.'
     exit 0
 }
-if ($inputText -match 'BLIND_SLOW_ALPHA' -and ((Get-Location).Path -like '*wt-alpha')) {
-    Start-Sleep -Milliseconds 1800
+if ($inputText -match 'BLIND_HOLD_ALPHA' -and ((Get-Location).Path -like '*wt-alpha')) {
+    $gatePath = Join-Path (Get-Location).Path 'blind_release.gate'
+    $deadline = (Get-Date).AddSeconds(15)
+    while (-not (Test-Path -LiteralPath $gatePath) -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 50
+    }
 }
 Write-Output 'Air-gapped generic worker response OK.'
 exit 0
@@ -262,9 +269,15 @@ EOF
     ;;
 esac
 case "$input" in
-  *"BLIND_SLOW_ALPHA"*)
+  *"BLIND_HOLD_ALPHA"*)
     case "$(pwd)" in
-      *wt-alpha) sleep 2 ;;
+      *wt-alpha)
+        waited=0
+        while [ ! -f "$(pwd)/blind_release.gate" ] && [ "$waited" -lt 300 ]; do
+          sleep 0.05
+          waited=$((waited + 1))
+        done
+        ;;
     esac
     ;;
 esac
@@ -913,14 +926,18 @@ async fn nfr002_airgapped_v01_full_e2e_with_generic_adapter_and_mcp() {
     })
     .await;
 
-    // 5. Blind `Parallel Ask` thread across `alpha` and `beta`: verify pre-reveal blind isolation
-    //    while `beta` finishes first (`status == "open"`), then reveal of both answers (`FR-014`, `REQ-086 R3`).
+    // 5. Blind `Parallel Ask` thread across `alpha` and `beta`: deterministically hold `alpha`
+    //    behind a release gate file so `beta` finishes first (`status == "open"`), verify
+    //    `BlindGuard` hides `beta`'s unrevealed answer from `mcp-peer`, then release `alpha`
+    //    and verify reveal of both answers (`FR-014`, `REQ-086 R3`, `REQ-087 R5`).
+    let blind_gate_file = wt_alpha.join("blind_release.gate");
+    let _ = std::fs::remove_file(&blind_gate_file);
     let thread_resp = client
         .post(format!("{}/api/v1/rooms/{room_id}/threads", hub.base_url))
         .bearer_auth(admin_token)
         .json(&CreateThreadRequest {
             kind: ThreadKind::ParallelAsk,
-            prompt_md: "BLIND_SLOW_ALPHA: Independently report your offline status.".to_owned(),
+            prompt_md: "BLIND_HOLD_ALPHA: Independently report your offline status.".to_owned(),
             participant_worker_ids: Some(vec!["alpha".to_owned(), "beta".to_owned()]),
             blind_mode: Some(true),
         })
@@ -931,7 +948,7 @@ async fn nfr002_airgapped_v01_full_e2e_with_generic_adapter_and_mcp() {
     let created_thread: CreateThreadResponse = thread_resp.json().await.expect("thread json");
     let thread_id = created_thread.thread.summary.thread_id;
 
-    // Wait until fast worker `beta` completes while slow worker `alpha` is still running,
+    // Wait until fast worker `beta` completes while `alpha` is held at `blind_release.gate`,
     // and assert `BlindGuard` hides `beta`'s unrevealed answer from another worker (`mcp-peer`).
     wait_until(Duration::from_secs(15), || async {
         let Ok(resp) = client
@@ -979,9 +996,12 @@ async fn nfr002_airgapped_v01_full_e2e_with_generic_adapter_and_mcp() {
         );
     } else {
         panic!(
-            "expected blind thread to still be open when beta finished before slow alpha; got: {mid_detail}"
+            "expected blind thread to still be open while alpha is held at release gate; got: {mid_detail}"
         );
     }
+
+    // Release `alpha` deterministically now that pre-reveal blind isolation has been verified.
+    std::fs::write(&blind_gate_file, b"release\n").expect("write blind_release.gate");
 
     wait_until(Duration::from_secs(20), || async {
         let Ok(resp) = client
@@ -1592,6 +1612,28 @@ async fn nfr006_forced_kill_and_restart_preserves_wal_and_clears_expired_locks_a
         ],
         false,
     );
+
+    // 0. Assert the structured boot-recovery log line emitted BEFORE `spawn_expiry_sweeper`
+    //    recorded `expired_locks=1` and `cleared_waiters=1` (`REQ-087 R3`), proving cleanup was
+    //    performed by `recover_on_boot` itself rather than the periodic sweeper.
+    {
+        let stdout_snapshot = hub2.stdout_lines.join("\n");
+        let recovery_line = hub2
+            .stdout_lines
+            .iter()
+            .find(|l| l.contains("completed SQLite boot recovery"))
+            .unwrap_or_else(|| {
+                panic!("missing boot recovery structured log in hub2 stdout:\n{stdout_snapshot}")
+            });
+        assert!(
+            recovery_line.contains("expired_locks=1"),
+            "boot recovery log must report expired_locks=1; got: {recovery_line}"
+        );
+        assert!(
+            recovery_line.contains("cleared_waiters=1"),
+            "boot recovery log must report cleared_waiters=1; got: {recovery_line}"
+        );
+    }
 
     // BEFORE calling `GET /api/v1/locks` (which itself runs `sweep_expired_in_tx`), query the
     // SQLite WAL database read-only to prove `recover_on_boot` itself cleared the expired lock,

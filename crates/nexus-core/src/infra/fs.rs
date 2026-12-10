@@ -549,64 +549,124 @@ pub(crate) fn open_dir_no_link_handle(dir: &Path) -> Result<Option<Dir>, DomainE
     open_root_dir_handle(&canon)
 }
 
-#[cfg(test)]
-type PathHook = Box<dyn FnOnce(&Path) + Send>;
+/// Opens `dir` on Unix as a readable, non-`O_PATH`, no-follow file descriptor
+/// (`O_CLOEXEC | O_RDONLY | O_NOFOLLOW`) relative to a pinned parent directory handle so
+/// `fstat`/`fchmod` operate on that exact descriptor without `EBADF` on Linux (`REQ-087 R1`).
+#[cfg(unix)]
+fn open_dir_file_no_link_for_chmod(dir: &Path) -> Result<Option<std::fs::File>, DomainError> {
+    let open_child = |parent: &Path, name: &str| -> Result<Option<std::fs::File>, DomainError> {
+        let Some(parent_handle) = open_root_dir_handle(parent)? else {
+            return Ok(None);
+        };
+        let mut cap_opts = CapOpenOptions::new();
+        cap_opts.read(true).follow(FollowSymlinks::No);
+        match parent_handle.open_with(name, &cap_opts) {
+            Ok(f) => Ok(Some(f.into_std())),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(map_cap_dir_error(err)),
+        }
+    };
+
+    if let Some(file_name) = dir.file_name() {
+        let name_str = file_name.to_str().ok_or_else(|| {
+            DomainError::validation("Directory path must end with a valid UTF-8 segment.")
+        })?;
+        let parent = match dir.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        return open_child(parent, name_str);
+    }
+
+    let canon = match std::fs::canonicalize(dir) {
+        Ok(p) => p,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(map_cap_dir_error(err)),
+    };
+    if let Some(file_name) = canon.file_name() {
+        let name_str = file_name.to_str().ok_or_else(|| {
+            DomainError::validation("Directory path must end with a valid UTF-8 segment.")
+        })?;
+        let parent = match canon.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        return open_child(parent, name_str);
+    }
+
+    Err(DomainError::new(
+        ErrorCode::ErrPathTraversal,
+        "Refused to change owner-only permissions on filesystem root directory.",
+    ))
+}
 
 #[cfg(test)]
-static BEFORE_DIR_OPEN_HOOK: std::sync::Mutex<Option<PathHook>> = std::sync::Mutex::new(None);
+type PathHookEntry = (PathBuf, Box<dyn FnOnce(&Path)>);
 
 #[cfg(test)]
-static BEFORE_FILE_OPEN_HOOK: std::sync::Mutex<Option<PathHook>> = std::sync::Mutex::new(None);
+thread_local! {
+    static BEFORE_DIR_OPEN_HOOK: std::cell::RefCell<Option<PathHookEntry>> =
+        std::cell::RefCell::new(None);
+    static BEFORE_FILE_OPEN_HOOK: std::cell::RefCell<Option<PathHookEntry>> =
+        std::cell::RefCell::new(None);
+    static BEFORE_LOCK_OPEN_HOOK: std::cell::RefCell<Option<PathHookEntry>> =
+        std::cell::RefCell::new(None);
+}
 
 #[cfg(test)]
-static BEFORE_LOCK_OPEN_HOOK: std::sync::Mutex<Option<PathHook>> = std::sync::Mutex::new(None);
+fn run_matching_hook(
+    cell: &'static std::thread::LocalKey<std::cell::RefCell<Option<PathHookEntry>>>,
+    path: &Path,
+) {
+    let hook = cell.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.as_ref().is_some_and(|(expected, _)| expected == path) {
+            guard.take().map(|(_, f)| f)
+        } else {
+            None
+        }
+    });
+    if let Some(f) = hook {
+        f(path);
+    }
+}
 
 #[cfg(test)]
 fn run_before_dir_open_hook(path: &Path) {
-    if let Some(hook) = BEFORE_DIR_OPEN_HOOK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .take()
-    {
-        hook(path);
-    }
+    run_matching_hook(&BEFORE_DIR_OPEN_HOOK, path);
 }
 
 #[cfg(test)]
 fn run_before_file_open_hook(path: &Path) {
-    if let Some(hook) = BEFORE_FILE_OPEN_HOOK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .take()
-    {
-        hook(path);
-    }
+    run_matching_hook(&BEFORE_FILE_OPEN_HOOK, path);
 }
 
 #[cfg(test)]
 fn run_before_lock_open_hook(path: &Path) {
-    if let Some(hook) = BEFORE_LOCK_OPEN_HOOK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .take()
-    {
-        hook(path);
+    run_matching_hook(&BEFORE_LOCK_OPEN_HOOK, path);
+}
+
+#[cfg(test)]
+pub(crate) struct LockHookGuard;
+
+#[cfg(test)]
+impl Drop for LockHookGuard {
+    fn drop(&mut self) {
+        BEFORE_LOCK_OPEN_HOOK.with(|slot| {
+            let _ = slot.borrow_mut().take();
+        });
     }
 }
 
 #[cfg(test)]
-pub(crate) fn set_before_lock_open_hook(hook: impl FnOnce(&Path) + Send + 'static) {
-    *BEFORE_LOCK_OPEN_HOOK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner()) = Some(Box::new(hook));
-}
-
-#[cfg(test)]
-pub(crate) fn clear_before_lock_open_hook() {
-    let _ = BEFORE_LOCK_OPEN_HOOK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .take();
+pub(crate) fn set_before_lock_open_hook(
+    expected_path: PathBuf,
+    hook: impl FnOnce(&Path) + 'static,
+) -> LockHookGuard {
+    BEFORE_LOCK_OPEN_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some((expected_path, Box::new(hook)));
+    });
+    LockHookGuard
 }
 
 /// Candidate orphaned upload files and scan failures observed while inspecting `files/` during
@@ -1512,15 +1572,15 @@ pub fn ensure_owner_only_dir(dir: &Path) -> Result<(), DomainError> {
         #[cfg(test)]
         run_before_dir_open_hook(dir);
 
-        // Open the target directory without following symlinks (`O_DIRECTORY | O_NOFOLLOW`) and
-        // apply + verify `0700` directly on that single file descriptor (`fchmod`/`fstat`).
-        let Some(dir_handle) = open_dir_no_link_handle(dir)? else {
+        // Open the target directory with `O_CLOEXEC | O_RDONLY | O_NOFOLLOW` (non-`O_PATH` so
+        // Linux `fchmod` never fails with `EBADF`), then verify `is_dir()` and apply/verify `0700`
+        // directly on that single file descriptor (`REQ-087 R1`).
+        let Some(dir_fd) = open_dir_file_no_link_for_chmod(dir)? else {
             return Err(DomainError::new(
                 ErrorCode::ErrInternal,
                 "Hub data directory disappeared before owner-only permissions could be applied.",
             ));
         };
-        let dir_fd = dir_handle.as_filelike_view::<std::fs::File>();
         let pre_meta = dir_fd.metadata().map_err(map_cap_dir_error)?;
         if !pre_meta.file_type().is_dir() {
             return Err(DomainError::new(
@@ -2662,11 +2722,15 @@ mod tests {
 
         let base_tmp = std::env::temp_dir().join(format!("dot-nexus-r6-toctou-{}", new_uuid_v7()));
         let target_dir = base_tmp.join("hub-root");
+        let unrelated_dir = base_tmp.join("unrelated-hub");
         let outside_dir = base_tmp.join("outside-dir");
         let outside_file = outside_dir.join("victim.txt");
         std::fs::create_dir_all(&target_dir).expect("create target dir");
+        std::fs::create_dir_all(&unrelated_dir).expect("create unrelated dir");
         std::fs::create_dir_all(&outside_dir).expect("create outside dir");
         std::fs::write(&outside_file, b"untouched").expect("write outside file");
+        let unrelated_file = unrelated_dir.join("other.db");
+        std::fs::write(&unrelated_file, b"other").expect("write unrelated file");
 
         #[cfg(unix)]
         {
@@ -2676,16 +2740,39 @@ mod tests {
             std::fs::set_permissions(&outside_file, std::fs::Permissions::from_mode(0o644))
                 .expect("set outside file 0644");
 
+            // Normal directory creation + existing permissive directory chmod must both work (`REQ-087 R1`).
+            let fresh_dir = base_tmp.join("fresh-hub");
+            super::ensure_owner_only_dir(&fresh_dir).expect("fresh dir must succeed");
+            assert_eq!(
+                std::fs::metadata(&fresh_dir).expect("stat fresh").mode() & 0o777,
+                0o700
+            );
+            std::fs::set_permissions(&unrelated_dir, std::fs::Permissions::from_mode(0o755))
+                .expect("set unrelated 0755");
+
             let outside_dir_clone = outside_dir.clone();
-            *super::BEFORE_DIR_OPEN_HOOK
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = Some(Box::new(move |dir_path: &Path| {
-                std::fs::remove_dir(dir_path).expect("remove real target dir");
-                std::os::unix::fs::symlink(&outside_dir_clone, dir_path)
-                    .expect("swap target dir with symlink");
-            }));
+            super::BEFORE_DIR_OPEN_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some((
+                    target_dir.clone(),
+                    Box::new(move |dir_path: &Path| {
+                        std::fs::remove_dir(dir_path).expect("remove real target dir");
+                        std::os::unix::fs::symlink(&outside_dir_clone, dir_path)
+                            .expect("swap target dir with symlink");
+                    }),
+                ));
+            });
+            // Unrelated directory call MUST NOT consume the hook registered for `target_dir` (`REQ-087 R2`).
+            super::ensure_owner_only_dir(&unrelated_dir)
+                .expect("unrelated dir must succeed without consuming target hook");
+            assert_eq!(
+                std::fs::metadata(&unrelated_dir)
+                    .expect("stat unrelated")
+                    .mode()
+                    & 0o777,
+                0o700
+            );
             let dir_err = super::ensure_owner_only_dir(&target_dir)
-                .expect_err("swapped symlink dir must be rejected by open_dir_nofollow");
+                .expect_err("swapped symlink dir must be rejected by O_NOFOLLOW");
             assert_eq!(dir_err.code, ErrorCode::ErrPathTraversal);
             let outside_dir_mode = std::fs::metadata(&outside_dir).expect("stat").mode() & 0o777;
             assert_eq!(
@@ -2699,13 +2786,18 @@ mod tests {
             let secret_file = real_dir.join("nexus.db");
             std::fs::write(&secret_file, b"db").expect("write secret file");
             let outside_file_clone = outside_file.clone();
-            *super::BEFORE_FILE_OPEN_HOOK
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = Some(Box::new(move |file_path: &Path| {
-                std::fs::remove_file(file_path).expect("remove real file");
-                std::os::unix::fs::symlink(&outside_file_clone, file_path)
-                    .expect("swap file with symlink");
-            }));
+            super::BEFORE_FILE_OPEN_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some((
+                    secret_file.clone(),
+                    Box::new(move |file_path: &Path| {
+                        std::fs::remove_file(file_path).expect("remove real file");
+                        std::os::unix::fs::symlink(&outside_file_clone, file_path)
+                            .expect("swap file with symlink");
+                    }),
+                ));
+            });
+            super::restrict_owner_only_file(&unrelated_file)
+                .expect("unrelated file must succeed without consuming target hook");
             let file_err = super::restrict_owner_only_file(&secret_file)
                 .expect_err("swapped symlink file must be rejected by FollowSymlinks::No");
             assert_eq!(file_err.code, ErrorCode::ErrPathTraversal);
@@ -2718,42 +2810,52 @@ mod tests {
 
         #[cfg(windows)]
         {
-            // Directory swap TOCTOU via NTFS junction before open.
+            // Directory swap TOCTOU via NTFS junction before open, verifying unrelated path isolation (`REQ-087 R2`).
             let outside_dir_clone = outside_dir.clone();
-            *super::BEFORE_DIR_OPEN_HOOK
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = Some(Box::new(move |dir_path: &Path| {
-                std::fs::remove_dir(dir_path).expect("remove real target dir");
-                let status = std::process::Command::new("cmd")
-                    .args([
-                        "/C",
-                        "mklink",
-                        "/J",
-                        &dir_path.to_string_lossy(),
-                        &outside_dir_clone.to_string_lossy(),
-                    ])
-                    .status()
-                    .expect("mklink /J");
-                assert!(status.success(), "mklink /J must succeed");
-            }));
+            super::BEFORE_DIR_OPEN_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some((
+                    target_dir.clone(),
+                    Box::new(move |dir_path: &Path| {
+                        std::fs::remove_dir(dir_path).expect("remove real target dir");
+                        let status = std::process::Command::new("cmd")
+                            .args([
+                                "/C",
+                                "mklink",
+                                "/J",
+                                &dir_path.to_string_lossy(),
+                                &outside_dir_clone.to_string_lossy(),
+                            ])
+                            .status()
+                            .expect("mklink /J");
+                        assert!(status.success(), "mklink /J must succeed");
+                    }),
+                ));
+            });
+            super::ensure_owner_only_dir(&unrelated_dir)
+                .expect("unrelated dir must succeed without consuming target hook");
             let dir_err = super::ensure_owner_only_dir(&target_dir)
                 .expect_err("swapped junction dir must be rejected");
             assert_eq!(dir_err.code, ErrorCode::ErrPathTraversal);
             let _ = std::fs::remove_dir(&target_dir);
 
-            // File swap TOCTOU via hard link (`nlink == 2`) before open.
+            // File swap TOCTOU via hard link (`nlink == 2`) before open, verifying unrelated path isolation.
             let real_dir = base_tmp.join("real-hub");
             std::fs::create_dir_all(&real_dir).expect("create real-hub");
             let secret_file = real_dir.join("nexus.db");
             std::fs::write(&secret_file, b"db").expect("write secret file");
             let outside_file_clone = outside_file.clone();
-            *super::BEFORE_FILE_OPEN_HOOK
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = Some(Box::new(move |file_path: &Path| {
-                std::fs::remove_file(file_path).expect("remove real file");
-                std::fs::hard_link(&outside_file_clone, file_path)
-                    .expect("swap file with hard link");
-            }));
+            super::BEFORE_FILE_OPEN_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some((
+                    secret_file.clone(),
+                    Box::new(move |file_path: &Path| {
+                        std::fs::remove_file(file_path).expect("remove real file");
+                        std::fs::hard_link(&outside_file_clone, file_path)
+                            .expect("swap file with hard link");
+                    }),
+                ));
+            });
+            super::restrict_owner_only_file(&unrelated_file)
+                .expect("unrelated file must succeed without consuming target hook");
             let file_err = super::restrict_owner_only_file(&secret_file)
                 .expect_err("swapped hard-link file must be rejected");
             assert_eq!(file_err.code, ErrorCode::ErrPathTraversal);

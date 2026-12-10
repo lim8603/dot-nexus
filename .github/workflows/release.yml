@@ -102,8 +102,8 @@ jobs:
           else
             VERSION="${GITHUB_REF_NAME}"
           fi
-          if [[ ! "${VERSION}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || [[ "${VERSION}" == *".."* ]]; then
-            echo "Invalid version label: expected single safe filename token [A-Za-z0-9._-] (1..64 chars, no '..')." >&2
+          if [[ "${VERSION}" == *$'\n'* ]] || [[ "${VERSION}" == *$'\r'* ]] || [[ ! "${VERSION}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || [[ "${VERSION}" == *".."* ]]; then
+            echo "Invalid version label: expected single safe filename token [A-Za-z0-9._-] (1..64 chars, no '..' or newlines)." >&2
             exit 1
           fi
           package_target() {
@@ -131,8 +131,8 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $version = if ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch") { $env:INPUT_VERSION_LABEL } else { $env:GITHUB_REF_NAME }
-          if ([string]::IsNullOrEmpty($version) -or ($version -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$') -or $version.Contains('..')) {
-            throw "Invalid version label: expected single safe filename token [A-Za-z0-9._-] (1..64 chars, no '..')."
+          if ([string]::IsNullOrEmpty($version) -or ($version -notmatch '\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z') -or $version.Contains('..')) {
+            throw "Invalid version label: expected single safe filename token [A-Za-z0-9._-] (1..64 chars, no '..' or newlines)."
           }
           $stage = "dot-nexus-$version-$($env:TARGET_TRIPLE)"
           $stageDir = Join-Path "dist" $stage

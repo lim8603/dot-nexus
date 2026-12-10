@@ -6440,27 +6440,37 @@ mod tests {
     fn r6_owner_lock_rejects_toctou_link_swap_before_open() {
         let base_tmp = std::env::temp_dir().join(format!("dot-nexus-r6-lock-{}", new_uuid_v7()));
         let data_root = base_tmp.join("hub-data");
+        let unrelated_root = base_tmp.join("unrelated-hub");
         let outside_file = base_tmp.join("outside-victim.txt");
         std::fs::create_dir_all(&data_root).expect("create data_root");
+        std::fs::create_dir_all(&unrelated_root).expect("create unrelated_root");
         std::fs::write(&outside_file, b"keep-untouched").expect("write outside file");
 
+        let expected_lock_path = std::fs::canonicalize(&data_root)
+            .expect("canonicalize data_root")
+            .join(".nexus.lock");
         let outside_clone = outside_file.clone();
-        crate::infra::fs::set_before_lock_open_hook(move |lock_path| {
-            #[cfg(unix)]
-            {
-                std::os::unix::fs::symlink(&outside_clone, lock_path)
-                    .expect("inject symlink .nexus.lock");
-            }
-            #[cfg(windows)]
-            {
-                std::fs::hard_link(&outside_clone, lock_path)
-                    .expect("inject hard-link .nexus.lock");
-            }
-        });
+        let _hook_guard =
+            crate::infra::fs::set_before_lock_open_hook(expected_lock_path, move |lock_path| {
+                #[cfg(unix)]
+                {
+                    std::os::unix::fs::symlink(&outside_clone, lock_path)
+                        .expect("inject symlink .nexus.lock");
+                }
+                #[cfg(windows)]
+                {
+                    std::fs::hard_link(&outside_clone, lock_path)
+                        .expect("inject hard-link .nexus.lock");
+                }
+            });
+
+        // Opening an unrelated store first MUST succeed without consuming the hook (`REQ-087 R2`).
+        let unrelated_store = HubStore::open_file(unrelated_root.join("nexus.db"))
+            .expect("unrelated store open must not consume hook registered for data_root");
+        drop(unrelated_store);
 
         let err = HubStore::open_file(data_root.join("nexus.db"))
             .expect_err("link-swapped .nexus.lock must be rejected on open");
-        crate::infra::fs::clear_before_lock_open_hook();
         assert_eq!(err.code, ErrorCode::ErrPathTraversal);
         assert_eq!(
             std::fs::read(&outside_file).expect("read outside file"),

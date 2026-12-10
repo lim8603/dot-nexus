@@ -119,9 +119,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if cargo tree --workspace --no-default-features --locked -e features -i rust-embed >/dev/null 2>&1; then
+          TREE_OUT="$(cargo tree --workspace --no-default-features --locked -e features)"
+          if printf '%s\n' "$TREE_OUT" | grep -E '(^|[[:space:]])rust-embed v'; then
             echo "FAIL: rust-embed is still active under --no-default-features" >&2
-            cargo tree --workspace --no-default-features --locked -e features -i rust-embed
             exit 1
           fi
           echo "Verified: --no-default-features feature graph excludes rust-embed."
