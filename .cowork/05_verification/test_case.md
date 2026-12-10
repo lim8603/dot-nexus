@@ -12,7 +12,7 @@
 | 관련 Milestone | `MS-1`~`MS-4` (`v0.1` 릴리즈 게이트) |
 | 관련 Test Strategy | `test_strategy.md` |
 | 관련 Verification Evidence | `verification_evidence.md` |
-| 버전 | v1.0 (`TASK-015`, 2026-12-10) |
+| 버전 | v1.1 (`TASK-015`, 2026-12-10) |
 
 ---
 
@@ -241,11 +241,11 @@
 
 | Step | 동작 | 입력 데이터 | 기대 결과 |
 | --- | --- | --- | --- |
-| 1 | 릴리즈 `dot-nexus hub` + `dot-nexus agent` 연결 후 3초 유휴 대기 | Windows `Get-Process` / Linux `/proc/<pid>/status` | 유휴 에이전트 RSS `<= 20 MB` (Win 실측: WorkingSet `11.45 MB`, Private `2.11 MB`) |
+| 1 | 릴리즈 `dot-nexus hub` + `dot-nexus agent` 연결 후 3초 유휴 대기 | Windows `Get-Process` / Linux `/proc/<pid>/status` | 유휴 에이전트 RSS `<= 20 MB` (Win 실측: WorkingSet `11.45 MB`, Private `2.11 MB`; Linux CI `48535309179` 실측: `VmRSS 10,704 KiB`) |
 | 2 | 24대 워커(`scale-w-00`~`23`) 동시 `WS /ws/worker` 등록·유지 | `airgapped_v01_e2e::nfr003` | 24/24 온라인(`GET /api/v1/workers`), 누락·크래시 0건 |
 
 #### 후행 조건
-- Linux CI 유휴 RSS 실측 결과는 `GAP-001` 해소 시 `EV-005`에 병기.
+- Win(`EV-004`) 및 Linux CI(`EV-004`/`EV-005`, `48535309179`) 실측 모두 `<= 20 MB` 충족.
 
 ---
 
@@ -278,7 +278,7 @@
 | 4 | `.nexus/`, `tls/`, `nexus.db`, `auth.json`, `tls/key.pem`, `tls/ca-key.pem` OS 권한 및 Linux 별도 계정 `nobody` 읽기 검증 | `verify_owner_only_path` / `sudo -u nobody cat` | Unix `0700`/`0600` · Windows Protected Owner-Only DACL 충족, Linux `nobody` 접근 `Permission denied (EACCES)` |
 
 #### 후행 조건
-- Linux CI `nobody` `EACCES`는 `GAP-001`, LAN 원격 브라우저 수동 CA 신뢰 스모크는 `GAP-002`로 추적.
+- Linux CI `nobody` `EACCES`(`0700`/`0600` + `Permission denied`)는 `48535309179` 통과 확인(`EV-005`); LAN 원격 브라우저 수동 CA 신뢰 스모크는 `GAP-002`로 추적.
 
 ---
 
@@ -327,8 +327,8 @@
 | 유형 | CI / Release |
 | 우선순위 | P1 |
 | 케이스 상태 | Ready |
-| 최근 실행 결과 | Not Run |
-| 마지막 실행일 | 미실행 (원격 CI 푸시 대기, `GAP-001`) |
+| 최근 실행 결과 | Partial |
+| 마지막 실행일 | 2026-12-10 (`48535309179`, `48532932721`, `48519198914`; `d013537` 동시 실행은 한도 차단 `GAP-001`) |
 
 #### 선행 조건
 - `.github/workflows/ci.yml` 및 `.github/workflows/release.yml` 원격 저장소 반영 및 실행.
@@ -341,7 +341,7 @@
 | 2 | `release.yml` `workflow_dispatch` 드라이런 또는 `v0.1.0` 태그 실행 | 5개 공식 타깃 | 5종 아카이브(`.zip`/`.tar.gz`) + `SHA256SUMS.txt` 생성 |
 
 #### 후행 조건
-- 실행 완료 후 GitHub Actions Run URL을 `EV-005`에 기록하고 `GAP-001`을 `Resolved`로 전환.
+- `48535309179`(5/6 통과), `48532932721`(Windows 양 feature 통과), `48519198914`(`release.yml` 3/5 통과) 증거를 `EV-005`에 기록. `d013537` 단일 커밋 동시 6/6 실행 및 통합 macOS 잡 `release.yml` 드라이런은 GitHub Actions 한도 복구 시 재실행(`GAP-001`).
 
 ---
 
@@ -355,7 +355,7 @@
 | `TC-004` | 동적 지휘자 · 멘션 파서 · 턴 예산 · Kill Switch | `FR-004`, `FR-010`, `NFR-005` | `TS-005` | `MS-2` | Integration / E2E | P1 | Pass | 2026-12-10 | `EV-001`, `EV-003` | |
 | `TC-005` | 폐쇄망 `v0.1` 전체 종단 (`hub`+`agent`+`mcp`+`Parallel Ask`+핸드오프) | `FR-006`~`009`, `FR-014`, `FR-016`, `NFR-002` | `TS-006`, `TS-007`, `TS-008` | `MS-3`, `MS-4` | E2E | P1 | Pass | 2026-12-10 | `EV-003` | 양 feature 통과 |
 | `TC-006` | Web UI 조율 패널 · 워커 이력 드로어 · 모바일/PWA | `FR-011`, `FR-014`, `FR-016` | `TS-008` | `MS-4` | Unit / Integration | P1 | Pass | 2026-12-10 | `EV-002` | Vitest 46/46, 실기기 PWA는 `GAP-002` |
-| `TC-007` | 유휴 `agent` RSS `<= 20 MB` 및 허브 동시 워커 24대 | `FR-006`, `NFR-003` | `TS-010` | `MS-4` | Perf / E2E | P1 | Pass | 2026-12-10 | `EV-003`, `EV-004` | Win 11.45 MB (Private 2.11 MB), Linux CI는 `GAP-001` |
-| `TC-008` | 비루프백 자동 TLS `export-ca` HTTPS/WSS 로그인 · Tier 2 ACL | `FR-001`, `NFR-005` | `TS-009` | `MS-4` | E2E / Security | P1 | Pass | 2026-12-10 | `EV-003` | 자동화 통과; Linux `nobody` CI(`GAP-001`), 원격 브라우저(`GAP-002`) |
+| `TC-007` | 유휴 `agent` RSS `<= 20 MB` 및 허브 동시 워커 24대 | `FR-006`, `NFR-003` | `TS-010` | `MS-4` | Perf / E2E | P1 | Pass | 2026-12-10 | `EV-003`, `EV-004` | Win 11.45 MB (Private 2.11 MB), Linux CI `VmRSS 10,704 KiB` (`48535309179`) |
+| `TC-008` | 비루프백 자동 TLS `export-ca` HTTPS/WSS 로그인 · Tier 2 ACL | `FR-001`, `NFR-005` | `TS-009` | `MS-4` | E2E / Security | P1 | Pass | 2026-12-10 | `EV-003`, `EV-005` | 자동화 TLS/WSS + Win DACL + Linux `nobody` `EACCES`(`48535309179`) 통과; 원격 브라우저(`GAP-002`) |
 | `TC-009` | 허브 강제 종료 후 WAL 무손실 · 만료 락/고아 FIFO 정리 | `FR-002`, `FR-003`, `FR-005`, `NFR-006` | `TS-010` | `MS-4` | E2E | P1 | Pass | 2026-12-10 | `EV-003` | 실제 `kill` + 11s 후 재기동 통과 |
-| `TC-010` | 크로스 플랫폼 GitHub Actions CI · 릴리즈 매트릭스 (`T3`) | `NFR-004`, `NFR-003`, `NFR-005` | `TS-010` | `MS-4` | CI / Release | P1 | Not Run | 미실행 | `EV-005` | 원격 푸시 후 CI 실행 대기 (`GAP-001`) |
+| `TC-010` | 크로스 플랫폼 GitHub Actions CI · 릴리즈 매트릭스 (`T3`) | `NFR-004`, `NFR-003`, `NFR-005` | `TS-010` | `MS-4` | CI / Release | P1 | Partial | 2026-12-10 | `EV-005` | 6개 CI 잡 개별 통과(`48535309179`/`48532932721`) + Release 3/5(`48519198914`); `d013537` 동시 실행·5타깃 드라이런 한도 차단(`GAP-001`) |
