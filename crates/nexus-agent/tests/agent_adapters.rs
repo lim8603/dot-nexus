@@ -1012,7 +1012,12 @@ $prog = $argv[0]
 $rest = if ($argv.Count -gt 1) { @($argv[1..($argv.Count - 1)]) } else { @() }
 $cwd = (Get-Location).ProviderPath
 $env:SANDBOX_GUARD_TAG = $guardTag
-& icacls $cwd /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)(RX)" | Out-Null
+$acl = Get-Acl $cwd
+$rights = [System.Security.AccessControl.FileSystemRights]::WriteData -bor [System.Security.AccessControl.FileSystemRights]::AppendData -bor [System.Security.AccessControl.FileSystemRights]::Delete -bor [System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles
+$inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+$rule = New-Object System.Security.AccessControl.FileSystemAccessRule($env:USERNAME, $rights, $inherit, [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Deny)
+$acl.AddAccessRule($rule)
+Set-Acl $cwd $acl
 try {
     if ([Console]::IsInputRedirected) {
         $stdinText = [Console]::In.ReadToEnd()
@@ -1022,7 +1027,8 @@ try {
     }
     $code = $LASTEXITCODE
 } finally {
-    & icacls $cwd /reset /T | Out-Null
+    $acl.RemoveAccessRule($rule) | Out-Null
+    Set-Acl $cwd $acl
 }
 exit $code
 "#,
@@ -1111,11 +1117,17 @@ if ($argv.Count -eq 0) { exit 2 }
 $prog = $argv[0]
 $rest = if ($argv.Count -gt 1) { @($argv[1..($argv.Count - 1)]) } else { @() }
 $cwd = (Get-Location).ProviderPath
-& icacls $cwd /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)(RX)" | Out-Null
+$acl = Get-Acl $cwd
+$rights = [System.Security.AccessControl.FileSystemRights]::WriteData -bor [System.Security.AccessControl.FileSystemRights]::AppendData -bor [System.Security.AccessControl.FileSystemRights]::Delete -bor [System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles
+$inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+$rule = New-Object System.Security.AccessControl.FileSystemAccessRule($env:USERNAME, $rights, $inherit, [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Deny)
+$acl.AddAccessRule($rule)
+Set-Acl $cwd $acl
 try {
     & $prog @rest
 } finally {
-    & icacls $cwd /reset /T | Out-Null
+    $acl.RemoveAccessRule($rule) | Out-Null
+    Set-Acl $cwd $acl
 }
 [Console]::Error.WriteLine("sandbox teardown failure")
 exit 42
