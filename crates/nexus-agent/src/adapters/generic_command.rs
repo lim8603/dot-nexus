@@ -501,6 +501,8 @@ fn build_combined_worktree_probe_args(
             OsString::from("powershell.exe"),
             OsString::from("-NoProfile"),
             OsString::from("-NonInteractive"),
+            OsString::from("-InputFormat"),
+            OsString::from("None"),
             OsString::from("-EncodedCommand"),
             OsString::from(encoded),
         ]

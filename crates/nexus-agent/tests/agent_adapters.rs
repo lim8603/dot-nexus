@@ -44,7 +44,7 @@ fn write_mock_cli_script(dir: &Path, name: &str, ps_body: &str, sh_body: &str) -
         let cmd_path = dir.join(format!("{name}.cmd"));
         std::fs::write(&ps1_path, ps_body).expect("write ps1 script");
         let cmd_body = format!(
-            "@echo off\r\nset \"MOCK_RAW_ARGS=%*\"\r\npowershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\"\r\nexit /b %ERRORLEVEL%\r\n",
+            "@echo off\r\nset \"MOCK_RAW_ARGS=%*\"\r\npowershell.exe -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File \"{}\"\r\nexit /b %ERRORLEVEL%\r\n",
             ps1_path.display()
         );
         std::fs::write(&cmd_path, cmd_body).expect("write cmd wrapper");
@@ -79,7 +79,7 @@ fn write_passthrough_wrapper_script(
         let cmd_path = dir.join(format!("{name}.cmd"));
         std::fs::write(&ps1_path, ps_body).expect("write ps1 wrapper");
         let cmd_body = format!(
-            "@echo off\r\npowershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\" %*\r\nexit /b %ERRORLEVEL%\r\n",
+            "@echo off\r\npowershell.exe -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File \"{}\" %*\r\nexit /b %ERRORLEVEL%\r\n",
             ps1_path.display()
         );
         std::fs::write(&cmd_path, cmd_body).expect("write cmd wrapper");

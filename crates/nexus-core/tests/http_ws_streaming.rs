@@ -1571,7 +1571,11 @@ async fn ws_ui_event_lag_emits_resync_required_closes_4002_and_recovers_via_snap
                 Ok((room_summary, msgs))
             },
             move |(room_summary, msgs)| {
-                bus_burst.publish(DomainEvent::RoomUpdated(room_summary.clone()));
+                // Burst enough synchronous events to overflow the 8-slot broadcast ring even on
+                // fast multi-core Linux runners where the WS task drains concurrently.
+                for _ in 0..64 {
+                    bus_burst.publish(DomainEvent::RoomUpdated(room_summary.clone()));
+                }
                 for m in msgs {
                     bus_burst.publish(DomainEvent::MessagePosted(m.clone()));
                 }

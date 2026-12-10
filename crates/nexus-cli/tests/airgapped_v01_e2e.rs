@@ -213,7 +213,7 @@ exit 0
 "#;
         std::fs::write(&ps1_path, ps_body).expect("write mock generic ps1");
         let cmd_body = format!(
-            "@echo off\r\npowershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\"\r\nexit /b %ERRORLEVEL%\r\n",
+            "@echo off\r\npowershell.exe -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File \"{}\"\r\nexit /b %ERRORLEVEL%\r\n",
             ps1_path.display()
         );
         std::fs::write(&cmd_path, cmd_body).expect("write mock generic cmd");

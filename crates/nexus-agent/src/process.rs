@@ -308,6 +308,11 @@ where
         .max(1);
 
     let mut wrapped = TokioCommandWrap::with_new(&spec.program, |cmd| {
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         cmd.args(&spec.args)
             .current_dir(&process_cwd)
             .env_clear()
@@ -585,7 +590,6 @@ async fn terminate_child_tree(child: &mut Box<dyn TokioChildWrapper>) {
         // Grace period expired or `wait()` failed: escalate to `killpg(-pgid, SIGKILL)` + reap.
         let _ = Box::into_pin(child.kill()).await;
         let _ = child.start_kill();
-        return;
     }
     #[cfg(not(unix))]
     {

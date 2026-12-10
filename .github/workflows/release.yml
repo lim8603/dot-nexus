@@ -49,12 +49,7 @@ jobs:
             ext: ""
             cross_linux_arm64: false
             cross_target: false
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            archive: tar.gz
-            ext: ""
-            cross_linux_arm64: false
-            cross_target: true
+            also_build_macos_x64: true
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -68,14 +63,18 @@ jobs:
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.also_build_macos_x64 && 'aarch64-apple-darwin,x86_64-apple-darwin' || matrix.target }}
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Build single binary (native or macOS cross)
+      - name: Build single binary (native or macOS)
         if: "!matrix.cross_linux_arm64"
         run: cargo build --release --locked --bin dot-nexus --target ${{ matrix.target }}
+
+      - name: Build single binary (macOS Intel x86_64 cross)
+        if: matrix.also_build_macos_x64
+        run: cargo build --release --locked --bin dot-nexus --target x86_64-apple-darwin
 
       - name: Build single binary (Linux arm64 cross)
         if: matrix.cross_linux_arm64
@@ -98,13 +97,21 @@ jobs:
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
             VERSION="${{ inputs.version_label }}"
           fi
-          STAGE="dot-nexus-${VERSION}-${{ matrix.target }}"
-          mkdir -p "dist/${STAGE}"
-          cp "target/${{ matrix.target }}/release/dot-nexus" "dist/${STAGE}/dot-nexus"
-          cp LICENSE-MIT LICENSE-APACHE "dist/${STAGE}/"
-          chmod +x "dist/${STAGE}/dot-nexus"
-          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
-          rm -rf "dist/${STAGE}"
+          package_target() {
+            local tgt="$1"
+            local stage="dot-nexus-${VERSION}-${tgt}"
+            mkdir -p "dist/${stage}"
+            cp "target/${tgt}/release/dot-nexus" "dist/${stage}/dot-nexus"
+            cp LICENSE-MIT LICENSE-APACHE "dist/${stage}/"
+            chmod +x "dist/${stage}/dot-nexus"
+            tar -C dist -czf "dist/${stage}.tar.gz" "${stage}"
+            rm -rf "dist/${stage}"
+          }
+          package_target "${{ matrix.target }}"
+          if [ "${{ matrix.also_build_macos_x64 }}" = "true" ]; then
+            file target/x86_64-apple-darwin/release/dot-nexus | grep -q "x86_64"
+            package_target "x86_64-apple-darwin"
+          fi
 
       - name: Package Windows archive
         if: matrix.archive == 'zip'
