@@ -34,17 +34,30 @@ fn make_temp_dir(prefix: &str) -> PathBuf {
     dir
 }
 
+#[cfg(windows)]
+fn resolve_windows_ps_bin() -> &'static str {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.join("pwsh.exe").is_file() {
+                return "pwsh.exe";
+            }
+        }
+    }
+    "powershell.exe"
+}
+
 /// Writes a cross-platform mock CLI script executable directly by `CreateProcess` (`.cmd` on
 /// Windows invoking PowerShell `-File`, POSIX `#!/bin/sh` on Unix).
 fn write_mock_cli_script(dir: &Path, name: &str, ps_body: &str, sh_body: &str) -> PathBuf {
     #[cfg(windows)]
     {
         let _ = sh_body;
+        let ps_bin = resolve_windows_ps_bin();
         let ps1_path = dir.join(format!("{name}.ps1"));
         let cmd_path = dir.join(format!("{name}.cmd"));
         std::fs::write(&ps1_path, ps_body).expect("write ps1 script");
         let cmd_body = format!(
-            "@echo off\r\nset \"MOCK_RAW_ARGS=%*\"\r\npowershell.exe -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File \"{}\"\r\nexit /b %ERRORLEVEL%\r\n",
+            "@echo off\r\nset \"MOCK_RAW_ARGS=%*\"\r\n{ps_bin} -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File \"{}\"\r\nexit /b %ERRORLEVEL%\r\n",
             ps1_path.display()
         );
         std::fs::write(&cmd_path, cmd_body).expect("write cmd wrapper");
@@ -75,11 +88,12 @@ fn write_passthrough_wrapper_script(
     #[cfg(windows)]
     {
         let _ = sh_body;
+        let ps_bin = resolve_windows_ps_bin();
         let ps1_path = dir.join(format!("{name}.ps1"));
         let cmd_path = dir.join(format!("{name}.cmd"));
         std::fs::write(&ps1_path, ps_body).expect("write ps1 wrapper");
         let cmd_body = format!(
-            "@echo off\r\npowershell.exe -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File \"{}\" %*\r\nexit /b %ERRORLEVEL%\r\n",
+            "@echo off\r\n{ps_bin} -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File \"{}\" %*\r\nexit /b %ERRORLEVEL%\r\n",
             ps1_path.display()
         );
         std::fs::write(&cmd_path, cmd_body).expect("write cmd wrapper");

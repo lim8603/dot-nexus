@@ -498,7 +498,7 @@ fn build_combined_worktree_probe_args(
         );
         let encoded = encode_utf16le_base64(&ps_script);
         vec![
-            OsString::from("powershell.exe"),
+            OsString::from(crate::process::resolve_windows_powershell_bin()),
             OsString::from("-NoProfile"),
             OsString::from("-NonInteractive"),
             OsString::from("-InputFormat"),

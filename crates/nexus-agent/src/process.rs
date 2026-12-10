@@ -60,6 +60,10 @@ const BASE_SAFE_ENV_KEYS: &[&str] = &[
     #[cfg(windows)]
     "SYSTEMROOT",
     #[cfg(windows)]
+    "SystemDrive",
+    #[cfg(windows)]
+    "SYSTEMDRIVE",
+    #[cfg(windows)]
     "WINDIR",
     #[cfg(windows)]
     "COMSPEC",
@@ -75,6 +79,10 @@ const BASE_SAFE_ENV_KEYS: &[&str] = &[
     "APPDATA",
     #[cfg(windows)]
     "LOCALAPPDATA",
+    #[cfg(windows)]
+    "ALLUSERSPROFILE",
+    #[cfg(windows)]
+    "PUBLIC",
     #[cfg(windows)]
     "PROGRAMDATA",
     #[cfg(windows)]
@@ -308,11 +316,6 @@ where
         .max(1);
 
     let mut wrapped = TokioCommandWrap::with_new(&spec.program, |cmd| {
-        #[cfg(windows)]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
         cmd.args(&spec.args)
             .current_dir(&process_cwd)
             .env_clear()
@@ -597,6 +600,22 @@ async fn terminate_child_tree(child: &mut Box<dyn TokioChildWrapper>) {
     }
 }
 
+/// Prefers `pwsh.exe` (PowerShell 7+) when present on `PATH` and falls back to Windows
+/// PowerShell 5.1 (`powershell.exe`), avoiding legacy Windows Server 2025 console/JobObject
+/// initialization hangs in headless CI runners.
+#[cfg(windows)]
+#[must_use]
+pub(crate) fn resolve_windows_powershell_bin() -> &'static str {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.join("pwsh.exe").is_file() {
+                return "pwsh.exe";
+            }
+        }
+    }
+    "powershell.exe"
+}
+
 /// Converts an OS-canonicalized physical worktree path into a child-process-friendly working
 /// directory. On Windows, `std::fs::canonicalize` adds a `\\?\` verbatim prefix that `cmd.exe`
 /// and Windows PowerShell 5.1 reject or misresolve as a current directory (falling back to
@@ -748,12 +767,13 @@ mod tests {
                 "Step B lines={lines_b:?}"
             );
 
-            // Step C: run_managed_process with powershell.exe (JobObject + Clean Env, piped stdin)
+            // Step C: run_managed_process with PowerShell (`pwsh.exe` if available, else `powershell.exe`)
+            let ps_bin = super::resolve_windows_powershell_bin();
             let (tx_c, _rx_c) = mpsc::channel(8);
             let mut lines_c = Vec::new();
             let out_c = run_managed_process(
                 ManagedProcessSpec {
-                    program: OsString::from("powershell.exe"),
+                    program: OsString::from(ps_bin),
                     args: vec![
                         OsString::from("-NoProfile"),
                         OsString::from("-NonInteractive"),
@@ -778,7 +798,7 @@ mod tests {
                 },
             )
             .await
-            .expect("Step C JobObject powershell.exe must succeed");
+            .unwrap_or_else(|e| panic!("Step C JobObject {ps_bin} must succeed: {e:?}"));
             assert!(
                 out_c.status.success(),
                 "Step C stderr={}",

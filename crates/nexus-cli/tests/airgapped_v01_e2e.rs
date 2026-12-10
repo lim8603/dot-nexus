@@ -211,9 +211,16 @@ if ($inputText -match 'Context Handoff Phase 1') {
 Write-Output 'Air-gapped generic worker response OK.'
 exit 0
 "#;
+        let ps_bin = std::env::var_os("PATH")
+            .and_then(|p| {
+                std::env::split_paths(&p)
+                    .any(|dir| dir.join("pwsh.exe").is_file())
+                    .then_some("pwsh.exe")
+            })
+            .unwrap_or("powershell.exe");
         std::fs::write(&ps1_path, ps_body).expect("write mock generic ps1");
         let cmd_body = format!(
-            "@echo off\r\npowershell.exe -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File \"{}\"\r\nexit /b %ERRORLEVEL%\r\n",
+            "@echo off\r\n{ps_bin} -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File \"{}\"\r\nexit /b %ERRORLEVEL%\r\n",
             ps1_path.display()
         );
         std::fs::write(&cmd_path, cmd_body).expect("write mock generic cmd");
