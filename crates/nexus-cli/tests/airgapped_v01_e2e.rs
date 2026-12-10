@@ -1,0 +1,1522 @@
+//! Air-gapped `v0.1` end-to-end verification and `NFR-001`..=`NFR-006` release-gate suite
+//! (`TASK-015`, `US-001`..=`US-007`, `REQ-003 R7/R9`).
+//!
+//! Spawns the actual single-binary `dot-nexus` CLI executable (`up`, `hub`, `agent`, `mcp`,
+//! `admin`, `status`) to verify:
+//! - `NFR-001` / `BR-005`: `dot-nexus up` boots in `< 10s` with zero external URLs in embedded UI assets.
+//! - `NFR-002`: Complete offline `v0.1` workflow across `hub` + `agent (generic-command)` + `mcp` +
+//!   HTTP/WS (rooms, messages, Range/XSS file checks, FIFO locks, mentions, `Parallel Ask` blind
+//!   threads, `worker_runs`, two-phase context handoff, Kill Switch/Resume, `BR-007` RBAC).
+//! - `NFR-003`: Hub sustains `>= 20` concurrent `WS /ws/worker` connections (`24` workers).
+//! - `NFR-005`: Non-loopback auto-TLS (`rcgen`) + host-local `admin tls export-ca` -> CA-trusted
+//!   HTTPS login (`Secure; HttpOnly; SameSite=Strict`) + CA-trusted `WSS /ws/ui` `snapshot.init`,
+//!   untrusted TLS rejection, and Tier 2 owner-only OS permissions on `.nexus/`, `nexus.db`,
+//!   `auth.json`, and `tls/key.pem`.
+//! - `NFR-006`: Forced hub process `kill` + restart preserves committed WAL rooms/messages/files
+//!   while clearing expired locks and orphaned FIFO waiters.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures_util::{SinkExt, StreamExt};
+use nexus_core::infra::fs::verify_owner_only_path;
+use nexus_protocol::ws::{WorkerClientFrame, WorkerRegisterPayload};
+use nexus_protocol::{
+    AdapterKind, CreateRoomRequest, CreateThreadRequest, CreateThreadResponse, LockListResponse,
+    PostMessageRequest, RoomListResponse, ThreadKind, WorkerListResponse, WorkerRunListResponse,
+    new_uuid_v7,
+};
+use reqwest::header::{COOKIE, RANGE, SET_COOKIE};
+use rustls_pki_types::CertificateDer;
+use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::{Connector, connect_async, connect_async_tls_with_config};
+
+const BIN_PATH: &str = env!("CARGO_BIN_EXE_dot-nexus");
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid_v7()));
+        std::fs::create_dir_all(&path).expect("create temp test dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct SpawnedHub {
+    _guard: ChildGuard,
+    base_url: String,
+    admin_token: Option<String>,
+    worker_token: Option<String>,
+    tls_pin: Option<String>,
+}
+
+fn ensure_rustls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+/// Spawns `dot-nexus up` or `dot-nexus hub`, parses the startup banner for listen URL and initial
+/// credentials, and keeps draining stdout/stderr in background threads to prevent pipe stalls.
+fn spawn_hub_cli(args: &[&str], expect_initial_tokens: bool) -> SpawnedHub {
+    let mut cmd = Command::new(BIN_PATH);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().expect("spawn dot-nexus hub/up");
+    let stdout = child.stdout.take().expect("take stdout");
+    let stderr = child.stderr.take().expect("take stderr");
+
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            line.clear();
+        }
+    });
+
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        while let Ok(n) = reader.read_line(&mut line) {
+            if n == 0 {
+                break;
+            }
+            let _ = tx.send(line.trim_end_matches(&['\r', '\n'][..]).to_owned());
+            line.clear();
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut base_url: Option<String> = None;
+    let mut admin_token: Option<String> = None;
+    let mut worker_token: Option<String> = None;
+    let mut tls_pin: Option<String> = None;
+    let mut expect_next: Option<&'static str> = None;
+    let mut captured_lines = Vec::new();
+
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining.min(Duration::from_millis(200))) {
+            Ok(line) => {
+                captured_lines.push(line.clone());
+                if let Some(kind) = expect_next.take() {
+                    match kind {
+                        "admin" => admin_token = Some(line.trim().to_owned()),
+                        "worker" => worker_token = Some(line.trim().to_owned()),
+                        _ => {}
+                    }
+                } else if let Some(idx) = line.find(" listening on ") {
+                    let raw = line[idx + " listening on ".len()..].trim();
+                    // Replace wildcard bind address with loopback client target.
+                    let client_url = raw.replace("://0.0.0.0:", "://127.0.0.1:");
+                    base_url = Some(client_url);
+                } else if let Some(pin) = line.strip_prefix("TLS SHA-256 (--tls-pin): ") {
+                    tls_pin = Some(pin.trim().to_owned());
+                } else if line.starts_with("Initial Admin token (") {
+                    expect_next = Some("admin");
+                } else if line.starts_with("Cluster Worker registration token (") {
+                    expect_next = Some("worker");
+                }
+
+                let ready = base_url.is_some()
+                    && (!expect_initial_tokens
+                        || (admin_token.is_some() && worker_token.is_some()));
+                if ready {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if base_url.is_some() && !expect_initial_tokens {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    // Drain any further stdout lines in the background so the hub never blocks on stdout writes.
+    std::thread::spawn(move || while rx.recv().is_ok() {});
+
+    let base_url = base_url.unwrap_or_else(|| {
+        panic!("dot-nexus failed to print listening URL within 10s; stdout:\n{captured_lines:#?}")
+    });
+
+    SpawnedHub {
+        _guard: ChildGuard(child),
+        base_url,
+        admin_token,
+        worker_token,
+        tls_pin,
+    }
+}
+
+fn write_cross_platform_generic_agent_script(dir: &Path, name: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let ps1_path = dir.join(format!("{name}.ps1"));
+        let cmd_path = dir.join(format!("{name}.cmd"));
+        let ps_body = r#"$ErrorActionPreference = 'Stop'
+$inputText = [Console]::In.ReadToEnd()
+if ($inputText -match 'HANDOFF_READY') {
+    $sid = [Guid]::NewGuid().ToString('N')
+    Write-Output ("{""final_text"":""HANDOFF_READY"",""session_handle"":""generic-sess-$sid""}")
+    exit 0
+}
+if ($inputText -match 'Context Handoff Phase 1') {
+    Write-Output '## Goal'
+    Write-Output 'Verify v0.1 air-gapped handoff.'
+    Write-Output ''
+    Write-Output '## Confirmed Decisions'
+    Write-Output 'Use deterministic local generic adapter.'
+    Write-Output ''
+    Write-Output '## Changed Files & State'
+    Write-Output 'None'
+    Write-Output ''
+    Write-Output '## Open Tasks'
+    Write-Output 'Complete v0.1 release gate.'
+    Write-Output ''
+    Write-Output '## Next Action'
+    Write-Output 'Continue verification.'
+    exit 0
+}
+Write-Output 'Air-gapped generic worker response OK.'
+exit 0
+"#;
+        std::fs::write(&ps1_path, ps_body).expect("write mock generic ps1");
+        let cmd_body = format!(
+            "@echo off\r\npowershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\"\r\nexit /b %ERRORLEVEL%\r\n",
+            ps1_path.display()
+        );
+        std::fs::write(&cmd_path, cmd_body).expect("write mock generic cmd");
+        cmd_path
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sh_path = dir.join(format!("{name}.sh"));
+        let sh_body = r###"#!/bin/sh
+set -eu
+input=$(cat)
+case "$input" in
+  *"HANDOFF_READY"*)
+    printf '{"final_text":"HANDOFF_READY","session_handle":"generic-sess-%s-%s"}\n' "$$" "$(date +%s)"
+    exit 0
+    ;;
+  *"Context Handoff Phase 1"*)
+    cat <<'EOF'
+## Goal
+Verify v0.1 air-gapped handoff.
+
+## Confirmed Decisions
+Use deterministic local generic adapter.
+
+## Changed Files & State
+None
+
+## Open Tasks
+Complete v0.1 release gate.
+
+## Next Action
+Continue verification.
+EOF
+    exit 0
+    ;;
+esac
+printf 'Air-gapped generic worker response OK.\n'
+exit 0
+"###;
+        std::fs::write(&sh_path, sh_body).expect("write mock generic sh");
+        std::fs::set_permissions(&sh_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod +x mock generic sh");
+        sh_path
+    }
+}
+
+async fn wait_until<F, Fut>(timeout: Duration, mut pred: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = Instant::now() + timeout;
+    loop {
+        if pred().await {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "condition did not become true within {timeout:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(75)).await;
+    }
+}
+
+#[cfg(feature = "embedded-ui")]
+fn find_disallowed_external_urls(asset_name: &str, body: &str) -> Vec<String> {
+    // Allow strictly standard XML namespace URIs embedded by DOM/SVG libraries (never fetched).
+    const ALLOWED_XML_NS_PREFIXES: &[&str] = &[
+        "http://www.w3.org/2000/svg",
+        "http://www.w3.org/1999/xhtml",
+        "http://www.w3.org/1999/xlink",
+        "http://www.w3.org/1998/Math/MathML",
+    ];
+    // Static upstream license/error-message strings compiled into bundled JS libraries (never fetched).
+    const ALLOWED_JS_STATIC_LITERALS: &[&str] = &[
+        "https://github.com/babel/babel/blob/main/packages/babel-helpers/LICENSE",
+        "https://github.com/markedjs/marked",
+    ];
+    let is_js = asset_name.ends_with(".js");
+    let mut findings = Vec::new();
+    for scheme in ["https://", "http://", "wss://", "ws://"] {
+        let mut rest = body;
+        while let Some(pos) = rest.find(scheme) {
+            let tail = &rest[pos..];
+            let end = tail
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ')' | '>' | '<' | ',' | ';')
+                })
+                .unwrap_or(tail.len());
+            let candidate = &tail[..end];
+            let after_scheme = &candidate[scheme.len()..];
+            // Ignore bare scheme prefix constants (e.g., `"http://"` used by URL validators).
+            if after_scheme.is_empty() {
+                rest = &tail[scheme.len()..];
+                continue;
+            }
+            let allowed = ALLOWED_XML_NS_PREFIXES
+                .iter()
+                .any(|prefix| candidate.starts_with(prefix))
+                || (is_js
+                    && ALLOWED_JS_STATIC_LITERALS
+                        .iter()
+                        .any(|prefix| candidate.starts_with(prefix)));
+            if !allowed {
+                findings.push(format!("{asset_name}: {candidate}"));
+            }
+            rest = &tail[scheme.len()..];
+        }
+    }
+    findings
+}
+
+#[cfg(feature = "embedded-ui")]
+fn extract_asset_paths_from_html(html: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for attr in ["src=\"/assets/", "href=\"/assets/"] {
+        let mut rest = html;
+        while let Some(pos) = rest.find(attr) {
+            let start = pos + attr.len() - "/assets/".len();
+            let tail = &rest[start..];
+            if let Some(end) = tail.find('"') {
+                let p = tail[..end].to_owned();
+                if !paths.contains(&p) {
+                    paths.push(p);
+                }
+            }
+            rest = &rest[pos + attr.len()..];
+        }
+    }
+    paths
+}
+
+// ---------------------------------------------------------------------------
+// 1. NFR-001 & BR-005: `dot-nexus up` <10s boot + embedded UI zero external URLs
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn nfr001_up_boots_under_10s_with_embedded_ui_zero_external_urls() {
+    let tmp = TempDirGuard::new("dot-nexus-nfr001");
+    let data_dir = tmp.path().join(".nexus");
+    let data_dir_str = data_dir.to_string_lossy().to_string();
+
+    let boot_start = Instant::now();
+    let hub = spawn_hub_cli(
+        &[
+            "up",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--data-dir",
+            &data_dir_str,
+            "--no-mdns",
+        ],
+        true,
+    );
+    let admin_token = hub.admin_token.as_deref().expect("admin token");
+    assert!(admin_token.starts_with("dnx_h_admin_"));
+    assert!(
+        hub.worker_token
+            .as_deref()
+            .expect("worker token")
+            .starts_with("dnx_w_")
+    );
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("http client");
+
+    let health = client
+        .get(format!("{}/api/v1/health", hub.base_url))
+        .send()
+        .await
+        .expect("GET /api/v1/health");
+    assert_eq!(health.status(), reqwest::StatusCode::OK);
+    let boot_elapsed = boot_start.elapsed();
+    assert!(
+        boot_elapsed < Duration::from_secs(10),
+        "NFR-001 violated: `dot-nexus up` took {boot_elapsed:?} (> 10s)"
+    );
+
+    // Unauthenticated protected endpoints MUST return 401 (`FR-001`, `NFR-005`).
+    for path in ["/api/v1/rooms", "/api/v1/workers", "/api/v1/locks"] {
+        let resp = client
+            .get(format!("{}{path}", hub.base_url))
+            .send()
+            .await
+            .expect("unauth request");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "expected 401 for unauthenticated {path}"
+        );
+    }
+
+    // Human login issues `HttpOnly; SameSite=Strict` session cookie.
+    let login = client
+        .post(format!("{}/api/v1/auth/login", hub.base_url))
+        .json(&json!({ "token": admin_token }))
+        .send()
+        .await
+        .expect("POST /api/v1/auth/login");
+    assert_eq!(login.status(), reqwest::StatusCode::OK);
+    let set_cookie = login
+        .headers()
+        .get(SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("Set-Cookie header on login");
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+
+    // Embedded Web UI assets MUST contain zero external network URLs (`BR-005`, `FR-011`).
+    #[cfg(feature = "embedded-ui")]
+    {
+        let mut all_findings = Vec::new();
+        let index_resp = client
+            .get(format!("{}/", hub.base_url))
+            .send()
+            .await
+            .expect("GET /");
+        assert_eq!(index_resp.status(), reqwest::StatusCode::OK);
+        let index_html = index_resp.text().await.expect("index html");
+        assert!(index_html.contains("<!doctype html") || index_html.contains("<!DOCTYPE html"));
+        all_findings.extend(find_disallowed_external_urls("index.html", &index_html));
+
+        for static_path in ["/manifest.webmanifest", "/sw.js"] {
+            let resp = client
+                .get(format!("{}{static_path}", hub.base_url))
+                .send()
+                .await
+                .expect("GET static PWA asset");
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::OK,
+                "expected 200 for {static_path}"
+            );
+            let text = resp.text().await.expect("static text");
+            all_findings.extend(find_disallowed_external_urls(static_path, &text));
+        }
+
+        let asset_paths = extract_asset_paths_from_html(&index_html);
+        assert!(
+            !asset_paths.is_empty(),
+            "embedded index.html must reference bundled /assets/* files"
+        );
+        for asset_path in asset_paths {
+            let resp = client
+                .get(format!("{}{asset_path}", hub.base_url))
+                .send()
+                .await
+                .expect("GET bundled asset");
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::OK,
+                "expected 200 for {asset_path}"
+            );
+            let text = resp.text().await.expect("asset body");
+            all_findings.extend(find_disallowed_external_urls(&asset_path, &text));
+        }
+
+        assert!(
+            all_findings.is_empty(),
+            "BR-005 violated: disallowed external URLs found in embedded UI: {all_findings:#?}"
+        );
+    }
+
+    // `dot-nexus status` CLI works against the running hub.
+    let status_out = Command::new(BIN_PATH)
+        .args(["status", "--hub", &hub.base_url, "--token", admin_token])
+        .output()
+        .expect("run dot-nexus status");
+    assert!(
+        status_out.status.success(),
+        "dot-nexus status failed: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 2. NFR-002: Full offline v0.1 E2E (hub + generic agent + MCP + UI API + handoff + guardrails)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn nfr002_airgapped_v01_full_e2e_with_generic_adapter_and_mcp() {
+    let tmp = TempDirGuard::new("dot-nexus-nfr002");
+    let data_dir = tmp.path().join("hub-data");
+    let wt_alpha = tmp.path().join("wt-alpha");
+    let wt_beta = tmp.path().join("wt-beta");
+    let bin_dir = tmp.path().join("mock-bin");
+    std::fs::create_dir_all(&wt_alpha).expect("wt-alpha");
+    std::fs::create_dir_all(&wt_beta).expect("wt-beta");
+    std::fs::create_dir_all(&bin_dir).expect("bin-dir");
+    let mock_script = write_cross_platform_generic_agent_script(&bin_dir, "generic-worker");
+
+    let data_dir_str = data_dir.to_string_lossy().to_string();
+    let hub = spawn_hub_cli(
+        &[
+            "hub",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--data-dir",
+            &data_dir_str,
+            "--no-mdns",
+        ],
+        true,
+    );
+    let admin_token = hub.admin_token.as_deref().expect("admin token");
+    let worker_token = hub.worker_token.as_deref().expect("worker token");
+
+    // Start two real `dot-nexus agent` daemons using the air-gapped `generic-command` adapter.
+    let _agent_alpha = ChildGuard(
+        Command::new(BIN_PATH)
+            .args([
+                "agent",
+                "--hub",
+                &hub.base_url,
+                "--token",
+                worker_token,
+                "--worker-id",
+                "alpha",
+                "--adapter",
+                "generic-command",
+                "--worktree",
+                &wt_alpha.to_string_lossy(),
+                "--adapter-bin",
+                &mock_script.to_string_lossy(),
+                "--generic-durable-sessions",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn alpha agent"),
+    );
+    let _agent_beta = ChildGuard(
+        Command::new(BIN_PATH)
+            .args([
+                "agent",
+                "--hub",
+                &hub.base_url,
+                "--token",
+                worker_token,
+                "--worker-id",
+                "beta",
+                "--adapter",
+                "generic-command",
+                "--worktree",
+                &wt_beta.to_string_lossy(),
+                "--adapter-bin",
+                &mock_script.to_string_lossy(),
+                "--generic-durable-sessions",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn beta agent"),
+    );
+
+    // Start a real `dot-nexus mcp` stdio process connected to the hub.
+    let mut mcp_child = ChildGuard(
+        Command::new(BIN_PATH)
+            .args([
+                "mcp",
+                "--hub",
+                &hub.base_url,
+                "--token",
+                worker_token,
+                "--worker-id",
+                "mcp-peer",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn mcp-peer"),
+    );
+    let mut mcp_stdin = mcp_child.0.stdin.take().expect("mcp stdin");
+    let mut mcp_stdout = BufReader::new(mcp_child.0.stdout.take().expect("mcp stdout"));
+
+    fn mcp_call(
+        stdin: &mut std::process::ChildStdin,
+        stdout: &mut BufReader<std::process::ChildStdout>,
+        req: Value,
+    ) -> Value {
+        let line = serde_json::to_string(&req).expect("serialize mcp req");
+        writeln!(stdin, "{line}").expect("write mcp stdin");
+        stdin.flush().expect("flush mcp stdin");
+        let mut resp_line = String::new();
+        stdout.read_line(&mut resp_line).expect("read mcp stdout");
+        serde_json::from_str(resp_line.trim()).expect("parse mcp jsonrpc response")
+    }
+
+    // MCP initialize handshake.
+    let init_resp = mcp_call(
+        &mut mcp_stdin,
+        &mut mcp_stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "nfr002-e2e", "version": "0.1.0" }
+            }
+        }),
+    );
+    assert!(
+        init_resp.get("result").is_some(),
+        "MCP init failed: {init_resp}"
+    );
+    writeln!(
+        mcp_stdin,
+        "{}",
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+    )
+    .expect("write initialized notification");
+    mcp_stdin.flush().expect("flush initialized");
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("http client");
+
+    // Wait for `alpha`, `beta`, and `mcp-peer` to register online (`FR-006`).
+    wait_until(Duration::from_secs(10), || async {
+        let Ok(resp) = client
+            .get(format!("{}/api/v1/workers", hub.base_url))
+            .bearer_auth(admin_token)
+            .send()
+            .await
+        else {
+            return false;
+        };
+        let Ok(list) = resp.json::<WorkerListResponse>().await else {
+            return false;
+        };
+        ["alpha", "beta", "mcp-peer"].iter().all(|id| {
+            list.workers
+                .iter()
+                .any(|w| w.worker_id == *id && w.status != nexus_protocol::WorkerStatus::Offline)
+        })
+    })
+    .await;
+
+    // 1. Create a room (`FR-002`).
+    let room_resp = client
+        .post(format!("{}/api/v1/rooms", hub.base_url))
+        .bearer_auth(admin_token)
+        .json(&CreateRoomRequest {
+            name: "airgap-e2e".to_owned(),
+            description: Some("Air-gapped v0.1 release gate room".to_owned()),
+            turn_budget: Some(6),
+        })
+        .send()
+        .await
+        .expect("create room");
+    assert_eq!(room_resp.status(), reqwest::StatusCode::CREATED);
+    let room_json: Value = room_resp.json().await.expect("room json");
+    let room_id = room_json["room_id"]
+        .as_str()
+        .expect("room_id string")
+        .to_owned();
+
+    // 2. Media upload + HTTP Range download + SVG XSS neutralization (`FR-003`, `NFR-005`).
+    let payload_bytes = b"0123456789abcdef-airgap-payload";
+    let form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(payload_bytes.to_vec())
+            .file_name("telemetry.bin")
+            .mime_str("application/octet-stream")
+            .expect("mime"),
+    );
+    let up_resp = client
+        .post(format!("{}/api/v1/rooms/{room_id}/files", hub.base_url))
+        .bearer_auth(admin_token)
+        .multipart(form)
+        .send()
+        .await
+        .expect("upload binary");
+    assert_eq!(up_resp.status(), reqwest::StatusCode::CREATED);
+    let up_json: Value = up_resp.json().await.expect("upload json");
+    let att_id = up_json["attachment_id"].as_str().expect("attachment_id");
+
+    let range_resp = client
+        .get(format!("{}/api/v1/files/{att_id}", hub.base_url))
+        .bearer_auth(admin_token)
+        .header(RANGE, "bytes=0-9")
+        .send()
+        .await
+        .expect("range download");
+    assert_eq!(range_resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        range_resp.bytes().await.expect("range bytes").as_ref(),
+        b"0123456789"
+    );
+
+    let svg_form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(
+            b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>".to_vec(),
+        )
+        .file_name("evil.svg")
+        .mime_str("image/svg+xml")
+        .expect("svg mime"),
+    );
+    let svg_up = client
+        .post(format!("{}/api/v1/rooms/{room_id}/files", hub.base_url))
+        .bearer_auth(admin_token)
+        .multipart(svg_form)
+        .send()
+        .await
+        .expect("upload svg");
+    assert_eq!(svg_up.status(), reqwest::StatusCode::CREATED);
+    let svg_id = svg_up.json::<Value>().await.expect("svg json")["attachment_id"]
+        .as_str()
+        .expect("svg att id")
+        .to_owned();
+    let svg_dl = client
+        .get(format!("{}/api/v1/files/{svg_id}", hub.base_url))
+        .bearer_auth(admin_token)
+        .send()
+        .await
+        .expect("download svg");
+    assert_eq!(svg_dl.status(), reqwest::StatusCode::OK);
+    let csp = svg_dl
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let disp = svg_dl
+        .headers()
+        .get("content-disposition")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        csp.contains("sandbox"),
+        "SVG download must include sandbox CSP: {csp}"
+    );
+    assert!(
+        disp.starts_with("attachment"),
+        "SVG download must force attachment disposition: {disp}"
+    );
+
+    // 3. Shared resource lock + FIFO promotion via MCP (`FR-005`, `FR-007`).
+    let acq_resp = mcp_call(
+        &mut mcp_stdin,
+        &mut mcp_stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "acquire_lock",
+                "arguments": {
+                    "resource": "robot-rig",
+                    "ttl_sec": 60,
+                    "wait_timeout_sec": 0,
+                    "reason": "e2e-test"
+                }
+            }
+        }),
+    );
+    let acq_text = acq_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("acquire_lock content text");
+    let acq_payload: Value = serde_json::from_str(acq_text).expect("acquire_lock json");
+    assert_eq!(acq_payload["status"], "acquired");
+    let lease_id = acq_payload["lock"]["lease_id"]
+        .as_u64()
+        .expect("lock.lease_id");
+
+    let locks_resp: LockListResponse = client
+        .get(format!("{}/api/v1/locks", hub.base_url))
+        .bearer_auth(admin_token)
+        .send()
+        .await
+        .expect("list locks")
+        .json()
+        .await
+        .expect("locks json");
+    assert!(
+        locks_resp
+            .locks
+            .iter()
+            .any(|l| l.resource_name == "robot-rig" && l.owner_worker_id == "mcp-peer")
+    );
+
+    let rel_resp = mcp_call(
+        &mut mcp_stdin,
+        &mut mcp_stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "release_lock",
+                "arguments": { "resource": "robot-rig", "lease_id": lease_id }
+            }
+        }),
+    );
+    assert!(
+        rel_resp["result"]["isError"] != Value::Bool(true),
+        "release_lock failed: {rel_resp}"
+    );
+
+    // 4. Mention `@alpha` -> real generic-command daemon replies -> recorded in `worker_runs` (`FR-008`, `FR-016`).
+    let mention_resp = client
+        .post(format!("{}/api/v1/rooms/{room_id}/messages", hub.base_url))
+        .bearer_auth(admin_token)
+        .json(&PostMessageRequest {
+            body_md: "@alpha please confirm offline readiness.".to_owned(),
+            thread_id: None,
+            attachment_ids: Vec::new(),
+        })
+        .send()
+        .await
+        .expect("post mention");
+    assert_eq!(mention_resp.status(), reqwest::StatusCode::CREATED);
+    let mention_created: Value = mention_resp.json().await.expect("mention json");
+    let mention_seq_id = mention_created["message"]["seq_id"]
+        .as_i64()
+        .or_else(|| mention_created["seq_id"].as_i64())
+        .expect("mention seq_id");
+
+    wait_until(Duration::from_secs(15), || async {
+        let Ok(resp) = client
+            .get(format!("{}/api/v1/workers/alpha/runs", hub.base_url))
+            .bearer_auth(admin_token)
+            .send()
+            .await
+        else {
+            return false;
+        };
+        let Ok(page) = resp.json::<WorkerRunListResponse>().await else {
+            return false;
+        };
+        page.runs.iter().any(|r| {
+            r.room_id == room_id
+                && r.trigger_message_seq_id == Some(mention_seq_id)
+                && r.result_message_seq_id.is_some()
+                && r.status == nexus_protocol::WorkerRunStatus::Succeeded
+        })
+    })
+    .await;
+
+    // 5. Blind `Parallel Ask` thread across `alpha` and `beta` completes and reveals both answers (`FR-014`).
+    let thread_resp = client
+        .post(format!("{}/api/v1/rooms/{room_id}/threads", hub.base_url))
+        .bearer_auth(admin_token)
+        .json(&CreateThreadRequest {
+            kind: ThreadKind::ParallelAsk,
+            prompt_md: "Independently report your offline status.".to_owned(),
+            participant_worker_ids: Some(vec!["alpha".to_owned(), "beta".to_owned()]),
+            blind_mode: Some(true),
+        })
+        .send()
+        .await
+        .expect("create parallel ask");
+    assert_eq!(thread_resp.status(), reqwest::StatusCode::CREATED);
+    let created_thread: CreateThreadResponse = thread_resp.json().await.expect("thread json");
+    let thread_id = created_thread.thread.summary.thread_id;
+
+    wait_until(Duration::from_secs(20), || async {
+        let Ok(resp) = client
+            .get(format!("{}/api/v1/threads/{thread_id}", hub.base_url))
+            .bearer_auth(admin_token)
+            .send()
+            .await
+        else {
+            return false;
+        };
+        let Ok(detail) = resp.json::<Value>().await else {
+            return false;
+        };
+        let status = detail["thread"]["status"].as_str().unwrap_or_default();
+        let answers = detail["messages"]
+            .as_array()
+            .map(|arr| arr.iter().filter(|m| m["sender_type"] == "worker").count())
+            .unwrap_or(0);
+        status == "completed" && answers >= 2
+    })
+    .await;
+
+    // 6. Manual two-phase context handoff advances `alpha` generation 1 -> 2 (`FR-009`).
+    let handoff_resp = client
+        .post(format!("{}/api/v1/workers/alpha/handoff", hub.base_url))
+        .bearer_auth(admin_token)
+        .json(&json!({ "reason": "v0.1 release gate manual handoff" }))
+        .send()
+        .await
+        .expect("POST /api/v1/workers/alpha/handoff");
+    assert!(
+        handoff_resp.status().is_success(),
+        "manual handoff failed: status={} body={}",
+        handoff_resp.status(),
+        handoff_resp.text().await.unwrap_or_default()
+    );
+
+    wait_until(Duration::from_secs(15), || async {
+        let Ok(resp) = client
+            .get(format!("{}/api/v1/workers", hub.base_url))
+            .bearer_auth(admin_token)
+            .send()
+            .await
+        else {
+            return false;
+        };
+        let Ok(list) = resp.json::<WorkerListResponse>().await else {
+            return false;
+        };
+        list.workers
+            .iter()
+            .any(|w| w.worker_id == "alpha" && w.active_generation >= 2)
+    })
+    .await;
+
+    // 7. Global Kill Switch & Resume via Admin CLI (`FR-010`) + Worker `403` RBAC (`BR-007`).
+    let kill_out = Command::new(BIN_PATH)
+        .args([
+            "admin",
+            "kill",
+            "--hub",
+            &hub.base_url,
+            "--token",
+            admin_token,
+            "--scope",
+            "global",
+            "--reason",
+            "v0.1 release gate drill",
+        ])
+        .output()
+        .expect("run admin kill");
+    assert!(kill_out.status.success());
+
+    let resume_out = Command::new(BIN_PATH)
+        .args([
+            "admin",
+            "resume",
+            "--hub",
+            &hub.base_url,
+            "--token",
+            admin_token,
+            "--scope",
+            "global",
+        ])
+        .output()
+        .expect("run admin resume");
+    assert!(resume_out.status.success());
+
+    // Worker registration token cannot invoke Admin routes (`401`/`403` never `2xx`).
+    let worker_admin_try = client
+        .post(format!("{}/api/v1/admin/kill-switch", hub.base_url))
+        .bearer_auth(worker_token)
+        .json(&json!({ "scope": "global", "reason": "unauthorized" }))
+        .send()
+        .await
+        .expect("worker admin attempt");
+    assert!(
+        matches!(
+            worker_admin_try.status(),
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ),
+        "worker token must never access admin route; got {}",
+        worker_admin_try.status()
+    );
+
+    drop(mcp_stdin);
+}
+
+// ---------------------------------------------------------------------------
+// 3. NFR-003: Hub sustains >= 20 concurrent workers (24 simultaneous WS workers)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn nfr003_hub_handles_24_concurrent_workers_reliably() {
+    let tmp = TempDirGuard::new("dot-nexus-nfr003");
+    let data_dir = tmp.path().join(".nexus");
+    let data_dir_str = data_dir.to_string_lossy().to_string();
+
+    let hub = spawn_hub_cli(
+        &[
+            "hub",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--data-dir",
+            &data_dir_str,
+            "--no-mdns",
+        ],
+        true,
+    );
+    let admin_token = hub.admin_token.as_deref().expect("admin token");
+    let worker_token = hub.worker_token.as_deref().expect("worker token");
+    let ws_base = hub.base_url.replacen("http://", "ws://", 1);
+
+    const WORKER_COUNT: usize = 24;
+    let mut sockets = Vec::with_capacity(WORKER_COUNT);
+
+    for idx in 0..WORKER_COUNT {
+        let worker_id = format!("scale-w-{idx:02}");
+        let mut req = format!("{ws_base}/ws/worker")
+            .into_client_request()
+            .expect("ws request");
+        req.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {worker_token}")
+                .parse()
+                .expect("auth header"),
+        );
+        let (mut ws, _) = connect_async(req)
+            .await
+            .unwrap_or_else(|e| panic!("worker {worker_id} ws connect failed: {e}"));
+
+        let reg = WorkerClientFrame::Register(WorkerRegisterPayload {
+            worker_id: worker_id.clone(),
+            display_name: format!("Scale Worker {idx:02}"),
+            mode: nexus_protocol::WorkerMode::Daemon,
+            adapter_kind: AdapterKind::GenericCommand,
+            model_id: "mock-local".to_owned(),
+            supports_readonly_plan: false,
+            host_name: "scale-host".to_owned(),
+            os_arch: format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
+            worktree_path: Some(format!("/tmp/{worker_id}")),
+            instance_id: format!("inst-{worker_id}"),
+            takeover_ticket: None,
+            active_run_ids: Vec::new(),
+        });
+        ws.send(WsMessage::Text(
+            serde_json::to_string(&reg)
+                .expect("serialize register")
+                .into(),
+        ))
+        .await
+        .expect("send register");
+
+        // Wait for `worker.registered` ack on this socket.
+        let ack_text = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(Ok(msg)) = ws.next().await {
+                if let WsMessage::Text(txt) = msg {
+                    return txt.to_string();
+                }
+            }
+            panic!("worker {worker_id} socket closed before registered ack");
+        })
+        .await
+        .expect("registered ack timeout");
+        assert!(
+            ack_text.contains("worker.registered"),
+            "unexpected worker ws frame for {worker_id}: {ack_text}"
+        );
+        sockets.push(ws);
+    }
+
+    let client = reqwest::Client::new();
+    let list: WorkerListResponse = client
+        .get(format!("{}/api/v1/workers", hub.base_url))
+        .bearer_auth(admin_token)
+        .send()
+        .await
+        .expect("GET /api/v1/workers")
+        .json()
+        .await
+        .expect("parse workers");
+
+    let online_count = list
+        .workers
+        .iter()
+        .filter(|w| {
+            w.worker_id.starts_with("scale-w-") && w.status != nexus_protocol::WorkerStatus::Offline
+        })
+        .count();
+    assert_eq!(
+        online_count, WORKER_COUNT,
+        "NFR-003 violated: expected {WORKER_COUNT} concurrent online workers, got {online_count}"
+    );
+
+    drop(sockets);
+}
+
+// ---------------------------------------------------------------------------
+// 4. NFR-005 (REQ-003 R7 & R9): Auto-TLS + `export-ca` -> CA-trusted HTTPS/WSS + Tier 2 ACLs
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn nfr005_non_loopback_auto_tls_export_ca_trusted_https_wss_login_and_tier2_acl() {
+    ensure_rustls_provider();
+    let tmp = TempDirGuard::new("dot-nexus-nfr005");
+    let data_dir = tmp.path().join(".nexus");
+    let data_dir_str = data_dir.to_string_lossy().to_string();
+    let exported_ca_path = tmp.path().join("exported-ca.pem");
+
+    // Non-loopback default `0.0.0.0` automatically enables `rcgen` local CA + HTTPS/WSS (`ADR-002`).
+    let hub = spawn_hub_cli(
+        &[
+            "hub",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "0",
+            "--data-dir",
+            &data_dir_str,
+            "--no-mdns",
+        ],
+        true,
+    );
+    assert!(
+        hub.base_url.starts_with("https://"),
+        "non-loopback hub must bind HTTPS automatically; got {}",
+        hub.base_url
+    );
+    assert!(
+        hub.tls_pin.is_some(),
+        "TLS startup banner must print SHA-256 --tls-pin"
+    );
+    let admin_token = hub.admin_token.as_deref().expect("admin token");
+
+    // 1. Host-local `dot-nexus admin tls export-ca` exports local CA PEM (`REQ-003 R9`, `REQ-004 R7`).
+    let export_out = Command::new(BIN_PATH)
+        .args([
+            "admin",
+            "tls",
+            "export-ca",
+            "--data-dir",
+            &data_dir_str,
+            "--out",
+            &exported_ca_path.to_string_lossy(),
+        ])
+        .output()
+        .expect("run admin tls export-ca");
+    assert!(
+        export_out.status.success(),
+        "export-ca failed: {}",
+        String::from_utf8_lossy(&export_out.stderr)
+    );
+    let ca_pem_bytes = std::fs::read(&exported_ca_path).expect("read exported ca.pem");
+    assert!(
+        std::str::from_utf8(&ca_pem_bytes)
+            .expect("utf8 ca")
+            .contains("BEGIN CERTIFICATE")
+    );
+
+    // 2. Untrusted HTTPS client (without local CA) MUST fail TLS verification.
+    let untrusted_client = reqwest::Client::builder()
+        .use_rustls_tls()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("untrusted client");
+    assert!(
+        untrusted_client
+            .get(format!("{}/api/v1/health", hub.base_url))
+            .send()
+            .await
+            .is_err(),
+        "untrusted HTTPS client without exported CA must fail certificate verification"
+    );
+
+    // 3. Client trusting the exported CA succeeds on HTTPS login with `Secure; HttpOnly; SameSite=Strict` cookie.
+    let ca_cert = reqwest::Certificate::from_pem(&ca_pem_bytes).expect("parse reqwest ca cert");
+    let trusted_client = reqwest::Client::builder()
+        .use_rustls_tls()
+        .add_root_certificate(ca_cert)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("trusted client");
+
+    let login = trusted_client
+        .post(format!("{}/api/v1/auth/login", hub.base_url))
+        .json(&json!({ "token": admin_token }))
+        .send()
+        .await
+        .expect("trusted HTTPS login");
+    assert_eq!(login.status(), reqwest::StatusCode::OK);
+    let set_cookie = login
+        .headers()
+        .get(SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("Set-Cookie header on HTTPS login")
+        .to_owned();
+    assert!(
+        set_cookie.contains("Secure"),
+        "HTTPS login cookie must set Secure attribute: {set_cookie}"
+    );
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+    let cookie_pair = set_cookie
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .trim()
+        .to_owned();
+
+    // 4. CA-trusted `WSS /ws/ui` login receives `snapshot.init` (`REQ-003 R9`).
+    let mut root_store = rustls::RootCertStore::empty();
+    let mut ca_cursor = std::io::Cursor::new(&ca_pem_bytes);
+    let parsed_certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut ca_cursor)
+        .collect::<Result<Vec<_>, _>>()
+        .expect("parse rustls ca certs");
+    for cert in parsed_certs {
+        root_store.add(cert).expect("add ca to root store");
+    }
+    let tls_client_cfg = rustls::ClientConfig::builder()
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+
+    let wss_url = format!("{}/ws/ui", hub.base_url.replacen("https://", "wss://", 1));
+    let mut ws_req = wss_url.into_client_request().expect("wss request");
+    ws_req
+        .headers_mut()
+        .insert(COOKIE, cookie_pair.parse().expect("cookie header"));
+    ws_req
+        .headers_mut()
+        .insert("Origin", hub.base_url.parse().expect("origin header"));
+
+    let (mut wss, _) = connect_async_tls_with_config(
+        ws_req,
+        None,
+        false,
+        Some(Connector::Rustls(Arc::new(tls_client_cfg))),
+    )
+    .await
+    .expect("CA-trusted WSS /ws/ui handshake must succeed");
+
+    let first_frame = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = wss.next().await {
+            if let WsMessage::Text(txt) = msg {
+                return txt.to_string();
+            }
+        }
+        panic!("WSS closed before snapshot.init");
+    })
+    .await
+    .expect("WSS snapshot.init timeout");
+    assert!(
+        first_frame.contains("snapshot.init"),
+        "expected snapshot.init over CA-trusted WSS, got: {first_frame}"
+    );
+    let _ = wss.close(None).await;
+
+    // 5. Tier 2 OS owner-only permissions on `.nexus/`, `tls/`, `nexus.db`, `auth.json`, and keys (`NFR-005`, `R7`).
+    for protected_path in [
+        data_dir.clone(),
+        data_dir.join("tls"),
+        data_dir.join("nexus.db"),
+        data_dir.join("auth.json"),
+        data_dir.join("tls").join("key.pem"),
+        data_dir.join("tls").join("ca-key.pem"),
+    ] {
+        verify_owner_only_path(&protected_path).unwrap_or_else(|err| {
+            panic!(
+                "Tier 2 owner-only ACL check failed for '{}': {err}",
+                protected_path.display()
+            )
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. NFR-006: Forced kill + restart preserves WAL data and clears expired locks/waiters
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn nfr006_forced_kill_and_restart_preserves_wal_and_clears_expired_locks_and_orphan_waiters()
+{
+    let tmp = TempDirGuard::new("dot-nexus-nfr006");
+    let data_dir = tmp.path().join(".nexus");
+    let data_dir_str = data_dir.to_string_lossy().to_string();
+
+    let mut hub1 = spawn_hub_cli(
+        &[
+            "hub",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--data-dir",
+            &data_dir_str,
+            "--no-mdns",
+        ],
+        true,
+    );
+    let admin_token = hub1.admin_token.clone().expect("admin token");
+    let worker_token = hub1.worker_token.clone().expect("worker token");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("http client");
+
+    // Create a room, message, and attachment before forced kill.
+    let room_json: Value = client
+        .post(format!("{}/api/v1/rooms", hub1.base_url))
+        .bearer_auth(&admin_token)
+        .json(&CreateRoomRequest {
+            name: "wal-recovery".to_owned(),
+            description: Some("NFR-006 crash recovery test".to_owned()),
+            turn_budget: Some(6),
+        })
+        .send()
+        .await
+        .expect("create room")
+        .json()
+        .await
+        .expect("room json");
+    let room_id = room_json["room_id"].as_str().expect("room_id").to_owned();
+
+    let msg_resp = client
+        .post(format!("{}/api/v1/rooms/{room_id}/messages", hub1.base_url))
+        .bearer_auth(&admin_token)
+        .json(&PostMessageRequest {
+            body_md: "Persisted WAL message before abrupt SIGKILL.".to_owned(),
+            thread_id: None,
+            attachment_ids: Vec::new(),
+        })
+        .send()
+        .await
+        .expect("post message");
+    assert_eq!(msg_resp.status(), reqwest::StatusCode::CREATED);
+
+    let file_payload = b"crash-safe-attachment-bytes-nfr006";
+    let up_json: Value = client
+        .post(format!("{}/api/v1/rooms/{room_id}/files", hub1.base_url))
+        .bearer_auth(&admin_token)
+        .multipart(
+            reqwest::multipart::Form::new().part(
+                "file",
+                reqwest::multipart::Part::bytes(file_payload.to_vec())
+                    .file_name("wal-check.txt")
+                    .mime_str("text/plain")
+                    .expect("mime"),
+            ),
+        )
+        .send()
+        .await
+        .expect("upload file")
+        .json()
+        .await
+        .expect("upload json");
+    let att_id = up_json["attachment_id"]
+        .as_str()
+        .expect("attachment_id")
+        .to_owned();
+
+    // Connect two WS workers: holder acquires a minimum-TTL (10s) lock; waiter enters FIFO queue.
+    let ws_base = hub1.base_url.replacen("http://", "ws://", 1);
+    let connect_worker = |worker_id: &str| {
+        let ws_url = format!("{ws_base}/ws/worker");
+        let token = worker_token.clone();
+        let wid = worker_id.to_owned();
+        async move {
+            let mut req = ws_url.into_client_request().expect("ws req");
+            req.headers_mut().insert(
+                "Authorization",
+                format!("Bearer {token}").parse().expect("hdr"),
+            );
+            let (mut ws, _) = connect_async(req).await.expect("ws connect");
+            let reg = WorkerClientFrame::Register(WorkerRegisterPayload {
+                worker_id: wid.clone(),
+                display_name: wid.clone(),
+                mode: nexus_protocol::WorkerMode::Daemon,
+                adapter_kind: AdapterKind::GenericCommand,
+                model_id: "mock-local".to_owned(),
+                supports_readonly_plan: false,
+                host_name: "recovery-host".to_owned(),
+                os_arch: "test".to_owned(),
+                worktree_path: Some("/tmp/wt".to_owned()),
+                instance_id: format!("inst-{wid}"),
+                takeover_ticket: None,
+                active_run_ids: Vec::new(),
+            });
+            ws.send(WsMessage::Text(
+                serde_json::to_string(&reg).expect("ser").into(),
+            ))
+            .await
+            .expect("send reg");
+            let ack = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(Ok(msg)) = ws.next().await {
+                    if let WsMessage::Text(txt) = msg {
+                        return txt.to_string();
+                    }
+                }
+                panic!("ws closed");
+            })
+            .await
+            .expect("ack");
+            let v: Value = serde_json::from_str(&ack).expect("parse ack");
+            let conn_token = v["payload"]["conn_token"]
+                .as_str()
+                .expect("conn_token")
+                .to_owned();
+            (ws, conn_token)
+        }
+    };
+
+    let (_ws_holder, holder_conn_tok) = connect_worker("lock-holder").await;
+    let (_ws_waiter, waiter_conn_tok) = connect_worker("lock-waiter").await;
+
+    let acq1 = client
+        .post(format!("{}/api/v1/locks/crash-rig/acquire", hub1.base_url))
+        .bearer_auth(&holder_conn_tok)
+        .json(&json!({ "ttl_sec": 10, "wait_timeout_sec": 0 }))
+        .send()
+        .await
+        .expect("holder acquire");
+    assert_eq!(acq1.status(), reqwest::StatusCode::OK);
+
+    let acq2 = client
+        .post(format!("{}/api/v1/locks/crash-rig/acquire", hub1.base_url))
+        .bearer_auth(&waiter_conn_tok)
+        .json(&json!({ "ttl_sec": 60, "wait_timeout_sec": 0 }))
+        .send()
+        .await
+        .expect("waiter queue");
+    assert_eq!(acq2.status(), reqwest::StatusCode::OK);
+    let acq2_json: Value = acq2.json().await.expect("waiter queue json");
+    assert_eq!(acq2_json["status"], "queued");
+
+    // Abruptly terminate the hub process (`SIGKILL` / `TerminateProcess`) to simulate power loss.
+    hub1._guard.0.kill().expect("force kill hub1");
+    let _ = hub1._guard.0.wait();
+    drop(_ws_holder);
+    drop(_ws_waiter);
+
+    // Wait past the 10-second lock TTL so boot recovery must sweep both the expired lock and orphan waiter.
+    tokio::time::sleep(Duration::from_secs(11)).await;
+
+    // Restart hub on the exact same `--data-dir`.
+    let hub2 = spawn_hub_cli(
+        &[
+            "hub",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--data-dir",
+            &data_dir_str,
+            "--no-mdns",
+        ],
+        false,
+    );
+
+    // 1. Committed room, message, and attachment survived intact.
+    let rooms: RoomListResponse = client
+        .get(format!("{}/api/v1/rooms", hub2.base_url))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .expect("list rooms after restart")
+        .json()
+        .await
+        .expect("rooms json");
+    assert!(rooms.rooms.iter().any(|r| r.room_id == room_id));
+
+    let msgs: Value = client
+        .get(format!("{}/api/v1/rooms/{room_id}/messages", hub2.base_url))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .expect("list messages after restart")
+        .json()
+        .await
+        .expect("msgs json");
+    assert!(
+        msgs["messages"]
+            .as_array()
+            .expect("messages array")
+            .iter()
+            .any(|m| {
+                m["body_md"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("Persisted WAL message before abrupt SIGKILL.")
+            }),
+        "WAL committed message lost after abrupt kill"
+    );
+
+    let dl = client
+        .get(format!("{}/api/v1/files/{att_id}", hub2.base_url))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .expect("download file after restart");
+    assert_eq!(dl.status(), reqwest::StatusCode::OK);
+    assert_eq!(dl.bytes().await.expect("dl bytes").as_ref(), file_payload);
+
+    // 2. Expired lock and orphaned FIFO waiter were 100% cleared on boot (`NFR-006`).
+    let locks: LockListResponse = client
+        .get(format!("{}/api/v1/locks", hub2.base_url))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .expect("list locks after restart")
+        .json()
+        .await
+        .expect("locks json");
+    assert!(
+        locks.locks.is_empty(),
+        "expired lock must be cleared on boot recovery; remaining: {:?}",
+        locks.locks
+    );
+}

@@ -188,8 +188,7 @@ impl NexusDataDir {
     pub fn open_or_create_room_files_dir(&self, room_id: &str) -> Result<Dir, DomainError> {
         Self::validate_single_segment(room_id, "room_id")?;
 
-        std::fs::create_dir_all(&self.root).map_err(map_cap_dir_error)?;
-        ensure_dir_not_link(&self.root)?;
+        ensure_owner_only_dir(&self.root)?;
         let Some(root_handle) = open_root_dir_handle(&self.root)? else {
             return Err(DomainError::new(
                 ErrorCode::ErrInternal,
@@ -365,8 +364,7 @@ impl NexusDataDir {
             ));
         }
 
-        std::fs::create_dir_all(&self.root).map_err(map_cap_dir_error)?;
-        ensure_dir_not_link(&self.root)?;
+        ensure_owner_only_dir(&self.root)?;
         let Some(root_handle) = open_root_dir_handle(&self.root)? else {
             return Err(DomainError::new(
                 ErrorCode::ErrInternal,
@@ -1397,6 +1395,168 @@ pub(crate) fn write_file_atomic_safe(
     Ok(())
 }
 
+/// Ensures `dir` exists as a real non-link directory with owner-only OS permissions
+/// (`0700` on Unix, protected owner-only inheriting DACL `D:P(A;OICI;FA;;;<SID>)` on Windows)
+/// so Tier 2 separate-OS-user workers receive `EACCES` / `ERROR_ACCESS_DENIED` when attempting
+/// direct filesystem reads under `.nexus/` (`NFR-005`, `REQ-003 R7`).
+pub fn ensure_owner_only_dir(dir: &Path) -> Result<(), DomainError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        if !dir.exists() {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(dir).map_err(map_cap_dir_error)?;
+        }
+        ensure_dir_not_link(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(map_cap_dir_error)?;
+        let meta = std::fs::symlink_metadata(dir).map_err(map_cap_dir_error)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(DomainError::new(
+                ErrorCode::ErrPathTraversal,
+                "Hub data directory is a symlink or non-directory.",
+            ));
+        }
+        if (meta.mode() & 0o077) != 0 {
+            return Err(DomainError::new(
+                ErrorCode::ErrInternal,
+                "Failed to enforce owner-only POSIX permissions (0700) on hub directory.",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as StdWinOpenOptionsExt;
+
+        const FILE_LIST_DIRECTORY: u32 = 0x0001;
+        const FILE_ADD_FILE: u32 = 0x0002;
+        const FILE_TRAVERSE: u32 = 0x0020;
+        const FILE_DELETE_CHILD: u32 = 0x0040;
+        const READ_CONTROL: u32 = 0x0002_0000;
+        const WRITE_DAC: u32 = 0x0004_0000;
+        const WRITE_OWNER: u32 = 0x0008_0000;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+        std::fs::create_dir_all(dir).map_err(map_cap_dir_error)?;
+        ensure_dir_not_link(dir)?;
+
+        let mut access = FILE_LIST_DIRECTORY
+            | FILE_ADD_FILE
+            | FILE_TRAVERSE
+            | FILE_DELETE_CHILD
+            | READ_CONTROL
+            | WRITE_DAC
+            | SYNCHRONIZE;
+        if is_windows_elevated_admin_token() {
+            access |= WRITE_OWNER;
+        }
+        let mut dir_file = std::fs::OpenOptions::new()
+            .access_mode(access)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dir)
+            .map_err(map_cap_dir_error)?;
+
+        apply_and_verify_windows_owner_only_dir_handle(&mut dir_file)
+    }
+}
+
+/// Restricts an existing regular non-link file (e.g., `nexus.db`, `-wal`, `-shm`, `.nexus.lock`)
+/// to owner-only OS permissions (`0600` on Unix, protected owner-only DACL on Windows).
+/// Missing (`NotFound`) paths are ignored (`NFR-005`, `REQ-003 R7`).
+pub fn restrict_owner_only_file(path: &Path) -> Result<(), DomainError> {
+    ensure_regular_non_link_file_path(path)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = match std::fs::OpenOptions::new().read(true).open(path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(map_cap_dir_error(err)),
+        };
+        ensure_opened_file_non_link(&file)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(map_cap_dir_error)?;
+        verify_owner_only_permissions(&file)
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as StdWinOpenOptionsExt;
+
+        const READ_CONTROL: u32 = 0x0002_0000;
+        const WRITE_DAC: u32 = 0x0004_0000;
+        const WRITE_OWNER: u32 = 0x0008_0000;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+        let mut access = READ_CONTROL | WRITE_DAC | SYNCHRONIZE;
+        if is_windows_elevated_admin_token() {
+            access |= WRITE_OWNER;
+        }
+        let mut file = match std::fs::OpenOptions::new()
+            .access_mode(access)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(map_cap_dir_error(err)),
+        };
+        ensure_opened_file_non_link(&file)?;
+        apply_and_verify_windows_owner_only_handle(&mut file)
+    }
+}
+
+/// Verifies that an existing file or directory enforces owner-only OS permissions
+/// (`0700`/`0600` on Unix, protected owner-only DACL on Windows) (`NFR-005`).
+pub fn verify_owner_only_path(path: &Path) -> Result<(), DomainError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).map_err(map_cap_dir_error)?;
+        if meta.file_type().is_symlink() {
+            return Err(DomainError::new(
+                ErrorCode::ErrPathTraversal,
+                "Path must not be a symbolic link.",
+            ));
+        }
+        if (meta.mode() & 0o077) != 0 {
+            return Err(DomainError::new(
+                ErrorCode::ErrInternal,
+                format!(
+                    "Path '{}' is accessible to group/other (mode {:o}).",
+                    path.display(),
+                    meta.mode() & 0o777
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as StdWinOpenOptionsExt;
+
+        const READ_CONTROL: u32 = 0x0002_0000;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+        let handle = std::fs::OpenOptions::new()
+            .access_mode(READ_CONTROL | SYNCHRONIZE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(map_cap_dir_error)?;
+        verify_windows_owner_only_handle(&handle, true)
+    }
+}
+
 /// Verifies owner-only permissions directly on an already-opened file handle (`REQ-022 R4`, `REQ-023 R3`).
 fn verify_owner_only_permissions(file: &std::fs::File) -> Result<(), DomainError> {
     #[cfg(unix)]
@@ -1500,8 +1660,6 @@ fn is_windows_elevated_admin_token() -> bool {
 #[cfg(windows)]
 fn ensure_windows_private_staging_dir(parent_dir: &Dir) -> Result<Dir, DomainError> {
     use cap_std::fs::OpenOptionsExt as CapWinOpenOptionsExt;
-    use windows_permissions::constants::{SeObjectType, SecurityInformation};
-    use windows_permissions::{LocalBox, SecurityDescriptor, Sid, wrappers};
 
     const STAGING_DIR_NAME: &str = ".nexus-private-staging";
     const FILE_LIST_DIRECTORY: u32 = 0x0001;
@@ -1541,6 +1699,19 @@ fn ensure_windows_private_staging_dir(parent_dir: &Dir) -> Result<Dir, DomainErr
         .map_err(map_cap_dir_error)?
         .into_std();
 
+    apply_and_verify_windows_owner_only_dir_handle(&mut dir_file)?;
+    Ok(Dir::from_std_file(dir_file))
+}
+
+/// Applies and immediately verifies a protected owner-only inheriting DACL
+/// (`D:P(A;OICI;FA;;;<SID>)`) directly on an open Windows directory handle.
+#[cfg(windows)]
+fn apply_and_verify_windows_owner_only_dir_handle(
+    dir_file: &mut std::fs::File,
+) -> Result<(), DomainError> {
+    use windows_permissions::constants::{SeObjectType, SecurityInformation};
+    use windows_permissions::{LocalBox, SecurityDescriptor, Sid, wrappers};
+
     // Verify opened directory handle is a real non-link directory (not a junction/reparse point).
     {
         use cap_std::fs::MetadataExt as CapWinMetadataExt;
@@ -1555,7 +1726,7 @@ fn ensure_windows_private_staging_dir(parent_dir: &Dir) -> Result<Dir, DomainErr
         {
             return Err(DomainError::new(
                 ErrorCode::ErrPathTraversal,
-                "Private staging directory handle is a symlink, reparse point, or non-directory.",
+                "Private hub directory handle is a symlink, reparse point, or non-directory.",
             ));
         }
     }
@@ -1568,24 +1739,24 @@ fn ensure_windows_private_staging_dir(parent_dir: &Dir) -> Result<Dir, DomainErr
         )
     })?;
 
-    // Before touching Owner/DACL on an existing staging directory, refuse directories owned by
+    // Before touching Owner/DACL on an existing directory, refuse directories owned by
     // any unrelated principal (only allow `TokenUser`, or `BUILTIN\Administrators` when running
     // elevated where Windows assigns `TokenOwner = S-1-5-32-544` at creation time).
     let pre_sd = wrappers::GetSecurityInfo(
-        &dir_file,
+        &*dir_file,
         SeObjectType::SE_FILE_OBJECT,
         SecurityInformation::Owner,
     )
     .map_err(|_| {
         DomainError::new(
             ErrorCode::ErrInternal,
-            "GetSecurityInfo failed while inspecting private staging directory owner.",
+            "GetSecurityInfo failed while inspecting private hub directory owner.",
         )
     })?;
     let pre_owner = pre_sd.owner().ok_or_else(|| {
         DomainError::new(
             ErrorCode::ErrInternal,
-            "Private staging directory security descriptor does not contain an Owner SID.",
+            "Private hub directory security descriptor does not contain an Owner SID.",
         )
     })?;
     let elevated_admin_owner = is_windows_elevated_admin_token()
@@ -1595,7 +1766,7 @@ fn ensure_windows_private_staging_dir(parent_dir: &Dir) -> Result<Dir, DomainErr
     if pre_owner != expected_sid.as_ref() && !elevated_admin_owner {
         return Err(DomainError::new(
             ErrorCode::ErrInternal,
-            "Refused private staging directory whose Owner SID does not match the current process owner.",
+            "Refused private hub directory whose Owner SID does not match the current process owner.",
         ));
     }
 
@@ -1603,13 +1774,13 @@ fn ensure_windows_private_staging_dir(parent_dir: &Dir) -> Result<Dir, DomainErr
     let sd: LocalBox<SecurityDescriptor> = sddl_str.parse().map_err(|_| {
         DomainError::new(
             ErrorCode::ErrInternal,
-            "Failed to build owner-only SDDL for private staging directory.",
+            "Failed to build owner-only SDDL for private hub directory.",
         )
     })?;
     let dacl = sd.dacl().ok_or_else(|| {
         DomainError::new(
             ErrorCode::ErrInternal,
-            "Parsed owner-only staging SDDL did not produce a DACL.",
+            "Parsed owner-only directory SDDL did not produce a DACL.",
         )
     })?;
 
@@ -1622,7 +1793,7 @@ fn ensure_windows_private_staging_dir(parent_dir: &Dir) -> Result<Dir, DomainErr
     };
 
     wrappers::SetSecurityInfo(
-        &mut dir_file,
+        dir_file,
         SeObjectType::SE_FILE_OBJECT,
         sec_info,
         owner_arg,
@@ -1633,12 +1804,11 @@ fn ensure_windows_private_staging_dir(parent_dir: &Dir) -> Result<Dir, DomainErr
     .map_err(|_| {
         DomainError::new(
             ErrorCode::ErrInternal,
-            "SetSecurityInfo failed while restricting private staging directory DACL.",
+            "SetSecurityInfo failed while restricting private hub directory DACL.",
         )
     })?;
 
-    verify_windows_owner_only_handle(&dir_file, true)?;
-    Ok(Dir::from_std_file(dir_file))
+    verify_windows_owner_only_handle(dir_file, true)
 }
 
 /// Applies and immediately verifies a protected owner-only DACL (`D:P(A;;FA;;;<SID>)`) and

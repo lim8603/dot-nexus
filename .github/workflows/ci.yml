@@ -1,0 +1,293 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  web:
+    name: Web UI (Typecheck, Vitest, Build, Offline Audit)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run Vitest suite
+        run: npm test
+
+      - name: Build embedded production bundle
+        run: npm run build
+
+      - name: Verify offline assets and bundle size
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f dist/index.html
+          test -f dist/manifest.webmanifest
+          test -f dist/sw.js
+          python3 - <<'PY'
+          import gzip, pathlib, re, sys
+
+          dist = pathlib.Path("dist")
+          allowed_xml_ns = (
+              "http://www.w3.org/2000/svg",
+              "http://www.w3.org/1999/xhtml",
+              "http://www.w3.org/1999/xlink",
+              "http://www.w3.org/1998/Math/MathML",
+          )
+          allowed_js_literals = (
+              "https://github.com/babel/babel/blob/main/packages/babel-helpers/LICENSE",
+              "https://github.com/markedjs/marked",
+          )
+          url_re = re.compile(r"(?:https?|wss?)://[^\s\"'`<>),;]+")
+          findings = []
+          for p in sorted(dist.rglob("*")):
+              if not p.is_file():
+                  continue
+              rel = p.relative_to(dist).as_posix()
+              data = p.read_bytes()
+              gz_kb = len(gzip.compress(data)) / 1024.0
+              print(f"asset {rel}: raw={len(data)} B, gzip={gz_kb:.2f} KiB")
+              text = data.decode("utf-8", errors="ignore")
+              is_js = rel.endswith(".js")
+              for m in url_re.finditer(text):
+                  url = m.group(0)
+                  if any(url.startswith(pref) for pref in allowed_xml_ns):
+                      continue
+                  if is_js and any(url.startswith(pref) for pref in allowed_js_literals):
+                      continue
+                  findings.append(f"{rel}: {url}")
+          if findings:
+              print("Disallowed external URLs in web/dist:", file=sys.stderr)
+              for f in findings:
+                  print("  -", f, file=sys.stderr)
+              sys.exit(1)
+          print("Offline asset audit passed: 0 disallowed external URLs.")
+          PY
+
+  lint:
+    name: Rust Format & Clippy (Both Features)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (default embedded-ui)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Clippy (--no-default-features)
+        run: cargo clippy --workspace --no-default-features --all-targets --locked -- -D warnings
+
+  test-native:
+    name: Test (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x64
+            os: windows-latest
+            cross_macos_x64: false
+            run_linux_tier2_and_rss: false
+          - label: Linux x64
+            os: ubuntu-latest
+            cross_macos_x64: false
+            run_linux_tier2_and_rss: true
+          - label: macOS arm64 + x64 cross (T3)
+            os: macos-latest
+            cross_macos_x64: true
+            run_linux_tier2_and_rss: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests (default embedded-ui)
+        run: cargo test --workspace --locked
+
+      - name: Run workspace tests (--no-default-features)
+        run: cargo test --workspace --no-default-features --locked
+
+      - name: Cross-build macOS Intel (x86_64-apple-darwin)
+        if: matrix.cross_macos_x64
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add x86_64-apple-darwin
+          cargo build --release --locked --bin dot-nexus --target x86_64-apple-darwin
+          file target/x86_64-apple-darwin/release/dot-nexus | grep -q "x86_64"
+
+      - name: Verify Linux Tier 2 OS EACCES isolation & Idle Agent RSS (NFR-003, NFR-005)
+        if: matrix.run_linux_tier2_and_rss
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bin dot-nexus
+          BIN="$(pwd)/target/release/dot-nexus"
+
+          WORK_ROOT="$(mktemp -d /tmp/dot-nexus-ci-XXXXXX)"
+          chmod 0755 "$WORK_ROOT"
+          HUB_PID=""
+          AGENT_PID=""
+          cleanup() {
+            [ -n "$AGENT_PID" ] && kill -9 "$AGENT_PID" 2>/dev/null || true
+            [ -n "$HUB_PID" ] && kill -9 "$HUB_PID" 2>/dev/null || true
+            rm -rf "$WORK_ROOT"
+          }
+          trap cleanup EXIT
+
+          # 1. Tier 2 OS EACCES test (`NFR-005`, `REQ-003 R7`): start non-loopback hub (auto TLS + DB + auth.json)
+          DATA_DIR="$WORK_ROOT/.nexus"
+          BANNER_LOG="$WORK_ROOT/hub_tls.log"
+          "$BIN" hub --host 0.0.0.0 --port 0 --data-dir "$DATA_DIR" --no-mdns > "$BANNER_LOG" 2>&1 &
+          HUB_PID=$!
+
+          for _ in $(seq 1 150); do
+            if grep -q "Cluster Worker registration token" "$BANNER_LOG" && [ -f "$DATA_DIR/auth.json" ]; then
+              break
+            fi
+            sleep 0.1
+          done
+          test -d "$DATA_DIR"
+          test -f "$DATA_DIR/nexus.db"
+          test -f "$DATA_DIR/auth.json"
+          test -f "$DATA_DIR/tls/key.pem"
+          test -f "$DATA_DIR/tls/ca-key.pem"
+
+          # Verify strict POSIX modes (0700 dirs, 0600 files) and actual kernel EACCES under `nobody`.
+          stat -c '%a %n' "$DATA_DIR" "$DATA_DIR/tls" "$DATA_DIR/nexus.db" "$DATA_DIR/auth.json" "$DATA_DIR/tls/key.pem" "$DATA_DIR/tls/ca-key.pem"
+          test "$(stat -c '%a' "$DATA_DIR")" = "700"
+          test "$(stat -c '%a' "$DATA_DIR/tls")" = "700"
+          test "$(stat -c '%a' "$DATA_DIR/nexus.db")" = "600"
+          test "$(stat -c '%a' "$DATA_DIR/auth.json")" = "600"
+          test "$(stat -c '%a' "$DATA_DIR/tls/key.pem")" = "600"
+          test "$(stat -c '%a' "$DATA_DIR/tls/ca-key.pem")" = "600"
+          for target in "$DATA_DIR" "$DATA_DIR/nexus.db" "$DATA_DIR/auth.json" "$DATA_DIR/tls/key.pem" "$DATA_DIR/tls/ca-key.pem"; do
+            if sudo -u nobody test -r "$target"; then
+              echo "FAIL: separate OS user 'nobody' could read $target" >&2
+              exit 1
+            fi
+          done
+          ERR_OUT="$(sudo -u nobody cat "$DATA_DIR/nexus.db" 2>&1 || true)"
+          echo "Tier 2 OS denial output: $ERR_OUT"
+          echo "$ERR_OUT" | grep -qi "Permission denied"
+
+          kill "$HUB_PID" 2>/dev/null || true
+          wait "$HUB_PID" 2>/dev/null || true
+          HUB_PID=""
+
+          # 2. Idle `dot-nexus agent` RSS measurement (`NFR-003`: <= 20 MB = 20480 KiB)
+          RSS_DATA="$WORK_ROOT/rss-hub"
+          RSS_WT="$WORK_ROOT/rss-wt"
+          mkdir -p "$RSS_WT"
+          RSS_LOG="$WORK_ROOT/rss_hub.log"
+          "$BIN" hub --host 127.0.0.1 --port 0 --data-dir "$RSS_DATA" --no-mdns > "$RSS_LOG" 2>&1 &
+          HUB_PID=$!
+
+          for _ in $(seq 1 150); do
+            if grep -q "dnx_w_" "$RSS_LOG"; then
+              break
+            fi
+            sleep 0.1
+          done
+          HUB_URL="$(grep -oE 'http://127\.0\.0\.1:[0-9]+' "$RSS_LOG" | head -n1)"
+          ADMIN_TOK="$(grep -oE 'dnx_h_admin_[A-Za-z0-9_-]+' "$RSS_LOG" | head -n1)"
+          WORKER_TOK="$(grep -oE 'dnx_w_[A-Za-z0-9_-]+' "$RSS_LOG" | head -n1)"
+
+          "$BIN" agent \
+            --hub "$HUB_URL" \
+            --token "$WORKER_TOK" \
+            --worker-id rss-probe \
+            --adapter generic-command \
+            --worktree "$RSS_WT" \
+            --adapter-bin /bin/true > "$WORK_ROOT/agent.log" 2>&1 &
+          AGENT_PID=$!
+
+          ONLINE=0
+          for _ in $(seq 1 100); do
+            if curl -fsS -H "Authorization: Bearer $ADMIN_TOK" "$HUB_URL/api/v1/workers" | grep -q '"worker_id":"rss-probe"'; then
+              ONLINE=1
+              break
+            fi
+            sleep 0.1
+          done
+          test "$ONLINE" = "1"
+          sleep 2
+          kill -0 "$AGENT_PID"
+          VM_RSS_KB="$(awk '/^VmRSS:/ { print $2 }' "/proc/$AGENT_PID/status")"
+          echo "Measured idle Linux dot-nexus agent VmRSS: ${VM_RSS_KB} KiB (limit: 20480 KiB)"
+          test "$VM_RSS_KB" -le 20480
+
+  cross-linux-arm64:
+    name: Cross-Build Linux arm64 (aarch64-unknown-linux-gnu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install aarch64 cross-toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: Setup Rust stable with aarch64-unknown-linux-gnu
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary for Linux arm64
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+        run: |
+          cargo build --release --locked --bin dot-nexus --target aarch64-unknown-linux-gnu
+          file target/aarch64-unknown-linux-gnu/release/dot-nexus | grep -qi "aarch64"

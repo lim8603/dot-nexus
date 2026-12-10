@@ -19,7 +19,7 @@ use x509_parser::extensions::GeneralName;
 
 use crate::domain::auth::{encode_hex_lower, format_fingerprint_colon, is_loopback_host};
 use crate::infra::fs::{
-    NexusDataDir, ensure_dir_not_link, read_file_non_link_optional,
+    NexusDataDir, ensure_dir_not_link, ensure_owner_only_dir, read_file_non_link_optional,
     read_file_non_link_optional_checked, write_file_atomic_safe,
 };
 
@@ -386,13 +386,8 @@ where
         (None, None, None) => {
             let generated = generate_local_ca_and_server_cert(&required_sans)?;
 
-            std::fs::create_dir_all(&tls_dir).map_err(|_| {
-                DomainError::new(
-                    ErrorCode::ErrInternal,
-                    "Failed to create .nexus/tls directory.",
-                )
-            })?;
-            ensure_dir_not_link(&tls_dir)?;
+            ensure_owner_only_dir(data_dir.root())?;
+            ensure_owner_only_dir(&tls_dir)?;
 
             // Persist public `ca.pem`/`cert.pem` and strictly owner-only `key.pem`/`ca-key.pem` (`REQ-022 R4/R5`).
             write_file_atomic_safe(&ca_path, generated.ca_pem.as_bytes(), false)?;

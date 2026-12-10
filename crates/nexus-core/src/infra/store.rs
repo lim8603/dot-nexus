@@ -23,7 +23,8 @@ use tokio::sync::oneshot;
 use crate::domain::model::DomainEvent;
 use crate::infra::fs::{
     NexusDataDir, collect_boot_orphan_candidates_from_root, delete_attachment_file_from_root,
-    delete_room_dir_from_root, open_root_dir_handle, remove_boot_orphan_files_from_root,
+    delete_room_dir_from_root, ensure_owner_only_dir, open_root_dir_handle,
+    remove_boot_orphan_files_from_root, restrict_owner_only_file,
 };
 use crate::infra::orchestration::{take_parallel_ask_changes, track_parallel_ask_changes};
 use crate::ports::EventPublisher;
@@ -949,8 +950,11 @@ impl HubStore {
             Some(p) if !p.as_os_str().is_empty() => p,
             _ => Path::new("."),
         };
-        std::fs::create_dir_all(parent_dir).map_err(map_io_error)?;
+        if !parent_dir.exists() {
+            ensure_owner_only_dir(parent_dir)?;
+        }
         let canonical_parent = std::fs::canonicalize(parent_dir).map_err(map_io_error)?;
+        ensure_owner_only_dir(&canonical_parent)?;
 
         let canonical_db_path = match path.file_name() {
             Some(name) => canonical_parent.join(name),
@@ -966,10 +970,14 @@ impl HubStore {
         // migrations/boot recovery so no second hub can overlap with an active store or an
         // in-flight OS sweep thread (`REQ-018 R2`).
         let owner_lock = DataDirOwnerLock::try_acquire(&canonical_parent)?;
+        restrict_owner_only_file(&canonical_parent.join(".nexus.lock"))?;
 
         // Reject symlink, Windows reparse point, directory/junction, or POSIX hard-link aliases on
         // the DB file and WAL sidecars before opening SQLite (`REQ-019 R2`).
         ensure_db_and_sidecars_non_link(&canonical_db_path)?;
+        restrict_owner_only_file(&canonical_db_path)?;
+        restrict_owner_only_file(&db_sidecar_path(&canonical_db_path, "-wal"))?;
+        restrict_owner_only_file(&db_sidecar_path(&canonical_db_path, "-shm"))?;
 
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
@@ -980,6 +988,10 @@ impl HubStore {
         ensure_db_and_sidecars_non_link(&canonical_db_path)?;
         configure_connection(&conn, true)?;
         apply_migrations(&mut conn)?;
+        // Enforce owner-only OS permissions on newly created DB and WAL/SHM sidecar files (`NFR-005`).
+        restrict_owner_only_file(&canonical_db_path)?;
+        restrict_owner_only_file(&db_sidecar_path(&canonical_db_path, "-wal"))?;
+        restrict_owner_only_file(&db_sidecar_path(&canonical_db_path, "-shm"))?;
 
         let owner_root = Some((owner_lock.root_key.clone(), canonical_parent));
         Self::spawn_writer(
