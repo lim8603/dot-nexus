@@ -680,4 +680,145 @@ mod tests {
         let long_path = format!(r"\\?\C:\{}", "a".repeat(250));
         assert_eq!(to_process_cwd(Path::new(&long_path)), Path::new(&long_path));
     }
+
+    #[tokio::test]
+    async fn managed_process_executes_minimal_shell_command() {
+        use super::{ManagedProcessSpec, run_managed_process};
+        use std::ffi::OsString;
+        use std::time::Duration;
+        use tokio::sync::mpsc;
+        use tokio_util::sync::CancellationToken;
+
+        let wt = std::env::temp_dir().join(format!(
+            "dot-nexus-proc-smoke-{}",
+            nexus_protocol::new_uuid_v7()
+        ));
+        std::fs::create_dir_all(&wt).expect("create temp worktree");
+
+        #[cfg(windows)]
+        {
+            // Step A: bare tokio::process::Command (no JobObject)
+            let bare = tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::process::Command::new("cmd.exe")
+                    .args(["/C", "echo", "STEP_A_OK"])
+                    .current_dir(&wt)
+                    .output(),
+            )
+            .await
+            .expect("Step A bare cmd.exe timed out")
+            .expect("Step A bare cmd.exe spawn failed");
+            assert!(bare.status.success(), "Step A status={:?}", bare.status);
+
+            // Step B: run_managed_process with cmd.exe (JobObject + Clean Env, piped stdin)
+            let (tx_b, _rx_b) = mpsc::channel(8);
+            let mut lines_b = Vec::new();
+            let out_b = run_managed_process(
+                ManagedProcessSpec {
+                    program: OsString::from("cmd.exe"),
+                    args: vec![
+                        OsString::from("/C"),
+                        OsString::from("echo"),
+                        OsString::from("STEP_B_OK"),
+                    ],
+                    worktree_path: wt.clone(),
+                    stdin_bytes: Some(b"hello\n".to_vec()),
+                    extra_allowed_env_keys: Vec::new(),
+                    extra_env: Vec::new(),
+                    timeout: Duration::from_secs(10),
+                    max_stdout_line_bytes: None,
+                    max_stdout_total_bytes: None,
+                },
+                CancellationToken::new(),
+                &tx_b,
+                |line| {
+                    lines_b.push(line);
+                    Ok(Vec::new())
+                },
+            )
+            .await
+            .expect("Step B JobObject cmd.exe must succeed");
+            assert!(
+                out_b.status.success(),
+                "Step B stderr={}",
+                out_b.stderr_excerpt
+            );
+            assert!(
+                lines_b.iter().any(|l| l.contains("STEP_B_OK")),
+                "Step B lines={lines_b:?}"
+            );
+
+            // Step C: run_managed_process with powershell.exe (JobObject + Clean Env, piped stdin)
+            let (tx_c, _rx_c) = mpsc::channel(8);
+            let mut lines_c = Vec::new();
+            let out_c = run_managed_process(
+                ManagedProcessSpec {
+                    program: OsString::from("powershell.exe"),
+                    args: vec![
+                        OsString::from("-NoProfile"),
+                        OsString::from("-NonInteractive"),
+                        OsString::from("-InputFormat"),
+                        OsString::from("None"),
+                        OsString::from("-Command"),
+                        OsString::from("Write-Output STEP_C_OK"),
+                    ],
+                    worktree_path: wt.clone(),
+                    stdin_bytes: Some(b"hello\n".to_vec()),
+                    extra_allowed_env_keys: Vec::new(),
+                    extra_env: Vec::new(),
+                    timeout: Duration::from_secs(15),
+                    max_stdout_line_bytes: None,
+                    max_stdout_total_bytes: None,
+                },
+                CancellationToken::new(),
+                &tx_c,
+                |line| {
+                    lines_c.push(line);
+                    Ok(Vec::new())
+                },
+            )
+            .await
+            .expect("Step C JobObject powershell.exe must succeed");
+            assert!(
+                out_c.status.success(),
+                "Step C stderr={}",
+                out_c.stderr_excerpt
+            );
+            assert!(
+                lines_c.iter().any(|l| l.contains("STEP_C_OK")),
+                "Step C lines={lines_c:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let (tx, _rx) = mpsc::channel(8);
+            let mut lines = Vec::new();
+            let out = run_managed_process(
+                ManagedProcessSpec {
+                    program: OsString::from("/bin/sh"),
+                    args: vec![OsString::from("-c"), OsString::from("echo STEP_UNIX_OK")],
+                    worktree_path: wt.clone(),
+                    stdin_bytes: Some(b"hello\n".to_vec()),
+                    extra_allowed_env_keys: Vec::new(),
+                    extra_env: Vec::new(),
+                    timeout: Duration::from_secs(10),
+                    max_stdout_line_bytes: None,
+                    max_stdout_total_bytes: None,
+                },
+                CancellationToken::new(),
+                &tx,
+                |line| {
+                    lines.push(line);
+                    Ok(Vec::new())
+                },
+            )
+            .await
+            .expect("Unix managed process smoke must succeed");
+            assert!(out.status.success(), "Unix stderr={}", out.stderr_excerpt);
+            assert!(lines.iter().any(|l| l.contains("STEP_UNIX_OK")));
+        }
+
+        let _ = std::fs::remove_dir_all(&wt);
+    }
 }
