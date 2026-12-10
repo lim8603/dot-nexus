@@ -52,8 +52,8 @@
 | 6 | 시스템 아키텍처 설계서 | 필수 | Design | 2026-11-27 / Human | 핵심 컴포넌트/통신 변경 시 | `domain_model.md` + `tech_stack.md` + `adr_registry.md` + 관련 ADR | 완료 | `v1.9 Approved` — `ADR-001`~`006` (실용적 헥사고날 + `HubStore`, `REQ-002`~`010` 보완), 5개 Bounded Context |
 | 7 | API 명세서 | 필수 | Design | 2026-11-27 / Human | HTTP/WS/MCP 계약 변경 시 | `interface_contract.md` | 완료 | `v1.9 Approved` — HTTPS/WSS·3계층 RBAC·`mission_task_outcome` 통일 판정·`DispatchFence`+`WorkerOutboundGate`·MCP 15툴 |
 | 8 | DB 설계서 | 필수 | Design | 2026-11-27 / Human | SQLite 스키마 변경 시 | `data_model.md` | 완료 | `v1.8 Approved` — SQLite WAL 20개 테이블(`mission_task_outcome`·`task_revision`·`uq_worker_runs_ambient_dedup`) |
-| 9 | 테스트 시나리오 | 필수 | Verify | 2026-11-24 / Human | 핵심 품질 요구 변경 시 | `test_strategy.md` | 미수집 | 크로스 OS·폐쇄망·FIFO 락·루프 방지·권한 경계 시나리오 |
-| 10 | 테스트 케이스 | 권장 | Verify | 2026-11-24 / Human | 검증 범위 변경 시 | `test_case.md` | 미수집 | 자동화 테스트 + 수동 스모크 체크 병행 |
+| 9 | 테스트 시나리오 | 필수 | Verify | 2026-11-24 / Human | 핵심 품질 요구 변경 시 | `test_strategy.md` | 완료 | `v1.0` 수립(`TS-001`~`010`, `FR`/`NFR` 추적 표, `TASK-015`) |
+| 10 | 테스트 케이스 | 권장 | Verify | 2026-11-24 / Human | 검증 범위 변경 시 | `test_case.md` | 완료 | `v1.0` 수립(`TC-001`~`010`, `EV-001`~`005` 연결, `TASK-015`) |
 | 11 | 릴리즈 노트 | 필수 | Deliver | 2026-11-24 / Human | 릴리즈 시마다 | `release_note.md` | 미수집 | 오픈소스 공개 릴리즈 필수 |
 | 12 | 운영서 | 필수 | Deliver | 2026-11-24 / Human | 배포/보안/네트워크 정책 변경 시 | `operation_guide.md` | 미수집 | 폐쇄망 설치, 토큰/권한/방화벽, `.nexus/` 백업·복구 |
 | 13 | 사용자 메뉴얼 | 필수 | Deliver | 2026-11-24 / Human | CLI/Web UI/어댑터 사용법 변경 시 | `user_manual.md` | 미수집 | 10초 시작 가이드, MCP·에이전트·어댑터 설정 |
@@ -82,7 +82,7 @@
 | 시스템 아키텍처 설계서 / API 명세서 | Hub-Agent-MCP 프로토콜 계약(추후 LAN 모바일/태블릿 확장 고려), Human/Worker 자격 증명 분리, CLI 어댑터 트레이트, 동적 지휘자·FIFO 락·스레드 오케스트레이터 | 분석 + 설계 | Joint | High | 완료 (`ADR-001`~`006`, `domain_model.md`, `interface_contract.md`) |
 | DB 설계서 | SQLite 테이블 스키마(방, 스레드, 미션, 메시지, 첨부, 워커, 실행 이력, 락+FIFO 큐, 핸드오프, 스킬) 및 WAL/마이그레이션 전략 | 분석 + 설계 | AI | Medium | 완료 (`data_model.md`) |
 | 화면설계서 | 내장 초경량 Web UI 3단 레이아웃, 4모드 입력창, 스레드/이력/스킬 뷰, 토큰 로그인 진입 및 PWA | 분석 + 질문 | Joint | Medium | 완료 (`ui_spec.md`) |
-| 테스트 시나리오 | 폐쇄망(외부 요청 0건, 범용 어댑터 종단), 크로스 OS(Win/Linux), 토큰/Human 권한 분리, FIFO 락 승격·재기동 정리, 턴 예산/Kill Switch, 핸드오프 재시도 검증 기준 | 분석 | AI | Medium | 미수집 |
+| 테스트 시나리오 | 폐쇄망(외부 요청 0건, 범용 어댑터 종단), 크로스 OS(Win/Linux/macOS), 토큰/Human 권한 분리, FIFO 락 승격·재기동 정리, 턴 예산/Kill Switch, 핸드오프 재시도 검증 기준 | 분석 | AI | Medium | 완료 (`test_strategy.md`, `test_case.md`, `verification_evidence.md` v1.0) |
 | 운영서 / 사용자 메뉴얼 / README | 설치 바이너리 배포 포맷, OS 서비스(systemd/Windows) 등록법 *(라이선스 `MIT OR Apache-2.0` 파일 생성 완료)* | 질문 + 분석 | Joint | Low | 미수집 |
 
 ### 수집 상태 판단 기준

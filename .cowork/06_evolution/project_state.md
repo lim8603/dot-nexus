@@ -19,21 +19,21 @@
 | 현재 Phase | Build |
 | 활성 Intent | `INT-001` |
 | 활성 Milestone | `MS-4` 진행 중 (`v0.1` 완성 — `TASK-013`~`TASK-015`) |
-| 활성 Task | `TASK-014` `Done` — `REQ-085` 통과 권고(0/0/1) 수락 및 Minor R1 보완 완료. 다음 `TASK-015` 착수 대기(`T3` 도래) |
+| 활성 Task | `TASK-015` `In Progress` — `v0.1` 폐쇄망 종단 E2E·Tier 2 ACL 보강·CI/릴리즈 워크플로(`T3`)·검증 문서 작성 및 Win 로컬 검증 완료; 커밋·푸시 후 원격 CI 실실행(`GAP-001`)·`REQ-086` 리뷰 대기 |
 | 상태 | Green |
 | 대화 언어 | 한국어 |
 | 작업 문서 언어 | 한국어 |
 | 공식 산출물 문서 언어 | 영어 (소스코드·주석 영어) |
-| 마지막 갱신일 | 2026-12-09 |
+| 마지막 갱신일 | 2026-12-10 |
 | 마지막 갱신자 | AI |
 | 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-12-08_001.md` |
 
 ### 한 줄 상태
-- **`TASK-014` 완료(`Done`).** `REQ-085` 재검증에서 통과 권고(Critical 0 · Major 0 · Minor 1 · 기준점 `a329267` 전진)를 받아 Minor R1까지 즉시 보완·검증했다(Web Vitest 46/46 · `web/dist/` JS 56.21 kB gzip · 양 feature Rust 297/297 · Clippy 경고 0건). 다음 작업은 `MS-4` 마지막 태스크이자 `v0.1` 릴리즈 게이트인 `TASK-015`다(**이월 트리거 `T3` 도래**).
+- **`TASK-015` 진행 중 (`In Progress` · `v0.1` 릴리즈 게이트 · `T3`).** `.nexus/`·`nexus.db` Tier 2 소유자 전용 OS 권한(`0700`/`0600`·Windows Protected Owner-Only DACL) 보강, 실제 단일 바이너리 폐쇄망 E2E 스위트(`crates/nexus-cli/tests/airgapped_v01_e2e.rs` 5종), `.github/workflows/{ci,release}.yml`(`T3` `macos-latest` 포함 5타깃), `.cowork/05_verification/{test_strategy,test_case,verification_evidence}.md` 작성을 마쳤고 로컬 Windows 검증을 통과했다(양 feature Rust 302/302 · `fmt`/`clippy --locked` 0경고 · Web Vitest 46/46 · 릴리즈 23.47 MB · 589 ms 기동 · 유휴 `agent` WorkingSet 11.45 MB / Private 2.11 MB). 커밋·푸시 후 원격 GitHub Actions CI 실실행(`GAP-001`)과 `Codex Sage` 독립 리뷰(`REQ-086`)가 다음 관문이다.
 
 ### 현재 작업 스트림
-- **`MS-3` (`v0.1` 에이전트) 완료:** `TASK-009`(`WS /ws/worker` + `dot-nexus agent` 데몬) `Done` → `TASK-010`(`AgentAdapter` 5종 + 프로세스/워크트리 격리) `Done` → `TASK-011`(`dot-nexus mcp` stdio 서버 + 10종 MCP 툴) `Done` → `TASK-012`(2단계 원자적 컨텍스트 핸드오프 + UI/CLI 연계) `Done` (`REQ-080` 0/0/0 사인오프). 다음 스트림: **`MS-4` (`v0.1` 완성 — `TASK-013`~`TASK-015`)**.
-- **운영 방식:** 1인(`lim8603`, `solo`) + `dot-probe`(`PROP-006`) 준용 메인 작업 AI 세션 및 독립 리뷰 AI 세션(`../dot-nexus-review`, `review.py`). **`TASK-014`부터 메인 개발은 Antigravity(`dot-nexus`, `60bd76ea-b4d5-4f0c-ab06-4ba006aed071`), 독립 리뷰(`Sage`)는 Codex(`dot-nexus-review`, `51ef4398-d999-4913-a1fc-60a2d728329e`, `"dot-nexus · 리뷰 세션 브리핑"`)가 맡는다.** Task 단위 완료 시마다 분리 커밋·푸시 → `REQ-NNN` 발행 → Orca(`orca.exe orchestration send`)로 독립 리뷰 요청·응답 수신 → `review.py pull` 반입 → 반영/재검증 사이클 적용.
+- **`MS-3` (`v0.1` 에이전트) 완료:** `TASK-009`~`TASK-012` `Done` (`REQ-080` 0/0/0 사인오프). 현재 스트림: **`MS-4` (`v0.1` 완성 — `TASK-013`~`TASK-014` `Done`, `TASK-015` `In Progress`)**.
+- **운영 방식:** 1인(`lim8603`, `solo`) + `dot-probe`(`PROP-006`) 준용 메인 작업 AI 세션 및 독립 리뷰 AI 세션(`../dot-nexus-review`, `review.py`). **메인 개발은 Antigravity(`dot-nexus`), 독립 리뷰(`Sage`)는 Codex(`dot-nexus-review`, `orca_session_id:bd1c1192-dd26-4ccd-8e2a-1871af7bf41b`)가 맡는다.** Task 단위 완료 시마다 분리 커밋·푸시 → `REQ-NNN` 발행 → Orca(`orca.exe orchestration send`)로 독립 리뷰 요청·응답 수신 → `review.py pull` 반입 → 반영/재검증 사이클 적용.
 
 ---
 
@@ -43,14 +43,17 @@
 |---|---|---|---|---|---|
 | `TASK-012` | 2단계 원자적 컨텍스트 핸드오프(`generation` 귀속 · `turn_count_in_gen` 초기화 · ACK 멱등 재응답 · `.cowork/` 연계) 구현 | AI | Done | 2026-12-08 | `REQ-080` 통과 권고(0/0/0 · 기준점 `717bb08` 전진 · Rust 292/292 · Web 32/32 · 양 feature `fmt`/`clippy` 경고 0건) 수락 및 `MS-3` 완료 |
 | `TASK-013` | 스레드 기반 `개별 응답(Parallel Ask)` · 전 경로 `BlindGuard`(프롬프트/REST/MCP/WS) · MCP 스레드 2종 툴(`list_threads`/`read_thread`) 구현 | AI | Done | 2026-12-09 | `REQ-082` 지적 0건 통과 및 보고서 `review_2026-12-08_008.md`(`f7ba93d`) 반입·수락 완료 |
-| `TASK-014` | 워커 업무 이력(`worker_runs`) 조회 API 및 Web UI 워커 이력 드로어(`SCR-004`) · 모바일 반응형(`SCR-005`) 구현 | AI | Done | 2026-12-09 | `REQ-085` 통과 권고(0/0/1 · 기준점 `a329267` 전진 · `e224cb3`) 수락 및 Minor R1 보완 완료(Vitest 46/46 · `web/dist/` JS 56.21 kB gzip · 양 feature Rust 297/297 · Clippy 경고 0건). 다음 `TASK-015`(`T3` 도래) 착수 대기 |
+| `TASK-014` | 워커 업무 이력(`worker_runs`) 조회 API 및 Web UI 워커 이력 드로어(`SCR-004`) · 모바일 반응형(`SCR-005`) 구현 | AI | Done | 2026-12-09 | `REQ-085` 통과 권고(0/0/1 · 기준점 `a329267` 전진 · `e224cb3`) 수락 및 Minor R1 보완·푸시(`84f1828`) 완료 |
+| `TASK-015` | `v0.1` 폐쇄망 종단 검증 · Tier 2 OS 접근 거부 · Win/Linux(`x64`/`arm64`)/macOS(`aarch64`/`x86_64`) CI·릴리즈 게이트(`T3`) | Joint | In Progress | 2026-12-10 | 로컬 Win 검증(Rust 302/302 양 feature · Web 46/46 · E2E 5/5 · 릴리즈 23.47 MB · 589 ms 기동 · 유휴 RSS 11.45 MB / Private 2.11 MB) 완료. 커밋·푸시 후 원격 CI 실행(`GAP-001`) · `REQ-086` 독립 리뷰 · 원격 브라우저 스모크(`GAP-002`) 결정 |
 
 ---
 
 ## 다음 시작점
 
-1. **`TASK-014` 마감 커밋·푸시 후 `TASK-015`(`v0.1` 폐쇄망 종단 검증 · 크로스 플랫폼 CI/릴리즈 게이트) 착수 — 이월 트리거 `T3`(macOS `macos-latest` CI·릴리즈 매트릭스) 도래.** `TASK-014`는 `REQ-083`~`085`를 거쳐 통과 권고(0/0/1) 수락 및 Minor R1 보완까지 마쳤다(Web Vitest 46/46, `web/dist/` JS 56.21 kB gzip · CSS 4.00 kB gzip · 외부 URL 0건, 빈 캐시 오프라인 SW 시뮬레이션 통과, 양 feature Rust 297/297 · `fmt`/`clippy` 경고 0건; 실제 브라우저 조작 및 실기기 모바일 PWA 설치는 미확인). 기존 `my_state.md` 변경은 보존했다.
-2. **리뷰 왕복 자동화(Orca):** `REQ-NNN` 커밋·푸시 후 활성 리뷰어 세션(`orca_session_id:51ef4398-d999-4913-a1fc-60a2d728329e`, `dot-nexus-review` `sage/reviews`, Codex)에게 `orca.exe orchestration send --to "orca_session_id:51ef4398-d999-4913-a1fc-60a2d728329e" --type question --body-file <파일>`로 리뷰를 요청하고, 응답 수신 후 `uv run --no-project python .cowork/tools/review.py pull`로 보고서를 반입한다.
+1. **Human 승인 후 `TASK-015` 분리 커밋·원격 푸시 → GitHub Actions CI 실실행(`GAP-001`) 및 `REQ-086` 독립 리뷰 요청:**
+   - 소스/테스트/CI 커밋(`fs.rs`, `store.rs`, `tls.rs`, `nexus-cli/Cargo.toml`, `Cargo.lock`, `airgapped_v01_e2e.rs`, `.github/workflows/{ci,release}.yml`)과 `.cowork/` 문서 커밋(`test_strategy.md`, `test_case.md`, `verification_evidence.md`, `deliverable_plan.md`, `task_registry.md`, `project_state.md`)을 분리 커밋·푸시하고, `ubuntu-latest`/`windows-latest`/`macos-latest`(`aarch64`+`x86_64` cross)/`aarch64-unknown-linux-gnu` CI 통과를 실측 확인한다(`GAP-001` 해소). 기존 `my_state.md` 변경은 그대로 보존한다.
+2. **리뷰 왕복 자동화(Orca):** `REQ-086` 커밋·푸시 후 활성 리뷰어 세션(`orca_session_id:bd1c1192-dd26-4ccd-8e2a-1871af7bf41b`, `dot-nexus-review` `sage/reviews`, Codex)에게 `orca.exe orchestration send --to "orca_session_id:bd1c1192-dd26-4ccd-8e2a-1871af7bf41b" --type question --body-file <파일>`로 리뷰를 요청하고, 응답 수신 후 `uv run --no-project python .cowork/tools/review.py pull`로 보고서를 반입한다.
+3. **수동 검증 공백(`GAP-002`):** `verification_evidence.md`의 `GAP-002`(LAN 원격 브라우저 CA 신뢰 로그인 · 실기기 모바일 PWA 설치 · 멀티 디바이스 mDNS)는 Human이 직접 스모크하거나 예외 승인 후 `v0.1` 게이트를 마감한다.
 
 ### 이번 작업에서 다음에 읽을 문서
 
@@ -68,7 +71,7 @@
 |---|---|---|---|---|
 | T1 | CLI(`codex`, `gemini`, `agy`) 및 로컬 LLM 실기기 실측. 이 PC의 `agy.exe`는 확인했고 실행·세션 재개 실측은 대기 중 | 대상 CLI 설치 머신 또는 로컬 LLM(Ollama/vLLM) 테스트 환경 확보 시 | `RSK-001`, `DEP-001` | `session_2026-11-25_001.md` |
 | T2 | **[완료 — 2026-11-29]** `nexus-core`/`nexus-cli` `default = ["embedded-ui"]` Cargo feature 분리 및 `web/dist` 부재 시 `--no-default-features` 독립 빌드·테스트 검증 완료 (`TASK-005`) | 해소 완료 | `TASK-005`, `ADR-001`, `FR-013`, `B2` | `session_2026-11-27_001.md` |
-| T3 | GitHub Actions `macos-latest` CI·릴리즈 매트릭스(`aarch64-apple-darwin` 네이티브 빌드·테스트 및 `x86_64-apple-darwin` 교차 빌드·릴리즈 아티팩트 검증) 구성 | `TASK-015`(`v0.1` 크로스 플랫폼 CI·릴리즈 게이트) 착수 시 | `TASK-015`, `NFR-004`, `RSK-004`, `DEC-020` | 2026-11-28 Human 요청 |
+| T3 | **[구현 완료 · CI 실실행 대기 — 2026-12-10]** GitHub Actions `macos-latest` CI·릴리즈 매트릭스(`aarch64-apple-darwin` 네이티브 빌드·테스트 및 `x86_64-apple-darwin` 교차 빌드·릴리즈 아티팩트 검증)를 `.github/workflows/{ci,release}.yml`에 구성 완료; 원격 푸시 후 CI 초록 확인(`GAP-001`) 대기 | `TASK-015` 원격 CI 실실행(`GAP-001`) | `TASK-015`, `NFR-004`, `RSK-004`, `DEC-020` | 2026-11-28 Human 요청 |
 
 **백로그 (B) — 지금 당장 처리하지 못했거나 새로 떠올라 쌓아둔 일**
 
@@ -138,6 +141,7 @@
 
 | 파일 | 변경 요약 | 관련 작업 |
 |---|---|---|
+| `crates/nexus-core/src/infra/{fs.rs,store.rs,tls.rs}`, `crates/nexus-cli/{Cargo.toml,tests/airgapped_v01_e2e.rs}`, `Cargo.lock`, `.github/workflows/{ci.yml,release.yml}`, `.cowork/05_verification/{test_strategy.md,test_case.md,verification_evidence.md}`, `deliverable_plan.md`, `task_registry.md`, `project_state.md` | `TASK-015` **`In Progress`** (`T3` 포함): `.nexus/` 루트·`tls/`·`nexus.db`·`-wal`/`-shm`·`.nexus.lock` Tier 2 소유자 전용 OS 권한(`0700`/`0600` · Windows Protected Owner-Only DACL) 강제, 실제 `dot-nexus` 바이너리 폐쇄망 E2E 스위트 5종(`NFR-001`/`002`/`003`/`005`/`006`), Win/Linux(`x64`/`arm64`)/macOS(`aarch64`/`x86_64`) CI(Linux `nobody` `EACCES`·유휴 RSS 실측 포함) 및 5타깃 릴리즈 워크플로, `v0.1` 검증 문서 3종(`TS-001`~`010`, `TC-001`~`010`, `EV-001`~`005`, `GAP-001`~`003`) 수립 — 양 feature Rust **302/302** · `fmt`/`clippy --locked` 경고 0건 · Web Vitest **46/46** · 릴리즈 **23.47 MB** · **589 ms** 기동 · 유휴 `agent` WorkingSet **11.45 MB** (Private **2.11 MB**) | `MS-4` · `TASK-015` (`In Progress`) |
 | `crates/nexus-protocol/src/types.rs`, `crates/nexus-core/src/{domain/model.rs,infra/orchestration.rs,service/{auth.rs,dispatch.rs,orchestrator.rs,room.rs,worker.rs},transport/{http.rs,ws.rs}}`, `crates/nexus-core/tests/worker_run_history.rs`, `web/{index.html,public/{manifest.webmanifest,sw.js},src/{types.ts,lib/{api.ts,workerRuns.ts,__tests__/worker_runs_and_pwa.test.ts},state/store.ts,components/{WorkerRunsDrawer.tsx,WorkersPanel.tsx,Workspace.tsx},styles/app.css},dist/*}`, `interface_contract.md`, `review_2026-12-08_008.md`, `task_registry.md`, `project_state.md` | `TASK-014` **`Review`** (`REQ-082` 보고서 반입 마감 + 워커 이력 API & `SCR-004`/`SCR-005` 구현): `GET /api/v1/workers/{worker_id}/runs`(최신순 키셋 페이지네이션·`status`/`room_id`/`hide_no_reply` 필터·`trigger_message_seq_id`/`result_message_seq_id`·불변 모델/토큰/소요시간·타 워커 블라인드 `open` `parallel_ask` 행 및 커서 프로빙 차단 `BlindGuard` `R8`), `DomainEvent::WorkerRunUpdated(Box<WorkerRunDto>)` 박싱, Web UI `WorkerRunsDrawer`(실시간 `worker_run.updated` 필터 동기화·원문/결과 백필 점프·스레드 열기·`authGeneration`/`401` 강제 로그아웃 격리), `< 1024px` 컴팩트 헤더 메뉴·하단 3탭 배지·`safe-area`/`100dvh`·PWA `sw.js` `navigate` 폴백 수정 — 양 feature `fmt`/`clippy --locked` 경고 0건 · **Rust 297/297** · **Web Vitest 40/40** · `web/dist/` JS **55.04 kB gzip** | `MS-4` · `TASK-014` (`Review`) |
 | `crates/nexus-protocol/src/{types.rs,ws.rs}`, `crates/nexus-core/src/{domain/model.rs,infra/{fs.rs,store.rs},service/{auth.rs,dispatch.rs,handoff.rs,room.rs,worker.rs},state.rs,transport/{http.rs,ws.rs}}`, `crates/nexus-core/tests/{context_handoff_protocol.rs,worker_ws_protocol.rs}`, `crates/nexus-agent/src/{adapter.rs,adapters/{mod.rs,claude_code.rs,codex.rs,gemini.rs,generic_command.rs,openai_compatible.rs},daemon.rs,handoff.rs,lib.rs}`, `crates/nexus-agent/tests/context_handoff_e2e.rs`, `crates/nexus-cli/src/main.rs`, `web/src/{types.ts,lib/{api.ts,guardrails.ts,__tests__/coordination_panels.test.ts},state/store.ts,components/WorkersPanel.tsx}`, `web/dist/*`, `data_model.md`, `interface_contract.md`, `milestone_registry.md`, `task_registry.md`, `review_2026-12-07_{001,002}.md`, `review_2026-12-08_{001..006}.md` | `TASK-012` **`Done` · `MS-3` 완료** (`REQ-080` 통과 권고 0/0/0 · 기준점 `717bb08` 전진 · `REQ-073`~`080` 전수 해소): 2단계 원자적 컨텍스트 핸드오프(`generation` 귀속 · `turn_count_in_gen` 초기화 · ACK 멱등 재응답 · `.cowork/` 연계 · 5종 어댑터 핸드오프/비영속 옵션 격리 · `DispatchFence -> WorkerOutboundGate -> HubStore` 직렬화 · HTTP 취소 안전 소유 태스크 + SQLite `post_commit` 순서 발행 + 롤백 쓰기 백오프/보류 큐 원자 게이트 · Web UI 컨텍스트 게이지/핸드오프 버튼 및 `dot-nexus admin handoff` CLI) — 양 feature `fmt`/`clippy --locked` 경고 0건(MSRV `1.85.0`) · **Rust 292/292** · **Web Vitest 32/32** · `web/dist/` **53.53 kB gzip** | `MS-3` · `TASK-012` (`Done`) |
 | `crates/nexus-mcp/src/{client.rs,lib.rs,server.rs,session.rs,tools.rs}`, `crates/nexus-mcp/tests/mcp_server_e2e.rs`, `crates/nexus-cli/{src/main.rs,tests/mcp_cli_stdio_e2e.rs}`, `crates/nexus-core/src/{ports/clock.rs,service/lock.rs,infra/store.rs}`, `ADR-004`, `interface_contract.md` | `TASK-011` **`Done`** (`REQ-072` 통과 권고 0/0/1 · 기준점 `2ace692` 전진 · Minor R1 즉시 보완 `0c11d8f`; `REQ-056`~`072` 전수 해소): `dot-nexus mcp` stdio JSON-RPC 2.0 서버 + 내부 `WS /ws/worker` 하트비트 + `v0.1` 기본 10종 MCP 툴(Bounded Wait + `lease_id`), 3단계 전달 확인(`Pending(0)/Publishing(1)/Published(2)` + `remaining_ttl_ms` 단조 기한), 전용 OS 스레드 `SyncStdoutWriter` 2단계 쓰기 + 락 보유 프레임 한정 실시간 `stalled_newline_abort` + 완료 통지 우선 채택·EOF 대기, `PublishFinalizerPool`(개별 시도 64 cap · 3:1 가중 공정 · 취소 엔트리 교체 · 401 시 `TokenRevalidateSignal` 유한 버퍼 32 + `send_ws_msg_interruptible` 즉시 반열림 재연결 · 엔트리당 인증 복구 상한 2회), 양 feature `fmt`/`clippy --locked` 경고 0건 · **Rust 251/251 통과** | `MS-3` · `TASK-011` (`Done`) |
