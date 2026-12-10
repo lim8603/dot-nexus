@@ -954,7 +954,6 @@ impl HubStore {
             ensure_owner_only_dir(parent_dir)?;
         }
         let canonical_parent = std::fs::canonicalize(parent_dir).map_err(map_io_error)?;
-        ensure_owner_only_dir(&canonical_parent)?;
 
         let canonical_db_path = match path.file_name() {
             Some(name) => canonical_parent.join(name),
@@ -966,10 +965,11 @@ impl HubStore {
             }
         };
 
-        // Acquire OS-level + in-process exclusive ownership BEFORE opening SQLite or running
-        // migrations/boot recovery so no second hub can overlap with an active store or an
-        // in-flight OS sweep thread (`REQ-018 R2`).
+        // Acquire OS-level + in-process exclusive ownership BEFORE mutating directory ACLs,
+        // opening SQLite, or running migrations/boot recovery so a rejected contender cannot
+        // disturb an active store or an in-flight OS sweep thread (`REQ-018 R2`, `NFR-005`).
         let owner_lock = DataDirOwnerLock::try_acquire(&canonical_parent)?;
+        ensure_owner_only_dir(&canonical_parent)?;
         restrict_owner_only_file(&canonical_parent.join(".nexus.lock"))?;
 
         // Reject symlink, Windows reparse point, directory/junction, or POSIX hard-link aliases on
