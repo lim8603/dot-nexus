@@ -12,7 +12,7 @@
 | 관련 Milestone | `MS-1`, `MS-2`, `MS-3`, `MS-4` (`v0.1` 릴리즈 범위) |
 | 관련 Requirement Spec | `02_project_definition/requirement_spec.md` |
 | 관련 Verification Evidence | `verification_evidence.md` |
-| 버전 | v1.1 (`TASK-015`, 2026-12-10) |
+| 버전 | v1.2 (`TASK-015`, 2026-12-10) |
 
 ---
 
@@ -61,7 +61,7 @@
 
 | 요구사항 ID | 요구사항 요약 | 관련 테스트 시나리오 | 관련 테스트 케이스 | 최신 결과 / 근거 | 검증 상태 | 비고 |
 |---|---|---|---|---|---|---|
-| `FR-001` | 단일 바이너리 실행 모드(`up`/`hub`/`agent`) · 기본 바인딩 · 인증 | `TS-001`, `TS-009` | `TC-001`, `TC-008` | `EV-001`, `EV-003`, Pass | Covered | 양 feature 통과 |
+| `FR-001` | 단일 바이너리 실행 모드(`up`/`hub`/`agent`) · 기본 바인딩 · 인증 | `TS-001`, `TS-009` | `TC-001`, `TC-008` | `EV-001`, `EV-003`, Pass | Covered | 양 feature 통과 (`--no-default-features` `rust-embed` 0건 + `GET /` 404 JSON 검증 포함) |
 | `FR-002` | 방 기반 실시간 메시징 및 SQLite 영속 공유 | `TS-003`, `TS-006` | `TC-002`, `TC-005` | `EV-001`, `EV-003`, Pass | Covered | |
 | `FR-003` | 로컬 파일·미디어 스트리밍 업/다운로드(Range) 및 XSS/경로이탈 차단 | `TS-003` | `TC-002`, `TC-005` | `EV-001`, `EV-003`, Pass | Covered | |
 | `FR-004` | 동적 지휘자 지정·위임 및 권한 경계 | `TS-005` | `TC-004` | `EV-001`, Pass | Covered | `leader_budget_killswitch` |
@@ -77,9 +77,9 @@
 | `FR-016` | 워커 업무 이력(`worker_runs`) 조회 및 `SCR-004` 드로어 | `TS-008` | `TC-005`, `TC-006` | `EV-001`, `EV-002`, `EV-003`, Pass | Covered | `worker_run_history` + Vitest + `nfr002` |
 | `FR-019` | 다중 Human 개별 토큰 · 실용 협업형 RBAC · 접속자 Presence | `TS-002` | `TC-002` | `EV-001`, `EV-002`, Pass | Covered | |
 | `NFR-001` | 외부 의존성 0개 단일 바이너리 10초 이내 기동 | `TS-001` | `TC-001` | `EV-003`, `EV-004`, Pass | Covered | 릴리즈 23.47 MB · 589 ms 기동 |
-| `NFR-002` | 폐쇄망(외부 요청 0건) `US-001`~`US-007` 범용 어댑터 종단 동작 | `TS-001`, `TS-006` | `TC-001`, `TC-005` | `EV-002`, `EV-003`, Pass | Covered | 외부 URL 0건 + 전체 offline E2E 통과 |
+| `NFR-002` | 폐쇄망(외부 요청 0건) `US-001`~`US-007` 범용 어댑터 종단 동작 | `TS-001`, `TS-006` | `TC-001`, `TC-005` | `EV-002`, `EV-003`, Partial | Partial | 루프백 실제 바이너리 E2E(블라인드 공개 전 비가시성 포함)·정적 번들 외부 URL 0건은 Pass; 외부망 격리 환경의 브라우저·전 프로세스 DNS/아웃바운드 요청 계측은 `GAP-002` |
 | `NFR-003` | 유휴 `dot-nexus agent` RSS `<= 20 MB`, 동시 워커 `>= 20` | `TS-010` | `TC-007` | `EV-003`, `EV-004`, Pass | Covered | Win 유휴 11.45 MB(Private 2.11 MB), Linux CI `VmRSS 10,704 KiB`(`48535309179`), 24워커 통과 |
-| `NFR-004` | Win(`x64`)/Linux(`x64`/`arm64`)/macOS(`aarch64`/`x86_64`) CI·릴리즈(`T3`) | `TS-010` | `TC-010` | `EV-005`, Partial | Partial | 6개 CI 잡 개별 통과(`48535309179`/`48532932721`) + Release 3/5(`48519198914`); `d013537` 동시 6/6 및 5타깃 드라이런은 한도 차단(`GAP-001`) |
+| `NFR-004` | Win(`x64`)/Linux(`x64`/`arm64`)/macOS(`aarch64`/`x86_64`) CI·릴리즈(`T3`) | `TS-010` | `TC-010` | `EV-005`, Partial | Partial | 6개 CI 잡 개별 통과(`48535309179`/`48532932721`) + Release 3/5(`48519198914`); `699ab75` 동시 6/6·5타깃 드라이런은 한도 차단(`GAP-001`), 이기종 OS 혼합 연동은 `GAP-002` |
 | `NFR-005` | 자동 TLS CA 신뢰 HTTPS/WSS 로그인(`R9`) · Tier 2 OS 접근 거부(`R7`) · XSS/경로이탈 | `TS-009` | `TC-008` | `EV-003`, `EV-005`, Pass | Partial | 자동화 TLS/WSS·Win DACL·Linux `nobody` `EACCES`(`48535309179`) 통과; 원격 브라우저 수동 CA 신뢰(`GAP-002`) 대기 |
 | `NFR-006` | 강제 종료 후 재기동 시 WAL 무손실 · 만료 락/고아 FIFO 대기자 100% 정리 | `TS-010` | `TC-009` | `EV-003`, Pass | Covered | 실제 `kill` + 11s 후 재기동 통과 |
 

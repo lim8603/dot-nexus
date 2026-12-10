@@ -12,7 +12,7 @@
 | 관련 Milestone | `MS-1`~`MS-4` (`v0.1` 릴리즈 게이트) |
 | 관련 Test Strategy | `test_strategy.md` |
 | 관련 Verification Evidence | `verification_evidence.md` |
-| 버전 | v1.1 (`TASK-015`, 2026-12-10) |
+| 버전 | v1.2 (`TASK-015`, 2026-12-10) |
 
 ---
 
@@ -50,7 +50,7 @@
 | 1 | `dot-nexus up --host 127.0.0.1 --port 0 --data-dir <tmp> --no-mdns` 기동 | 신규 빈 `--data-dir` | 10초 이내 리슨 URL·초기 Admin/Worker 토큰 출력 및 `GET /api/v1/health` `200 OK` |
 | 2 | 미인증 상태로 `/api/v1/rooms`, `/api/v1/workers`, `/api/v1/locks` 호출 | 인증 헤더·쿠키 없음 | 모두 `401 Unauthorized` 반환 |
 | 3 | 초기 Admin 토큰으로 `POST /api/v1/auth/login` 호출 | `dnx_h_admin_...` | `200 OK`, `Set-Cookie`에 `HttpOnly; SameSite=Strict` 포함 |
-| 4 | `/`, `/manifest.webmanifest`, `/sw.js`, `/assets/*` 전체 응답 본문 스캔 | 내장 정적 자산 | 비허용 외부 `http(s)://`/`ws(s)://` URL 0건 |
+| 4 | `/`, `/manifest.webmanifest`, `/sw.js`, `/assets/*` 전체 응답 본문 스캔 (`default`), 또는 `--no-default-features`에서 `GET /` 호출 | 내장 정적 자산 / 비활성 UI | `default`: 비허용 외부 `http(s)://`/`ws(s)://` URL 0건; `--no-default-features`: `rust-embed` 0건 및 `404 ERR_NOT_FOUND` JSON 반환 |
 
 #### 후행 조건
 - 임시 프로세스 종료 및 `--data-dir` 정리.
@@ -178,11 +178,11 @@
 | --- | --- | --- | --- |
 | 1 | `dot-nexus hub` + `agent` 2대(`alpha`, `beta`) + `mcp`(`mcp-peer`) 기동 | `--adapter generic-command --generic-durable-sessions` | 3개 워커 모두 `/api/v1/workers` 온라인 확인 |
 | 2 | MCP `acquire_lock`/`release_lock` 및 `@alpha` 멘션 메시지 게시 | `robot-rig`, `@alpha ...` | 락 획득/반납 성공, `alpha` 응답 게시 및 `/api/v1/workers/alpha/runs` `succeeded` 기록 |
-| 3 | 블라인드 `Parallel Ask` 스레드 생성 (`alpha`, `beta`) | `kind="parallel_ask"`, `blind_mode=true` | 양쪽 답변 수집 완료 후 `status="completed"` 일괄 공개 |
+| 3 | 블라인드 `Parallel Ask` 스레드 생성 (`alpha` 지연, `beta` 우선 완료) | `kind="parallel_ask"`, `blind_mode=true` | `beta` 완료·`status="open"` 시점에 타 워커(`mcp-peer`) `read_thread`에서 미공개 워커 응답 0건(`BlindGuard`), `alpha` 완료 후 `status="completed"` 일괄 공개 |
 | 4 | `POST /api/v1/workers/alpha/handoff` 호출 | Admin 토큰 | 2단계 원자 핸드오프(`HANDOFF_READY` + fresh `session_handle`) 후 `active_generation >= 2` |
 
 #### 후행 조건
-- 모든 자식 프로세스 및 임시 디렉터리 정리.
+- 모든 자식 프로세스 및 임시 디렉터리 정리. 실제 외부망 격리 환경의 브라우저·전 프로세스 DNS/아웃바운드 요청 0건 계측은 `GAP-002`로 추적.
 
 ---
 
@@ -305,9 +305,9 @@
 
 | Step | 동작 | 입력 데이터 | 기대 결과 |
 | --- | --- | --- | --- |
-| 1 | 방·메시지·첨부파일 생성 및 `ttl_sec=10` 활성 락 + FIFO 대기자 1명 등록 | `crash-rig` 락 | 락 `acquired`, 대기자 `queued` 확인 |
+| 1 | 방·메시지·첨부파일 생성 및 `ttl_sec=10` 활성 락 + FIFO 대기자 1명 등록 후 `GET /api/v1/locks` 확인 | `crash-rig` 락 | `locks` 1건(`lock-holder`)·`waiters` 1건(`lock-waiter`) 존재 확인 |
 | 2 | 허브 프로세스 강제 종료(`kill`) 후 11초 대기 | 비정상 종료 시뮬레이션 | 프로세스 즉시 종료 |
-| 3 | 동일 `--data-dir`로 허브 재기동 후 방·메시지·첨부·락 목록 조회 | 기존 Admin 토큰 | 방·메시지·첨부 바이트 100% 일치, 만료 락 및 고아 FIFO 대기자 0건 |
+| 3 | 동일 `--data-dir`로 허브 재기동 후 **`GET /api/v1/locks` 호출 전** 읽기 전용 SQLite 쿼리, 이어서 REST 조회 | 기존 Admin 토큰, `SQLITE_OPEN_READ_ONLY` | 읽기 전용 DB에서 `locks=0` · `lock_waiters=0` · `lock_leases.status='expired'` 직접 확인; 방·메시지·첨부 바이트 100% 일치 및 `GET /api/v1/locks`의 `locks`·`waiters` 모두 빈 배열 |
 
 #### 후행 조건
 - 임시 프로세스 및 디렉터리 정리.
@@ -328,7 +328,7 @@
 | 우선순위 | P1 |
 | 케이스 상태 | Ready |
 | 최근 실행 결과 | Partial |
-| 마지막 실행일 | 2026-12-10 (`48535309179`, `48532932721`, `48519198914`; `d013537` 동시 실행은 한도 차단 `GAP-001`) |
+| 마지막 실행일 | 2026-12-10 (`48535309179`, `48532932721`, `48519198914`; `699ab75` 동시 실행·5타깃 드라이런은 한도 차단 `GAP-001`) |
 
 #### 선행 조건
 - `.github/workflows/ci.yml` 및 `.github/workflows/release.yml` 원격 저장소 반영 및 실행.
@@ -337,11 +337,11 @@
 
 | Step | 동작 | 입력 데이터 | 기대 결과 |
 | --- | --- | --- | --- |
-| 1 | `ci.yml` 실행 (`web`, `lint`, `test-native` 3 OS, `cross-linux-arm64`) | PR / `main` push | 전 잡 통과 (`windows-latest`, `ubuntu-latest`, `macos-latest` `aarch64` 테스트 + `x86_64-apple-darwin` & `aarch64-unknown-linux-gnu` 교차 빌드, Linux `nobody` `EACCES` 및 RSS `<= 20 MB`) |
-| 2 | `release.yml` `workflow_dispatch` 드라이런 또는 `v0.1.0` 태그 실행 | 5개 공식 타깃 | 5종 아카이브(`.zip`/`.tar.gz`) + `SHA256SUMS.txt` 생성 |
+| 1 | `ci.yml` 실행 (`web`, `lint` [`rust-embed` 비포함 그래프 검증 포함], `test-native` 3 OS, `cross-linux-arm64`) | PR / `main` push | 전 잡 통과 (`windows-latest`, `ubuntu-latest`, `macos-latest` `aarch64` 테스트 + `x86_64-apple-darwin` & `aarch64-unknown-linux-gnu` 교차 빌드, Linux `nobody` `EACCES` 및 RSS `<= 20 MB`) |
+| 2 | `release.yml` `workflow_dispatch` 드라이런(안전 버전 라벨 검증 + `checksums` `contents: read` 전용) 또는 `push` `refs/tags/v*` 태그 실행(`publish-release` `contents: write`) | 5개 공식 타깃 | 5종 아카이브(`.zip`/`.tar.gz`) + `SHA256SUMS.txt` 생성, 수동 실행(태그 포함)에서는 릴리즈 비게시 |
 
 #### 후행 조건
-- `48535309179`(5/6 통과), `48532932721`(Windows 양 feature 통과), `48519198914`(`release.yml` 3/5 통과) 증거를 `EV-005`에 기록. `d013537` 단일 커밋 동시 6/6 실행 및 통합 macOS 잡 `release.yml` 드라이런은 GitHub Actions 한도 복구 시 재실행(`GAP-001`).
+- `48535309179`(5/6 통과), `48532932721`(Windows 통과), `48519198914`(`release.yml` 3/5 통과) 증거를 `EV-005`에 기록. `699ab75` 단일 커밋 동시 6/6 실행(`R4`/`R6` 반영) 및 통합 macOS 잡 `release.yml` 5타깃 드라이런은 GitHub Actions 한도 복구 시 재실행(`GAP-001`).
 
 ---
 
@@ -353,9 +353,9 @@
 | `TC-002` | 다중 Human RBAC · 메시징 · 스트리밍 파일(Range/XSS) | `FR-002`, `FR-003`, `FR-019`, `NFR-005` | `TS-002`, `TS-003` | `MS-1` | Integration / E2E | P1 | Pass | 2026-12-10 | `EV-001`, `EV-003` | |
 | `TC-003` | 공유 자원 락 · `lease_id` · FIFO 원자 승격 | `FR-005`, `NFR-006` | `TS-004` | `MS-2` | Integration | P1 | Pass | 2026-12-10 | `EV-001`, `EV-003` | |
 | `TC-004` | 동적 지휘자 · 멘션 파서 · 턴 예산 · Kill Switch | `FR-004`, `FR-010`, `NFR-005` | `TS-005` | `MS-2` | Integration / E2E | P1 | Pass | 2026-12-10 | `EV-001`, `EV-003` | |
-| `TC-005` | 폐쇄망 `v0.1` 전체 종단 (`hub`+`agent`+`mcp`+`Parallel Ask`+핸드오프) | `FR-006`~`009`, `FR-014`, `FR-016`, `NFR-002` | `TS-006`, `TS-007`, `TS-008` | `MS-3`, `MS-4` | E2E | P1 | Pass | 2026-12-10 | `EV-003` | 양 feature 통과 |
+| `TC-005` | 루프백 `v0.1` 전체 종단 (`hub`+`agent`+`mcp`+`Parallel Ask` 블라인드+핸드오프) | `FR-006`~`009`, `FR-014`, `FR-016`, `NFR-002` | `TS-006`, `TS-007`, `TS-008` | `MS-3`, `MS-4` | E2E | P1 | Partial | 2026-12-10 | `EV-003` | 루프백 양 feature 통과(블라인드 공개 전 비가시성 포함); 격리망 브라우저·전 프로세스 요청 계측은 `GAP-002` |
 | `TC-006` | Web UI 조율 패널 · 워커 이력 드로어 · 모바일/PWA | `FR-011`, `FR-014`, `FR-016` | `TS-008` | `MS-4` | Unit / Integration | P1 | Pass | 2026-12-10 | `EV-002` | Vitest 46/46, 실기기 PWA는 `GAP-002` |
 | `TC-007` | 유휴 `agent` RSS `<= 20 MB` 및 허브 동시 워커 24대 | `FR-006`, `NFR-003` | `TS-010` | `MS-4` | Perf / E2E | P1 | Pass | 2026-12-10 | `EV-003`, `EV-004` | Win 11.45 MB (Private 2.11 MB), Linux CI `VmRSS 10,704 KiB` (`48535309179`) |
 | `TC-008` | 비루프백 자동 TLS `export-ca` HTTPS/WSS 로그인 · Tier 2 ACL | `FR-001`, `NFR-005` | `TS-009` | `MS-4` | E2E / Security | P1 | Pass | 2026-12-10 | `EV-003`, `EV-005` | 자동화 TLS/WSS + Win DACL + Linux `nobody` `EACCES`(`48535309179`) 통과; 원격 브라우저(`GAP-002`) |
-| `TC-009` | 허브 강제 종료 후 WAL 무손실 · 만료 락/고아 FIFO 정리 | `FR-002`, `FR-003`, `FR-005`, `NFR-006` | `TS-010` | `MS-4` | E2E | P1 | Pass | 2026-12-10 | `EV-003` | 실제 `kill` + 11s 후 재기동 통과 |
-| `TC-010` | 크로스 플랫폼 GitHub Actions CI · 릴리즈 매트릭스 (`T3`) | `NFR-004`, `NFR-003`, `NFR-005` | `TS-010` | `MS-4` | CI / Release | P1 | Partial | 2026-12-10 | `EV-005` | 6개 CI 잡 개별 통과(`48535309179`/`48532932721`) + Release 3/5(`48519198914`); `d013537` 동시 실행·5타깃 드라이런 한도 차단(`GAP-001`) |
+| `TC-009` | 허브 강제 종료 후 WAL 무손실 · 만료 락/고아 FIFO 정리 | `FR-002`, `FR-003`, `FR-005`, `NFR-006` | `TS-010` | `MS-4` | E2E | P1 | Pass | 2026-12-10 | `EV-003` | 종료 전 확인 + 재기동 직후 RO DB 직접 단언 + API `locks`/`waiters` 확인 통과 |
+| `TC-010` | 크로스 플랫폼 GitHub Actions CI · 릴리즈 매트릭스 (`T3`) | `NFR-004`, `NFR-003`, `NFR-005` | `TS-010` | `MS-4` | CI / Release | P1 | Partial | 2026-12-10 | `EV-005` | 6개 CI 잡 개별 통과(`48535309179`/`48532932721`) + Release 3/5(`48519198914`); `699ab75` 동시 실행·5타깃 드라이런 한도 차단(`GAP-001`), 이기종 혼합 연동(`GAP-002`) |
