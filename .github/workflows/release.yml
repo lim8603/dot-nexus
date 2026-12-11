@@ -201,6 +201,11 @@ jobs:
             echo "Invalid release tag name." >&2
             exit 1
           fi
+          RELEASE_FLAGS=()
+          if [[ "${GITHUB_REF_NAME}" == v0.* ]] || [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            RELEASE_FLAGS+=(--prerelease)
+          fi
           gh release create "${GITHUB_REF_NAME}" release-assets/* \
             --title "dot-nexus ${GITHUB_REF_NAME}" \
-            --generate-notes
+            --generate-notes \
+            ${RELEASE_FLAGS[@]+"${RELEASE_FLAGS[@]}"}
