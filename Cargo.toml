@@ -35,6 +35,7 @@ futures-util = "0.3"
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 if-addrs = "0.13"
 io-lifetimes = "2"
+libc = "0.2"
 mdns-sd = "0.13"
 process-wrap = { version = "8.2", default-features = false, features = ["tokio1", "creation-flags", "job-object", "kill-on-drop", "process-group"] }
 rand = "0.8"

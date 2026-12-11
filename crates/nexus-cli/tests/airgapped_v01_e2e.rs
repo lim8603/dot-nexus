@@ -88,6 +88,7 @@ fn spawn_hub_cli(args: &[&str], expect_initial_tokens: bool) -> SpawnedHub {
     let mut cmd = Command::new(BIN_PATH);
     cmd.args(args)
         .env("NO_COLOR", "1")
+        .env("RUST_LOG", "info")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -182,12 +183,8 @@ fn spawn_hub_cli(args: &[&str], expect_initial_tokens: bool) -> SpawnedHub {
     }
 }
 
-fn write_cross_platform_generic_agent_script(dir: &Path, name: &str) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let ps1_path = dir.join(format!("{name}.ps1"));
-        let cmd_path = dir.join(format!("{name}.cmd"));
-        let ps_body = r#"$ErrorActionPreference = 'Stop'
+#[cfg_attr(not(windows), allow(dead_code))]
+const MOCK_GENERIC_AGENT_PS1: &str = r#"$ErrorActionPreference = 'Stop'
 $inputText = [Console]::In.ReadToEnd()
 if ($inputText -match 'HANDOFF_READY') {
     $sid = [Guid]::NewGuid().ToString('N')
@@ -213,34 +210,24 @@ if ($inputText -match 'Context Handoff Phase 1') {
 }
 if ($inputText -match 'BLIND_HOLD_ALPHA' -and ((Get-Location).Path -like '*wt-alpha')) {
     $gatePath = Join-Path (Get-Location).Path 'blind_release.gate'
-    $deadline = (Get-Date).AddSeconds(15)
+    $timeoutMs = 20000
+    if ($env:NEXUS_TEST_BLIND_GATE_TIMEOUT_MS -match '^\d+$') {
+        $timeoutMs = [int]$env:NEXUS_TEST_BLIND_GATE_TIMEOUT_MS
+    }
+    $deadline = (Get-Date).AddMilliseconds($timeoutMs)
     while (-not (Test-Path -LiteralPath $gatePath) -and (Get-Date) -lt $deadline) {
         Start-Sleep -Milliseconds 50
+    }
+    if (-not (Test-Path -LiteralPath $gatePath)) {
+        [Console]::Error.WriteLine('blind_release.gate timeout')
+        exit 1
     }
 }
 Write-Output 'Air-gapped generic worker response OK.'
 exit 0
 "#;
-        let ps_bin = std::env::var_os("PATH")
-            .and_then(|p| {
-                std::env::split_paths(&p)
-                    .any(|dir| dir.join("pwsh.exe").is_file())
-                    .then_some("pwsh.exe")
-            })
-            .unwrap_or("powershell.exe");
-        std::fs::write(&ps1_path, ps_body).expect("write mock generic ps1");
-        let cmd_body = format!(
-            "@echo off\r\n{ps_bin} -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File \"{}\"\r\nexit /b %ERRORLEVEL%\r\n",
-            ps1_path.display()
-        );
-        std::fs::write(&cmd_path, cmd_body).expect("write mock generic cmd");
-        cmd_path
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let sh_path = dir.join(format!("{name}.sh"));
-        let sh_body = r###"#!/bin/sh
+
+const MOCK_GENERIC_AGENT_SH: &str = r###"#!/bin/sh
 set -eu
 input=$(cat)
 case "$input" in
@@ -272,11 +259,20 @@ case "$input" in
   *"BLIND_HOLD_ALPHA"*)
     case "$(pwd)" in
       *wt-alpha)
+        timeout_ms="${NEXUS_TEST_BLIND_GATE_TIMEOUT_MS:-20000}"
+        max_iters=$(( (timeout_ms + 49) / 50 ))
+        if [ "$max_iters" -lt 1 ]; then
+          max_iters=1
+        fi
         waited=0
-        while [ ! -f "$(pwd)/blind_release.gate" ] && [ "$waited" -lt 300 ]; do
+        while [ ! -f "$(pwd)/blind_release.gate" ] && [ "$waited" -lt "$max_iters" ]; do
           sleep 0.05
           waited=$((waited + 1))
         done
+        if [ ! -f "$(pwd)/blind_release.gate" ]; then
+          printf 'blind_release.gate timeout\n' >&2
+          exit 1
+        fi
         ;;
     esac
     ;;
@@ -284,7 +280,32 @@ esac
 printf 'Air-gapped generic worker response OK.\n'
 exit 0
 "###;
-        std::fs::write(&sh_path, sh_body).expect("write mock generic sh");
+
+fn write_cross_platform_generic_agent_script(dir: &Path, name: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let ps1_path = dir.join(format!("{name}.ps1"));
+        let cmd_path = dir.join(format!("{name}.cmd"));
+        let ps_bin = std::env::var_os("PATH")
+            .and_then(|p| {
+                std::env::split_paths(&p)
+                    .any(|dir| dir.join("pwsh.exe").is_file())
+                    .then_some("pwsh.exe")
+            })
+            .unwrap_or("powershell.exe");
+        std::fs::write(&ps1_path, MOCK_GENERIC_AGENT_PS1).expect("write mock generic ps1");
+        let cmd_body = format!(
+            "@echo off\r\n{ps_bin} -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File \"{}\"\r\nexit /b %ERRORLEVEL%\r\n",
+            ps1_path.display()
+        );
+        std::fs::write(&cmd_path, cmd_body).expect("write mock generic cmd");
+        cmd_path
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sh_path = dir.join(format!("{name}.sh"));
+        std::fs::write(&sh_path, MOCK_GENERIC_AGENT_SH).expect("write mock generic sh");
         std::fs::set_permissions(&sh_path, std::fs::Permissions::from_mode(0o755))
             .expect("chmod +x mock generic sh");
         sh_path
@@ -962,9 +983,12 @@ async fn nfr002_airgapped_v01_full_e2e_with_generic_adapter_and_mcp() {
         let Ok(page) = resp.json::<WorkerRunListResponse>().await else {
             return false;
         };
-        page.runs
-            .iter()
-            .any(|r| r.room_id == room_id && r.status == nexus_protocol::WorkerRunStatus::Succeeded)
+        page.runs.iter().any(|r| {
+            r.room_id == room_id
+                && r.thread_id.as_deref() == Some(thread_id.as_str())
+                && r.result_message_seq_id.is_some()
+                && r.status == nexus_protocol::WorkerRunStatus::Succeeded
+        })
     })
     .await;
 
@@ -2003,4 +2027,124 @@ async fn r1_non_loopback_second_hub_does_not_mutate_tls_and_concurrent_first_boo
         "expected snapshot.init after restart, got: {first_frame}"
     );
     let _ = wss.close(None).await;
+}
+
+#[test]
+fn r2_blind_gate_mock_adapter_fails_on_timeout_and_succeeds_when_released() {
+    let dir = TempDirGuard::new("r2-blind-gate-adapter");
+    let wt_alpha = dir.path().join("wt-alpha");
+    std::fs::create_dir_all(&wt_alpha).expect("create wt-alpha");
+    let script = write_cross_platform_generic_agent_script(dir.path(), "mock-agent");
+
+    let run_once = |program: &Path, args: &[&str]| -> std::process::Output {
+        let mut child = Command::new(program)
+            .args(args)
+            .current_dir(&wt_alpha)
+            .env("NEXUS_TEST_BLIND_GATE_TIMEOUT_MS", "200")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn mock generic adapter");
+        {
+            let mut stdin = child.stdin.take().expect("take stdin");
+            stdin
+                .write_all(b"BLIND_HOLD_ALPHA: verify gate")
+                .expect("write prompt");
+        }
+        child.wait_with_output().expect("wait mock generic adapter")
+    };
+
+    // 1. Without `blind_release.gate`, the adapter MUST fail instead of printing a success reply.
+    let gate_file = wt_alpha.join("blind_release.gate");
+    let _ = std::fs::remove_file(&gate_file);
+    let timed_out = run_once(&script, &[]);
+    assert!(
+        !timed_out.status.success(),
+        "adapter must exit non-zero on blind gate timeout; stdout={}, stderr={}",
+        String::from_utf8_lossy(&timed_out.stdout),
+        String::from_utf8_lossy(&timed_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&timed_out.stderr).contains("blind_release.gate timeout"),
+        "expected timeout diagnostic on stderr; got: {}",
+        String::from_utf8_lossy(&timed_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&timed_out.stdout).trim().is_empty(),
+        "timed-out adapter must not emit a normal reply; got: {}",
+        String::from_utf8_lossy(&timed_out.stdout)
+    );
+
+    // 2. With `blind_release.gate` present, the adapter MUST succeed normally.
+    std::fs::write(&gate_file, b"release\n").expect("write gate file");
+    let released = run_once(&script, &[]);
+    assert!(
+        released.status.success(),
+        "adapter must succeed when gate file exists; stderr={}",
+        String::from_utf8_lossy(&released.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&released.stdout)
+            .contains("Air-gapped generic worker response OK."),
+        "expected normal reply on stdout; got: {}",
+        String::from_utf8_lossy(&released.stdout)
+    );
+
+    // 3. On Windows hosts where a POSIX `sh` is available, also exercise `MOCK_GENERIC_AGENT_SH`.
+    #[cfg(windows)]
+    {
+        let sh_candidates = [
+            PathBuf::from("sh"),
+            PathBuf::from(r"C:\Program Files\Git\bin\sh.exe"),
+            PathBuf::from(r"C:\Program Files\Git\usr\bin\sh.exe"),
+        ];
+        if let Some(sh_bin) = sh_candidates.into_iter().find(|cand| {
+            Command::new(cand)
+                .arg("-c")
+                .arg("exit 0")
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        }) {
+            let sh_script = dir.path().join("mock-agent.sh");
+            std::fs::write(&sh_script, MOCK_GENERIC_AGENT_SH).expect("write mock generic sh");
+            let sh_arg = sh_script.to_string_lossy().to_string();
+
+            let _ = std::fs::remove_file(&gate_file);
+            let sh_timeout = run_once(&sh_bin, &[sh_arg.as_str()]);
+            assert!(
+                !sh_timeout.status.success(),
+                "POSIX adapter must exit non-zero on blind gate timeout; stdout={}, stderr={}",
+                String::from_utf8_lossy(&sh_timeout.stdout),
+                String::from_utf8_lossy(&sh_timeout.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&sh_timeout.stderr).contains("blind_release.gate timeout"),
+                "expected POSIX timeout diagnostic on stderr; got: {}",
+                String::from_utf8_lossy(&sh_timeout.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&sh_timeout.stdout)
+                    .trim()
+                    .is_empty(),
+                "timed-out POSIX adapter must not emit a normal reply; got: {}",
+                String::from_utf8_lossy(&sh_timeout.stdout)
+            );
+
+            std::fs::write(&gate_file, b"release\n").expect("write gate file for sh");
+            let sh_released = run_once(&sh_bin, &[sh_arg.as_str()]);
+            assert!(
+                sh_released.status.success(),
+                "POSIX adapter must succeed when gate file exists; stderr={}",
+                String::from_utf8_lossy(&sh_released.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&sh_released.stdout)
+                    .contains("Air-gapped generic worker response OK."),
+                "expected POSIX normal reply on stdout; got: {}",
+                String::from_utf8_lossy(&sh_released.stdout)
+            );
+        }
+    }
 }

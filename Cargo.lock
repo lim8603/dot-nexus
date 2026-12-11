@@ -1344,6 +1344,7 @@ dependencies = [
  "hyper-util",
  "if-addrs",
  "io-lifetimes",
+ "libc",
  "mdns-sd",
  "nexus-protocol",
  "rand 0.8.8",

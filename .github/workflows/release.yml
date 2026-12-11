@@ -97,6 +97,7 @@ jobs:
           ALSO_MACOS_X64: ${{ matrix.also_build_macos_x64 }}
         run: |
           set -euo pipefail
+          export LC_ALL=C
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
             VERSION="${INPUT_VERSION_LABEL}"
           else
@@ -131,7 +132,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $version = if ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch") { $env:INPUT_VERSION_LABEL } else { $env:GITHUB_REF_NAME }
-          if ([string]::IsNullOrEmpty($version) -or ($version -notmatch '\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z') -or $version.Contains('..')) {
+          if ([string]::IsNullOrEmpty($version) -or ($version -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z') -or $version.Contains('..')) {
             throw "Invalid version label: expected single safe filename token [A-Za-z0-9._-] (1..64 chars, no '..' or newlines)."
           }
           $stage = "dot-nexus-$version-$($env:TARGET_TRIPLE)"

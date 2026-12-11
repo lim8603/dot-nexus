@@ -549,17 +549,26 @@ pub(crate) fn open_dir_no_link_handle(dir: &Path) -> Result<Option<Dir>, DomainE
     open_root_dir_handle(&canon)
 }
 
-/// Opens `dir` on Unix as a readable, non-`O_PATH`, no-follow file descriptor
-/// (`O_CLOEXEC | O_RDONLY | O_NOFOLLOW`) relative to a pinned parent directory handle so
-/// `fstat`/`fchmod` operate on that exact descriptor without `EBADF` on Linux (`REQ-087 R1`).
+/// Opens `dir` on Unix as a readable, non-`O_PATH`, no-follow, non-blocking directory descriptor
+/// (`O_CLOEXEC | O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_DIRECTORY`) relative to a pinned parent
+/// directory handle so the kernel rejects non-directories (including FIFOs/devices) at `open`
+/// time without blocking while `fstat`/`fchmod` operate on that exact descriptor without `EBADF`
+/// on Linux (`REQ-087 R1`, `REQ-088 R1`).
 #[cfg(unix)]
 fn open_dir_file_no_link_for_chmod(dir: &Path) -> Result<Option<std::fs::File>, DomainError> {
+    use cap_fs_ext::OpenOptionsSyncExt;
+    use cap_std::fs::OpenOptionsExt as CapUnixOpenOptionsExt;
+
     let open_child = |parent: &Path, name: &str| -> Result<Option<std::fs::File>, DomainError> {
         let Some(parent_handle) = open_root_dir_handle(parent)? else {
             return Ok(None);
         };
         let mut cap_opts = CapOpenOptions::new();
-        cap_opts.read(true).follow(FollowSymlinks::No);
+        cap_opts
+            .read(true)
+            .follow(FollowSymlinks::No)
+            .nonblock(true)
+            .custom_flags(libc::O_DIRECTORY);
         match parent_handle.open_with(name, &cap_opts) {
             Ok(f) => Ok(Some(f.into_std())),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
@@ -1572,9 +1581,10 @@ pub fn ensure_owner_only_dir(dir: &Path) -> Result<(), DomainError> {
         #[cfg(test)]
         run_before_dir_open_hook(dir);
 
-        // Open the target directory with `O_CLOEXEC | O_RDONLY | O_NOFOLLOW` (non-`O_PATH` so
-        // Linux `fchmod` never fails with `EBADF`), then verify `is_dir()` and apply/verify `0700`
-        // directly on that single file descriptor (`REQ-087 R1`).
+        // Open the target directory with `O_CLOEXEC | O_RDONLY | O_NOFOLLOW | O_NONBLOCK |
+        // O_DIRECTORY` (non-`O_PATH` so Linux `fchmod` never fails with `EBADF`, and kernel-enforced
+        // directory type so FIFOs/devices fail immediately without blocking), then verify `is_dir()`
+        // and apply/verify `0700` directly on that single file descriptor (`REQ-087 R1`, `REQ-088 R1`).
         let Some(dir_fd) = open_dir_file_no_link_for_chmod(dir)? else {
             return Err(DomainError::new(
                 ErrorCode::ErrInternal,
@@ -1665,9 +1675,13 @@ pub fn restrict_owner_only_file(path: &Path) -> Result<(), DomainError> {
 
     #[cfg(unix)]
     {
+        use cap_fs_ext::OpenOptionsSyncExt;
         use std::os::unix::fs::PermissionsExt;
         let mut cap_opts = CapOpenOptions::new();
-        cap_opts.read(true).follow(FollowSymlinks::No);
+        cap_opts
+            .read(true)
+            .follow(FollowSymlinks::No)
+            .nonblock(true);
         let cap_file = match parent_handle.open_with(file_name, &cap_opts) {
             Ok(f) => f,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
@@ -2779,6 +2793,44 @@ mod tests {
                 outside_dir_mode, 0o755,
                 "outside symlink target dir permissions must remain untouched"
             );
+
+            // Non-directory inputs (regular file and FIFO) MUST be rejected promptly by the kernel
+            // (`O_DIRECTORY | O_NONBLOCK`) without blocking (`REQ-088 R1`).
+            let regular_file_as_dir = base_tmp.join("not-a-dir.txt");
+            std::fs::write(&regular_file_as_dir, b"regular").expect("write non-dir file");
+            let non_dir_err = super::ensure_owner_only_dir(&regular_file_as_dir)
+                .expect_err("regular file path must be rejected by O_DIRECTORY");
+            assert_eq!(non_dir_err.code, ErrorCode::ErrPathTraversal);
+
+            let fifo_path = base_tmp.join("blocking-fifo");
+            let mkfifo_status = std::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .expect("run mkfifo");
+            assert!(mkfifo_status.success(), "mkfifo must create test FIFO");
+            let (tx, rx) = std::sync::mpsc::channel();
+            let fifo_for_dir = fifo_path.clone();
+            std::thread::spawn(move || {
+                let res = super::ensure_owner_only_dir(&fifo_for_dir);
+                let _ = tx.send(res);
+            });
+            let fifo_dir_err = rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("ensure_owner_only_dir on FIFO must return immediately without blocking")
+                .expect_err("FIFO path must be rejected by O_DIRECTORY | O_NONBLOCK");
+            assert_eq!(fifo_dir_err.code, ErrorCode::ErrPathTraversal);
+
+            let (tx_file, rx_file) = std::sync::mpsc::channel();
+            let fifo_for_file = fifo_path.clone();
+            std::thread::spawn(move || {
+                let res = super::restrict_owner_only_file(&fifo_for_file);
+                let _ = tx_file.send(res);
+            });
+            let fifo_file_err = rx_file
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("restrict_owner_only_file on FIFO must return immediately without blocking")
+                .expect_err("FIFO path must be rejected as non-regular file");
+            assert_eq!(fifo_file_err.code, ErrorCode::ErrPathTraversal);
 
             // File swap TOCTOU: real directory + target file swapped to symlink before open.
             let real_dir = base_tmp.join("real-hub");
