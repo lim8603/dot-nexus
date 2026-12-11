@@ -18,8 +18,8 @@
 | 협업 실행 모드 | solo |
 | 현재 Phase | Build |
 | 활성 Intent | `INT-001` |
-| 활성 Milestone | `MS-4` 진행 중 (`v0.1` 완성 — `TASK-013`~`TASK-015`) |
-| 활성 Task | `TASK-015` `Review` — **Public 공개 + CI 6/6(`48772406175`) + Release 5타깃 드라이런(`48772535921`) 전원 통과 (`GAP-001`·`T3` 완전 해소, Gate 4 `Ready`)**; `GAP-002`(수동 스모크/예외 승인) 판정 및 `v0.1.0` Pre-release 태그 발행 대기 |
+| 활성 Milestone | `MS-5` 착수 대기 (`v0.2` 오케스트레이션 — `MS-1`~`MS-4` `v0.1.0` Pre-release 완료) |
+| 활성 Task | 없음 (`TASK-015` `Done` · `v0.1.0` Pre-release 발행 완료; 다음 `TASK-016` 라운드테이블 토론 착수 대기) |
 | 상태 | Green |
 | 대화 언어 | 한국어 |
 | 작업 문서 언어 | 한국어 |
@@ -29,10 +29,10 @@
 | 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-12-08_001.md` |
 
 ### 한 줄 상태
-- **`TASK-015` 자동화 게이트 전원 통과 · `GAP-001`/`T3` 해소 · Gate 4 `Ready` (`Review` · `v0.1` 릴리즈 게이트).** `lim8603/dot-nexus` Public 공개 및 `release.yml` `v0.*` 자동 `--prerelease` 반영(`e86c7dc`) 후, 원격 **CI 6/6(`48772406175`)**(Win/Linux/macOS 양 feature `rust-embed` 0건 · Linux `O_DIRECTORY | O_NONBLOCK` `fchmod`/`mkfifo` · `nobody` `Permission denied` · `VmRSS 10,460 KiB`)과 **`release.yml` 5타깃 드라이런(`48772535921`)**(5타깃 패키징 + `SHA256SUMS.txt` · 수동 게시 스킵)을 모두 통과시켰다. `GAP-002`(수동 환경 스모크 또는 Human 예외 승인) 판정 후 `v0.1.0` Pre-release 태그 발행 및 `MS-5`(`v0.2`) 진입 가능 상태다.
+- **`v0.1.0` Pre-release 완료 (`MS-1`~`MS-4` Done · Public 공개).** `REQ-089` 독립 리뷰 사인오프(0/0/1) · Public 원격 CI 6/6(`48772406175`) · `release.yml` 5타깃 드라이런(`48772535921`) 전원 통과로 `GAP-001`·`T3`를 완전 해소(Gate 4 `Ready`)하고, `GAP-002` 수동 환경 스모크는 후속 보완 조건부 예외 승인(`DEC-021`)으로 Gate 5를 통과해 `TASK-015`·`MS-4`를 `Done` 마감하고 `v0.1.0` Pre-release 태그를 발행한다. 다음 스트림은 **`MS-5` (`v0.2` 오케스트레이션 — `TASK-016` 라운드테이블 토론 `Debate`)** 다.
 
 ### 현재 작업 스트림
-- **`MS-3` (`v0.1` 에이전트) 완료:** `TASK-009`~`TASK-012` `Done` (`REQ-080` 0/0/0 사인오프). 현재 스트림: **`MS-4` (`v0.1` 완성 — `TASK-013`~`TASK-014` `Done`, `TASK-015` `Review`)**.
+- **`MS-1`~`MS-4` (`v0.1.0` Pre-release) 완료:** `TASK-001`~`TASK-015` 전수 `Done` (`REQ-089` 사인오프 · CI 6/6 · 5타깃 Release · `DEC-021`). 다음 스트림: **`MS-5` (`v0.2` 오케스트레이션 — `TASK-016`~`TASK-018`, `TASK-022`)**.
 - **운영 방식:** 1인(`lim8603`, `solo`) + `dot-probe`(`PROP-006`) 준용 메인 작업 AI 세션 및 독립 리뷰 AI 세션(`../dot-nexus-review`, `review.py`). **메인 개발은 Antigravity(`dot-nexus`), 독립 리뷰(`Sage`)는 Codex(`dot-nexus-review`, `orca_session_id:9cce79ad-a1dd-49f2-b5c8-dc3a3d5952f5`)가 맡는다.** Task 단위 완료 시마다 분리 커밋·푸시 → `REQ-NNN` 발행 → Orca(`orca.exe orchestration send`)로 독립 리뷰 요청·응답 수신 → `review.py pull` 반입 → 반영/재검증 사이클 적용.
 
 ---
@@ -44,14 +44,14 @@
 | `TASK-012` | 2단계 원자적 컨텍스트 핸드오프(`generation` 귀속 · `turn_count_in_gen` 초기화 · ACK 멱등 재응답 · `.cowork/` 연계) 구현 | AI | Done | 2026-12-08 | `REQ-080` 통과 권고(0/0/0 · 기준점 `717bb08` 전진 · Rust 292/292 · Web 32/32 · 양 feature `fmt`/`clippy` 경고 0건) 수락 및 `MS-3` 완료 |
 | `TASK-013` | 스레드 기반 `개별 응답(Parallel Ask)` · 전 경로 `BlindGuard`(프롬프트/REST/MCP/WS) · MCP 스레드 2종 툴(`list_threads`/`read_thread`) 구현 | AI | Done | 2026-12-09 | `REQ-082` 지적 0건 통과 및 보고서 `review_2026-12-08_008.md`(`f7ba93d`) 반입·수락 완료 |
 | `TASK-014` | 워커 업무 이력(`worker_runs`) 조회 API 및 Web UI 워커 이력 드로어(`SCR-004`) · 모바일 반응형(`SCR-005`) 구현 | AI | Done | 2026-12-09 | `REQ-085` 통과 권고(0/0/1 · 기준점 `a329267` 전진 · `e224cb3`) 수락 및 Minor R1 보완·푸시(`84f1828`) 완료 |
-| `TASK-015` | `v0.1` 폐쇄망 종단 검증 · Tier 2 OS 접근 거부 · Win/Linux(`x64`/`arm64`)/macOS(`aarch64`/`x86_64`) CI·릴리즈 게이트(`T3`) | Joint | Review | 2026-12-11 | **CI 6/6(`48772406175`) + Release 5타깃 드라이런(`48772535921`) 전원 통과(`GAP-001`·`T3` 해소, Gate 4 `Ready`).** `GAP-002` 판정 및 `v0.1.0` Pre-release 발행 후 `Done` 마감 |
+| `TASK-015` | `v0.1` 폐쇄망 종단 검증 · Tier 2 OS 접근 거부 · Win/Linux(`x64`/`arm64`)/macOS(`aarch64`/`x86_64`) CI·릴리즈 게이트(`T3`) | Joint | Done | 2026-12-11 | `REQ-089` 사인오프 + CI 6/6(`48772406175`) + 5타깃 Release(`48772535921`) + `GAP-002` 조건부 예외 승인(`DEC-021`)으로 `v0.1.0` Pre-release 발행 및 `MS-4` 완료 |
 
 ---
 
 ## 다음 시작점
 
-1. **`GAP-002` 최종 판정 및 `v0.1.0` Pre-release 태그 발행:** 격리망 브라우저·전 프로세스 요청 계측(`NFR-002`)·LAN 원격 브라우저 CA 신뢰 로그인·실기기 PWA·멀티 디바이스 mDNS·이기종 OS 혼합 연동(`GAP-002`)에 대해 Human 스모크 또는 명시적 예외 승인을 확정하고, 승인 시 `v0.1.0` 태그를 푸시해 5타깃 Pre-release를 발행한 뒤 `TASK-015`·`MS-4`를 `Done`으로 마감한다.
-2. **`MS-5` (`v0.2` 오케스트레이션) 착수:** `v0.1` 마감 후 `TASK-016`(라운드테이블 토론 `Debate`)부터 순차 진행한다.
+1. **`MS-5` (`v0.2` 오케스트레이션) `TASK-016` 착수:** `ThreadOrchestrator` 라운드테이블 토론(`Debate`: 사전 예약 결론 슬롯 · 시간 최우선 만료 · 의장 실패 폴백 마감, `ADR-006`, `FR-015`)을 구현하고 `REQ-090` 독립 리뷰 사이클을 진행한다.
+2. **`GAP-002` 실사용 스모크 후속 확인(`DEC-021`):** `v0.1.0` Pre-release 바이너리로 격리망 브라우저·LAN 원격 CA 신뢰·실기기 PWA·멀티 디바이스 mDNS·이기종 OS 혼합 연동을 순차 확인해 `verification_evidence.md`에 반영한다.
 
 ### 이번 작업에서 다음에 읽을 문서
 
@@ -132,6 +132,7 @@
 | DEC-018 | `REQ-010` 마지막 지적 1건(R1) 해소: 허브 `DispatchFence (RwLock)` + `WorkerOutboundGate` 단일 직렬화 구간(`DispatchFence → WorkerOutboundGate → HubStore`)으로 DB 취소 커밋·게이트 등록·`dispatch.request`/`dispatch.cancel` FIFO 적재 순서 완전 보장 — Design `v1.9` 및 `REQ-011` 최종 사인오프 발행 | `.cowork/members/sage/reviews/review_2026-11-26_006.md` | 2026-11-26 |
 | DEC-019 | Human Design Gate 3 최종 승인 (`REQ-011` 0/0/0 사인오프 근거): Design 5대 기준 문서 `Approved` 전환, `Build` (`MS-1`) 진입 및 `TASK-001` 완료 | `04_implementation/task_registry.md` | 2026-11-27 |
 | DEC-020 | macOS(Apple Silicon `aarch64-apple-darwin` / Intel `x86_64-apple-darwin`, `macos-latest`) 공식 CI·릴리즈 검증 대상 추가 (`NFR-004`, `tech_stack.md`, `TASK-015`, 이월 트리거 `T3`) | `02_project_definition/requirement_spec.md` | 2026-11-28 |
+| DEC-021 | `lim8603/dot-nexus` GitHub Public 공개, `v0.*`/하이픈 태그 자동 `--prerelease` 정책 적용, Public CI 6/6(`48772406175`)·5타깃 Release 드라이런(`48772535921`) 통과(`GAP-001`·`T3` 해소) 및 `GAP-002` 실사용 스모크 후속 조건부 예외 승인으로 `TASK-015`·`MS-4` `Done` 마감 및 `v0.1.0` Pre-release 발행 | `05_verification/verification_evidence.md` | 2026-12-11 |
 
 ---
 
@@ -174,7 +175,7 @@
 | User Story | `US-001`~`US-012` | 1차 제품 범위 사용자 스토리 12종 (`user_story_registry.md` 참조) | Approved | `MS-1`~`MS-6` 매핑 (`v0.1`~`v0.3`) |
 | ADR | `ADR-001`~`ADR-006` | 핵심 아키텍처 결정 6종 (`adr_registry.md` 참조) | Accepted | 2026-11-26 Human 확정 (`D1`~`D7`, `F1`~`F6`, `FR-019`~`020`, Hexagonal + `HubStore`) |
 | Design Docs | `tech_stack`, `domain_model`, `data_model`, `interface_contract`, `ui_spec` | Design 5대 기준 본문(`v1.9 Approved`) + `coding_convention.md` + `MS-1`~`6` / `TASK-001`~`22` | Approved | 2026-11-27 Human Design Gate 3 최종 승인 (`DEC-019`) |
-| Workspace | `Cargo.toml`, `crates/nexus-*`, `web/`, `.github/workflows/`, `README.md` | 5개 크레이트 워크스페이스 · 실용적 헥사고날 · SQLite WAL `HubStore`(20테이블+`v7`) · 다중 Human RBAC/`dnx_c_`/자동 TLS/Tier 2 ACL · 방·메시지·스트리밍 파일·Presence·mDNS · 공유 자원 락/FIFO · 지휘자·멘션·턴 예산·Kill Switch · 내장 Preact Web UI(`SCR-001`~`005`·PWA) · `agent` 데몬·5종 어댑터 · `mcp` stdio(12종 툴) · 2단계 원자 핸드오프 · `Parallel Ask`(`BlindGuard`) · `worker_runs` · 루프백 종단 6종 + 모의 어댑터 회귀 1종 · Public 3 OS CI 6/6 & 5타깃 릴리즈 검증 완료 · 영문 `README.md` | Review (`MS-4` `TASK-015`, Gate 4 `Ready`) | `TASK-001`~`014` Done, `TASK-015` **`REQ-089` + CI 6/6 + 5타깃 드라이런 완료** (`GAP-002` 판정 및 `v0.1.0` Pre-release 대기) |
+| Workspace | `Cargo.toml`, `crates/nexus-*`, `web/`, `.github/workflows/`, `README.md` | 5개 크레이트 워크스페이스 · 실용적 헥사고날 · SQLite WAL `HubStore`(20테이블+`v7`) · 다중 Human RBAC/`dnx_c_`/자동 TLS/Tier 2 ACL · 방·메시지·스트리밍 파일·Presence·mDNS · 공유 자원 락/FIFO · 지휘자·멘션·턴 예산·Kill Switch · 내장 Preact Web UI(`SCR-001`~`005`·PWA) · `agent` 데몬·5종 어댑터 · `mcp` stdio(12종 툴) · 2단계 원자 핸드오프 · `Parallel Ask`(`BlindGuard`) · `worker_runs` · 루프백 종단 6종 + 모의 어댑터 회귀 1종 · Public 3 OS CI 6/6 & 5타깃 `v0.1.0` Pre-release · 영문 `README.md` | Done (`MS-1`~`MS-4` `v0.1.0` Pre-release) | `TASK-001`~`015` Done (`MS-5` `TASK-016` 착수 대기) |
 
 ---
 

@@ -316,7 +316,7 @@ dot-nexus admin user reset-admin-token --data-dir .nexus
 
 ## Roadmap
 
-- **`v0.1` — Core Local-First Hub & Agent Fleet** *(Current — Release Gate Review)*
+- **`v0.1` — Core Local-First Hub & Agent Fleet** *(Released — `v0.1.0` Pre-release)*
   - [x] Single-binary Hub (HTTP/WSS), embedded SQLite WAL, Multi-Human RBAC, auto-TLS, and mDNS
   - [x] Shared resource locks with FIFO wait queues, lease IDs, and crash recovery on restart
   - [x] `@mention` routing, dynamic room leader, turn budgets, and instant room/global Kill Switch

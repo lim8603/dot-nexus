@@ -12,7 +12,7 @@
 | 관련 Milestone | `MS-1`~`MS-4` (`v0.1` 릴리즈 게이트, `TASK-015`) |
 | 관련 Test Strategy | `test_strategy.md` |
 | 관련 Test Case | `test_case.md` |
-| 버전 | v1.6 (`TASK-015`, 2026-12-11) |
+| 버전 | v1.7 (`TASK-015` Done · `v0.1.0` Pre-release, 2026-12-11) |
 
 ---
 
@@ -31,7 +31,7 @@
 | Review Evidence | Ready (Code Sign-off) | `04_implementation/review_checklist.md`, `.cowork/members/sage/reviews/review_2026-12-11_002.md` | 2026-12-11 | `TASK-001`~`014` (`REQ-012`~`085`) 전수 사인오프; `TASK-015` **`REQ-089` 통과 권고(0/0/1 · 기준점 `bdbe9fc` 전진)** 수락 및 Minor R1 문서 표기 즉시 정정 완료 |
 | Test Execution Evidence | Ready (3 OS CI 6/6 + Local Both Features) | `test_case.md`, `crates/nexus-cli/tests/airgapped_v01_e2e.rs`, CI Run `48772406175` | 2026-12-11 | `e86c7dc`(코드 `7becf19`) Public 전환 후 원격 **CI 6/6 동시 통과(`48772406175`)**: Win/Linux/macOS 양 feature(`--no-default-features` `rust-embed` 0건 검증 포함) 전체 테스트·Linux `O_DIRECTORY \| O_NONBLOCK` `fchmod`+`mkfifo`·Linux `arm64` & macOS `x64` 교차 빌드·Web UI 46/46 전원 통과 (`GAP-001` 해소) |
 | NFR Evidence | Partial (`GAP-002` Only) | `test_strategy.md`, `EV-003`, `EV-004`, `EV-005` | 2026-12-11 | `e86c7dc` 기준 Win+Linux+macOS `NFR-001`/`003`(Linux `VmRSS 10,460 KiB`)/`005`(POSIX `0700`/`0600`+`nobody` `Permission denied`)/`006`(부팅 복구 로그+RO DB 직접 확인) 완료; `NFR-002` 격리망 브라우저·전 프로세스 요청 계측 및 `NFR-004` 이기종 혼합 연동만 `GAP-002` 잔존 |
-| Release Readiness Evidence | Partial (`GAP-002` Only) | `.github/workflows/ci.yml`, `.github/workflows/release.yml`, Run `48772535921` | 2026-12-11 | `e86c7dc` `release.yml` 5타깃 드라이런(`48772535921`, `v0.1.0-dryrun`) **5/5 타깃 + `SHA256SUMS.txt` 통과** · 수동 게시 잡 정상 스킵(`T3`·`GAP-001` 해소) · `v0.*` 자동 `--prerelease` 반영 완료; `GAP-002` 판정 및 `v0.1.0` Pre-release 태그 발행 대기 |
+| Release Readiness Evidence | Approved with Exception (`v0.1.0` Pre-release) | `.github/workflows/ci.yml`, `.github/workflows/release.yml`, Run `48772535921` | 2026-12-11 | `e86c7dc` `release.yml` 5타깃 드라이런(`48772535921`) **5/5 타깃 + `SHA256SUMS.txt` 통과**(`T3`·`GAP-001` 해소) · `v0.*` 자동 `--prerelease` 반영 · Human `GAP-002` 조건부 예외 승인(`DEC-021`)으로 `v0.1.0` Pre-release 태그 발행 |
 
 ---
 
@@ -52,7 +52,7 @@
 | Gate | 판정 상태 | 핵심 EV ID | 요약 | 비고 |
 |------|-----------|------------|------|------|
 | Gate 4 (`MS-1`~`MS-4` Implementation → Verification) | Ready | `EV-001`, `EV-002`, `EV-003` | **`e86c7dc`(코드 `7becf19`) 기준 `REQ-089` 독립 리뷰 사인오프(0/0/1) + 원격 CI 6/6(`48772406175`) 3 OS 양 feature 전원 통과**(Linux `O_DIRECTORY \| O_NONBLOCK` `fchmod`·`mkfifo` 실기동 포함) 달성 — Gate 4 충족(`Ready`) | F-11 소비자 점검 및 3 OS 원격 자동화 검증 완료 |
-| Gate 5 (`v0.1` Verification → Release) | Blocked (`GAP-002` Only) | `EV-002`, `EV-003`, `EV-004`, `EV-005` | `REQ-089` 사인오프 + `GAP-001`·`T3` 완전 해소(CI 6/6 `48772406175` + Release 5타깃 드라이런 `48772535921` 전원 통과). `GAP-002`(외부망 격리 브라우저·전 프로세스 요청 계측, LAN 원격 브라우저 CA 신뢰, 실기기 PWA, 멀티 디바이스 mDNS, 이기종 OS 혼합 연동) Human 스모크 또는 명시적 예외 승인 후 `v0.1.0` Pre-release 태그 발행 가능 | 영문 `README.md` 공개 완료; `docs/` 나머지 산출물은 `MS-6` `TASK-021`(`v0.3`) 예정 범위 |
+| Gate 5 (`v0.1` Verification → Release) | Approved with Exception (`DEC-021`) | `EV-002`, `EV-003`, `EV-004`, `EV-005` | `REQ-089` 사인오프 + `GAP-001`·`T3` 완전 해소(CI 6/6 `48772406175` + Release 5타깃 드라이런 `48772535921` 전원 통과). `GAP-002` 수동 환경 스모크는 `v0.1.0` Pre-release 배포 후 실사용 스모크 보완 조건으로 Human 예외 승인(`DEC-021`) — `TASK-015`·`MS-4` `Done` 마감 및 `v0.1.0` Pre-release 발행 | 영문 `README.md` 공개 완료; `docs/` 나머지 산출물은 `MS-6` `TASK-021`(`v0.3`) 예정 범위 |
 
 ---
 
@@ -61,5 +61,5 @@
 | ID | 항목 / 마지막 검증 revision | 미검증 범위 | 담당 / 재실행 시점·조건 | 상태 |
 |----|-----------------------------|-------------|-------------------------|------|
 | `GAP-001` | **[해소 — 2026-12-11]** `e86c7dc`(코드 `7becf19`) Public 전환 후 원격 CI 6/6(`48772406175`) 및 `release.yml` 5타깃 드라이런(`48772535921`, `v0.1.0-dryrun`) 전원 통과 (`T3`, `NFR-004`) | 없음 — Linux `O_DIRECTORY \| O_NONBLOCK` `fchmod`·`mkfifo`·`nobody` `EACCES`·`VmRSS 10,460 KiB`, Win/Linux/macOS 양 feature(`rust-embed` 0건 포함), 5타깃 패키징+`SHA256SUMS.txt` 모두 실측 완료 | 해소 완료 | Closed |
-| `GAP-002` | 외부망 격리 브라우저·전 프로세스 요청 계측(`NFR-002`) · LAN 원격 브라우저 수동 CA 신뢰 로그인(`REQ-003 R9`) · 실기기 모바일 PWA 설치 · 멀티 디바이스 mDNS · 이기종 OS 혼합 연동(`NFR-004`) / 미실행 | 루프백 실제 바이너리 E2E(`EV-003`)·정적 번들 스캔(`EV-002`)·3 OS 개별 CI(`EV-005`)는 확인했으나, 실제 외부망 차단(방화벽/네트워크 네임스페이스) 환경에서 브라우저와 허브/데몬/MCP 전 프로세스의 외부 DNS·연결 시도 0건 계측, OS 인증서 저장소 CA 등록 후 브라우저 로그인, 모바일 실기기 PWA 설치, 실제 LAN 멀티 디바이스 mDNS 탐색, Windows/Linux/macOS 장비 간 이기종 혼합 연동은 미실측 | Human / `v0.1` 실사용 스모크 시 확인 (또는 Human 명시적 예외 승인 후 후속 보완) | Open |
+| `GAP-002` | 외부망 격리 브라우저·전 프로세스 요청 계측(`NFR-002`) · LAN 원격 브라우저 수동 CA 신뢰 로그인(`REQ-003 R9`) · 실기기 모바일 PWA 설치 · 멀티 디바이스 mDNS · 이기종 OS 혼합 연동(`NFR-004`) / `v0.1.0` Pre-release 조건부 예외 승인(`DEC-021`) | 루프백 실제 바이너리 E2E(`EV-003`)·정적 번들 스캔(`EV-002`)·3 OS CI 6/6(`EV-005`)는 통과했으며, 실제 외부망 차단(방화벽/네트워크 네임스페이스) 환경 계측·OS 인증서 저장소 CA 등록 로그인·모바일 실기기 PWA·LAN 멀티 디바이스 mDNS·이기종 OS 혼합 연동은 `v0.1.0` Pre-release 실사용 스모크에서 후속 확인 | Human / `v0.1.0` Pre-release 실사용 스모크 후속 검증 (`DEC-021`) | Accepted Exception |
 | `GAP-003` | 외부 AI CLI(`codex`, `gemini`, `agy`) 및 로컬 LLM(Ollama/vLLM) 실기기 실측 (`T1`) / `B1` 1차(Claude Code `2.1.330` 실측) 이후 미실행 | Mock CLI / `wiremock` 어댑터 계약은 100% 통과했으나, 미설치 벤더 CLI 및 실 로컬 LLM 서버 대상 실기기 호출·`resume` 실측 | Joint / `T1` 트리거(대상 CLI/로컬 LLM 테스트 환경 확보) 도래 시 | Deferred |
