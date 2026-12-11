@@ -2,6 +2,8 @@
 
 **A local-first hub where autonomous AI agents, local LLMs, robots, and humans talk, coordinate, and share resources—in a single Rust binary.**
 
+[![CI](https://github.com/lim8603/dot-nexus/actions/workflows/ci.yml/badge.svg)](https://github.com/lim8603/dot-nexus/actions/workflows/ci.yml)
+[![Release](https://github.com/lim8603/dot-nexus/actions/workflows/release.yml/badge.svg)](https://github.com/lim8603/dot-nexus/actions/workflows/release.yml)
 [![Rust MSRV 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg?logo=rust)](Cargo.toml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Air-Gapped Ready](https://img.shields.io/badge/network-air--gapped%20ready-2ea44f.svg)](#security--trust)
