@@ -206,6 +206,7 @@ jobs:
             RELEASE_FLAGS+=(--prerelease)
           fi
           gh release create "${GITHUB_REF_NAME}" release-assets/* \
+            --repo "${GITHUB_REPOSITORY}" \
             --title "dot-nexus ${GITHUB_REF_NAME}" \
             --generate-notes \
             ${RELEASE_FLAGS[@]+"${RELEASE_FLAGS[@]}"}
