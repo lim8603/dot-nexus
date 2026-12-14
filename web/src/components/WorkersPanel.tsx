@@ -1,7 +1,9 @@
 import { isCurrentHumanLeader, sortWorkersForDisplay } from "../lib/guardrails";
+import { LocalLlmSettings } from "./LocalLlmSettings";
 import {
   activeRoom,
   activeRoomId,
+  authMode,
   humansOnline,
   insertWorkerMention,
   kickWorkerAction,
@@ -67,10 +69,11 @@ export function WorkersPanel({ onMentionInserted }: WorkersPanelProps) {
       <section class="panel-section" aria-label="Workers">
         <div class="panel-head">
           <h3>Workers ({sortedWorkers.length})</h3>
+          {isAdmin && authMode.value.auth_enabled && <LocalLlmSettings key={currentMe?.human_id} />}
         </div>
         {sortedWorkers.length === 0 ? (
           <p class="muted small-note">
-            No workers connected yet. Connect a daemon with <code>dot-nexus agent</code>.
+            No workers connected yet.
           </p>
         ) : (
           <ul class="worker-list">

@@ -330,6 +330,590 @@ where
     }
 }
 
+#[tokio::test]
+async fn non_loopback_up_hides_model_routes_and_managed_clients_reject_private_ca() {
+    ensure_rustls_provider();
+    let temp = TempDirGuard::new("dot-nexus-managed-tls");
+    let data_dir = temp.path().join(".nexus");
+    let hub = spawn_hub_cli(
+        &[
+            "up",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "0",
+            "--no-mdns",
+            "--save-tokens",
+            "--data-dir",
+            &data_dir.to_string_lossy(),
+        ],
+        true,
+    );
+    let pem = std::fs::read(data_dir.join("tls/ca.pem")).expect("local CA");
+    let trusted = reqwest::Client::builder()
+        .no_proxy()
+        .add_root_certificate(reqwest::Certificate::from_pem(&pem).expect("CA certificate"))
+        .build()
+        .expect("trusted client");
+    let response = trusted
+        .get(format!("{}/api/v1/admin/llm", hub.base_url))
+        .bearer_auth(hub.admin_token.as_deref().expect("admin"))
+        .send()
+        .await
+        .expect("HTTPS response");
+    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+    let err = nexus_agent::OpenAiCompatibleAdapter::managed_models(&hub.base_url, None)
+        .await
+        .expect_err("the hub CA is not trusted by the host");
+    assert!(err.message.contains("TLS certificate"));
+}
+
+#[tokio::test]
+async fn manages_a_local_model_through_the_authenticated_up_api() {
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+
+    let sentinel = format!("test-key-{}", new_uuid_v7());
+    let expected_auth = format!("Bearer {sentinel}");
+    let completions = post(move |headers: HeaderMap, Json(payload): Json<Value>| {
+        let expected_auth = expected_auth.clone();
+        async move {
+            if headers
+                .get("authorization")
+                .is_none_or(|header| header != expected_auth.as_str())
+            {
+                return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+            }
+            if payload["model"] == "stream-error" {
+                let event = json!({"error": {"message": expected_auth}});
+                return (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {event}\n\n"),
+                )
+                    .into_response();
+            }
+            if payload["model"] == "reasoning-only" {
+                return Json(json!({"choices":[{"message":{"reasoning_content":"OK"}}]}))
+                    .into_response();
+            }
+            if payload["model"] != "test-model" || payload["stream"] != true {
+                return (StatusCode::NOT_FOUND, expected_auth).into_response();
+            }
+            if payload["messages"][0]["content"] == "Reply briefly with OK." {
+                assert_eq!(payload["max_tokens"], 64);
+            } else if payload.to_string().contains("hold-this-turn") {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+            ([ ("content-type", "text/event-stream") ], concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Verified local model reply\"}}]}\n\n",
+                "data: [DONE]\n\n",
+            )).into_response()
+        }
+    });
+    let mock = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async { Json(json!({"data": [{"id": "test-model"}]})) }),
+        )
+        .route("/alternate/v1/chat/completions", completions.clone())
+        .route("/v1/chat/completions", completions)
+        .route(
+            "/redirect/v1/chat/completions",
+            post(|| async {
+                (
+                    StatusCode::TEMPORARY_REDIRECT,
+                    [("location", "/v1/chat/completions")],
+                )
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("mock bind");
+    let endpoint = format!("http://{}", listener.local_addr().expect("mock addr"));
+    let mock_task =
+        tokio::spawn(async move { axum::serve(listener, mock).await.expect("mock serve") });
+
+    let temp = TempDirGuard::new("dot-nexus-local-model");
+    let data_dir = temp.path().join(".nexus");
+    let data_dir_str = data_dir.to_string_lossy();
+    let hub = spawn_hub_cli(
+        &[
+            "up",
+            "--port",
+            "0",
+            "--no-mdns",
+            "--save-tokens",
+            "--data-dir",
+            &data_dir_str,
+        ],
+        true,
+    );
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("client");
+    let admin = hub.admin_token.clone().expect("admin");
+    let profiles_url = format!("{}/api/v1/admin/llm", hub.base_url);
+    let auth_get = |url: &str| client.get(url).bearer_auth(&admin);
+    let auth_post = |url: &str| client.post(url).bearer_auth(&admin);
+    assert_eq!(
+        client
+            .get(&profiles_url)
+            .send()
+            .await
+            .expect("anonymous")
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        auth_get(&profiles_url)
+            .header("origin", "http://example.invalid")
+            .send()
+            .await
+            .expect("cross-origin")
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let member: Value = auth_post(&format!("{}/api/v1/admin/humans", hub.base_url))
+        .json(
+            &json!({"human_id": "model-member", "display_name": "Model member", "role": "member"}),
+        )
+        .send()
+        .await
+        .expect("create member")
+        .error_for_status()
+        .expect("member created")
+        .json()
+        .await
+        .expect("member JSON");
+    for token in [
+        member["token"].as_str().expect("member credential"),
+        hub.worker_token.as_deref().expect("worker credential"),
+    ] {
+        assert_eq!(
+            client
+                .get(&profiles_url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .expect("role rejected")
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        auth_get(&profiles_url)
+            .header("host", "example.invalid")
+            .send()
+            .await
+            .expect("non-local host")
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    assert_eq!(
+        auth_get(&profiles_url)
+            .header("origin", hub.base_url.replace("http:", "https:"))
+            .send()
+            .await
+            .expect("wrong scheme")
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        auth_get(&profiles_url)
+            .header(
+                "host",
+                format!("user@{}", hub.base_url.trim_start_matches("http://"))
+            )
+            .send()
+            .await
+            .expect("userinfo")
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        auth_get(&profiles_url)
+            .header("sec-fetch-site", "Same-Origin")
+            .send()
+            .await
+            .expect("same origin")
+            .status(),
+        StatusCode::OK
+    );
+    let models: Value = auth_post(&format!("{profiles_url}/models"))
+        .json(&json!({"base_url": endpoint, "api_key": sentinel}))
+        .send()
+        .await
+        .expect("models")
+        .error_for_status()
+        .expect("list models")
+        .json()
+        .await
+        .expect("models JSON");
+    assert_eq!(models["models"], json!(["test-model"]));
+    for (url, model) in [
+        (format!("{endpoint}/redirect"), "test-model"),
+        (endpoint.clone(), "wrong-model"),
+        (endpoint.clone(), "stream-error"),
+        ("http://169.254.1.1/v1".to_owned(), "test-model"),
+        ("http://[::ffff:169.254.1.1]/v1".to_owned(), "test-model"),
+        ("http://192.0.2.1/v1".to_owned(), "test-model"),
+        ("ftp://localhost/v1".to_owned(), "test-model"),
+    ] {
+        let response = auth_post(&format!("{profiles_url}/check"))
+            .json(&json!({"base_url": url, "model_id": model, "api_key": sentinel}))
+            .send()
+            .await
+            .expect("rejected check");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = response.text().await.expect("error body");
+        assert!(
+            !body.contains(&sentinel)
+                && !body.contains("--base-url")
+                && !body.contains("--api-key")
+        );
+    }
+
+    let profile = json!({"worker_id": "test-llm", "display_name": "Test model", "base_url": endpoint, "model_id": "test-model", "api_key": sentinel});
+    let response = auth_post(&format!("{profiles_url}/check"))
+        .json(&json!({"base_url": endpoint, "model_id": "test-model", "api_key": sentinel}))
+        .send()
+        .await
+        .expect("check");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!temp.path().join(".nexus.llm-workers/.probe").exists());
+    let start_url = format!("{profiles_url}/start");
+    let first = auth_post(&start_url).json(&profile).send();
+    let second = auth_post(&start_url).json(&profile).send();
+    let (first, second) = tokio::join!(first, second);
+    let mut response = first.expect("start");
+    let mut other = second.expect("simultaneous start");
+    if other.status() == StatusCode::OK {
+        std::mem::swap(&mut response, &mut other);
+    }
+    assert_eq!(other.status(), StatusCode::CONFLICT);
+    let status = response.status();
+    let response = response.text().await.expect("start response");
+    assert!(!response.contains(&sentinel));
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let registered: Value = serde_json::from_str(&response).expect("profile JSON");
+    assert_eq!(registered["status"], "registered");
+    assert_eq!(
+        client
+            .delete(format!("{profiles_url}/test-llm"))
+            .bearer_auth(&admin)
+            .send()
+            .await
+            .expect("delete running")
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        auth_post(&format!(
+            "{}/api/v1/admin/workers/test-llm/token",
+            hub.base_url
+        ))
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("rotate managed token")
+        .status(),
+        StatusCode::CONFLICT
+    );
+    let duplicate = auth_post(&format!("{profiles_url}/start"))
+        .json(&profile)
+        .send()
+        .await
+        .expect("duplicate");
+    assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+    let worktree = temp.path().join(".nexus.llm-workers/test-llm/worktree-1");
+    verify_owner_only_path(&worktree).expect("private worker directory");
+
+    let rooms: RoomListResponse = auth_get(&format!("{}/api/v1/rooms", hub.base_url))
+        .send()
+        .await
+        .expect("rooms")
+        .json()
+        .await
+        .expect("rooms JSON");
+    let general = rooms
+        .rooms
+        .iter()
+        .find(|room| room.name == "general")
+        .expect("general");
+    let messages_url = format!("{}/api/v1/rooms/{}/messages", hub.base_url, general.room_id);
+    auth_post(&messages_url)
+        .json(&json!({"body_md": "@test-llm reply to this message"}))
+        .send()
+        .await
+        .expect("post mention")
+        .error_for_status()
+        .expect("mention accepted");
+    wait_until(Duration::from_secs(10), || async {
+        auth_get(&messages_url)
+            .send()
+            .await
+            .expect("messages")
+            .text()
+            .await
+            .expect("message body")
+            .contains("Verified local model reply")
+    })
+    .await;
+
+    let db = rusqlite::Connection::open(data_dir.join("nexus.db")).expect("hub database");
+    let count_runs = |status: &str| {
+        db.query_row(
+            "SELECT COUNT(*) FROM worker_runs WHERE worker_id = 'test-llm' AND status = ?1",
+            [status],
+            |row| row.get::<_, i64>(0),
+        )
+        .expect("count runs")
+    };
+    wait_until(Duration::from_secs(10), || async {
+        count_runs("succeeded") == 1
+    })
+    .await;
+    auth_post(&messages_url)
+        .json(&json!({"body_md": "@test-llm hold-this-turn"}))
+        .send()
+        .await
+        .expect("slow mention")
+        .error_for_status()
+        .expect("accepted");
+    wait_until(Duration::from_secs(10), || async {
+        count_runs("running") == 1
+    })
+    .await;
+    auth_post(&format!("{profiles_url}/test-llm/stop"))
+        .send()
+        .await
+        .expect("stop")
+        .error_for_status()
+        .expect("stop accepted");
+    let stopped: Vec<Value> = auth_get(&profiles_url)
+        .send()
+        .await
+        .expect("profiles")
+        .json()
+        .await
+        .expect("profiles JSON");
+    assert_eq!(stopped[0]["status"], "stopped");
+    assert_eq!(count_runs("cancelled"), 1);
+    assert_eq!(count_runs("running") + count_runs("queued"), 0);
+    let worker: String = db
+        .query_row(
+            "SELECT status FROM workers WHERE worker_id = 'test-llm'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("worker status");
+    assert_eq!(worker, "offline");
+    for file in ["nexus.db", "nexus.db-wal"] {
+        if let Ok(bytes) = std::fs::read(data_dir.join(file)) {
+            assert!(
+                !bytes
+                    .windows(sentinel.len())
+                    .any(|window| window == sentinel.as_bytes())
+            );
+        }
+    }
+    // A reserved ID from a remote worker must fail before touching the filesystem or network.
+    db.execute("INSERT INTO workers(worker_id, display_name, mode, adapter_kind, model_id, host_name, os_arch, status, last_heartbeat_at, updated_at)
+        SELECT 'remote-test', display_name, mode, adapter_kind, model_id, host_name, os_arch, status, last_heartbeat_at, updated_at
+        FROM workers WHERE worker_id = 'test-llm'", []).expect("seed remote worker");
+    let mut remote = profile.clone();
+    remote["worker_id"] = json!("remote-test");
+    remote["model_id"] = json!("wrong-model");
+    assert_eq!(
+        auth_post(&start_url)
+            .json(&remote)
+            .send()
+            .await
+            .expect("remote conflict")
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert!(!temp.path().join(".nexus.llm-workers/remote-test").exists());
+
+    let generation = || {
+        db.query_row(
+            "SELECT active_generation FROM workers WHERE worker_id = 'test-llm'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .expect("generation")
+    };
+    let initial = generation();
+    let mut variant = profile.clone();
+    variant["base_url"] = json!(format!("{endpoint}/v1/"));
+    for step in 0..=3 {
+        if step == 1 {
+            client
+                .delete(format!("{profiles_url}/test-llm"))
+                .bearer_auth(&admin)
+                .send()
+                .await
+                .expect("delete")
+                .error_for_status()
+                .expect("deleted");
+        } else if step == 2 {
+            variant["base_url"] = json!(format!("{endpoint}/alternate"));
+        } else if step == 3 {
+            variant["model_id"] = json!("reasoning-only");
+        }
+        auth_post(&start_url)
+            .json(&variant)
+            .send()
+            .await
+            .expect("restart")
+            .error_for_status()
+            .expect("registered again");
+        assert_eq!(generation(), initial + step);
+        let root = temp.path().join(".nexus.llm-workers/test-llm");
+        assert!(root.join(format!("worktree-{}", step + 1)).is_dir());
+        if step > 0 {
+            let empty: bool = db.query_row("SELECT active_session_handle IS NULL AND turn_count_in_gen = 0 FROM workers WHERE worker_id='test-llm'", [], |row| row.get(0)).expect("fresh session");
+            assert!(empty);
+        }
+        assert_eq!(count_runs("succeeded"), 1);
+        assert_eq!(count_runs("cancelled"), 1);
+        auth_post(&format!("{profiles_url}/test-llm/stop"))
+            .send()
+            .await
+            .expect("stop")
+            .error_for_status()
+            .expect("stopped");
+    }
+    drop(db);
+    drop(hub);
+
+    let restarted = spawn_hub_cli(
+        &[
+            "up",
+            "--port",
+            "0",
+            "--no-mdns",
+            "--save-tokens",
+            "--data-dir",
+            &data_dir_str,
+        ],
+        false,
+    );
+    let profiles_url = format!("{}/api/v1/admin/llm", restarted.base_url);
+    let restored: Vec<Value> = auth_get(&profiles_url)
+        .send()
+        .await
+        .expect("profiles after reboot")
+        .error_for_status()
+        .expect("profiles restored")
+        .json()
+        .await
+        .expect("profiles JSON");
+    assert_eq!(restored[0]["status"], "stopped");
+    assert_eq!(restored[0]["model_id"], "reasoning-only");
+    assert_eq!(restored[0]["requires_api_key"], true);
+    let mut no_key = variant.clone();
+    no_key
+        .as_object_mut()
+        .expect("profile object")
+        .remove("api_key");
+    assert_eq!(
+        auth_post(&format!("{profiles_url}/start"))
+            .json(&no_key)
+            .send()
+            .await
+            .expect("missing key")
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    no_key["base_url"] = json!(format!("{endpoint}/alternate/v1/"));
+    let missing = auth_post(&format!("{profiles_url}/start"))
+        .json(&no_key)
+        .send()
+        .await
+        .expect("alias");
+    assert!(
+        missing
+            .text()
+            .await
+            .expect("key error")
+            .contains("Enter the API key")
+    );
+    drop(restarted);
+
+    let server = spawn_hub_cli(
+        &[
+            "hub",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--no-mdns",
+            "--data-dir",
+            &data_dir_str,
+        ],
+        false,
+    );
+    assert_eq!(
+        auth_get(&format!("{}/api/v1/admin/llm", server.base_url))
+            .send()
+            .await
+            .expect("server route")
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    drop(server);
+
+    let no_auth = spawn_hub_cli(
+        &[
+            "up",
+            "--no-auth",
+            "--port",
+            "0",
+            "--no-mdns",
+            "--data-dir",
+            &data_dir_str,
+        ],
+        false,
+    );
+    let login = client
+        .post(format!("{}/api/v1/auth/no-auth-session", no_auth.base_url))
+        .header("origin", &no_auth.base_url)
+        .header("sec-fetch-site", "same-origin")
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("local no-auth session")
+        .error_for_status()
+        .expect("session accepted");
+    let cookie = login
+        .headers()
+        .get(SET_COOKIE)
+        .expect("session cookie")
+        .to_str()
+        .expect("cookie header")
+        .split(';')
+        .next()
+        .expect("cookie pair");
+    assert_eq!(
+        client
+            .get(format!("{}/api/v1/admin/llm", no_auth.base_url))
+            .header(COOKIE, cookie)
+            .header("origin", &no_auth.base_url)
+            .header("sec-fetch-site", "same-origin")
+            .send()
+            .await
+            .expect("no-auth route")
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    mock_task.abort();
+}
+
 #[cfg(feature = "embedded-ui")]
 fn find_disallowed_external_urls(asset_name: &str, body: &str) -> Vec<String> {
     // Allow strictly standard XML namespace URIs embedded by DOM/SVG libraries (never fetched).
@@ -343,6 +927,12 @@ fn find_disallowed_external_urls(asset_name: &str, body: &str) -> Vec<String> {
     const ALLOWED_JS_STATIC_LITERALS: &[&str] = &[
         "https://github.com/babel/babel/blob/main/packages/babel-helpers/LICENSE",
         "https://github.com/markedjs/marked",
+    ];
+    // Local model address presets are form values, and only used after an explicit admin action.
+    const LOOPBACK_MODEL_PRESETS: &[&str] = &[
+        "http://127.0.0.1:11434/v1",
+        "http://127.0.0.1:1234/v1",
+        "http://127.0.0.1:8000/v1",
     ];
     let is_js = asset_name.ends_with(".js");
     let mut findings = Vec::new();
@@ -366,9 +956,10 @@ fn find_disallowed_external_urls(asset_name: &str, body: &str) -> Vec<String> {
                 .iter()
                 .any(|prefix| candidate.starts_with(prefix))
                 || (is_js
-                    && ALLOWED_JS_STATIC_LITERALS
-                        .iter()
-                        .any(|prefix| candidate.starts_with(prefix)));
+                    && (LOOPBACK_MODEL_PRESETS.contains(&candidate)
+                        || ALLOWED_JS_STATIC_LITERALS
+                            .iter()
+                            .any(|prefix| candidate.starts_with(prefix))));
             if !allowed {
                 findings.push(format!("{asset_name}: {candidate}"));
             }

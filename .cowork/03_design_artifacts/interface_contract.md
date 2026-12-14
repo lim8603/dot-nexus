@@ -191,6 +191,23 @@
 
 ---
 
+### 2.7 허브 PC 관리자용 LLM 워커 (`ADR-007`, `TASK-023`)
+
+인증 활성화 루프백 `up`에서만 `/api/v1/admin/llm`을 등록한다. 기존 관리자 인증과 함께 루프백 Host·동일 출처를 확인한다. 아래 POST 본문에는 지정 필드만 사용할 수 있다.
+
+| 경로 | 메서드 | 요청과 결과 |
+|---|---|---|
+| `/api/v1/admin/llm` | GET | 프로필 배열. `worker_id`, `display_name`, `base_url`, `model_id`, `context_window_tokens`, `requires_api_key`, `verified_at`, `status`를 제공한다. 현재 프로세스에서 등록 또는 실행 실패 시 정제된 `error_message`도 반환한다. |
+| `/api/v1/admin/llm/models` | POST | `{ base_url, api_key? }` → `{ models: string[] }` |
+| `/api/v1/admin/llm/check` | POST | `{ base_url, model_id, context_window_tokens?, api_key? }` → `{ ok: true }` |
+| `/api/v1/admin/llm/start` | POST | 연결 확인 요청 필드와 `worker_id`, `display_name`을 받는다. 연결을 다시 검증하고 저장한 뒤, 등록 완료 프로필을 반환한다. |
+| `/api/v1/admin/llm/:worker_id/stop` | POST | 진행·대기 중인 일반 실행을 취소하고 워커 자격 폐기와 송신 채널 분리를 마치면 `{ ok: true }`를 반환한다. |
+| `/api/v1/admin/llm/:worker_id` | DELETE | 중지된 프로필을 제거한다. 워커 이력은 유지한다. |
+
+관리 워커 ID 충돌과 중복 기동은 `409 ERR_WORKER_ID_CONFLICT`, 접근 정책 위반은 `403`, 주소·모델 검증 실패는 `400 ERR_VALIDATION`으로 응답한다. 모델 API 키나 모델 서버가 반환한 원본 오류는 응답에 포함하지 않는다. 프로필 상태 `registered`는 허브 연결을 뜻하며 모델 응답 여부는 별도로 확인한다.
+
+---
+
 ## 3. WebSocket 프로토콜 계약
 
 모든 프레임은 `{ "type": "<event_name>", "payload": { ... } }` 형식의 JSON 텍스트 프레임이다. Heartbeat는 WS Ping/Pong `5`초 주기, 무응답 `15`초 시 연결 단절 처리한다.
@@ -333,7 +350,7 @@ pub struct AdapterInvokeResult {
 
 | 명령 | 기본 바인드 / 동작 | 주요 옵션 |
 |---|---|---|
-| `dot-nexus up` | 올인원(허브 + Web UI + 로컬 에이전트), 기본 **`http://127.0.0.1:7700`**, `human_token` 메모리 전용(`R1`) | `--host 0.0.0.0`(자동 HTTPS 전환), `--port`, `--data-dir .nexus`, `--save-tokens`, `--no-auth`, `--allow-insecure-http`, `--no-mdns`, `--worker-config` |
+| `dot-nexus up` | 올인원(허브 + Web UI + 관리자 웹 LLM 워커), 기본 **`http://127.0.0.1:7700`**, `human_token` 메모리 전용(`R1`) | `--host 0.0.0.0`(자동 HTTPS 전환), `--port`, `--data-dir .nexus`, `--save-tokens`, `--no-auth`, `--allow-insecure-http`, `--no-mdns`. `--worker-config`는 예약 인자이고 LLM은 관리자 웹 화면에서 설정한다. |
 | `dot-nexus hub` | 중앙 허브 전용, 기본 **`https://0.0.0.0:7700`** (`.nexus/tls/` 자동 생성 `R11`) | `--host`, `--port`, `--data-dir .nexus`, `--tls-cert`, `--tls-key`, `--allow-insecure-http`, `--no-auth`, `--no-mdns` |
 | `dot-nexus agent` | 상시 대기 워커 데몬 (유휴 RSS <= 20 MB, 단절 유예 `30s` `R7`) | `--hub <URL>`, `--token <dnx_w_...>`, `--tls-ca`, `--tls-pin <sha256>`, `--allow-insecure-http`, `--worker-id`, `--adapter`, `--worktree`, `--takeover-ticket <dnx_t_...>`, `--disconnect-grace-sec`, `--model`, `--base-url`, `--adapter-bin`, `--adapter-arg` (반복), `--readonly-sandbox-cmd` (반복, `generic-command` 강제 `ReadOnlyPlan` 샌드박스), `--generic-json-stdin`, `--api-key`, `--context-window`, `--session-store-dir`, `--handoff-context-pct` (기본 `80`), `--handoff-turns` (기본 `20`) |
 | `dot-nexus mcp` | MCP stdio 서버 (IDE/CLI AI 호스트 연결) | `--hub <URL>`, `--token <dnx_w_...>`, `--tls-ca`, `--tls-pin <sha256>`, `--allow-insecure-http`, `--worker-id` |

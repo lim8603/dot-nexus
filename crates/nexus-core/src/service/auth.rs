@@ -1785,6 +1785,27 @@ impl AuthService {
         actor: &ActorContext,
         worker_id: &str,
     ) -> Result<WorkerTokenResponse, DomainError> {
+        self.rotate_worker_token(actor, worker_id, None).await
+    }
+
+    /// Retires a local daemon credential and fences its connection without disclosing a replacement.
+    pub(super) async fn revoke_local_worker_credential(
+        &self,
+        actor: &ActorContext,
+        worker_id: &str,
+        expected_digest: String,
+    ) -> Result<(), DomainError> {
+        self.rotate_worker_token(actor, worker_id, Some(expected_digest))
+            .await
+            .map(drop)
+    }
+
+    async fn rotate_worker_token(
+        &self,
+        actor: &ActorContext,
+        worker_id: &str,
+        expected_digest: Option<String>,
+    ) -> Result<WorkerTokenResponse, DomainError> {
         actor.require_admin()?;
         validate_worker_id(worker_id)?;
 
@@ -1799,10 +1820,23 @@ impl AuthService {
         let lock_notifiers_post = self.lock_notifiers.clone();
         let publishing_grace_sec = self.config.lock_publishing_grace_sec;
 
-        let (new_epoch, _, _, _, _) = self
+        let (new_epoch, _, _, _, _, _) = self
             .store
             .write_with_post_commit(
                 move |tx| {
+                    let managed: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM llm_profiles WHERE worker_id = ?1)",
+                            [&target_id],
+                            |row| row.get(0),
+                        )
+                        .map_err(map_sqlite_err)?;
+                    if managed != expected_digest.is_some() {
+                        return Err(DomainError::new(
+                            ErrorCode::ErrWorkerIdConflict,
+                            "Local model worker credentials are managed by the hub.",
+                        ));
+                    }
                     let updated = tx
                         .execute(
                             "UPDATE workers
@@ -1811,8 +1845,8 @@ impl AuthService {
                                  status = 'offline',
                                  connection_id = NULL,
                                  updated_at = ?2
-                             WHERE worker_id = ?3",
-                            params![token_hash_hex, now_str, target_id],
+                             WHERE worker_id = ?3 AND (?4 IS NULL OR worker_token_hash = ?4)",
+                            params![token_hash_hex, now_str, target_id, expected_digest],
                         )
                         .map_err(map_sqlite_err)?;
 
@@ -1820,6 +1854,31 @@ impl AuthService {
                         return Err(DomainError::not_found(format!(
                             "Worker '{target_id}' not found."
                         )));
+                    }
+
+                    // Remote workers may reconnect. A managed daemon has exited permanently.
+                    let mut terminal_runs = Vec::new();
+                    if managed {
+                        let mut statement = tx
+                            .prepare(
+                                "UPDATE worker_runs SET status = 'cancelled', finished_at = ?1,
+                             error_message = 'Local model worker stopped.'
+                             WHERE worker_id = ?2 AND status IN ('queued', 'running')
+                             RETURNING run_id",
+                            )
+                            .map_err(map_sqlite_err)?;
+                        let ids = statement
+                            .query_map(params![now_str, target_id], |row| row.get::<_, String>(0))
+                            .map_err(map_sqlite_err)?
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(map_sqlite_err)?;
+                        for id in ids {
+                            if let Some(dto) =
+                                crate::infra::orchestration::query_worker_run_dto_in_tx(tx, &id)?
+                            {
+                                terminal_runs.push(dto);
+                            }
+                        }
                     }
 
                     // Purge FIFO lock waiters AND unconfirmed locks for the revoked worker atomically
@@ -1860,14 +1919,25 @@ impl AuthService {
                         affected_resources,
                         unconfirmed.promoted,
                         worker_summary,
+                        terminal_runs,
                     ))
                 },
-                move |(_, lock_snapshot, affected_resources, promoted, worker_summary)| {
+                move |(
+                    _,
+                    lock_snapshot,
+                    affected_resources,
+                    promoted,
+                    worker_summary,
+                    terminal_runs,
+                )| {
                     {
                         let mut rt = runtime_post
                             .write()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         rt.revoke_worker_connections(&target_post);
+                    }
+                    for run in terminal_runs {
+                        events_post.publish(DomainEvent::WorkerRunUpdated(Box::new(run.clone())));
                     }
                     if let Some(worker) = worker_summary {
                         events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
@@ -4162,6 +4232,14 @@ fn generate_worker_specific_token(worker_id: &str) -> SecretToken {
     ))
 }
 
+/// Creates a registration token and its digest for an internally provisioned local worker.
+#[must_use]
+pub fn new_local_worker_credential(worker_id: &str) -> (SecretToken, String) {
+    let token = generate_worker_specific_token(worker_id);
+    let digest = sha256_hex(token.expose().as_bytes());
+    (token, digest)
+}
+
 fn generate_connection_token() -> SecretToken {
     SecretToken::new(format!(
         "{TOKEN_PREFIX_CONNECTION}{}",
@@ -4858,6 +4936,65 @@ mod tests {
                 .await
                 .expect("revoke alice");
             assert!(alice_ws3.cancel_token.is_cancelled());
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_worker_token_is_bound_to_one_id_and_retired_on_stop() {
+        let clock = Arc::new(FixedClock::new(Utc::now()));
+        let store = Arc::new(HubStore::in_memory().expect("store"));
+        let svc = make_service(
+            HubConfig {
+                save_tokens: true,
+                ..HubConfig::default()
+            },
+            Arc::clone(&store),
+            Arc::clone(&clock),
+        );
+        let boot = svc.bootstrap().await.expect("bootstrap");
+        let cluster = boot.initial_worker_token.expect("cluster credential");
+        let admin = svc
+            .authenticate_request(
+                &AuthHeaders {
+                    bearer_token: boot.initial_admin_token,
+                    ..AuthHeaders::default()
+                },
+                RouteAuthTier::Admin,
+            )
+            .await
+            .expect("admin")
+            .actor;
+        seed_test_worker(&store, "managed", &format_utc_ts(clock.now_utc())).await;
+        let (token, digest) = super::new_local_worker_credential("managed");
+        let stored = digest.clone();
+        store.write(move |tx| {
+            tx.execute("UPDATE workers SET worker_token_hash = ?1 WHERE worker_id = 'managed'", [stored]).map_err(super::map_sqlite_err)?;
+            tx.execute("INSERT INTO llm_profiles (worker_id, display_name, base_url, model_id, context_window_tokens, requires_api_key, verified_at, created_by, updated_by)
+                VALUES ('managed', 'Managed', 'http://localhost/v1', 'model', 8192, 0, 'now', 'admin', 'admin')", []).map_err(super::map_sqlite_err)?;
+            Ok(())
+        }).await.expect("reserve");
+        svc.verify_worker_handshake_token("managed", Some(&token))
+            .await
+            .expect("dedicated token");
+        assert!(
+            svc.verify_worker_handshake_token("other", Some(&token))
+                .await
+                .is_err()
+        );
+        assert!(
+            svc.verify_worker_handshake_token("managed", Some(&cluster))
+                .await
+                .is_err()
+        );
+        svc.revoke_local_worker_credential(&admin, "managed", digest)
+            .await
+            .expect("retire");
+        for rejected in [&token, &cluster] {
+            assert!(
+                svc.verify_worker_handshake_token("managed", Some(rejected))
+                    .await
+                    .is_err()
+            );
         }
     }
 

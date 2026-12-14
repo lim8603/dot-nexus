@@ -17,12 +17,14 @@ default = ["embedded-ui"]
 embedded-ui = ["nexus-core/embedded-ui"]
 
 [dependencies]
+axum.workspace = true
 clap.workspace = true
 nexus-agent.workspace = true
 nexus-core = { workspace = true, default-features = false }
 nexus-mcp.workspace = true
 nexus-protocol.workspace = true
 reqwest.workspace = true
+rusqlite.workspace = true
 rustls.workspace = true
 rustls-pemfile.workspace = true
 serde.workspace = true
@@ -34,7 +36,6 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 chrono.workspace = true
 futures-util.workspace = true
-rusqlite.workspace = true
 rustls-pki-types.workspace = true
 serde_json.workspace = true
 tokio-tungstenite.workspace = true

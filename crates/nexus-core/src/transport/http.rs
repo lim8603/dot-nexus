@@ -167,7 +167,13 @@ fn record_session_refresh(parts: &Parts, auth: &AuthenticatedRequest) {
 
 /// Builds the top-level `axum` HTTP router wired to `AppState`.
 pub fn build_router(state: Arc<AppState>) -> Router {
+    build_router_with(state, Router::new())
+}
+
+/// Builds the hub router with host-specific routes under the same session middleware.
+pub fn build_router_with(state: Arc<AppState>, host_routes: Router<Arc<AppState>>) -> Router {
     Router::new()
+        .merge(host_routes)
         // Public routes (`ADR-002` §4, `interface_contract.md` §2.1)
         .route("/api/v1/health", get(health_handler))
         .route("/api/v1/auth/mode", get(auth_mode_handler))

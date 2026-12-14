@@ -123,6 +123,67 @@ fn base_request(worktree: &Path) -> AdapterInvokeRequest {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn managed_chat_redacts_split_echoes_and_never_forwards_raw_failures() {
+    let worktree = make_temp_dir("managed-chat");
+    let mock = MockServer::start().await;
+    let key = new_uuid_v7();
+    let (left, right) = key.split_at(8);
+    let echo = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices":[{"delta":{"content":left,"reasoning_content":left}}]}),
+        json!({"choices":[{"delta":{"content":right,"reasoning_content":right}}]})
+    );
+    let mut config = OpenAiCompatibleConfig::new(mock.uri(), "managed");
+    config.api_key = Some(SecretToken::new(key.clone()));
+    let adapter = OpenAiCompatibleAdapter::try_new_managed(config)
+        .await
+        .expect("adapter");
+    for (kind, body) in [
+        ("text/event-stream", echo),
+        ("text/event-stream", "data: {invalid\n\n".to_owned()),
+        (
+            "application/json",
+            json!({"error":{"message":key},"choices":[{"message":{"content":"not a success"}}]})
+                .to_string(),
+        ),
+        ("application/json", "{broken".to_owned()),
+    ] {
+        mock.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body.clone(), kind))
+            .mount(&mock)
+            .await;
+        let (tx, mut rx) = mpsc::channel(16);
+        let result = adapter
+            .invoke(base_request(&worktree), CancellationToken::new(), tx)
+            .await;
+        assert!(rx.recv().await.is_none());
+        if body.contains("[DONE]") {
+            let response = result.expect("redacted");
+            assert_eq!(response.final_text, "[REDACTED]");
+            assert_eq!(response.reasoning_text.as_deref(), Some("[REDACTED]"));
+        } else {
+            let err = result.expect_err("invalid response").to_string();
+            assert!(!err.contains(&key) && !err.contains("line 1") && !err.contains("SSE chunk"));
+            assert!(err.contains("The model server"));
+        }
+    }
+    let (tx, _) = mpsc::channel(1);
+    let err = adapter
+        .invoke(
+            base_request(&worktree.join("missing-worktree")),
+            CancellationToken::new(),
+            tx,
+        )
+        .await
+        .expect_err("invalid worktree")
+        .to_string();
+    assert!(!err.contains("missing-worktree") && !err.contains("invalid adapter worktree"));
+    std::fs::remove_dir(&worktree).expect("empty directory");
+}
+
+#[tokio::test]
 async fn openai_compatible_streams_sse_separates_reasoning_and_tracks_exact_context() {
     let mock_server = MockServer::start().await;
     let worktree = make_temp_dir("dot-nexus-oai-sse");

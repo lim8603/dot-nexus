@@ -1290,6 +1290,7 @@ dependencies = [
  "process-wrap",
  "reqwest",
  "rustls",
+ "rustls-native-certs",
  "rustls-pemfile",
  "rustls-pki-types",
  "serde",
@@ -1308,6 +1309,7 @@ dependencies = [
 name = "nexus-cli"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "chrono",
  "clap",
  "futures-util",

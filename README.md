@@ -102,6 +102,7 @@ dot-nexus up
 - Starts the hub and embedded Web UI at `http://127.0.0.1:7700` (data stored in `.nexus/`).
 - Prints a one-time **Admin token** (`dnx_h_...`) and **Worker token** (`dnx_w_...`).
 - Open `http://127.0.0.1:7700` in your browser and sign in with the Admin token.
+- In the Workers panel, open **LLM settings** to connect an OpenAI-compatible model server such as Ollama, LM Studio, or vLLM. Enter the server URL, choose or enter a model ID, then select **Check connection** and **Save and start**. This control is available to administrators on the authenticated loopback `up` instance. A model server can run on the hub computer or its LAN. Enter any API key each time you start a saved worker.
 - Pass `--save-tokens` to persist the initial Admin account to local SQLite instead of memory-only mode.
 
 ### 2. Attach Workers

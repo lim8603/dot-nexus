@@ -2101,6 +2101,16 @@ export async function triggerWorkerHandoffAction(
   }
 }
 
+export async function withSecondaryAuth<T>(request: Promise<T>): Promise<T> {
+  const generation = authGeneration;
+  try {
+    return await request;
+  } catch (error) {
+    handleSecondaryAuthFailure(error, generation);
+    throw error;
+  }
+}
+
 function handleSecondaryAuthFailure(err: unknown, expectedAuthGen: number): void {
   if (authGeneration !== expectedAuthGen || me.value === null) {
     return;

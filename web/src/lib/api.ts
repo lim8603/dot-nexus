@@ -12,6 +12,8 @@ import type {
   KillSwitchResponse,
   KillSwitchStateDto,
   LockListResponse,
+  LocalLlmProfile,
+  LocalLlmSelection,
   MessageDto,
   MessageListResponse,
   ParallelAskRequest,
@@ -99,6 +101,45 @@ async function requestJson<T>(
 
 export function getAuthMode(): Promise<AuthModeResponse> {
   return requestJson<AuthModeResponse>("/api/v1/auth/mode");
+}
+
+const localLlmPath = "/api/v1/admin/llm";
+
+export function listLocalLlmProfiles(signal?: AbortSignal) {
+  return requestJson<LocalLlmProfile[]>(localLlmPath, { signal });
+}
+
+export function listLocalLlmModels(base_url: string, api_key: string | undefined) {
+  return requestJson<{ models: string[] }>(`${localLlmPath}/models`, {
+    method: "POST",
+    body: JSON.stringify({ base_url, api_key }),
+  });
+}
+
+export function checkLocalLlm(selection: LocalLlmSelection) {
+  return requestJson<{ ok: boolean }>(`${localLlmPath}/check`, {
+    method: "POST",
+    body: JSON.stringify(selection),
+  });
+}
+
+export function startLocalLlm(selection: LocalLlmSelection & { worker_id: string; display_name: string }) {
+  return requestJson<LocalLlmProfile>(`${localLlmPath}/start`, {
+    method: "POST",
+    body: JSON.stringify(selection),
+  });
+}
+
+export function stopLocalLlm(workerId: string) {
+  return requestJson<{ ok: boolean }>(`${localLlmPath}/${encodeURIComponent(workerId)}/stop`, {
+    method: "POST",
+  });
+}
+
+export function deleteLocalLlm(workerId: string) {
+  return requestJson<{ ok: boolean }>(`${localLlmPath}/${encodeURIComponent(workerId)}`, {
+    method: "DELETE",
+  });
 }
 
 export function getAuthMe(): Promise<HumanIdentity> {

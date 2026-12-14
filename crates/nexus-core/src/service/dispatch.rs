@@ -649,6 +649,27 @@ impl DispatchService {
         f().await
     }
 
+    /// Fence registration and dispatch through credential retirement and outbound cleanup.
+    pub async fn stop_local_worker(
+        &self,
+        auth: &super::auth::AuthService,
+        actor: &crate::domain::model::ActorContext,
+        worker_id: &str,
+        digest: String,
+    ) -> Result<(), DomainError> {
+        let _fence = self.dispatch_fence.read().await;
+        let gate_arc = self.gates.gate_for(worker_id);
+        let mut gate = gate_arc.lock().await;
+        auth.revoke_local_worker_credential(actor, worker_id, digest)
+            .await?;
+        if let Some(id) = gate.connection_id.clone() {
+            gate.detach_matching_outbound(&id);
+        }
+        flush_gate_pending_send_failures(&mut gate, &self.store, &self.clock, &self.events)
+            .await
+            .map(drop)
+    }
+
     /// Returns a reference to the backing `HubStore`.
     #[must_use]
     pub fn store(&self) -> &Arc<HubStore> {

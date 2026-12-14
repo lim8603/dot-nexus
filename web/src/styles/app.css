@@ -1078,6 +1078,73 @@ pre {
   font-size: 17px;
 }
 
+.local-llm-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.65);
+}
+
+.local-llm-list {
+  margin-block: 14px;
+}
+
+.local-llm-profile,
+.local-llm-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.local-llm-profile {
+  justify-content: space-between;
+}
+
+.local-llm-profile-text,
+.local-llm-fields,
+.local-llm-form label {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.local-llm-profile-text .badge {
+  justify-self: start;
+}
+
+.local-llm-form .local-llm-fields {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  margin: 12px 0;
+  padding: 12px;
+}
+
+.local-llm-fields input,
+.local-llm-fields select {
+  width: 100%;
+  min-width: 0;
+}
+
+.local-llm-model-row,
+.local-llm-name-row {
+  display: grid;
+  align-items: end;
+  gap: 8px;
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.local-llm-name-row {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.local-llm-fields details summary {
+  margin-block: 6px;
+  cursor: pointer;
+}
+
+.local-llm-form > .local-llm-actions {
+  justify-content: flex-end;
+}
+
 .token-reveal {
   padding: 12px;
   border-radius: 8px;

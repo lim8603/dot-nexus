@@ -391,3 +391,21 @@ export type UiClientFrame = {
   type: "room.subscribe";
   payload: { room_id: string };
 };
+export interface LocalLlmSelection {
+  base_url: string;
+  model_id: string;
+  api_key?: string;
+  context_window_tokens?: number;
+}
+
+export interface LocalLlmProfile {
+  worker_id: string;
+  display_name: string;
+  base_url: string;
+  model_id: string;
+  context_window_tokens: number;
+  requires_api_key: boolean;
+  verified_at: string;
+  error_message?: string;
+  status: "working" | "connecting" | "registered" | "failed" | "stopped";
+}

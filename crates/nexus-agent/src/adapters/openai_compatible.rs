@@ -16,8 +16,10 @@
 //! - Enforced `ExecutionMode::ReadOnlyPlan` support (no tool/shell execution capability exposed).
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -129,6 +131,7 @@ pub struct OpenAiCompatibleAdapter {
     max_sse_line_bytes: usize,
     max_sse_total_bytes: usize,
     client: reqwest::Client,
+    managed: bool,
     session_store_dir: Option<PathBuf>,
     sessions: Arc<Mutex<HashMap<String, Vec<ChatMessage>>>>,
     staged_turns: Arc<Mutex<HashMap<String, StagedSessionTurn>>>,
@@ -139,12 +142,6 @@ impl OpenAiCompatibleAdapter {
     /// Validates configuration and constructs an [`OpenAiCompatibleAdapter`].
     pub fn try_new(config: OpenAiCompatibleConfig) -> Result<Self, DomainError> {
         let endpoint_url = build_chat_completions_url(&config.base_url)?;
-        let model_id = config.model_id.trim().to_owned();
-        if model_id.is_empty() {
-            return Err(DomainError::validation(
-                "OpenAiCompatibleAdapter requires a non-empty model_id.",
-            ));
-        }
 
         let is_loopback = is_loopback_endpoint(&endpoint_url);
         let mut builder = reqwest::Client::builder();
@@ -177,6 +174,22 @@ impl OpenAiCompatibleAdapter {
             )
         })?;
 
+        Self::with_client(config, endpoint_url, client, false)
+    }
+
+    fn with_client(
+        config: OpenAiCompatibleConfig,
+        endpoint_url: String,
+        client: reqwest::Client,
+        managed: bool,
+    ) -> Result<Self, DomainError> {
+        let model_id = config.model_id.trim().to_owned();
+        if model_id.is_empty() {
+            return Err(DomainError::validation(
+                "OpenAiCompatibleAdapter requires a non-empty model_id.",
+            ));
+        }
+
         if let Some(dir) = config.session_store_dir.as_deref() {
             ensure_private_session_store_dir(dir)?;
         }
@@ -191,11 +204,108 @@ impl OpenAiCompatibleAdapter {
             max_sse_line_bytes: config.max_sse_line_bytes.max(1),
             max_sse_total_bytes: config.max_sse_total_bytes.max(1),
             client,
+            managed,
             session_store_dir: config.session_store_dir,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             staged_turns: Arc::new(Mutex::new(HashMap::new())),
             estimator: Arc::new(EstimatedContextTracker::new_default()),
         })
+    }
+
+    /// Builds an adapter for a hub-managed profile with pinned DNS and no redirects or proxies.
+    pub async fn try_new_managed(config: OpenAiCompatibleConfig) -> Result<Self, DomainError> {
+        let (endpoint, client) =
+            managed_endpoint(&config.base_url, config.api_key.as_ref()).await?;
+        Self::with_client(config, endpoint.into(), client, true)
+    }
+
+    /// Retrieves bounded model IDs through the same network policy used by managed chat requests.
+    pub async fn managed_models(
+        base_url: &str,
+        key: Option<&SecretToken>,
+    ) -> Result<Vec<String>, DomainError> {
+        let (mut endpoint, client) = managed_endpoint(base_url, key).await?;
+        let parent = endpoint.path().trim_end_matches("/chat/completions");
+        endpoint.set_path(&format!("{parent}/models"));
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut request = client.get(endpoint);
+            if let Some(key) = key {
+                request = request.bearer_auth(key.expose());
+            }
+            let mut response = request.send().await.map_err(managed_transport_error)?;
+            if !response.status().is_success() {
+                return Err(managed_status_error(response.status()));
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(managed_transport_error)? {
+                if body.len().saturating_add(chunk.len()) > 256 * 1024 {
+                    return Err(DomainError::validation("The model list is too large."));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            let payload: Value = serde_json::from_slice(&body).map_err(|_| {
+                DomainError::validation("The server returned an invalid model list.")
+            })?;
+            let entries = payload
+                .get("data")
+                .and_then(Value::as_array)
+                .filter(|entries| entries.len() <= 1024)
+                .ok_or_else(|| {
+                    DomainError::validation("The model list is invalid or too large.")
+                })?;
+            let mut models: Vec<String> = entries
+                .iter()
+                .filter_map(|entry| entry.get("id").and_then(Value::as_str))
+                .filter(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control))
+                .filter(|id| key.is_none_or(|key| !id.contains(key.expose())))
+                .map(str::to_owned)
+                .collect();
+            models.sort_unstable();
+            models.dedup();
+            Ok(models)
+        })
+        .await
+        .map_err(|_| DomainError::validation("The model list request timed out."))?
+    }
+
+    /// Exercises the real chat path with an isolated session and bounded output.
+    pub async fn check_connection(&self) -> Result<(), DomainError> {
+        let request = AdapterInvokeRequest {
+            run_id: new_uuid_v7(),
+            generation: 1,
+            execution_mode: ExecutionMode::Normal,
+            prompt: "Reply briefly with OK.".to_owned(),
+            system_skills_block: None,
+            session_handle: None,
+            worktree_path: PathBuf::new(),
+            timeout: Duration::from_secs(90),
+        };
+        let (events, receiver) = mpsc::channel(1);
+        drop(receiver);
+        let result = self
+            .invoke_chat(request, CancellationToken::new(), events, Some(64))
+            .await;
+        match result {
+            Ok(result)
+                if !result.final_text.trim().is_empty()
+                    || result
+                        .reasoning_text
+                        .as_deref()
+                        .is_some_and(|text| !text.trim().is_empty()) =>
+            {
+                Ok(())
+            }
+            Ok(_) => Err(DomainError::validation(
+                "The model completed without returning text.",
+            )),
+            Err(AdapterError::TimedOut(_)) => {
+                Err(DomainError::validation("The model response timed out."))
+            }
+            Err(AdapterError::BackendFailure(message)) => Err(DomainError::validation(message)),
+            Err(_) => Err(DomainError::validation(
+                "The server returned an invalid completion.",
+            )),
+        }
     }
 
     /// Returns the resolved `/v1/chat/completions` endpoint URL.
@@ -364,6 +474,139 @@ fn is_loopback_endpoint(url: &str) -> bool {
         .ok()
         .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
         .is_some_and(|h| matches!(h.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]"))
+}
+
+/// Return the canonical base for the exact managed chat endpoint.
+pub fn managed_base_url(base_url: &str) -> Result<String, DomainError> {
+    let supplied = reqwest::Url::parse(base_url.trim())
+        .map_err(|_| DomainError::validation("Enter a valid model server URL."))?;
+    if supplied.query().is_some() || supplied.fragment().is_some() {
+        return Err(DomainError::validation(
+            "The model server URL cannot contain a query or fragment.",
+        ));
+    }
+    let chat = build_chat_completions_url(base_url).map_err(|_| {
+        DomainError::validation("Enter an HTTP or HTTPS model server URL without credentials.")
+    })?;
+    Ok(chat
+        .strip_suffix("/v1/chat/completions")
+        .map_or_else(|| chat.clone(), |prefix| format!("{prefix}/v1")))
+}
+
+async fn managed_endpoint(
+    base_url: &str,
+    key: Option<&SecretToken>,
+) -> Result<(reqwest::Url, reqwest::Client), DomainError> {
+    let base = managed_base_url(base_url)?;
+    let endpoint = reqwest::Url::parse(&build_chat_completions_url(&base)?)
+        .map_err(|_| DomainError::validation("Enter a valid model server URL."))?;
+    let host = endpoint
+        .host_str()
+        .ok_or_else(|| DomainError::validation("Enter a model server hostname."))?
+        .trim_matches(['[', ']']);
+    let port = endpoint
+        .port_or_known_default()
+        .ok_or_else(|| DomainError::validation("Enter a model server port."))?;
+    let addresses: Vec<_> = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| DomainError::validation("Model server DNS resolution timed out."))?
+    .map_err(|_| DomainError::validation("The model server hostname could not be resolved."))?
+    .collect();
+    if addresses.is_empty()
+        || addresses
+            .iter()
+            .any(|address| !allowed_model_ip(address.ip()))
+    {
+        return Err(DomainError::validation(
+            "The model server resolved to a disallowed address.",
+        ));
+    }
+    if key.is_some()
+        && endpoint.scheme() != "https"
+        && addresses
+            .iter()
+            .any(|address| !address.ip().to_canonical().is_loopback())
+    {
+        return Err(DomainError::validation(
+            "Use HTTPS when sending an API key to a model server on another computer.",
+        ));
+    }
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(8))
+        .resolve_to_addrs(host, &addresses);
+    if endpoint.scheme() == "https" {
+        let roots = tokio::task::spawn_blocking(rustls_native_certs::load_native_certs)
+            .await
+            .map_err(|_| DomainError::validation("Could not load the host trust store."))?;
+        for cert in roots.certs {
+            if let Ok(cert) = reqwest::Certificate::from_der(cert.as_ref()) {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+    }
+    let client = builder
+        .build()
+        .map_err(|_| DomainError::validation("Could not initialize the model connection."))?;
+    Ok((endpoint, client))
+}
+
+fn allowed_model_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !ip.is_link_local()
+                && !ip.is_broadcast()
+                && ip.octets()[0] != 0
+        }
+        IpAddr::V6(ip) => !ip.is_unspecified() && !ip.is_multicast() && !ip.is_unicast_link_local(),
+    }
+}
+
+fn managed_status_error(status: reqwest::StatusCode) -> DomainError {
+    DomainError::validation(status_message(status.as_u16()))
+}
+
+fn status_message(code: u16) -> &'static str {
+    match code {
+        301..=399 => "The model server redirected the request. Enter its final URL.",
+        401 | 403 => "The model server rejected the API key or access to this model.",
+        404 => "The server could not find the model or API endpoint. Check the model ID and URL.",
+        408 | 504 => "The model server timed out.",
+        429 => "The model server is rate limited. Try again shortly.",
+        500..=599 => "The model server returned an internal error.",
+        _ => "The model server rejected the request. Check its URL and model ID.",
+    }
+}
+
+const CONNECTION_ERROR: &str =
+    "Could not connect to the model server. Check its address and TLS certificate.";
+const REQUEST_TIMEOUT: &str = "The model server request timed out.";
+
+fn is_public_model_error(text: &str) -> bool {
+    matches!(
+        text,
+        CONNECTION_ERROR
+            | REQUEST_TIMEOUT
+            | "The model server reported an error."
+            | "The model server reported a streaming error."
+    ) || [301, 401, 404, 408, 429, 500, 400]
+        .into_iter()
+        .any(|code| status_message(code) == text)
+}
+
+fn managed_transport_error(err: reqwest::Error) -> DomainError {
+    let message = if err.is_timeout() {
+        REQUEST_TIMEOUT
+    } else {
+        CONNECTION_ERROR
+    };
+    DomainError::validation(message)
 }
 
 fn validate_session_handle_slug(handle: &str) -> Result<(), AdapterError> {
@@ -791,6 +1034,7 @@ struct OpenAiStreamAccumulator {
     usage: Option<TokenUsage>,
     splitter: ThinkTagSplitter,
     saw_done: bool,
+    sanitize_errors: bool,
 }
 
 impl OpenAiStreamAccumulator {
@@ -803,6 +1047,7 @@ impl OpenAiStreamAccumulator {
             usage: None,
             splitter: ThinkTagSplitter::default(),
             saw_done: false,
+            sanitize_errors: false,
         }
     }
 
@@ -835,6 +1080,11 @@ impl OpenAiStreamAccumulator {
         })?;
 
         if let Some(err_obj) = val.get("error") {
+            if self.sanitize_errors {
+                return Err(AdapterError::BackendFailure(
+                    "The model server reported a streaming error.".to_owned(),
+                ));
+            }
             let msg = err_obj
                 .get("message")
                 .and_then(Value::as_str)
@@ -1000,16 +1250,67 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
         cancel: CancellationToken,
         events: mpsc::Sender<AdapterEvent>,
     ) -> Result<AdapterInvokeResult, AdapterError> {
+        self.invoke_chat(req, cancel, events, None).await
+    }
+
+    async fn commit_run_session(&self, run_id: &str) -> Result<(), AdapterError> {
+        self.commit_staged_turn(run_id).await.map_err(|error| {
+            if self.managed {
+                AdapterError::BackendFailure("Could not save the model session.".into())
+            } else {
+                error
+            }
+        })
+    }
+
+    async fn discard_run_session(&self, run_id: &str) {
+        self.discard_staged_turn(run_id);
+    }
+}
+
+impl OpenAiCompatibleAdapter {
+    async fn invoke_chat(
+        &self,
+        req: AdapterInvokeRequest,
+        cancel: CancellationToken,
+        events: mpsc::Sender<AdapterEvent>,
+        output_limit: Option<u64>,
+    ) -> Result<AdapterInvokeResult, AdapterError> {
+        let result = self
+            .invoke_chat_inner(req, cancel, events, output_limit)
+            .await;
+        if !self.managed {
+            return result;
+        }
+        result.map_err(|err| match err {
+            AdapterError::Cancelled(_) | AdapterError::TimedOut(_) => err,
+            AdapterError::BackendFailure(ref text) if is_public_model_error(text) => err,
+            AdapterError::ParseError(_) => {
+                AdapterError::ParseError("The model server returned an invalid response.".into())
+            }
+            _ => AdapterError::BackendFailure("The model request could not be completed.".into()),
+        })
+    }
+
+    async fn invoke_chat_inner(
+        &self,
+        req: AdapterInvokeRequest,
+        cancel: CancellationToken,
+        events: mpsc::Sender<AdapterEvent>,
+        output_limit: Option<u64>,
+    ) -> Result<AdapterInvokeResult, AdapterError> {
         if cancel.is_cancelled() {
             return Err(AdapterError::Cancelled(
                 "cancelled prior to OpenAI-compatible HTTP request".to_owned(),
             ));
         }
 
-        // Canonical worktree boundary check (`REQ-052 R3`).
-        let _ = validate_and_canonicalize_worktree(&req.worktree_path).map_err(|err| {
-            AdapterError::BackendFailure(format!("invalid adapter worktree: {}", err.message))
-        })?;
+        // Connection probes never touch the file system or session history.
+        if output_limit.is_none() {
+            validate_and_canonicalize_worktree(&req.worktree_path).map_err(|err| {
+                AdapterError::BackendFailure(format!("invalid adapter worktree: {}", err.message))
+            })?;
+        }
 
         let session_handle = req
             .session_handle
@@ -1019,7 +1320,11 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
             .map(str::to_owned)
             .unwrap_or_else(|| format!("oai_{}", new_uuid_v7()));
 
-        let history = self.load_session_history(&session_handle).await?;
+        let history = if output_limit.is_some() {
+            Vec::new()
+        } else {
+            self.load_session_history(&session_handle).await?
+        };
 
         let mut messages = Vec::with_capacity(history.len() + 2);
         if let Some(system_msg) =
@@ -1038,12 +1343,15 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
 
         let prompt_bytes: usize = messages.iter().map(|m| m.content.len()).sum();
 
-        let payload = json!({
+        let mut payload = json!({
             "model": self.model_id,
             "messages": messages,
             "stream": true,
             "stream_options": { "include_usage": true },
         });
+        if let Some(limit) = output_limit {
+            payload["max_tokens"] = json!(limit);
+        }
 
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -1074,7 +1382,11 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
                 return Err(AdapterError::TimedOut(req.timeout));
             }
             res = send_fut => {
-                res.map_err(|err| AdapterError::BackendFailure(format!("HTTP request failed: {err}")))?
+                res.map_err(|err| AdapterError::BackendFailure(if self.managed {
+                    managed_transport_error(err).message
+                } else {
+                    format!("HTTP request failed: {err}")
+                }))?
             }
         };
 
@@ -1087,6 +1399,11 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
             .to_ascii_lowercase();
 
         if !status.is_success() {
+            if self.managed {
+                return Err(AdapterError::BackendFailure(
+                    managed_status_error(status).message,
+                ));
+            }
             let err_bytes = read_bounded_response_bytes(
                 response,
                 MAX_HTTP_ERROR_BODY_BYTES,
@@ -1105,6 +1422,16 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
 
         let mut acc =
             OpenAiStreamAccumulator::new(self.max_final_text_bytes, self.max_reasoning_bytes);
+        acc.sanitize_errors = self.managed;
+        let redact = self.managed.then_some(self.api_key.as_ref()).flatten();
+        // A server can echo its credential across arbitrary stream chunk boundaries.
+        let events = if redact.is_some() {
+            let (discard, receiver) = mpsc::channel(1);
+            drop(receiver);
+            discard
+        } else {
+            events
+        };
 
         if content_type.contains("text/event-stream") {
             let mut stream = response.bytes_stream();
@@ -1202,6 +1529,11 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
                         "invalid JSON chat completion response: {err}"
                     ))
                 })?;
+                if self.managed && val.get("error").is_some_and(|e| !e.is_null()) {
+                    return Err(AdapterError::BackendFailure(
+                        "The model server reported an error.".into(),
+                    ));
+                }
                 if let Some(u) = val.get("usage").and_then(parse_openai_usage) {
                     acc.usage = Some(u);
                 }
@@ -1239,8 +1571,12 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
             }
         }
 
-        let final_text = acc.final_text;
-        let reasoning_text = (!acc.reasoning_text.is_empty()).then_some(acc.reasoning_text);
+        let sanitize = |text: String| match redact {
+            Some(key) => text.replace(key.expose(), "[REDACTED]"),
+            None => text,
+        };
+        let final_text = sanitize(acc.final_text);
+        let reasoning_text = (!acc.reasoning_text.is_empty()).then(|| sanitize(acc.reasoning_text));
         let context_metric = acc
             .usage
             .and_then(|u| exact_context_metric(u.input_tokens, self.context_window_tokens))
@@ -1251,7 +1587,9 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
 
         // Stage turn under `run_id` WITHOUT making it visible yet; `commit_run_session` persists
         // disk-first then memory-second ONLY after durable `Succeeded` confirmation (`REQ-052 R5`).
-        self.stage_session_turn(&req.run_id, &session_handle, &req.prompt, &final_text)?;
+        if output_limit.is_none() {
+            self.stage_session_turn(&req.run_id, &session_handle, &req.prompt, &final_text)?;
+        }
 
         Ok(AdapterInvokeResult {
             final_text,
@@ -1260,14 +1598,6 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
             usage: acc.usage,
             context_metric,
         })
-    }
-
-    async fn commit_run_session(&self, run_id: &str) -> Result<(), AdapterError> {
-        self.commit_staged_turn(run_id).await
-    }
-
-    async fn discard_run_session(&self, run_id: &str) {
-        self.discard_staged_turn(run_id);
     }
 }
 

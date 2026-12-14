@@ -30,6 +30,7 @@
 | ADR-004 | SQLite 단일 원자 트랜잭션 공유 자원 락 · FIFO 대기 큐 및 MCP Bounded Wait 프로토콜 | Accepted | 2026-11-25 | `INT-001` | `MS-2`, `MS-3` | `03_design_artifacts/adrs/ADR-004_atomic-fifo-lock-and-mcp-bounded-wait.md` | `D3`, `D5`, `BR-004`, `OQ-003` |
 | ADR-005 | 정체성-세션 분리 및 2단계 원자적 컨텍스트 핸드오프 프로토콜 | Accepted | 2026-11-25 | `INT-001` | `MS-3` | `03_design_artifacts/adrs/ADR-005_two-phase-atomic-context-handoff.md` | `FR-009`, `OQ-004`, `BR-002` |
 | ADR-006 | 통합 스레드 오케스트레이터(`Chat`/`Parallel Ask`/`Debate`/`Mission`) · 상시 청취(`Ambient`) 및 이중 루프 가드레일 | Accepted | 2026-11-26 | `INT-001` | `MS-2`, `MS-4`, `MS-5` | `03_design_artifacts/adrs/ADR-006_unified-thread-orchestrator-and-dual-loop-guardrails.md` | `D6`, `BR-006`, `BR-008`, `FR-014`, `FR-015`, `FR-020` |
+| ADR-007 | 인증된 루프백 `up`의 관리자용 웹 LLM 워커 기동 | Accepted | 2026-12-12 | `INT-001` | `MS-5` | `03_design_artifacts/adrs/ADR-007_loopback-managed-llm-workers.md` | `US-005`, `TASK-023` |
 
 - `상태`: `Proposed` / `Accepted` / `Deprecated` / `Superseded`
 - `날짜`: `YYYY-MM-DD`

@@ -1,5 +1,7 @@
 //! Single binary entrypoint for `dot-nexus` (`interface_contract.md` §6).
 
+mod local_llm;
+
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -23,6 +25,7 @@ use nexus_core::infra::tls::{
 };
 use nexus_core::ports::{Clock, SystemClock};
 use nexus_core::service::auth::{AuthService, BootstrapOutcome};
+use nexus_core::transport::http::build_router_with;
 use nexus_core::{AppState, BoundHubServer, build_router};
 use nexus_mcp::{McpServer, McpServerConfig};
 use nexus_protocol::{
@@ -79,7 +82,7 @@ enum Command {
         /// Disable LAN mDNS advertisement.
         #[arg(long)]
         no_mdns: bool,
-        /// Optional local worker configuration file path.
+        /// Reserved local worker configuration file path. Configure managed models in the Web UI.
         #[arg(long)]
         worker_config: Option<PathBuf>,
     },
@@ -765,7 +768,19 @@ async fn run_hub_server<W: Write>(
     let (state, _bus) = AppState::with_defaults(hub_config.clone(), store);
     let boot = state.auth.bootstrap().await?;
     let lock_sweeper = state.lock.spawn_expiry_sweeper(shutdown.clone());
-    let router = build_router(Arc::new(state));
+    let state = Arc::new(state);
+    let local_llm =
+        (opts.is_up_mode && !opts.no_auth && !tls_cfg.enabled && is_loopback_host(&opts.host))
+            .then(|| {
+                Arc::new(local_llm::LocalLlm::new(
+                    Arc::clone(&state),
+                    shutdown.clone(),
+                ))
+            });
+    let router = match &local_llm {
+        Some(models) => build_router_with(state, models.routes()),
+        None => build_router(state),
+    };
 
     let server = BoundHubServer::bind(
         &opts.host,
@@ -775,6 +790,9 @@ async fn run_hub_server<W: Write>(
     )
     .await?;
     let local_addr = server.local_addr();
+    if let Some(models) = &local_llm {
+        models.set_addr(local_addr);
+    }
 
     let mdns = MdnsAdvertiser::start(
         &MdnsConfig {
@@ -799,7 +817,11 @@ async fn run_hub_server<W: Write>(
         let _ = tx.send(local_addr);
     }
 
-    let serve_res = server.serve_until(shutdown).await;
+    let serve_res = server.serve_until(shutdown.clone()).await;
+    shutdown.cancel();
+    if let Some(models) = local_llm {
+        models.finish().await;
+    }
     let _ = lock_sweeper.await;
     drop(mdns);
     serve_res

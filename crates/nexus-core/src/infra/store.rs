@@ -1712,6 +1712,15 @@ impl HubStore {
                 )
                 .map_err(map_sqlite_error)?;
 
+            // Local daemon credentials are valid only for the process that issued them. A
+            // non-null replacement also prevents fallback to the cluster registration token.
+            tx.execute(
+                "UPDATE workers SET worker_token_hash = lower(hex(randomblob(32)))
+                 WHERE worker_id IN (SELECT worker_id FROM llm_profiles)",
+                [],
+            )
+            .map_err(map_sqlite_error)?;
+
             let cleared_waiters = tx
                 .execute("DELETE FROM lock_waiters", [])
                 .map_err(map_sqlite_error)?;
@@ -3458,6 +3467,17 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), DomainError> {
             .map_err(map_sqlite_error)?;
         }
 
+        if !applied.contains(&16) {
+            tx.execute_batch(include_str!("migrations/0016_local_llm_profiles.sql"))
+                .map_err(map_sqlite_error)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at)
+                 VALUES (16, '0016_local_llm_profiles', ?1)",
+                params![now_str],
+            )
+            .map_err(map_sqlite_error)?;
+        }
+
         let fk_violations: usize = tx
             .prepare("PRAGMA foreign_key_check")
             .map_err(map_sqlite_error)?
@@ -3990,6 +4010,7 @@ mod tests {
             "hub_state",
             "human_sessions",
             "humans",
+            "llm_profiles",
             "lock_cancelled_requests",
             "lock_leases",
             "lock_request_refs",
@@ -4009,7 +4030,7 @@ mod tests {
             "worker_skills",
             "workers",
         ];
-        assert_eq!(tables.len(), 23);
+        assert_eq!(tables.len(), 24);
         assert_eq!(tables, expected_tables);
 
         let (has_general, next_lease_id, human_count): (bool, i64, i64) = store
@@ -4084,7 +4105,7 @@ mod tests {
 
             assert!(journal_mode.eq_ignore_ascii_case("wal"));
             assert_eq!(foreign_keys, 1);
-            assert_eq!(mig_count, 15);
+            assert_eq!(mig_count, 16);
 
             let writer_sync: i64 = store
                 .write(|tx| {
@@ -4105,7 +4126,7 @@ mod tests {
                 })
                 .await
                 .expect("read migration count after reopen");
-            assert_eq!(mig_count, 15);
+            assert_eq!(mig_count, 16);
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -4374,7 +4395,7 @@ mod tests {
                 })
                 .await
                 .expect("migration count");
-            assert_eq!(mig_count, 15);
+            assert_eq!(mig_count, 16);
 
             // Existing quarantined row metadata (attempts=3, last_error) must be preserved.
             let (q_attempts, q_err): (i64, String) = store
@@ -4436,7 +4457,7 @@ mod tests {
                 })
                 .await
                 .expect("verify idempotent reopen");
-            assert_eq!(mig_count, 15);
+            assert_eq!(mig_count, 16);
             assert_eq!(row_count, 1, "only preserved quarantined row remains");
         }
 
@@ -5927,6 +5948,7 @@ mod tests {
             conn.execute_batch(
                 "DROP TRIGGER IF EXISTS trg_rooms_block_pending_deletion_reuse_update;
                  DROP TRIGGER IF EXISTS trg_attachments_block_pending_deletion_reuse_update;
+                 DROP TABLE llm_profiles;
                  DELETE FROM schema_migrations WHERE version >= 4;",
             )
             .expect("downgrade to authentic v3 state");
@@ -5941,7 +5963,7 @@ mod tests {
             })
             .await
             .expect("read migration count");
-        assert_eq!(mig_count, 15);
+        assert_eq!(mig_count, 16);
 
         seed_base_fixtures(&store).await;
         let t0 = Utc.with_ymd_and_hms(2026, 11, 27, 14, 30, 0).unwrap();
