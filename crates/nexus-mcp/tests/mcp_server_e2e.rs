@@ -7762,6 +7762,8 @@ async fn mcp_req066_r2_fresh_queue_flood_does_not_starve_healthy_retry_during_sh
     let release_target_first_503 = Arc::new(tokio::sync::Notify::new());
     let fresh_active_in_flight = Arc::new(AtomicUsize::new(0));
     let fresh_wave1_count = Arc::new(AtomicUsize::new(0));
+    let fresh_slots_filled = Arc::new(tokio::sync::Notify::new());
+    let replacement_slot_filled = Arc::new(tokio::sync::Notify::new());
     let release_fresh_barrier = Arc::new(tokio::sync::Notify::new());
     let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -7774,6 +7776,8 @@ async fn mcp_req066_r2_fresh_queue_flood_does_not_starve_healthy_retry_during_sh
     let release_target_c = Arc::clone(&release_target_first_503);
     let fresh_active_c = Arc::clone(&fresh_active_in_flight);
     let fresh_wave1_c = Arc::clone(&fresh_wave1_count);
+    let fresh_slots_c = Arc::clone(&fresh_slots_filled);
+    let replacement_slot_c = Arc::clone(&replacement_slot_filled);
     let release_fresh_c = Arc::clone(&release_fresh_barrier);
     let proxy_task = tokio::spawn(async move {
         loop {
@@ -7786,6 +7790,8 @@ async fn mcp_req066_r2_fresh_queue_flood_does_not_starve_healthy_retry_during_sh
             let release_target_i = Arc::clone(&release_target_c);
             let fresh_active_i = Arc::clone(&fresh_active_c);
             let fresh_wave1_i = Arc::clone(&fresh_wave1_c);
+            let fresh_slots_i = Arc::clone(&fresh_slots_c);
+            let replacement_slot_i = Arc::clone(&replacement_slot_c);
             let release_fresh_i = Arc::clone(&release_fresh_c);
             tokio::spawn(async move {
                 let mut head = Vec::with_capacity(2048);
@@ -7837,7 +7843,7 @@ async fn mcp_req066_r2_fresh_queue_flood_does_not_starve_healthy_retry_during_sh
                 // slots are SIMULTANEOUSLY active with `fresh_pub` items (`REQ-068 R2`), then
                 // return 503 so `r66-r2-target` enters `retry_queue` while ~197 fresh items wait.
                 if is_target_pub && target_hits_i.fetch_add(1, Ordering::SeqCst) == 0 {
-                    target_first_arr_i.notify_waiters();
+                    target_first_arr_i.notify_one();
                     let mut eof_probe = [0u8; 1];
                     tokio::select! {
                         biased;
@@ -7862,7 +7868,11 @@ async fn mcp_req066_r2_fresh_queue_flood_does_not_starve_healthy_retry_during_sh
                     fresh_active_i.fetch_add(1, Ordering::SeqCst);
                     let guard = ActiveSlotGuard(Arc::clone(&fresh_active_i));
                     let mut eof_probe = [0u8; 1];
-                    if fresh_wave1_i.fetch_add(1, Ordering::SeqCst) < 63 {
+                    let fresh_index = fresh_wave1_i.fetch_add(1, Ordering::SeqCst);
+                    if fresh_index < 63 {
+                        if fresh_index == 62 {
+                            fresh_slots_i.notify_one();
+                        }
                         tokio::select! {
                             biased;
                             _ = client_stream.read(&mut eof_probe) => return,
@@ -7872,6 +7882,9 @@ async fn mcp_req066_r2_fresh_queue_flood_does_not_starve_healthy_retry_during_sh
                             ) => {}
                         }
                     } else {
+                        if fresh_index == 63 {
+                            replacement_slot_i.notify_one();
+                        }
                         tokio::select! {
                             biased;
                             _ = client_stream.read(&mut eof_probe) => return,
@@ -7935,6 +7948,17 @@ async fn mcp_req066_r2_fresh_queue_flood_does_not_starve_healthy_retry_during_sh
     let mut client = McpClientHarness::spawn(cfg).await;
     client.wait_connected().await;
 
+    // TCP and SQLite setup use wall time; the publish timeout belongs to the behavior under test.
+    // A blocking task prevents Tokio from advancing the paused clock while the sockets are idle.
+    let (release_clock, hold_clock) = std::sync::mpsc::channel();
+    let (clock_guard_ready, clock_guard_started) = tokio::sync::oneshot::channel();
+    let clock_guard = tokio::task::spawn_blocking(move || {
+        let _ = clock_guard_ready.send(());
+        hold_clock.recv_timeout(Duration::from_secs(15))
+    });
+    clock_guard_started.await.expect("start clock guard");
+    tokio::time::pause();
+
     // 1. Acquire `r66-r2-target` and hold its 1st `published` attempt in proxy (1/64 slots used).
     let acq_t = client
         .call_tool(
@@ -7977,12 +8001,9 @@ async fn mcp_req066_r2_fresh_queue_flood_does_not_starve_healthy_retry_during_sh
         assert_eq!(resp.as_array().expect("batch").len(), 52);
     }
 
-    let sat_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while fresh_active_in_flight.load(Ordering::SeqCst) < 63
-        && tokio::time::Instant::now() < sat_deadline
-    {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(5), fresh_slots_filled.notified())
+        .await
+        .expect("fresh publishes fill the remaining 63 slots");
     assert_eq!(
         fresh_active_in_flight.load(Ordering::SeqCst),
         63,
@@ -8001,12 +8022,21 @@ async fn mcp_req066_r2_fresh_queue_flood_does_not_starve_healthy_retry_during_sh
     // 3. Release `r66-r2-target`'s 1st 503 while 63 fresh workers remain pinned at the barrier;
     //    wait 150ms so target's 100ms backoff completes and enters `retry_queue` while ~196 fresh
     //    items are STILL queued, then release the barrier and close stdin!
-    release_target_first_503.notify_waiters();
+    release_target_first_503.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), replacement_slot_filled.notified())
+        .await
+        .expect("fresh publish replaces the failed target");
+    tokio::time::resume();
+    release_clock.send(()).expect("release clock guard");
+    clock_guard
+        .await
+        .expect("join clock guard")
+        .expect("fixture setup under the wall-clock deadline");
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(
         fresh_active_in_flight.load(Ordering::SeqCst),
         64,
-        "freed 64th slot must immediately be taken by a queued fresh item while target enters retry_queue"
+        "all publish slots must remain occupied while the target enters retry_queue"
     );
     release_fresh_barrier.notify_waiters();
 
