@@ -19,12 +19,12 @@
 | 현재 Phase | Build |
 | 활성 Intent | `INT-001` |
 | 활성 Milestone | `MS-5` 진행 중 (`v0.2` 오케스트레이션 — `MS-1`~`MS-4` `v0.1.0` Pre-release 완료) |
-| 활성 Task | `TASK-023` 웹 LLM 연결 설정 (`Review`) → `TASK-016` 라운드테이블 토론 |
+| 활성 Task | `TASK-016` 라운드테이블 토론 (`Review`) |
 | 상태 | Green |
 | 대화 언어 | 한국어 |
 | 작업 문서 언어 | 한국어 |
 | 공식 산출물 문서 언어 | 영어 (소스코드·주석 영어) |
-| 마지막 갱신일 | 2026-12-14 |
+| 마지막 갱신일 | 2026-12-18 |
 | 마지막 갱신자 | AI |
 | 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-12-12_001.md` |
 
@@ -45,14 +45,15 @@
 | `TASK-013` | 스레드 기반 `개별 응답(Parallel Ask)` · 전 경로 `BlindGuard`(프롬프트/REST/MCP/WS) · MCP 스레드 2종 툴(`list_threads`/`read_thread`) 구현 | AI | Done | 2026-12-09 | `REQ-082` 지적 0건 통과 및 보고서 `review_2026-12-08_008.md`(`f7ba93d`) 반입·수락 완료 |
 | `TASK-014` | 워커 업무 이력(`worker_runs`) 조회 API 및 Web UI 워커 이력 드로어(`SCR-004`) · 모바일 반응형(`SCR-005`) 구현 | AI | Done | 2026-12-09 | `REQ-085` 통과 권고(0/0/1 · 기준점 `a329267` 전진 · `e224cb3`) 수락 및 Minor R1 보완·푸시(`84f1828`) 완료 |
 | `TASK-015` | `v0.1` 폐쇄망 종단 검증 · Tier 2 OS 접근 거부 · Win/Linux(`x64`/`arm64`)/macOS(`aarch64`/`x86_64`) CI·릴리즈 게이트(`T3`) | Joint | Done | 2026-12-11 | `REQ-089` 사인오프 + CI 6/6(`48772406175`) + 5타깃 Release(`48772535921`) + `GAP-002` 조건부 예외 승인(`DEC-021`)으로 `v0.1.0` Pre-release 발행 및 `MS-4` 완료 |
+| `TASK-016` | 라운드테이블 토론 | AI | Review | 2026-12-18 | 구현 `889fb98`, 1차 리뷰 7건 보완 및 Sage 로컬 재검증 0/0/0. 검증 결과는 작업 상세 참조 |
 | `TASK-023` | 허브 PC 관리자용 웹 LLM 연결 설정 · 모델 연결 확인 · 워커 기동/중지 | AI | Review | 2026-12-14 | Sage 로컬 재검증 통과 권고. 8건 해소, 잔여 지적 0건. Linux 기동 및 실제 모델 서버 연동 미확인 |
 
 ---
 
 ## 다음 시작점
 
-1. **[`TASK-023` 웹 LLM 연결 설정](../04_implementation/tasks/TASK-023_web-llm-connection-setup.md):** Sage 로컬 독립 재검증(2026-12-14, msg_d172318af174) 통과 권고. 중대 4건과 경미 4건을 모두 해소하고 Windows Rust 311건, 웹 49건, UI 제외 CLI 종단 9건을 통과했다. 변경은 28f5221 위 미커밋 상태다. Linux 실행과 실제 모델 서버 접속 확인은 미완료다.
-2. **`TASK-016` 라운드테이블 토론:** `TASK-023` 완료 후 `ThreadOrchestrator`의 결론 슬롯 예약, 기한 우선 종료, 의장 실패 폴백(`ADR-006`, `FR-015`)을 구현하고 독립 리뷰를 진행한다.
+1. **[TASK-016 라운드테이블 토론](../04_implementation/tasks/TASK-016_roundtable-debate.md)** — 구현 커밋 `889fb98`. Sage 재검증(`msg_e826ad65c679`)에서 1차 리뷰 7건 해소와 잔여 지적 0건을 확인했다. 마감 판단에 필요한 실행 검증과 선행 MCP 시험 실패의 재현 결과는 작업 상세의 2026-12-18 기록을 참조한다.
+2. **[TASK-023 웹 LLM 연결 설정](../04_implementation/tasks/TASK-023_web-llm-connection-setup.md)** — Sage 재검증 통과 권고(8건 해소) 후 f77f4ca 커밋 및 원격 main 반영 확인. Linux 실기동과 실제 모델 서버 연동은 미확인이다.
 3. **`GAP-002` 실사용 스모크 후속 확인(`DEC-021`):** `v0.1.0` Pre-release 바이너리로 격리망 브라우저·LAN 원격 CA 신뢰·실기기 PWA·멀티 디바이스 mDNS·이기종 OS 혼합 연동을 순차 확인해 `verification_evidence.md`에 반영한다.
 
 ### 이번 작업에서 다음에 읽을 문서
