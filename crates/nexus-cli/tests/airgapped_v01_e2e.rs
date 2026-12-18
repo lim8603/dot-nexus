@@ -16,6 +16,7 @@
 //!   while clearing expired locks and orphaned FIFO waiters.
 
 use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -82,8 +83,7 @@ fn ensure_rustls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-/// Spawns `dot-nexus up` or `dot-nexus hub`, parses the startup banner for listen URL and initial
-/// credentials, and keeps draining stdout/stderr in background threads to prevent pipe stalls.
+/// Spawns a hub, reads the startup credentials, and verifies the advertised listener is reachable.
 fn spawn_hub_cli(args: &[&str], expect_initial_tokens: bool) -> SpawnedHub {
     let mut cmd = Command::new(BIN_PATH);
     cmd.args(args)
@@ -93,9 +93,9 @@ fn spawn_hub_cli(args: &[&str], expect_initial_tokens: bool) -> SpawnedHub {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = cmd.spawn().expect("spawn dot-nexus hub/up");
-    let stdout = child.stdout.take().expect("take stdout");
-    let stderr = child.stderr.take().expect("take stderr");
+    let mut guard = ChildGuard(cmd.spawn().expect("spawn dot-nexus hub/up"));
+    let stdout = guard.0.stdout.take().expect("take stdout");
+    let stderr = guard.0.stderr.take().expect("take stderr");
 
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stderr);
@@ -169,12 +169,39 @@ fn spawn_hub_cli(args: &[&str], expect_initial_tokens: bool) -> SpawnedHub {
     // Drain any further stdout lines in the background so the hub never blocks on stdout writes.
     std::thread::spawn(move || while rx.recv().is_ok() {});
 
-    let base_url = base_url.unwrap_or_else(|| {
-        panic!("dot-nexus failed to print listening URL within 10s; stdout:\n{captured_lines:#?}")
-    });
+    let base_url = base_url.expect("dot-nexus must advertise a listening URL within 10s");
+    let (_, address) = base_url.split_once("://").expect("hub URL scheme");
+    let address: SocketAddr = address.parse().expect("hub banner socket address");
+    loop {
+        if let Some(status) = guard.0.try_wait().expect("poll hub process status") {
+            panic!("dot-nexus exited with {status} before accepting connections on {address}");
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "hub listener on {address} was unreachable within 10s"
+        );
+        match TcpStream::connect_timeout(&address, remaining.min(Duration::from_millis(200))) {
+            Ok(_) => break,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "hub listener on {address} was unreachable: {err}"
+                );
+                std::thread::sleep(remaining.min(Duration::from_millis(25)));
+            }
+            Err(err) => panic!("failed to connect to hub listener on {address}: {err}"),
+        }
+    }
 
     SpawnedHub {
-        _guard: ChildGuard(child),
+        _guard: guard,
         base_url,
         admin_token,
         worker_token,
