@@ -26,9 +26,9 @@ use futures_util::{SinkExt, StreamExt};
 use nexus_core::infra::fs::verify_owner_only_path;
 use nexus_protocol::ws::{WorkerClientFrame, WorkerRegisterPayload};
 use nexus_protocol::{
-    AdapterKind, CreateRoomRequest, CreateThreadRequest, CreateThreadResponse, LockListResponse,
-    PostMessageRequest, RoomListResponse, ThreadKind, WorkerListResponse, WorkerRunListResponse,
-    new_uuid_v7,
+    AdapterKind, CreateRoomRequest, CreateThreadRequest, CreateThreadResponse, HealthResponse,
+    LockListResponse, PostMessageRequest, RoomListResponse, ThreadKind, WorkerListResponse,
+    WorkerRunListResponse, new_uuid_v7,
 };
 use reqwest::header::{COOKIE, RANGE, SET_COOKIE};
 use rustls_pki_types::CertificateDer;
@@ -2242,7 +2242,7 @@ async fn nfr006_forced_kill_and_restart_preserves_wal_and_clears_expired_locks_a
     tokio::time::sleep(Duration::from_secs(11)).await;
 
     // Restart hub on the exact same `--data-dir`.
-    let hub2 = spawn_hub_cli(
+    let mut hub2 = spawn_hub_cli(
         &[
             "hub",
             "--host",
@@ -2313,6 +2313,59 @@ async fn nfr006_forced_kill_and_restart_preserves_wal_and_clears_expired_locks_a
             "expired lock lease history must be marked 'expired' by recover_on_boot"
         );
     }
+
+    // A restarted hub can reuse the previous port. Open a fresh connection pool and confirm HTTP
+    // readiness after the direct SQLite checks, before testing any of the recovered APIs.
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("restart HTTP client");
+    let health_url = format!("{}/api/v1/health", hub2.base_url);
+    let ready_by = Instant::now() + Duration::from_secs(3);
+    let health_body = loop {
+        if let Some(status) = hub2._guard.0.try_wait().expect("poll restarted hub status") {
+            panic!(
+                "restarted hub at {} exited with {status} (previous address {})",
+                hub2.base_url, hub1.base_url
+            );
+        }
+        let remaining = ready_by.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "restart health check expired at {health_url}"
+        );
+        let response = async {
+            let response = client
+                .get(&health_url)
+                .timeout(remaining.min(Duration::from_millis(250)))
+                .send()
+                .await?;
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::OK,
+                "restarted hub health status"
+            );
+            response.bytes().await
+        }
+        .await;
+        match response {
+            Ok(body) => break body,
+            Err(err) => {
+                let remaining = ready_by.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "restart health check failed at {health_url} (previous address {}): {err:#}",
+                    hub1.base_url
+                );
+                tokio::time::sleep(remaining.min(Duration::from_millis(25))).await;
+            }
+        }
+    };
+    let health: HealthResponse =
+        serde_json::from_slice(&health_body).expect("restarted hub health response");
+    assert_eq!(health.status, "ok");
 
     // 1. Committed room, message, and attachment survived intact.
     let rooms: RoomListResponse = client
