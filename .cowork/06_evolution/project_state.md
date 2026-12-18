@@ -52,7 +52,7 @@
 
 ## 다음 시작점
 
-1. **[TASK-016 라운드테이블 토론](../04_implementation/tasks/TASK-016_roundtable-debate.md)** — 구현 커밋 `889fb98`. Sage 재검증(`msg_e826ad65c679`)에서 1차 리뷰 7건 해소와 잔여 지적 0건을 확인했다. 마감 판단에 필요한 실행 검증과 선행 MCP 시험 실패의 재현 결과는 작업 상세의 2026-12-18 기록을 참조한다.
+1. **[TASK-016 라운드테이블 토론](../04_implementation/tasks/TASK-016_roundtable-debate.md)** — 구현 커밋 `889fb98`. Sage 재검증(`msg_e826ad65c679`)에서 1차 리뷰 7건 해소와 잔여 지적 0건을 확인했다. 첫 원격 CI(`50277020120`)의 웹 오프라인 감사와 macOS 재기동 시험을 보완했다. 로컬 검증과 원격 실패 원인은 작업 상세의 2026-12-18 기록을 참조한다.
 2. **[TASK-023 웹 LLM 연결 설정](../04_implementation/tasks/TASK-023_web-llm-connection-setup.md)** — Sage 재검증 통과 권고(8건 해소) 후 f77f4ca 커밋 및 원격 main 반영 확인. Linux 실기동과 실제 모델 서버 연동은 미확인이다.
 3. **`GAP-002` 실사용 스모크 후속 확인(`DEC-021`):** `v0.1.0` Pre-release 바이너리로 격리망 브라우저·LAN 원격 CA 신뢰·실기기 PWA·멀티 디바이스 mDNS·이기종 OS 혼합 연동을 순차 확인해 `verification_evidence.md`에 반영한다.
 
