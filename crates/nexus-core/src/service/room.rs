@@ -17,8 +17,8 @@ use nexus_protocol::{
     ActorScope, AdapterKind, AttachmentDto, ContextMetricKind, CreateRoomRequest, DomainError,
     ErrorCode, HumanIdentity, HumanPresenceDto, KillSwitchStateDto, LeaderType, LockWaiterDto,
     MessageDto, MessageListResponse, PostMessageRequest, ResourceLockDto, RoomSummary, SenderType,
-    SetRoomBudgetRequest, SetRoomLeaderRequest, ThreadKind, ThreadStatus, TransferLeaderRequest,
-    WorkerMode, WorkerRunDto, WorkerStatus, WorkerSummary, new_uuid_v7,
+    SetRoomBudgetRequest, SetRoomLeaderRequest, ThreadKind, ThreadStatus, ThreadSummary,
+    TransferLeaderRequest, WorkerMode, WorkerRunDto, WorkerStatus, WorkerSummary, new_uuid_v7,
 };
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{OptionalExtension, params, params_from_iter};
@@ -1206,6 +1206,7 @@ impl RoomService {
             message: MessageDto,
             system_message: Option<MessageDto>,
             updated_room: Option<RoomSummary>,
+            concluded_thread: Option<ThreadSummary>,
             run_updates: Vec<WorkerRunDto>,
         }
 
@@ -1303,7 +1304,7 @@ impl RoomService {
                         (thread_id.as_deref(), sender_type)
                     {
                         let managed_thread: bool = tx.query_row(
-                            "SELECT kind = 'parallel_ask' AND root_message_id IS NOT NULL
+                            "SELECT kind IN ('parallel_ask','debate') AND root_message_id IS NOT NULL
                              FROM threads WHERE thread_id = ?1",
                             params![tid],
                             |row| row.get(0),
@@ -1314,8 +1315,8 @@ impl RoomService {
                                  JOIN workers w ON w.worker_id = r.worker_id
                                  JOIN threads t ON t.thread_id = r.thread_id
                                  WHERE r.thread_id = ?1 AND r.worker_id = ?2
-                                   AND r.trigger_kind = 'parallel_ask' AND r.status = 'queued'
-                                   AND t.status = 'open' AND w.mode = 'mcp_only'",
+                                   AND r.trigger_kind = t.kind AND r.status = 'queued'
+                                   AND t.status IN ('open','executing','summarizing') AND w.mode = 'mcp_only'",
                                 params![tid, sender_id],
                                 |row| row.get(0),
                             ).optional().map_err(map_sqlite_err)?;
@@ -1328,6 +1329,16 @@ impl RoomService {
                     } else {
                         None
                     };
+
+                    let report = if let Some(run_id) = &mcp_answer_run {
+                        if super::dispatch::debate::expired(tx, run_id, &created_at_str)? {
+                            return Err(DomainError::new(ErrorCode::ErrRunCancelled,"Debate deadline reached."));
+                        }
+                        super::dispatch::debate::moderator_report(tx, run_id, &body_md)?
+                    } else {
+                        None
+                    };
+                    let (body_md, kind) = report.as_ref().map_or((body_md.as_str(), "text"), |(body, _)| (body.as_str(), "conclusion"));
 
                     struct AttachmentLinkRow {
                         room_id: String,
@@ -1436,8 +1447,9 @@ impl RoomService {
                         SenderType::Worker => Some(sender_id.as_str()),
                         SenderType::Human | SenderType::System => None,
                     };
-                    let valid_mentions =
-                        extract_dispatchable_mentions(&body_md, self_worker_id, &registered_ids);
+                    let valid_mentions = if report.is_some() { Vec::new() } else {
+                        extract_dispatchable_mentions(body_md, self_worker_id, &registered_ids)
+                    };
                     let mentions_json =
                         serde_json::to_string(&valid_mentions).unwrap_or_else(|_| "[]".to_owned());
 
@@ -1445,7 +1457,7 @@ impl RoomService {
                         "INSERT INTO messages (
                             message_id, room_id, thread_id, sender_type, sender_id,
                             kind, body_md, mentions_json, auto_fanout_used, created_at
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, 'text', ?6, ?7, 0, ?8)",
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?9, ?6, ?7, 0, ?8)",
                         params![
                             message_id,
                             target_room,
@@ -1454,7 +1466,8 @@ impl RoomService {
                             sender_id,
                             body_md,
                             mentions_json,
-                            created_at_str
+                            created_at_str,
+                            kind,
                         ],
                     )
                     .map_err(map_sqlite_err)?;
@@ -1480,6 +1493,7 @@ impl RoomService {
                     let mut run_updates = Vec::new();
                     let mut system_message = None;
                     let mut room_changed = false;
+                    let mut concluded_thread = None;
 
                     if let Some(run_id) = mcp_answer_run {
                         tx.execute(
@@ -1491,6 +1505,11 @@ impl RoomService {
                         ).map_err(map_sqlite_err)?;
                         if let Some(run) = query_worker_run_dto_in_tx(tx, &run_id)? {
                             run_updates.push(run);
+                        }
+                        if let (Some(thread_id), Some((_, fallback))) = (&thread_id, &report) {
+                            concluded_thread = Some(super::dispatch::debate::pin_conclusion(
+                                tx, thread_id, &message_id, *fallback, &created_at_str,
+                            )?);
                         }
                     }
 
@@ -1776,12 +1795,13 @@ impl RoomService {
                             sender_type,
                             sender_id,
                             sender_display_name,
-                            body_md,
+                            body_md: body_md.to_owned(),
                             attachments: linked_attachments,
                             created_at,
                         },
                         system_message,
                         updated_room,
+                        concluded_thread,
                         run_updates,
                     })
                 },
@@ -1795,6 +1815,9 @@ impl RoomService {
                     }
                     for run in &commit.run_updates {
                         events.publish(DomainEvent::WorkerRunUpdated(Box::new(run.clone())));
+                    }
+                    if let Some(thread) = &commit.concluded_thread {
+                        events.publish(DomainEvent::ThreadStateChanged(thread.clone()));
                     }
                 },
             )

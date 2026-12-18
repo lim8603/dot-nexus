@@ -946,6 +946,24 @@ pre {
   gap: 8px;
 }
 
+.debate-controls {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+  gap: 0.65rem;
+  margin-block: 0.5rem;
+  align-items: end;
+}
+.debate-controls label, .ask-options .debate-controls label {
+  display: grid;
+  gap: 0.3rem;
+  min-width: 0;
+}
+.debate-controls :is(input, select, textarea) {
+  width: 100%;
+  min-width: 0;
+  font: inherit;
+  padding: 0.35rem;
+}
 .composer-mode,
 .ask-options label {
   display: inline-flex;
@@ -987,6 +1005,18 @@ pre {
   overflow: auto;
 }
 
+.debate-log {
+  display: grid;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.debate-log summary {
+  cursor: pointer;
+  padding: 6px 0;
+}
+.debate-log > article:first-child {
+  border-inline-start-width: 4px;
+}
 .ask-thread-header h2 {
   margin: 0;
   font-size: 1rem;

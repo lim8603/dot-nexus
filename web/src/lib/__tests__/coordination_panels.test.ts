@@ -4,7 +4,8 @@ import { act } from "preact/test-utils";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GuardrailBanners, GuardrailBar } from "../../components/GuardrailBar";
 import { LocksPanel } from "../../components/LocksPanel";
-import { ParallelAskThread } from "../../components/ParallelAsk";
+import { ParallelAskOptions, ParallelAskThread } from "../../components/ParallelAsk";
+import { useState } from "preact/hooks";
 import { WorkersPanel } from "../../components/WorkersPanel";
 import { ApiClientError } from "../api";
 import {
@@ -52,12 +53,83 @@ import {
   workers,
 } from "../../state/store";
 import type {
+  DebateOptions,
   HumanIdentity,
   LockWaiterDto,
   ResourceLockDto,
   RoomSummary,
   WorkerSummary,
 } from "../../types";
+
+it("keeps zero distinct from an empty debate input and warns about an offline moderator", async () => {
+  const container = document.createElement("div");
+  const previousWorkers = workers.value;
+  workers.value = [sampleWorker({ worker_id: "offline-chair", status: "offline" })];
+  function Form() {
+    const [debate, setDebate] = useState<DebateOptions>({ moderator_type: "human", max_rounds: 3, time_limit_sec: 300 });
+    return h(ParallelAskOptions, { debate, setDebate, selectedWorkers: undefined, setSelectedWorkers: vi.fn(), blind: false, setBlind: vi.fn(), disabled: false, targetCount: 2 });
+  }
+  try {
+    await act(async () => render(h(Form, {}), container));
+    const input = container.querySelector<HTMLInputElement>('input[type="number"]')!;
+    await act(async () => { input.value = "0"; input.dispatchEvent(new Event("input", { bubbles: true })); });
+    expect(input.value).toBe("0");
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("rounds 1–20");
+    await act(async () => { input.value = ""; input.dispatchEvent(new Event("input", { bubbles: true })); });
+    expect(input.value).toBe("");
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+    const select = container.querySelector("select")!;
+    await act(async () => { select.value = "offline-chair"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+    expect(container.textContent).toContain("selected moderator is offline");
+  } finally {
+    render(null, container);
+    workers.value = previousWorkers;
+  }
+});
+
+it("shows a debate log and pins the hub fallback when the moderator fails", async () => {
+  const container = document.createElement("div");
+  const detail = {
+    thread: { thread_id: "debate", room_id: "general", kind: "debate", status: "executing",
+      created_by: "admin", moderator_id: "chair", moderator_type: "worker", participants: [],
+      current_round: 2, max_rounds: 3, conclusion_message_id: "", conclusion_fallback: false },
+    debate_rounds: [["first"], ["second"]],
+    messages: [
+      { message_id: "first", sender_display_name: "Alpha", sender_id: "alpha", sender_type: "worker", body_md: "Check costs" },
+      { message_id: "second", sender_display_name: "Beta", sender_id: "beta", sender_type: "worker", body_md: "Check timing" },
+      { message_id: "raw", sender_display_name: "Chair", sender_id: "chair", sender_type: "worker", body_md: "Raw moderator response" },
+    ],
+  };
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json(detail)));
+  me.value = ADMIN;
+  try {
+    await act(async () => render(h(ParallelAskThread, { threadId: "debate", onClose: vi.fn() }), container));
+    await vi.waitFor(() => expect(container.textContent).toContain("Round 2/3"));
+    expect(container.textContent).toContain("End rounds");
+    detail.thread.status = "completed";
+    detail.thread.conclusion_message_id = "pin";
+    detail.thread.conclusion_fallback = true;
+    detail.messages.push({ message_id: "pin", sender_display_name: "Hub", sender_id: "hub", sender_type: "system", body_md: "Moderator offline" });
+    await act(async () => handleWsFrame({ type: "thread.updated", payload: detail.thread }, false));
+    await vi.waitFor(() => expect(container.textContent).toContain("Hub fallback"));
+    expect(container.querySelector("article")?.textContent).toContain("Moderator offline");
+    expect(container.querySelectorAll("#thread-msg-pin")).toHaveLength(1);
+    expect(detail.debate_rounds.flat()).not.toContain("pin");
+    expect(container.textContent).toContain("Check costs");
+    expect(container.textContent).not.toContain("Raw moderator response");
+    expect(container.querySelectorAll("details")).toHaveLength(2);
+    const rounds = container.querySelectorAll("details");
+    expect(rounds[0].textContent).toContain("Check costs");
+    expect(rounds[0].textContent).not.toContain("Check timing");
+    expect(rounds[1].textContent).toContain("Check timing");
+    expect(rounds[1].textContent).not.toContain("Check costs");
+    expect(container.textContent).not.toContain("End rounds");
+  } finally {
+    render(null, container);
+    vi.unstubAllGlobals();
+  }
+});
 
 it("shows live Parallel Ask replies and refreshes progress after a worker settles", async () => {
   const container = document.createElement("div");

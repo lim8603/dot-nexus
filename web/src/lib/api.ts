@@ -230,9 +230,10 @@ export function readThread(threadId: string, signal: AbortSignal): Promise<Threa
   return requestJson(`/api/v1/threads/${encodeURIComponent(threadId)}`, { signal });
 }
 
-export function concludeThread(threadId: string, signal: AbortSignal): Promise<ThreadSummary> {
+export function concludeThread(threadId: string, signal: AbortSignal, conclusion?: import("../types").DebateConclusion): Promise<ThreadSummary> {
   return requestJson(`/api/v1/threads/${encodeURIComponent(threadId)}/conclude`, {
     method: "POST",
+    body: conclusion ? JSON.stringify(conclusion) : undefined,
     signal,
   });
 }

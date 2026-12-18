@@ -26,6 +26,7 @@ pub struct OrchestratorService {
     store: Arc<HubStore>,
     clock: Arc<dyn Clock>,
     events: Arc<dyn EventPublisher>,
+    pub(crate) debate_wake: Arc<tokio::sync::Notify>,
 }
 
 impl OrchestratorService {
@@ -40,6 +41,7 @@ impl OrchestratorService {
             store,
             clock,
             events,
+            debate_wake: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -70,7 +72,8 @@ impl OrchestratorService {
     ) -> Result<CreateThreadResponse, DomainError> {
         let human = actor.human_identity()?;
         NexusDataDir::validate_single_segment(room_id, "room_id")?;
-        require_parallel_ask(req.kind)?;
+        require_supported_kind(req.kind)?;
+        let debate = req.kind == ThreadKind::Debate;
         if req.prompt_md.trim().is_empty() || req.prompt_md.len() > MAX_MESSAGE_BYTES {
             return Err(DomainError::validation(format!(
                 "A non-empty prompt of at most {MAX_MESSAGE_BYTES} bytes is required."
@@ -89,6 +92,7 @@ impl OrchestratorService {
         let events = Arc::clone(&self.events);
         let actor = actor.clone();
 
+        let wake = Arc::clone(&self.debate_wake);
         let (response, _) = self
             .store
             .write_with_post_commit(
@@ -145,24 +149,26 @@ impl OrchestratorService {
                     let timestamp = format_utc_ts(now);
                     let thread_id = new_uuid_v7();
                     let message_id = new_uuid_v7();
-                    let status = if participants.iter().any(|worker| worker.4) {
+                    let status = if debate { "executing" } else if participants.iter().any(|worker| worker.4) {
                         "open"
                     } else {
                         "completed"
                     };
+                    let kind = if debate { "debate" } else { "parallel_ask" };
+                    let root_kind = if debate { "debate_root" } else { "parallel_ask_root" };
                     let prompt_preview: String = req.prompt_md.chars().take(240).collect();
                     tx.execute(
                         "INSERT INTO threads (
                              thread_id, room_id, kind, status, blind_mode, created_by, created_at, updated_at
-                         ) VALUES (?1, ?2, 'parallel_ask', ?3, ?4, ?5, ?6, ?6)",
-                        params![thread_id, room_id, status, req.blind_mode.unwrap_or(true),
-                                human.human_id, timestamp],
+                         ) VALUES (?1, ?2, ?7, ?3, ?4, ?5, ?6, ?6)",
+                        params![thread_id, room_id, status, !debate && req.blind_mode.unwrap_or(true),
+                                human.human_id, timestamp, kind],
                     ).map_err(map_sqlite_error)?;
                     tx.execute(
                         "INSERT INTO messages (
                              message_id, room_id, sender_type, sender_id, kind, body_md, created_at
-                         ) VALUES (?1, ?2, 'human', ?3, 'parallel_ask_root', ?4, ?5)",
-                        params![message_id, room_id, human.human_id, req.prompt_md, timestamp],
+                         ) VALUES (?1, ?2, 'human', ?3, ?6, ?4, ?5)",
+                        params![message_id, room_id, human.human_id, req.prompt_md, timestamp, root_kind],
                     ).map_err(map_sqlite_error)?;
                     let seq_id = tx.last_insert_rowid();
                     tx.execute(
@@ -170,14 +176,20 @@ impl OrchestratorService {
                         params![message_id, thread_id],
                     ).map_err(map_sqlite_error)?;
 
+                    let worker_chair = if debate {
+                        super::dispatch::debate::configure(tx, &thread_id, &human.human_id, req.debate, now)?
+                    } else {
+                        None
+                    };
                     let mut runs = Vec::with_capacity(participants.len());
                     for (worker_id, generation, adapter_kind, model_id, active) in participants {
                         let response_status = if active { "pending" } else { "failed" };
+                        let role = if worker_chair.as_ref() == Some(&worker_id) { "moderator" } else { "participant" };
                         tx.execute(
                             "INSERT INTO thread_participants (
                                  thread_id, worker_id, role, response_status, joined_at
-                             ) VALUES (?1, ?2, 'participant', ?3, ?4)",
-                            params![thread_id, worker_id, response_status, timestamp],
+                             ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                            params![thread_id, worker_id, role, response_status, timestamp],
                         ).map_err(map_sqlite_error)?;
                         let run_id = new_uuid_v7();
                         let run_status = if active { "queued" } else { "failed" };
@@ -188,11 +200,11 @@ impl OrchestratorService {
                                  run_id, worker_id, generation, adapter_kind, model_id, room_id,
                                  thread_id, trigger_message_id, trigger_kind, origin_actor_type,
                                  status, prompt_preview, created_at, finished_at, error_message
-                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'parallel_ask', 'human',
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?14, ?15,
                                        ?9, ?10, ?11, ?12, ?13)",
                             params![run_id, worker_id, generation, adapter_kind, model_id, room_id,
                                     thread_id, message_id, run_status, prompt_preview, timestamp,
-                                    finished_at, error],
+                                    finished_at, error, kind, if debate { "orchestrator" } else { "human" }],
                         ).map_err(map_sqlite_error)?;
                         if let Some(run) = query_worker_run_dto_in_tx(tx, &run_id)? {
                             runs.push(run);
@@ -216,6 +228,7 @@ impl OrchestratorService {
                     Ok((CreateThreadResponse { thread, root_message }, runs))
                 },
                 move |(response, runs)| {
+                    if debate { wake.notify_one(); }
                     events.publish(DomainEvent::ThreadCreated(response.thread.summary.clone()));
                     events.publish(DomainEvent::MessagePosted(response.root_message.clone()));
                     for run in runs {
@@ -245,7 +258,7 @@ impl OrchestratorService {
                 }
                 let mut stmt = conn
                     .prepare(
-                        "SELECT thread_id FROM threads WHERE room_id = ?1 AND kind = 'parallel_ask'
+                        "SELECT thread_id FROM threads WHERE room_id = ?1 AND kind IN ('parallel_ask','debate')
                  ORDER BY updated_at DESC, thread_id DESC",
                     )
                     .map_err(map_sqlite_error)?;
@@ -277,7 +290,7 @@ impl OrchestratorService {
             .read(move |conn| {
                 let viewer = verify_thread_viewer(conn, &actor)?;
                 let summary = find_thread(conn, &thread_id)?;
-                require_parallel_ask(summary.kind)?;
+                require_supported_kind(summary.kind)?;
                 let thread = read_thread_metadata(conn, &actor, summary)?;
                 let room_id = &thread.summary.room_id;
                 let root_message = conn.query_row(
@@ -306,7 +319,25 @@ impl OrchestratorService {
                     blind,
                     viewer,
                 )?;
+                let mut debate_rounds = Vec::new();
+                if let Some(progress) = &thread.summary.debate {
+                    // Count offline reservations before filtering missing replies, excluding the chair slot.
+                    debate_rounds.resize_with(progress.current_round.min(20) as usize, Vec::new);
+                    let mut stmt = conn.prepare(
+                        "SELECT n, result_message_id FROM (
+                            SELECT row_number() OVER (PARTITION BY r.worker_id ORDER BY r.rowid) AS n,
+                                   r.result_message_id, m.kind AS message_kind
+                            FROM worker_runs r JOIN thread_participants p USING(thread_id,worker_id)
+                            LEFT JOIN messages m ON m.message_id=r.result_message_id
+                            WHERE r.thread_id=?1 AND r.trigger_kind='debate'
+                         ) WHERE result_message_id IS NOT NULL AND message_kind!='conclusion'").map_err(map_sqlite_error)?;
+                    for row in stmt.query_map([&thread_id], |r| Ok((r.get::<_,usize>(0)?,r.get::<_,String>(1)?))).map_err(map_sqlite_error)? {
+                        let (round, reply) = row.map_err(map_sqlite_error)?;
+                        if let Some(ids) = debate_rounds.get_mut(round-1) {ids.push(reply);}
+                    }
+                }
                 Ok(ThreadDetailResponse {
+                    debate_rounds,
                     thread,
                     tasks: Vec::new(),
                     root_message,
@@ -317,8 +348,8 @@ impl OrchestratorService {
     }
 }
 
-fn require_parallel_ask(kind: ThreadKind) -> Result<(), DomainError> {
-    if kind == ThreadKind::ParallelAsk {
+fn require_supported_kind(kind: ThreadKind) -> Result<(), DomainError> {
+    if matches!(kind, ThreadKind::ParallelAsk | ThreadKind::Debate) {
         Ok(())
     } else {
         Err(DomainError::feature_not_enabled(
@@ -374,7 +405,7 @@ fn read_thread_metadata(
             "SELECT p.worker_id, w.display_name, p.response_status,
                 (SELECT r.error_message FROM worker_runs r
                  WHERE r.thread_id = p.thread_id AND r.worker_id = p.worker_id
-                   AND r.trigger_kind = 'parallel_ask'
+                   AND r.trigger_kind IN ('parallel_ask','debate')
                  ORDER BY r.created_at DESC, r.run_id DESC LIMIT 1)
          FROM thread_participants p JOIN workers w ON w.worker_id = p.worker_id
          WHERE p.thread_id = ?1 ORDER BY p.worker_id",

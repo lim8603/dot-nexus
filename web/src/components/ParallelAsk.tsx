@@ -2,7 +2,7 @@ import { useEffect, useState } from "preact/hooks";
 import { ApiClientError } from "../lib/api";
 import { renderSafeMarkdown } from "../lib/markdown";
 import { endParallelAsk, loadRoomThreads, loadThread, me, threadRevision, threadStreams, workers } from "../state/store";
-import type { ThreadDetail, ThreadDto } from "../types";
+import type { DebateConclusion, DebateOptions, ThreadDetail, ThreadDto } from "../types";
 
 export function useRoomThreads(roomId: string, enabled: boolean): ThreadDto[] {
   const [result, setResult] = useState<{ roomId: string; threads: ThreadDto[] }>();
@@ -24,6 +24,8 @@ export function useRoomThreads(roomId: string, enabled: boolean): ThreadDto[] {
 }
 
 interface OptionsProps {
+  debate?: DebateOptions;
+  setDebate?: (options: DebateOptions) => void;
   selectedWorkers: string[] | undefined;
   setSelectedWorkers: (ids: string[] | undefined) => void;
   blind: boolean;
@@ -33,11 +35,44 @@ interface OptionsProps {
 }
 
 export function ParallelAskOptions({
-  selectedWorkers, setSelectedWorkers, blind, setBlind, disabled, targetCount,
+  selectedWorkers, setSelectedWorkers, blind, setBlind, disabled, targetCount, debate, setDebate,
 }: OptionsProps) {
   return (
     <fieldset class="ask-options" disabled={disabled}>
-      <legend>Parallel Ask</legend>
+      <legend>{debate ? "Roundtable debate" : "Parallel Ask"}</legend>
+      {debate && setDebate && <div class="debate-controls">
+        <label>Moderator
+          <select value={debate.moderator_id ?? ""} onChange={(event) => {
+            const id = event.currentTarget.value;
+            setDebate({ ...debate, moderator_type: id ? "worker" : "human", moderator_id: id || undefined });
+          }}>
+            <option value="">Me</option>
+            {workers.value.map((worker) => <option key={worker.worker_id} value={worker.worker_id}>
+              {worker.display_name} (@{worker.worker_id}) · {worker.status}
+            </option>)}
+          </select>
+        </label>
+        {debate.moderator_type === "worker" && workers.value.some((worker) =>
+          worker.worker_id === debate.moderator_id && worker.status === "offline") &&
+          <p role="status">The selected moderator is offline and may be unable to provide a conclusion.</p>}
+        <label>Rounds (1–20)
+          <input type="number" min={1} max={20} value={Number.isNaN(debate.max_rounds) ? "" : debate.max_rounds}
+            aria-invalid={!Number.isInteger(debate.max_rounds) || debate.max_rounds < 1 || debate.max_rounds > 20}
+            onInput={(event) => setDebate({ ...debate, max_rounds: event.currentTarget.valueAsNumber })} />
+        </label>
+        <label>Seconds (30–3600)
+          <input type="number" min={30} max={3600} value={Number.isNaN(debate.time_limit_sec) ? "" : debate.time_limit_sec}
+            aria-invalid={!Number.isInteger(debate.time_limit_sec) || debate.time_limit_sec < 30 || debate.time_limit_sec > 3600}
+            onInput={(event) => setDebate({ ...debate, time_limit_sec: event.currentTarget.valueAsNumber })} />
+        </label>
+        {(!Number.isInteger(debate.max_rounds) || debate.max_rounds < 1 || debate.max_rounds > 20 ||
+          !Number.isInteger(debate.time_limit_sec) || debate.time_limit_sec < 30 || debate.time_limit_sec > 3600) &&
+          <p role="alert">Enter whole numbers: rounds 1–20 and seconds 30–3600.</p>}
+        <label>Completion criteria
+          <input placeholder="Optional" value={debate.completion_criteria ?? ""}
+            onInput={(event) => setDebate({ ...debate, completion_criteria: event.currentTarget.value })} />
+        </label>
+      </div>}
       <label>
         <input
           type="checkbox"
@@ -46,14 +81,14 @@ export function ParallelAskOptions({
         />
         All active workers
       </label>
-      <label>
+      {!debate && <label>
         <input
           type="checkbox"
           checked={blind}
           onChange={(e) => setBlind(e.currentTarget.checked)}
         />
         Keep answers private from other workers until the thread closes
-      </label>
+      </label>}
       {selectedWorkers !== undefined && (
         <div class="ask-targets" aria-label="Workers">
           {workers.value.map((worker) => (
@@ -80,6 +115,16 @@ interface ThreadPanelProps {
   focusMessageId?: string | null;
   focusWorkerId?: string | null;
   onClose: () => void;
+}
+
+function RemainingTime({ deadline }: { deadline: string }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const left = Math.max(0, Math.ceil((Date.parse(deadline) - now) / 1000));
+  return <span role="timer"> · {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")} left</span>;
 }
 
 export function ParallelAskThread({
@@ -125,17 +170,28 @@ export function ParallelAskThread({
   }, [detail, focusMessageId, focusWorkerId]);
 
   const thread = detail?.thread;
-  const open = thread?.status === "open";
+  const debate = thread?.kind === "debate";
+  const open = thread?.status === "open" || thread?.status === "executing";
+  const chair = thread?.moderator_type === "human" && thread.moderator_id === me.value?.human_id;
+  const [report, setReport] = useState<DebateConclusion>({ summary_md: "", conclusion_md: "" });
+  const roundIds = new Set(detail?.debate_rounds?.flat());
+  const renderReply = (m: ThreadDetail["messages"][number]) => (
+    <article key={m.message_id} class="ask-answer" id={`thread-msg-${m.message_id}`}>
+      <strong>{m.sender_display_name}</strong>
+      <div class="msg-body" dangerouslySetInnerHTML={{ __html: renderSafeMarkdown(m.body_md) }} />
+    </article>
+  );
+  const pin = detail?.messages.find((message) => message.message_id === thread?.conclusion_message_id);
   const total = thread?.participants.length ?? 0;
   const settled = thread?.participants.filter((p) => p.response_status !== "pending").length ?? 0;
-  const mayEnd = me.value?.role === "admin" || me.value?.human_id === thread?.created_by;
+  const mayEnd = chair || me.value?.role === "admin" || me.value?.human_id === thread?.created_by;
   const live = Object.values(threadStreams.value).filter((run) => run.thread_id === threadId);
 
-  const end = async () => {
+  const end = async (conclusion?: DebateConclusion) => {
     setClosing(true);
     setError(undefined);
     try {
-      await endParallelAsk(threadId, closeRequest.signal);
+      await endParallelAsk(threadId, closeRequest.signal, conclusion);
     } catch (err) {
       if (!closeRequest.signal.aborted) {
         setError(err instanceof ApiClientError ? err.message : "Failed to end the thread.");
@@ -146,15 +202,19 @@ export function ParallelAskThread({
   };
 
   return (
-    <section class="ask-thread" aria-label="Parallel Ask thread">
+    <section class="ask-thread" aria-label={debate ? "Roundtable debate" : "Parallel Ask thread"}>
       <header class="ask-thread-header">
-        <h2>Parallel Ask</h2>
-        {thread && <span role="status">{settled}/{total} settled · {
+        <h2>{debate ? "Roundtable debate" : "Parallel Ask"}</h2>
+        {debate && <span role="status">Round {thread.current_round}/{thread.max_rounds} · {thread.status}
+          {" "}· Moderator {thread.moderator_id}
+          {thread.deadline_at && <RemainingTime deadline={thread.summary_deadline_at ?? thread.deadline_at} />}
+        </span>}
+        {thread && !debate && <span role="status">{settled}/{total} settled · {
           open ? (thread.blind_mode ? "Blind collection" : "Collecting answers") : thread.status
         }</span>}
         {open && mayEnd && (
           <button class="btn btn-ghost btn-sm" disabled={closing} onClick={() => void end()}>
-            {closing ? "Ending…" : "End collection"}
+            {closing ? "Ending…" : debate ? "End rounds" : "End collection"}
           </button>
         )}
         <button class="btn btn-ghost btn-sm" onClick={onClose}>Close thread view</button>
@@ -166,7 +226,39 @@ export function ParallelAskThread({
           __html: renderSafeMarkdown(detail.root_message.body_md),
         }} />
       )}
-      <div class="ask-answers">
+      {debate && thread.status === "summarizing" && mayEnd && thread.moderator_type === "human" && (
+        <form class="debate-controls" onSubmit={(event) => { event.preventDefault(); void end(report); }}>
+          <label>Summary<textarea required value={report.summary_md}
+            onInput={(e) => setReport({ ...report, summary_md: e.currentTarget.value })} /></label>
+          <label>Agreements and differences<textarea value={report.consensus_md ?? ""}
+            onInput={(e) => setReport({ ...report, consensus_md: e.currentTarget.value })} /></label>
+          <label>Conclusion<textarea required value={report.conclusion_md}
+            onInput={(e) => setReport({ ...report, conclusion_md: e.currentTarget.value })} /></label>
+          <button class="btn btn-primary" disabled={closing || !report.summary_md.trim() || !report.conclusion_md.trim()}>
+            Pin conclusion
+          </button>
+        </form>
+      )}
+      {debate ? <div class="debate-log">
+        {pin && <article class="ask-answer" id={`thread-msg-${pin.message_id}`}>
+          <strong>{thread.conclusion_fallback ? "Hub fallback" : "Pinned conclusion"}</strong>
+          <div class="msg-body" dangerouslySetInnerHTML={{ __html: renderSafeMarkdown(pin.body_md) }} />
+        </article>}
+        {detail?.debate_rounds?.map((ids, index) => (
+          <details key={index} open={index + 1 === thread.current_round || ids.includes(focusMessageId ?? "")}>
+            <summary>Round {index + 1} · {ids.length} replies</summary>
+            {detail.messages.filter((m) => ids.includes(m.message_id)).map(renderReply)}
+          </details>
+        ))}
+        {detail?.messages.filter((m) => {
+          if (m.message_id === pin?.message_id || roundIds.has(m.message_id)) return false;
+          // Keep the raw moderator response available through a direct history link.
+          const raw = pin && thread.moderator_type === "worker" && m.sender_type === "worker"
+            && m.sender_id === thread.moderator_id && detail.debate_rounds?.length;
+          return !raw || focusMessageId === m.message_id;
+        }).map(renderReply)}
+        {live.map((run) => <div class="ask-answer" key={run.run_id}>@{run.worker_id} · {run.delta}</div>)}
+      </div> : <div class="ask-answers">
         {thread?.participants.map((participant) => {
           const answers = detail?.messages.filter((message) => message.sender_type === "worker"
             && message.sender_id === participant.worker_id) ?? [];
@@ -208,7 +300,7 @@ export function ParallelAskThread({
             </details>
           );
         })}
-      </div>
+      </div>}
     </section>
   );
 }

@@ -360,6 +360,533 @@ async fn blind_parallel_ask_keeps_failures_private_and_publishes_committed_termi
 }
 
 #[tokio::test]
+async fn human_chair_can_end_rounds_and_pin_a_single_conclusion() {
+    let (state, base, _, admin, _, shutdown, server) =
+        start_test_hub(make_temp_nexus_dir("dot-nexus-chair"), true).await;
+    let admin = admin.unwrap();
+    state.store.write(|tx|{
+        for id in ["offline-a","offline-b"] {
+            tx.execute("INSERT INTO workers(worker_id,display_name,mode,adapter_kind,model_id,host_name,os_arch,status,last_heartbeat_at,updated_at)
+                VALUES (?1,?1,'daemon','openai_compatible','test','host','arch','offline','now','now')",[id]).map_err(nexus_core::infra::store::map_sqlite_error)?;
+        }
+        Ok(())
+    }).await.unwrap();
+    let client = reqwest::Client::new();
+    let post = |url: &str| client.post(url).bearer_auth(admin.expose());
+    let created:nexus_protocol::CreateThreadResponse=post(&format!("{base}/api/v1/rooms/general/threads"))
+        .json(&serde_json::json!({"kind":"debate","prompt_md":"Choose","participant_worker_ids":["offline-a","offline-b"]}))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let config = created.thread.summary.debate.unwrap();
+    assert_eq!((config.max_rounds, config.time_limit_sec), (3, 300));
+    let id = created.thread.summary.thread_id;
+    let url = format!("{base}/api/v1/threads/{id}/conclude");
+    let member: nexus_protocol::HumanWithTokenResponse = post(&format!("{base}/api/v1/admin/humans"))
+        .json(&serde_json::json!({"human_id":"other-member","display_name":"Other member","role":"member"}))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let before = state
+        .orchestrator
+        .read_thread(&admin_actor(), &id)
+        .await
+        .unwrap();
+    for body in [
+        "",
+        "{",
+        r#"{"summary_md":"Plan","conclusion_md":"Option B"}"#,
+    ] {
+        let response = client
+            .post(&url)
+            .bearer_auth(member.token.expose())
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    }
+    let after = state
+        .orchestrator
+        .read_thread(&admin_actor(), &id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        after.thread.summary.status,
+        ThreadStatus::Executing | ThreadStatus::Summarizing
+    ));
+    assert!(
+        after
+            .thread
+            .summary
+            .debate
+            .unwrap()
+            .conclusion_message_id
+            .is_none()
+    );
+    assert_eq!(after.messages.len(), before.messages.len());
+    let summary: nexus_protocol::ThreadSummary = post(&url)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(summary.status, ThreadStatus::Summarizing);
+    assert!(summary.debate.unwrap().summary_deadline_at.is_some());
+    let mut pinned = None;
+    for conclusion in ["Option A", "A retry cannot replace the pin"] {
+        let summary: nexus_protocol::ThreadSummary = post(&url)
+            .json(&serde_json::json!({"summary_md":"Plan","conclusion_md":conclusion}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(summary.status, ThreadStatus::Completed);
+        let current = summary.debate.unwrap().conclusion_message_id.unwrap();
+        assert_eq!(&current, pinned.get_or_insert(current.clone()));
+    }
+    let detail = state
+        .orchestrator
+        .read_thread(&admin_actor(), &id)
+        .await
+        .unwrap();
+    assert_eq!(detail.messages.len(), 1);
+    assert!(detail.messages[0].body_md.contains("Option A"));
+    assert_eq!(
+        detail.messages[0].sender_type,
+        nexus_protocol::SenderType::Human
+    );
+    assert_eq!(detail.messages[0].sender_id, "admin");
+    shutdown.cancel();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn debate_shares_rounds_and_reserves_exactly_one_moderator_call() {
+    let (state, base, ws_url, admin, token, shutdown, server) =
+        start_test_hub(make_temp_nexus_dir("dot-nexus-debate"), true).await;
+    let admin = admin.unwrap();
+    let token = token.unwrap();
+    let client = reqwest::Client::new();
+    let mut workers = Vec::new();
+    for id in ["chair", "speaker"] {
+        let mut req = ws_url.as_str().into_client_request().unwrap();
+        req.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {}", token.expose()).parse().unwrap(),
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        send_worker_frame(
+            &mut ws,
+            &WorkerClientFrame::Register(sample_register(id, id)),
+        )
+        .await;
+        let WorkerServerFrame::Registered(reg) = next_worker_frame(&mut ws).await else {
+            panic!("expected registration")
+        };
+        workers.push((ws, reg));
+    }
+    let create = |rounds: u32| {
+        client.post(format!("{base}/api/v1/rooms/general/threads")).bearer_auth(admin.expose())
+        .json(&serde_json::json!({"kind":"debate","prompt_md":"Pick a strategy","moderator_id":"chair",
+            "max_rounds":rounds,"participant_worker_ids":["chair","speaker"],"completion_criteria":"Include costs"}))
+    };
+    assert_eq!(create(21).send().await.unwrap().status(), 400);
+    let respond = |run: nexus_protocol::ws::DispatchRequestPayload, conn_epoch, text: &str| {
+        WorkerClientFrame::RunCompleted(RunCompletedPayload {
+            run_id: run.run_id,
+            conn_epoch,
+            generation: run.generation,
+            final_text: text.to_owned(),
+            reasoning_text: None,
+            session_handle: None,
+            usage: None,
+            context_pct: None,
+            context_metric_kind: None,
+            request_handoff: false,
+        })
+    };
+    for (fallback, direct) in [(false, false), (true, false), (false, true)] {
+        let created: nexus_protocol::CreateThreadResponse = create(2)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let id = created.thread.summary.thread_id;
+        assert_eq!(created.thread.summary.debate.unwrap().current_round, 1);
+        let url = format!("{base}/api/v1/threads/{id}");
+        let denied = client
+            .post(format!("{url}/conclude"))
+            .bearer_auth(workers[1].1.conn_token.expose())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), 403);
+        for round in 1..=2 {
+            for (ws, reg) in &mut workers {
+                let WorkerServerFrame::DispatchRequest(run) = next_worker_frame(ws).await else {
+                    panic!("expected turn")
+                };
+                assert!(run.prompt_md.contains(&format!("Round {round} of 2")));
+                assert!(run.prompt_md.contains("Include costs"));
+                if round == 2 {
+                    assert!(run.recent_context.len() >= 2);
+                }
+                send_worker_frame(ws, &respond(run, reg.conn_epoch, "Compare costs @chair")).await;
+                assert!(matches!(
+                    next_worker_frame(ws).await,
+                    WorkerServerFrame::RunAcked(_)
+                ));
+            }
+        }
+        let (ws, reg) = &mut workers[0];
+        let WorkerServerFrame::DispatchRequest(run) = next_worker_frame(ws).await else {
+            panic!("expected conclusion")
+        };
+        assert!(run.prompt_md.contains("nexus-conclude"));
+        let run_id = run.run_id.clone();
+        let report = serde_json::json!({
+            "summary_md": "Cost review\n```rust\nlet cost = 1;\n```",
+            "conclusion_md": "Plan A",
+        });
+        if direct {
+            client
+                .post(format!("{url}/conclude"))
+                .bearer_auth(reg.conn_token.expose())
+                .json(&report)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        }
+        let output = if fallback {
+            "Unstructured notes".to_owned()
+        } else {
+            format!("```nexus-conclude\n{report}\n```")
+        };
+        send_worker_frame(ws, &respond(run, reg.conn_epoch, &output)).await;
+        assert!(matches!(
+            next_worker_frame(ws).await,
+            WorkerServerFrame::RunAcked(_)
+        ));
+        state.dispatch.tick_debates().await.unwrap();
+        state.dispatch.tick_debates().await.unwrap();
+        let detail: ThreadDetailResponse = client
+            .get(&url)
+            .bearer_auth(admin.expose())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(detail.thread.summary.status, ThreadStatus::Completed);
+        assert_eq!(
+            detail
+                .debate_rounds
+                .iter()
+                .map(Vec::len)
+                .collect::<Vec<_>>(),
+            vec![2, 2]
+        );
+        let info = detail.thread.summary.debate.unwrap();
+        assert_eq!(info.conclusion_fallback, fallback);
+        let pin = info.conclusion_message_id.unwrap();
+        assert_eq!(detail.messages.len(), 5);
+        assert!(detail.messages.iter().any(|m| {
+            m.message_id == pin
+                && m.sender_id == "chair"
+                && m.sender_type == nexus_protocol::SenderType::Worker
+                && !m.body_md.contains("nexus-conclude")
+                && m.body_md
+                    .contains(if fallback { "Warning" } else { "Plan A" })
+        }));
+        let result: (String, String) = state
+            .store
+            .read(move |db| {
+                db.query_row(
+                    "SELECT status,result_message_id FROM worker_runs WHERE run_id=?1",
+                    [run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(nexus_core::infra::store::map_sqlite_error)
+            })
+            .await
+            .unwrap();
+        assert_eq!(result, ("succeeded".into(), pin));
+        let calls: i64 = state
+            .store
+            .read(move |db| {
+                db.query_row(
+                    "SELECT count(*) FROM worker_runs WHERE thread_id=?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .map_err(nexus_core::infra::store::map_sqlite_error)
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls, 5);
+    }
+    drop(workers);
+    shutdown.cancel();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn debate_mcp_participant_continues_after_peer_disconnects() {
+    let (state, base, ws_url, admin, token, shutdown, server) =
+        start_test_hub(make_temp_nexus_dir("dot-nexus-debate-mcp"), true).await;
+    let admin = admin.unwrap();
+    let token = token.unwrap();
+    let client = reqwest::Client::new();
+    let mut workers = Vec::new();
+    for (id, mode) in [
+        ("mcp-speaker", WorkerMode::McpOnly),
+        ("peer", WorkerMode::Daemon),
+    ] {
+        let mut request = ws_url.as_str().into_client_request().unwrap();
+        request.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {}", token.expose()).parse().unwrap(),
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        let mut registration = sample_register(id, id);
+        registration.mode = mode;
+        send_worker_frame(&mut socket, &WorkerClientFrame::Register(registration)).await;
+        let WorkerServerFrame::Registered(session) = next_worker_frame(&mut socket).await else {
+            panic!("expected registration")
+        };
+        workers.push((socket, session));
+    }
+    let (mut peer, _) = workers.pop().unwrap();
+    let (mcp_socket, mcp) = workers.pop().unwrap();
+    let created: nexus_protocol::CreateThreadResponse = client.post(format!("{base}/api/v1/rooms/general/threads"))
+        .bearer_auth(admin.expose())
+        .json(&serde_json::json!({"kind":"debate","prompt_md":"Discuss","participant_worker_ids":["mcp-speaker","peer"],"moderator_id":"mcp-speaker","moderator_type":"worker","max_rounds":2}))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let id = created.thread.summary.thread_id;
+    assert!(matches!(
+        next_worker_frame(&mut peer).await,
+        WorkerServerFrame::DispatchRequest(_)
+    ));
+    peer.close(None).await.unwrap();
+    drop(peer);
+    let post_answer = |body: &str| {
+        client
+            .post(format!("{base}/api/v1/rooms/general/messages"))
+            .bearer_auth(mcp.conn_token.expose())
+            .json(&serde_json::json!({"body_md":body,"thread_id":id}))
+    };
+    post_answer("MCP first round")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    for _ in 0..50 {
+        state.dispatch.tick_debates().await.unwrap();
+        let detail = state
+            .orchestrator
+            .read_thread(&admin_actor(), &id)
+            .await
+            .unwrap();
+        if detail.thread.summary.debate.unwrap().current_round == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    post_answer("MCP second round")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    for _ in 0..50 {
+        state.dispatch.tick_debates().await.unwrap();
+        if state
+            .orchestrator
+            .read_thread(&admin_actor(), &id)
+            .await
+            .unwrap()
+            .thread
+            .summary
+            .status
+            == ThreadStatus::Summarizing
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let detail = state
+        .orchestrator
+        .read_thread(&admin_actor(), &id)
+        .await
+        .unwrap();
+    assert_eq!(detail.thread.summary.status, ThreadStatus::Summarizing);
+    let final_report: nexus_protocol::MessageDto = post_answer(
+        "```nexus-conclude\n{\"summary_md\":\"MCP summary\",\"conclusion_md\":\"Continue\"}\n```",
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let detail = state
+        .orchestrator
+        .read_thread(&admin_actor(), &id)
+        .await
+        .unwrap();
+    assert_eq!(detail.thread.summary.status, ThreadStatus::Completed);
+    assert_eq!(
+        detail
+            .thread
+            .summary
+            .debate
+            .unwrap()
+            .conclusion_message_id
+            .as_deref(),
+        Some(final_report.message_id.as_str())
+    );
+    assert_eq!(detail.messages.len(), 3);
+    assert_eq!(final_report.sender_id, "mcp-speaker");
+    assert!(final_report.body_md.contains("MCP summary"));
+    assert!(!final_report.body_md.contains("nexus-conclude"));
+    let stored: (String, String) = state.store.read(move |db| {
+        db.query_row("SELECT p.role,r.status FROM thread_participants p JOIN worker_runs r USING(thread_id,worker_id)
+          WHERE r.thread_id=?1 AND r.result_message_id=?2", [id, final_report.message_id], |row| Ok((row.get(0)?,row.get(1)?)))
+            .map_err(nexus_core::infra::store::map_sqlite_error)
+    }).await.unwrap();
+    assert_eq!(stored, ("moderator".into(), "succeeded".into()));
+    assert!(
+        detail
+            .messages
+            .iter()
+            .any(|m| m.body_md == "MCP first round")
+    );
+    assert!(
+        detail
+            .messages
+            .iter()
+            .any(|m| m.body_md == "MCP second round")
+    );
+    assert_eq!(
+        detail
+            .debate_rounds
+            .iter()
+            .map(Vec::len)
+            .collect::<Vec<_>>(),
+        vec![1, 1]
+    );
+    drop(mcp_socket);
+    shutdown.cancel();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn debate_rejects_worker_result_after_deadline() {
+    let (state, base, ws_url, admin, token, shutdown, server) =
+        start_test_hub(make_temp_nexus_dir("dot-nexus-debate-late"), true).await;
+    let admin = admin.unwrap();
+    let token = token.unwrap();
+    let mut workers = Vec::new();
+    for id in ["late-a", "late-b"] {
+        let mut request = ws_url.as_str().into_client_request().unwrap();
+        request.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {}", token.expose()).parse().unwrap(),
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        send_worker_frame(
+            &mut socket,
+            &WorkerClientFrame::Register(sample_register(id, id)),
+        )
+        .await;
+        let WorkerServerFrame::Registered(session) = next_worker_frame(&mut socket).await else {
+            panic!("expected registration")
+        };
+        workers.push((socket, session));
+    }
+    let client = reqwest::Client::new();
+    let created: nexus_protocol::CreateThreadResponse = client.post(format!("{base}/api/v1/rooms/general/threads"))
+        .bearer_auth(admin.expose())
+        .json(&serde_json::json!({"kind":"debate","prompt_md":"Discuss","participant_worker_ids":["late-a","late-b"],"max_rounds":1}))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let id = created.thread.summary.thread_id;
+    let (socket, session) = &mut workers[0];
+    let WorkerServerFrame::DispatchRequest(run) = next_worker_frame(socket).await else {
+        panic!("expected dispatch")
+    };
+    let db_id = id.clone();
+    state
+        .store
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE threads SET deadline_at='2000-01-01T00:00:00.000Z' WHERE thread_id=?1",
+                [db_id],
+            )
+            .map_err(nexus_core::infra::store::map_sqlite_error)
+        })
+        .await
+        .unwrap();
+    send_worker_frame(
+        socket,
+        &WorkerClientFrame::RunCompleted(RunCompletedPayload {
+            run_id: run.run_id,
+            conn_epoch: session.conn_epoch,
+            generation: run.generation,
+            final_text: "late debate answer".into(),
+            reasoning_text: None,
+            session_handle: None,
+            usage: None,
+            context_pct: None,
+            context_metric_kind: None,
+            request_handoff: false,
+        }),
+    )
+    .await;
+    loop {
+        match next_worker_frame(socket).await {
+            WorkerServerFrame::DispatchCancel(_) => continue,
+            WorkerServerFrame::Error(error) => {
+                assert_eq!(error.code, ErrorCode::ErrRunCancelled);
+                break;
+            }
+            other => panic!("expected cancellation error, got {other:?}"),
+        }
+    }
+    state.dispatch.tick_debates().await.unwrap();
+    let detail = state
+        .orchestrator
+        .read_thread(&admin_actor(), &id)
+        .await
+        .unwrap();
+    assert_eq!(detail.thread.summary.status, ThreadStatus::TimedOut);
+    assert!(
+        detail
+            .messages
+            .iter()
+            .all(|m| m.body_md != "late debate answer")
+    );
+    drop(workers);
+    shutdown.cancel();
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn parallel_ask_dispatches_and_only_releases_peer_answers_at_conclusion() {
     let dir = make_temp_nexus_dir("dot-nexus-parallel-ask");
     let (state, http_base, ws_url, admin_token, worker_token, shutdown, server) =

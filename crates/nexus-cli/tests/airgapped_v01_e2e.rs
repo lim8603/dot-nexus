@@ -1548,6 +1548,7 @@ async fn nfr002_airgapped_v01_full_e2e_with_generic_adapter_and_mcp() {
         .post(format!("{}/api/v1/rooms/{room_id}/threads", hub.base_url))
         .bearer_auth(admin_token)
         .json(&CreateThreadRequest {
+            debate: Default::default(),
             kind: ThreadKind::ParallelAsk,
             prompt_md: "BLIND_HOLD_ALPHA: Independently report your offline status.".to_owned(),
             participant_worker_ids: Some(vec!["alpha".to_owned(), "beta".to_owned()]),

@@ -513,6 +513,9 @@ pub struct ThreadSummary {
     pub created_by: String,
     /// Optional moderator worker identifier.
     pub moderator_id: Option<String>,
+    /// Debate progress and the pinned conclusion, absent for other thread kinds.
+    #[serde(flatten)]
+    pub debate: Option<Box<DebateProgress>>,
     /// Current plan version counter.
     pub plan_version: u32,
     /// Approved plan version counter, if approved.
@@ -572,7 +575,48 @@ pub struct ThreadDto {
 
 /// Input for creating a room thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DebateProgress {
+    /// Human or worker chair.
+    pub moderator_type: String,
+    /// Current regular round, starting at one.
+    pub current_round: u32,
+    /// Maximum regular rounds, excluding the conclusion.
+    pub max_rounds: u32,
+    /// Total time budget.
+    pub time_limit_sec: u32,
+    /// Absolute UTC deadline while active.
+    pub deadline_at: Option<String>,
+    /// Effective deadline of the reserved conclusion slot.
+    pub summary_deadline_at: Option<String>,
+    /// Optional instructions for the chair.
+    pub completion_criteria: Option<String>,
+    /// Pinned message in this thread.
+    pub conclusion_message_id: Option<String>,
+    /// Whether the hub supplied the conclusion.
+    pub conclusion_fallback: bool,
+}
+
+/// Debate options supplied alongside the common thread request fields.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DebateOptions {
+    /// Moderator identity, defaulting to the creator.
+    pub moderator_id: Option<String>,
+    /// Disambiguates overlapping human and worker IDs.
+    pub moderator_type: Option<String>,
+    /// Defaults to three.
+    pub max_rounds: Option<u32>,
+    /// Defaults to five minutes.
+    pub time_limit_sec: Option<u32>,
+    /// Optional completion criteria.
+    pub completion_criteria: Option<String>,
+}
+
+/// Creates a structured thread in a room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateThreadRequest {
+    /// Additional roundtable parameters.
+    #[serde(flatten)]
+    pub debate: DebateOptions,
     /// Thread workflow.
     pub kind: ThreadKind,
     /// Shared question in Markdown.
@@ -606,6 +650,9 @@ pub struct ThreadListResponse {
 pub struct ThreadDetailResponse {
     /// Thread metadata and visible progress.
     pub thread: ThreadDto,
+    /// Regular round reply IDs, grouped by round in dispatch order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub debate_rounds: Vec<Vec<String>>,
     /// Mission checklist, empty for Parallel Ask.
     pub tasks: Vec<MissionTaskDto>,
     /// Shared question, if present.

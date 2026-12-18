@@ -16,7 +16,7 @@ use nexus_protocol::ws::{
 };
 use nexus_protocol::{
     ContextMetricKind, DomainError, ErrorCode, ExecutionMode, MessageDto, MissionPhase,
-    RoomSummary, RunTriggerKind, SecretToken, SenderType, WorkerMode, WorkerRunDto,
+    RoomSummary, RunTriggerKind, SecretToken, SenderType, ThreadSummary, WorkerMode, WorkerRunDto,
     WorkerRunListResponse, WorkerRunStatus, WorkerStatus, WorkerSummary, new_uuid_v7,
 };
 use rusqlite::{OptionalExtension, params};
@@ -681,8 +681,9 @@ impl WorkerService {
                     )));
                 }
 
-                // Suppress `message.stream_delta` for ambient runs (`FR-020`, `REQ-006 R8`).
-                if trigger_kind == "ambient" {
+                // A moderator's structured payload is shown only after it becomes a conclusion.
+                if trigger_kind == "ambient" || (trigger_kind == "debate" &&
+                    super::dispatch::debate::is_moderator_run(conn, &run_id_owned)?) {
                     return Ok(None);
                 }
 
@@ -795,6 +796,7 @@ impl WorkerService {
             reply_message: Option<MessageDto>,
             system_message: Option<MessageDto>,
             updated_room: Option<RoomSummary>,
+            concluded_thread: Option<ThreadSummary>,
             run_updates: Vec<WorkerRunDto>,
             worker_summary: Option<WorkerSummary>,
             threshold_handoff: Option<ThresholdHandoffReservation>,
@@ -873,7 +875,7 @@ impl WorkerService {
                             "Worker run '{run_id}' does not belong to '@{worker_id}'."
                         )));
                     }
-                    if run.status == "cancelled" {
+                    if run.status == "cancelled" || (run.status=="running" && run.trigger_kind=="debate" && super::dispatch::debate::expired(tx,&run_id,&now_str)?) {
                         return Err(DomainError::new(
                             ErrorCode::ErrRunCancelled,
                             format!(
@@ -891,6 +893,7 @@ impl WorkerService {
                             reply_message: None,
                             system_message: None,
                             updated_room: None,
+                            concluded_thread: None,
                             run_updates: Vec::new(),
                             worker_summary: None,
                             threshold_handoff: None,
@@ -920,6 +923,7 @@ impl WorkerService {
                     let mut reply_message = None;
                     let mut system_message = None;
                     let mut updated_room = None;
+                    let mut concluded_thread = None;
                     let mut run_updates = Vec::new();
 
                     let suppress_no_reply =
@@ -996,11 +1000,15 @@ impl WorkerService {
                         };
                         let registered_ids: HashSet<String> =
                             registered_map.keys().cloned().collect();
-                        let valid_mentions = extract_dispatchable_mentions(
-                            &final_text,
-                            Some(&worker_id),
-                            &registered_ids,
-                        );
+                        let report = if run.trigger_kind == "debate" {
+                            super::dispatch::debate::moderator_report(tx, &run_id, &final_text)?
+                        } else {
+                            None
+                        };
+                        let (body_md, kind) = report.as_ref().map_or((final_text.as_str(), "text"), |(body, _)| (body.as_str(), "conclusion"));
+                        let valid_mentions = if report.is_some() { Vec::new() } else {
+                            extract_dispatchable_mentions(&final_text, Some(&worker_id), &registered_ids)
+                        };
                         let mentions_json = serde_json::to_string(&valid_mentions)
                             .unwrap_or_else(|_| "[]".to_owned());
 
@@ -1009,18 +1017,25 @@ impl WorkerService {
                             "INSERT INTO messages (
                                 message_id, room_id, thread_id, sender_type, sender_id,
                                 kind, body_md, mentions_json, auto_fanout_used, created_at
-                             ) VALUES (?1, ?2, ?3, 'worker', ?4, 'text', ?5, ?6, 0, ?7)",
+                             ) VALUES (?1, ?2, ?3, 'worker', ?4, ?8, ?5, ?6, 0, ?7)",
                             params![
                                 message_id,
                                 run.room_id,
                                 run.thread_id,
                                 worker_id,
-                                final_text,
+                                body_md,
                                 mentions_json,
-                                now_str
+                                now_str,
+                                kind,
                             ],
                         )
                         .map_err(map_sqlite_err)?;
+
+                        if let (Some(thread_id), Some((_, fallback))) = (&run.thread_id, &report) {
+                            concluded_thread = Some(super::dispatch::debate::pin_conclusion(
+                                tx, thread_id, &message_id, *fallback, &now_str,
+                            )?);
+                        }
                         let seq_id = tx.last_insert_rowid();
 
                         tx.execute(
@@ -1051,7 +1066,7 @@ impl WorkerService {
                             sender_type: SenderType::Worker,
                             sender_id: worker_id.clone(),
                             sender_display_name: worker_display_name,
-                            body_md: final_text.clone(),
+                            body_md: body_md.to_owned(),
                             attachments: Vec::new(),
                             created_at: now,
                         });
@@ -1354,6 +1369,7 @@ impl WorkerService {
                         reply_message,
                         system_message,
                         updated_room,
+                        concluded_thread,
                         run_updates,
                         worker_summary,
                         threshold_handoff,
@@ -1371,6 +1387,9 @@ impl WorkerService {
                     }
                     for run in &commit.run_updates {
                         events_post.publish(DomainEvent::WorkerRunUpdated(Box::new(run.clone())));
+                    }
+                    if let Some(thread) = &commit.concluded_thread {
+                        events_post.publish(DomainEvent::ThreadStateChanged(thread.clone()));
                     }
                     if let Some(worker) = &commit.worker_summary {
                         events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
@@ -1496,7 +1515,7 @@ impl WorkerService {
                             "Worker run '{run_id_owned}' does not belong to '@{worker_id}'."
                         )));
                     }
-                    if db_status == "cancelled" {
+                    if db_status == "cancelled" || (db_status=="running" && trigger_kind=="debate" && super::dispatch::debate::expired(tx,&run_id_owned,&now_str)?) {
                         return Err(DomainError::new(
                             ErrorCode::ErrRunCancelled,
                             format!(
@@ -1768,6 +1787,12 @@ fn build_dispatch_payload_in_conn(
         meta.prompt_preview
     };
 
+    let prompt_md = match (meta.trigger_kind, meta.thread_id.as_deref()) {
+        (RunTriggerKind::Debate, Some(tid)) => {
+            super::dispatch::debate::prompt(conn, tid, &prompt_md)?
+        }
+        _ => prompt_md,
+    };
     let session_handle: Option<String> = conn
         .query_row(
             "SELECT active_session_handle FROM workers WHERE worker_id = ?1",

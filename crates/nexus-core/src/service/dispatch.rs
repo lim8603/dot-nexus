@@ -14,6 +14,8 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
+pub(crate) mod debate;
+
 use chrono::{DateTime, Utc};
 use nexus_protocol::ws::{
     CancelReason, DispatchCancelPayload, DispatchRequestPayload, WorkerServerFrame,
@@ -1168,6 +1170,9 @@ impl DispatchService {
                             )));
                         }
 
+                        if status=="queued" && debate::expired(tx,&run_id_owned,&now_str)? {
+                            return Ok((CasStep::NotQueued,None));
+                        }
                         match status.as_str() {
                             "cancelled" => return Ok((CasStep::AlreadyCancelled, None)),
                             "blocked_budget" => return Ok((CasStep::BlockedBudget, None)),
@@ -1517,6 +1522,9 @@ impl DispatchService {
                                 continue;
                             }
 
+                            if debate::expired(tx, &cand_run_id, &now_str)? {
+                                continue;
+                            }
                             let mut payload = if let Some(builder) = build_opt.take() {
                                 builder(tx, &cand_run_id)?
                             } else {

@@ -153,7 +153,15 @@ export function Workspace() {
   const [roomDesc, setRoomDesc] = useState("");
   const [creatingRoom, setCreatingRoom] = useState(false);
   const [dragActive, setDragActive] = useState(false);
-  const [parallelAsk, setParallelAsk] = useState(false);
+  const [threadMode, setThreadMode] = useState<"chat" | "parallel" | "debate">("chat");
+  const parallelAsk = threadMode !== "chat";
+  const [debate, setDebate] = useState<import("../types").DebateOptions>({
+    moderator_type: "human", max_rounds: 3, time_limit_sec: 300,
+  });
+  const invalidDebate = threadMode === "debate" && (
+    !Number.isInteger(debate.max_rounds) || debate.max_rounds < 1 || debate.max_rounds > 20 ||
+    !Number.isInteger(debate.time_limit_sec) || debate.time_limit_sec < 30 || debate.time_limit_sec > 3600
+  );
   const [blindAsk, setBlindAsk] = useState(true);
   const [askWorkers, setAskWorkers] = useState<string[]>();
   const [selectedThread, setSelectedThread] = useState<{
@@ -296,7 +304,8 @@ export function Workspace() {
     if (e) e.preventDefault();
     if (parallelAsk) {
       if (askTargetCount < 2 || askStopped || composer.stagedAttachments.length > 0) return;
-      const threadId = await sendParallelAsk(currentRoomId, askWorkers, blindAsk);
+      if (invalidDebate) return;
+      const threadId = await sendParallelAsk(currentRoomId, askWorkers, blindAsk, threadMode === "debate" ? debate : undefined);
       if (threadId !== null) setSelectedThread({ roomId: currentRoomId, threadId });
       return;
     }
@@ -561,9 +570,9 @@ export function Workspace() {
                           setSelectedThread({ roomId: currentRoomId, threadId: thread.thread_id })
                         }
                       >
-                        Open Parallel Ask ·{" "}
+                        {thread.kind === "debate" ? `Open debate · Round ${thread.current_round}/${thread.max_rounds} · ${thread.status}` : <>Open Parallel Ask ·{" "}
                         {thread.participants.filter((p) => p.response_status !== "pending").length}/
-                        {thread.participants.length} settled
+                        {thread.participants.length} settled</>}
                       </button>
                     )}
                   </Fragment>
@@ -631,17 +640,16 @@ export function Workspace() {
               </div>
             )}
 
-            <label class="composer-mode">
-              <input
-                type="checkbox"
-                checked={parallelAsk}
-                disabled={composer.sending}
-                onChange={(e) => setParallelAsk(e.currentTarget.checked)}
-              />
-              Parallel Ask
-            </label>
+            <div class="composer-mode">
+              <label><input type="checkbox" checked={threadMode === "parallel"} disabled={composer.sending}
+                onChange={(e) => setThreadMode(e.currentTarget.checked ? "parallel" : "chat")} /> Parallel Ask</label>
+              <label><input type="checkbox" checked={threadMode === "debate"} disabled={composer.sending}
+                onChange={(e) => setThreadMode(e.currentTarget.checked ? "debate" : "chat")} /> Roundtable debate</label>
+            </div>
             {parallelAsk && (
               <ParallelAskOptions
+                debate={threadMode === "debate" ? debate : undefined}
+                setDebate={setDebate}
                 blind={blindAsk}
                 setBlind={setBlindAsk}
                 selectedWorkers={askWorkers}
@@ -677,7 +685,7 @@ export function Workspace() {
                 ref={composerInputRef}
                 class="composer-input"
                 rows={2}
-                placeholder={parallelAsk
+                placeholder={threadMode === "debate" ? "Enter a topic for discussion…" : parallelAsk
                   ? "Ask the selected workers a question…"
                   : `Message #${currentRoom?.name ?? "general"} (Markdown supported, Enter to send)...`}
                 value={composer.draft}
@@ -694,12 +702,12 @@ export function Workspace() {
                   composer.sending ||
                   composer.activeUploads.length > 0 ||
                   (parallelAsk
-                    ? !composer.draft.trim() || askTargetCount < 2 || askStopped
+                    ? invalidDebate || !composer.draft.trim() || askTargetCount < 2 || askStopped
                       || composer.stagedAttachments.length > 0
                     : !composer.draft.trim() && composer.stagedAttachments.length === 0)
                 }
               >
-                {composer.sending ? "Sending..." : parallelAsk ? "Ask workers" : "Send"}
+                {composer.sending ? "Sending..." : threadMode === "debate" ? "Start debate" : parallelAsk ? "Ask workers" : "Send"}
               </button>
             </form>
           </div>

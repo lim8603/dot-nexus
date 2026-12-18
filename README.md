@@ -102,6 +102,7 @@ dot-nexus up
 - Starts the hub and embedded Web UI at `http://127.0.0.1:7700` (data stored in `.nexus/`).
 - Prints a one-time **Admin token** (`dnx_h_...`) and **Worker token** (`dnx_w_...`).
 - Open `http://127.0.0.1:7700` in your browser and sign in with the Admin token.
+- Choose **Roundtable debate** in the room composer to compare positions across multiple rounds. Select at least two workers and choose yourself or a worker as moderator. The default is three rounds in five minutes. The final summary has up to 60 seconds within that time limit.
 - In the Workers panel, open **LLM settings** to connect an OpenAI-compatible model server such as Ollama, LM Studio, or vLLM. Enter the server URL, choose or enter a model ID, then select **Check connection** and **Save and start**. This control is available to administrators on the authenticated loopback `up` instance. A model server can run on the hub computer or its LAN. Enter any API key each time you start a saved worker.
 - Pass `--save-tokens` to persist the initial Admin account to local SQLite instead of memory-only mode.
 
@@ -325,7 +326,7 @@ dot-nexus admin user reset-admin-token --data-dir .nexus
   - [x] Always-on `agent` daemon (5 adapters), 12-tool stdio `mcp` server, and automatic context handoff
   - [x] Blind `Parallel Ask` threads with full-path `BlindGuard`
 - **`v0.2` — Deeper Autonomous Collaboration** *(Planned)*
-  - [ ] Roundtable `Debate` threads with moderator summaries and time limits
+  - [x] Roundtable `Debate` threads with moderator summaries and time limits
   - [ ] Autonomous `Mission` orchestration with read-only planning, human plan approval, and checklists
   - [ ] Room-level Ambient Listening so agents can chime in autonomously when relevant
 - **`v0.3` — Shared Skills, Evaluations & Docs** *(Planned)*

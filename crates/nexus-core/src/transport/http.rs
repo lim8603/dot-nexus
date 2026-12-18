@@ -172,6 +172,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
 /// Builds the hub router with host-specific routes under the same session middleware.
 pub fn build_router_with(state: Arc<AppState>, host_routes: Router<Arc<AppState>>) -> Router {
+    crate::service::dispatch::debate::spawn_timer(Arc::downgrade(&state));
     Router::new()
         .merge(host_routes)
         // Public routes (`ADR-002` §4, `interface_contract.md` §2.1)
@@ -568,13 +569,14 @@ async fn read_thread_handler(
 
 async fn conclude_thread_handler(
     State(state): State<Arc<AppState>>,
-    HumanActor(auth): HumanActor,
+    SharedActor(auth): SharedActor,
     Path(thread_id): Path<String>,
+    body: axum::body::Bytes,
 ) -> Result<Json<ThreadSummary>, ApiError> {
     Ok(Json(
         state
             .dispatch
-            .conclude_parallel_ask(&auth.actor, &thread_id)
+            .conclude_thread(&auth.actor, &thread_id, &body)
             .await?,
     ))
 }

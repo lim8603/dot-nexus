@@ -161,6 +161,60 @@ afterEach(async () => {
   await signOut(async () => ({ logged_out: true }));
 });
 
+it("isolates human moderator drafts across Workspace thread switches and submits the selected thread", async () => {
+  const container = document.createElement("div");
+  await signInWithHumanToken("test-thread-switch", async () => ADMIN);
+  rooms.value = [GENERAL_ROOM];
+  activeRoomId.value = "general";
+  timelines.value = { general: {
+    messages: [makeMessage(1, "general", "root-a"), makeMessage(2, "general", "root-b")],
+    loaded: true, loading: false, loadingOlder: false, hasMore: false, oldestCursor: 1,
+    lastRoomSeq: 2, stale: false, staleEpoch: 0, resyncCursor: null, resyncInProgress: false,
+    resyncError: null, jumpFocusWindow: null,
+  } };
+  const thread = (id: string) => ({
+    thread_id: id, room_id: "general", root_message_id: `root-${id}`, kind: "debate",
+    status: "summarizing", created_by: "admin", moderator_type: "human", moderator_id: "admin",
+    participants: [], current_round: 1, max_rounds: 3,
+  });
+  const fetchMock = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+    void init;
+    const path = String(url);
+    if (path.endsWith("/conclude")) return Response.json({});
+    if (path.endsWith("/rooms/general/threads")) return Response.json({ threads: [thread("a"), thread("b")] });
+    const id = path.endsWith("/threads/a") ? "a" : "b";
+    return Response.json({ thread: thread(id), messages: [], debate_rounds: [] });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  try {
+    await act(async () => render(h(Workspace, {}), container));
+    await vi.waitFor(() => expect(container.querySelectorAll(".thread-link")).toHaveLength(2));
+    const links = container.querySelectorAll<HTMLButtonElement>(".thread-link");
+    await act(async () => links[0].click());
+    await vi.waitFor(() => expect(container.querySelectorAll(".debate-controls textarea")).toHaveLength(3));
+    const write = async (index: number, value: string) => {
+      const field = container.querySelectorAll<HTMLTextAreaElement>(".debate-controls textarea")[index];
+      await act(async () => { field.value = value; field.dispatchEvent(new Event("input", { bubbles: true })); });
+    };
+    await write(0, "Draft for A");
+    await write(2, "Conclusion A");
+    await act(async () => links[1].click());
+    await vi.waitFor(() => expect(container.querySelectorAll(".debate-controls textarea")).toHaveLength(3));
+    expect(container.querySelectorAll<HTMLTextAreaElement>(".debate-controls textarea")[0].value).toBe("");
+    expect(container.querySelectorAll<HTMLTextAreaElement>(".debate-controls textarea")[2].value).toBe("");
+    await write(0, "Summary B");
+    await write(2, "Conclusion B");
+    const form = container.querySelector<HTMLFormElement>("form.debate-controls")!;
+    await act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    await vi.waitFor(() => expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/threads/b/conclude"))).toBe(true));
+    const call = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/threads/b/conclude"))!;
+    expect(JSON.parse(String(call[1]?.body))).toEqual({ summary_md: "Summary B", conclusion_md: "Conclusion B" });
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/threads/a/conclude"))).toBe(false);
+  } finally {
+    render(null, container);
+  }
+});
+
 describe("workerRuns pure helpers", () => {
   it("formats durations, token counts, and NO_REPLY status badges accurately", () => {
     expect(formatRunDuration(null)).toBe("—");

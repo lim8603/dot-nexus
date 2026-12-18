@@ -813,6 +813,11 @@ impl Drop for InFlightUploadGuard {
     }
 }
 
+struct DebateRecovery {
+    until: Option<DateTime<Utc>>,
+    threads: HashSet<String>,
+}
+
 struct StoreInner {
     backend: StoreBackend,
     readonly_db_path: Option<PathBuf>,
@@ -822,6 +827,7 @@ struct StoreInner {
     writer_tx: StdMutex<Option<mpsc::Sender<WriterJob>>>,
     writer_thread: StdMutex<Option<thread::JoinHandle<()>>>,
     parallel_ask_events: StdMutex<Option<Arc<dyn EventPublisher>>>,
+    recovering_debates: StdMutex<Option<DebateRecovery>>,
     /// Active in-flight HTTP uploads `(room_id, filename) -> refcount` excluded from post-boot
     /// background orphan rescans (`REQ-028 R1`).
     in_flight_uploads: StdMutex<HashMap<(String, String), usize>>,
@@ -926,6 +932,40 @@ impl std::fmt::Debug for HubStore {
 }
 
 impl HubStore {
+    pub(crate) fn debate_is_recovering(&self, thread_id: &str, now: DateTime<Utc>) -> bool {
+        let mut recovering = self
+            .inner
+            .recovering_debates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(grace) = recovering.as_mut() else {
+            return false;
+        };
+        if !grace.threads.contains(thread_id) {
+            return false;
+        }
+        // Start once timers can run, after boot maintenance has finished.
+        let until = grace
+            .until
+            .get_or_insert_with(|| now + chrono::Duration::seconds(30));
+        if now >= *until {
+            *recovering = None;
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn finish_debate_recovery(&self, thread_id: &str) {
+        let mut recovering = self
+            .inner
+            .recovering_debates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(grace) = recovering.as_mut() {
+            grace.threads.remove(thread_id);
+        }
+    }
+
     /// Opens an ephemeral in-memory SQLite store and applies all embedded migrations.
     pub fn in_memory() -> Result<Self, DomainError> {
         let mut conn = Connection::open_in_memory().map_err(map_sqlite_error)?;
@@ -1035,6 +1075,7 @@ impl HubStore {
                 writer_tx: StdMutex::new(Some(writer_tx)),
                 writer_thread: StdMutex::new(Some(writer_handle)),
                 parallel_ask_events: StdMutex::new(None),
+                recovering_debates: StdMutex::new(None),
                 in_flight_uploads: StdMutex::new(HashMap::new()),
                 boot_orphan_retry: Arc::new(BootOrphanRetryInner::default()),
                 boot_orphan_thread: StdMutex::new(None),
@@ -1683,7 +1724,7 @@ impl HubStore {
         let now_str = format_utc_ts(now);
         let restart_reason = InternalReasonCode::ErrHubRestarted.as_str();
 
-        let mut report = self.write_blocking(move |tx| {
+        let (mut report, debates) = self.write_blocking(move |tx| {
             let cancelled_runs = tx
                 .execute(
                     "UPDATE worker_runs
@@ -1950,7 +1991,11 @@ impl HubStore {
                 )
                 .map_err(map_sqlite_error)?;
 
-            Ok(BootRecoveryReport {
+            let debates = tx.prepare("SELECT thread_id FROM threads WHERE kind='debate' AND status='executing' AND deadline_at>?1")
+                .map_err(map_sqlite_error)?
+                .query_map([&now_str], |r| r.get::<_,String>(0)).map_err(map_sqlite_error)?
+                .collect::<Result<HashSet<_>,_>>().map_err(map_sqlite_error)?;
+            Ok((BootRecoveryReport {
                 cancelled_runs,
                 offlined_workers,
                 cleared_waiters,
@@ -1961,8 +2006,18 @@ impl HubStore {
                 orphaned_upload_files_removed: 0,
                 orphaned_upload_files_pending: 0,
                 announced_handoffs,
-            })
+            }, debates))
         })?;
+        // Keep the original debate deadline. Only automatic advancement gets a bounded
+        // opportunity for workers to reconnect after their boot-time disconnect.
+        *self
+            .inner
+            .recovering_debates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(DebateRecovery {
+            until: None,
+            threads: debates,
+        });
 
         if self.inner.owner_root.is_some() {
             let pass = self.run_boot_orphan_sweep_pass(true, HashSet::new(), HashSet::new());

@@ -139,8 +139,16 @@ export interface MessageListResponse {
 export interface ThreadSummary {
   thread_id: string;
   room_id: string;
-  kind: "parallel_ask";
-  status: "open" | "completed" | "cancelled";
+  kind: "parallel_ask" | "debate";
+  status: "open" | "executing" | "summarizing" | "completed" | "cancelled" | "timed_out";
+  moderator_id?: string | null;
+  moderator_type?: "worker" | "human";
+  current_round?: number;
+  max_rounds?: number;
+  deadline_at?: string | null;
+  summary_deadline_at?: string | null;
+  conclusion_message_id?: string | null;
+  conclusion_fallback?: boolean;
   created_by: string;
 }
 
@@ -158,13 +166,28 @@ export interface ThreadDto extends ThreadSummary {
 }
 
 export interface ThreadDetail {
+  debate_rounds?: string[][];
   thread: ThreadDto;
   root_message: MessageDto | null;
   messages: MessageDto[];
 }
 
-export interface ParallelAskRequest {
-  kind: "parallel_ask";
+export interface DebateOptions {
+  moderator_id?: string;
+  moderator_type: "worker" | "human";
+  max_rounds: number;
+  time_limit_sec: number;
+  completion_criteria?: string;
+}
+
+export interface DebateConclusion {
+  summary_md: string;
+  consensus_md?: string;
+  conclusion_md: string;
+}
+
+export interface ParallelAskRequest extends Partial<DebateOptions> {
+  kind: "parallel_ask" | "debate";
   prompt_md: string;
   participant_worker_ids?: string[];
   blind_mode: boolean;

@@ -242,7 +242,10 @@ pub(crate) fn query_thread_summary(
         .query_row(
             "SELECT t.thread_id, t.room_id, t.kind, t.status, t.created_by, t.moderator_id,
                     t.plan_version, t.approved_plan_version, t.approved_by_human_id,
-                    h.display_name, t.approved_at, t.max_turns, t.used_turns
+                    h.display_name, t.approved_at, t.max_turns, t.used_turns,
+                    t.moderator_type, t.current_round, t.max_rounds, t.time_limit_sec, t.deadline_at,
+                    t.completion_criteria, t.conclusion_message_id, t.conclusion_fallback,
+                    CASE WHEN t.status='summarizing' THEN min(t.deadline_at, strftime('%Y-%m-%dT%H:%M:%fZ',t.updated_at,'+60 seconds')) END
              FROM threads t
              LEFT JOIN humans h ON h.human_id = t.approved_by_human_id
              WHERE t.thread_id = ?1",
@@ -262,6 +265,15 @@ pub(crate) fn query_thread_summary(
                     status: parse_thread_status(&status_s),
                     created_by: r.get(4)?,
                     moderator_id: r.get(5)?,
+                    debate: if kind_s == "debate" {
+                        Some(Box::new(nexus_protocol::DebateProgress {
+                            moderator_type: r.get(13)?, current_round: r.get(14)?,
+                            max_rounds: r.get::<_, Option<u32>>(15)?.unwrap_or(3),
+                            time_limit_sec: r.get::<_, Option<u32>>(16)?.unwrap_or(300),
+                            deadline_at: r.get(17)?, summary_deadline_at: r.get(21)?, completion_criteria: r.get(18)?,
+                            conclusion_message_id: r.get(19)?, conclusion_fallback: r.get(20)?,
+                        }))
+                    } else { None },
                     plan_version: u32::try_from(plan_ver).unwrap_or(0),
                     approved_plan_version: app_ver.and_then(|v| u32::try_from(v).ok()),
                     approved_by_human_id: r.get(8)?,

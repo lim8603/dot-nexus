@@ -876,7 +876,7 @@ export function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void 
       for (const listener of workerRunUpdateListeners) {
         listener(run);
       }
-      if (run.thread_id && run.trigger_kind === "parallel_ask") {
+      if (run.thread_id && (run.trigger_kind === "parallel_ask" || run.trigger_kind === "debate")) {
         if (run.status !== "queued" && run.status !== "running") {
           if (threadStreams.value[run.run_id]) {
             const streams = { ...threadStreams.value };
@@ -1410,6 +1410,7 @@ export async function sendParallelAsk(
   roomId: string,
   workerIds: string[] | undefined,
   blindMode: boolean,
+  debate?: import("../types").DebateOptions,
 ): Promise<string | null> {
   if (me.value === null) return null;
   const current = composers.value[roomId] ?? EMPTY_COMPOSER;
@@ -1425,10 +1426,11 @@ export async function sendParallelAsk(
   updateComposer(roomId, (prev) => ({ ...prev, sending: true, error: null }));
   try {
     const response = await createParallelAsk(roomId, {
-      kind: "parallel_ask",
+      kind: debate ? "debate" : "parallel_ask",
+      ...debate,
       prompt_md: current.draft,
       participant_worker_ids: workerIds,
-      blind_mode: blindMode,
+      blind_mode: !debate && blindMode,
     });
     if (authGeneration !== startAuthGen) return null;
     updateTimeline(roomId, (prev) => ({
@@ -1480,8 +1482,8 @@ export function loadThread(threadId: string, signal: AbortSignal): Promise<Threa
   return runThreadRequest(signal, () => readThread(threadId, signal));
 }
 
-export async function endParallelAsk(threadId: string, signal: AbortSignal): Promise<void> {
-  const response = await runThreadRequest(signal, () => concludeThread(threadId, signal));
+export async function endParallelAsk(threadId: string, signal: AbortSignal, conclusion?: import("../types").DebateConclusion): Promise<void> {
+  const response = await runThreadRequest(signal, () => concludeThread(threadId, signal, conclusion));
   if (response !== null) threadRevision.value += 1;
 }
 

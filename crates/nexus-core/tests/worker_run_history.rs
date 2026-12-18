@@ -590,6 +590,7 @@ async fn worker_run_history_enforces_blind_guard_against_peer_workers() {
         .post(format!("{base_url}/api/v1/rooms/general/threads"))
         .bearer_auth(admin_tok.expose())
         .json(&CreateThreadRequest {
+            debate: Default::default(),
             kind: ThreadKind::ParallelAsk,
             prompt_md: "Give your independent estimate.".to_owned(),
             participant_worker_ids: Some(vec!["blind-alpha".to_owned(), "blind-beta".to_owned()]),
