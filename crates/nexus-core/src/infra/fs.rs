@@ -1778,6 +1778,42 @@ pub(crate) fn open_owner_lock_file_no_link(
     Ok(file)
 }
 
+/// Creates an empty owner-only (`0600`) regular file if `path` does not exist yet, without
+/// following links. SQLite creates its WAL and shared-memory sidecars with the database file's
+/// mode, so pre-creating the database lets them start owner-only without a later descriptor
+/// open that would drop SQLite's per-process POSIX locks (`NFR-005`).
+#[cfg(unix)]
+pub fn create_owner_only_file_if_missing(path: &Path) -> Result<(), DomainError> {
+    use cap_std::fs::OpenOptionsExt as CapUnixOpenOptionsExt;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| DomainError::validation("Target file path must have a valid UTF-8 name."))?;
+    NexusDataDir::validate_single_segment(file_name, "file_name")?;
+    let Some(parent_handle) = open_dir_no_link_handle(parent)? else {
+        return Ok(());
+    };
+    let mut cap_opts = CapOpenOptions::new();
+    cap_opts
+        .write(true)
+        .create_new(true)
+        .follow(FollowSymlinks::No);
+    cap_opts.mode(0o600);
+    match parent_handle.open_with(file_name, &cap_opts) {
+        Ok(file) => {
+            let file = file.into_std();
+            ensure_opened_file_non_link(&file)?;
+            verify_owner_only_permissions(&file)
+        }
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(map_cap_dir_error(err)),
+    }
+}
+
 /// Verifies that an existing file or directory enforces owner-only OS permissions
 /// (`0700`/`0600` on Unix, protected owner-only DACL on Windows) (`NFR-005`).
 pub fn verify_owner_only_path(path: &Path) -> Result<(), DomainError> {

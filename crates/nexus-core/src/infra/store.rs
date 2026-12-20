@@ -1012,6 +1012,9 @@ impl HubStore {
         restrict_owner_only_file(&canonical_db_path)?;
         restrict_owner_only_file(&db_sidecar_path(&canonical_db_path, "-wal"))?;
         restrict_owner_only_file(&db_sidecar_path(&canonical_db_path, "-shm"))?;
+        // A first boot creates the database owner-only so SQLite's sidecars inherit `0600`.
+        #[cfg(unix)]
+        crate::infra::fs::create_owner_only_file_if_missing(&canonical_db_path)?;
 
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
@@ -1023,9 +1026,26 @@ impl HubStore {
         configure_connection(&conn, true)?;
         apply_migrations(&mut conn)?;
         // Enforce owner-only OS permissions on newly created DB and WAL/SHM sidecar files (`NFR-005`).
-        restrict_owner_only_file(&canonical_db_path)?;
-        restrict_owner_only_file(&db_sidecar_path(&canonical_db_path, "-wal"))?;
-        restrict_owner_only_file(&db_sidecar_path(&canonical_db_path, "-shm"))?;
+        // POSIX record locks belong to the process, so opening and closing another descriptor on a
+        // file SQLite holds would release SQLite's locks and let another process reset the shared
+        // memory index under this connection (SIGBUS). Unix hardens the files before SQLite opens
+        // them and only verifies them by path here.
+        #[cfg(unix)]
+        for file in [
+            canonical_db_path.clone(),
+            db_sidecar_path(&canonical_db_path, "-wal"),
+            db_sidecar_path(&canonical_db_path, "-shm"),
+        ] {
+            if file.exists() {
+                crate::infra::fs::verify_owner_only_path(&file)?;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            restrict_owner_only_file(&canonical_db_path)?;
+            restrict_owner_only_file(&db_sidecar_path(&canonical_db_path, "-wal"))?;
+            restrict_owner_only_file(&db_sidecar_path(&canonical_db_path, "-shm"))?;
+        }
 
         let owner_root = Some((owner_lock.root_key.clone(), canonical_parent));
         Self::spawn_writer(
@@ -4130,6 +4150,94 @@ mod tests {
                 Err(err) => panic!("reopen file store failed: {err:?}"),
             }
         }
+    }
+
+    /// Child-process half of the lock test: opens and closes an ordinary SQLite connection. If
+    /// the hub process had lost its POSIX locks, this connection would believe it is the last one
+    /// and remove the WAL and shared-memory sidecars on close.
+    #[cfg(unix)]
+    fn open_and_close_from_another_process(db: &str) -> ! {
+        let conn = Connection::open(db).expect("open from the child process");
+        conn.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .expect("read from the child process");
+        drop(conn);
+        std::process::exit(42);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opening_the_file_store_keeps_sqlite_locks_visible_to_other_processes() {
+        const CHILD: &str = "NEXUS_TEST_FOREIGN_SQLITE_CONNECTION";
+        if let Ok(db) = std::env::var(CHILD) {
+            open_and_close_from_another_process(&db);
+        }
+        let tmp_dir = std::env::temp_dir().join(format!("dot-nexus-sqlite-lock-{}", new_uuid_v7()));
+        let data_dir = NexusDataDir::new(&tmp_dir);
+        let db = data_dir.db_path();
+        let store = HubStore::open_file(&db).expect("open file store");
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "infra::store::tests::opening_the_file_store_keeps_sqlite_locks_visible_to_other_processes",
+                "--test-threads=1",
+            ])
+            .env(CHILD, &db)
+            .status()
+            .expect("run the child connection");
+        assert_eq!(status.code(), Some(42), "the child connection did not run");
+        // With the hub's database-file lock intact the child cannot take the exclusive close path,
+        // so the sidecars stay in place. This covers the descriptor that used to be reopened on
+        // the database; the shared-memory lock itself is exercised end to end by the CLI restart
+        // test (`nfr006`), where its loss let another process reset -shm under the hub (SIGBUS).
+        for suffix in ["", "-wal", "-shm"] {
+            let file = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            assert!(
+                file.exists(),
+                "{} was removed by another process",
+                file.display()
+            );
+            crate::infra::fs::verify_owner_only_path(&file)
+                .expect("database files stay owner-only");
+        }
+        drop(store);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reopening_hardens_loose_database_file_modes_before_sqlite_opens_them() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp_dir = std::env::temp_dir().join(format!("dot-nexus-loose-mode-{}", new_uuid_v7()));
+        let data_dir = NexusDataDir::new(&tmp_dir);
+        let db = data_dir.db_path();
+        let files: Vec<std::path::PathBuf> = ["", "-wal", "-shm"]
+            .iter()
+            .map(|suffix| std::path::PathBuf::from(format!("{}{suffix}", db.display())))
+            .collect();
+        // Keep a connection open so the sidecars exist while the modes are loosened.
+        let first = HubStore::open_file(&db).expect("first open");
+        for file in &files {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644))
+                .expect("loosen mode");
+        }
+        drop(first);
+        for file in &files {
+            if !file.exists() {
+                std::fs::write(file, b"").expect("recreate an empty sidecar");
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644))
+                    .expect("loosen mode");
+            }
+        }
+        let store = HubStore::open_file(&db).expect("reopen with loose modes");
+        for file in &files {
+            if file.exists() {
+                crate::infra::fs::verify_owner_only_path(file).expect("owner-only after reopen");
+            }
+        }
+        drop(store);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[tokio::test]
