@@ -2,8 +2,8 @@
 
 use chrono::{DateTime, Utc};
 use nexus_protocol::{
-    AdapterKind, DomainError, MissionPhase, MissionTaskOutcome, RunTriggerKind, ThreadKind,
-    ThreadStatus, ThreadSummary, WorkerRunDto, WorkerRunStatus,
+    AdapterKind, DomainError, MissionPhase, MissionTaskDto, MissionTaskOutcome, MissionTaskStatus,
+    RunTriggerKind, ThreadKind, ThreadStatus, ThreadSummary, WorkerRunDto, WorkerRunStatus,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, types::Value};
 
@@ -72,7 +72,7 @@ fn map_worker_run_row(r: &Row<'_>) -> rusqlite::Result<WorkerRunDto> {
 }
 
 pub(crate) fn query_worker_run_dto_in_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     run_id: &str,
 ) -> Result<Option<WorkerRunDto>, DomainError> {
     let sql = format!(
@@ -265,10 +265,15 @@ pub(crate) fn query_thread_summary(
                     status: parse_thread_status(&status_s),
                     created_by: r.get(4)?,
                     moderator_id: r.get(5)?,
-                    debate: if kind_s == "debate" {
+                    // Missions share the roundtable projection for the timer, slot and pinned conclusion.
+                    debate: if matches!(kind_s.as_str(), "debate" | "mission") {
                         Some(Box::new(nexus_protocol::DebateProgress {
-                            moderator_type: r.get(13)?, current_round: r.get(14)?,
-                            max_rounds: r.get::<_, Option<u32>>(15)?.unwrap_or(3),
+                            moderator_type: r.get(13)?,
+                            current_round: (kind_s == "debate").then(|| r.get(14)).transpose()?,
+                            max_rounds: (kind_s == "debate")
+                                .then(|| r.get::<_, Option<u32>>(15))
+                                .transpose()?
+                                .map(|rounds| rounds.unwrap_or(3)),
                             time_limit_sec: r.get::<_, Option<u32>>(16)?.unwrap_or(300),
                             deadline_at: r.get(17)?, summary_deadline_at: r.get(21)?, completion_criteria: r.get(18)?,
                             conclusion_message_id: r.get(19)?, conclusion_fallback: r.get(20)?,
@@ -290,6 +295,51 @@ pub(crate) fn query_thread_summary(
         .optional()
         .map_err(map_sqlite_error)?;
     Ok(row)
+}
+
+pub(crate) fn query_mission_tasks(
+    conn: &Connection,
+    thread_id: &str,
+) -> Result<Vec<MissionTaskDto>, DomainError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT task_id, thread_id, seq, task_revision, title, description,
+                    assignee_worker_id, status, result_message_id, completed_run_id
+             FROM mission_tasks WHERE thread_id = ?1 ORDER BY seq, task_id",
+        )
+        .map_err(map_sqlite_error)?;
+    let rows = stmt
+        .query_map([thread_id], |row| {
+            let status: String = row.get(7)?;
+            let status = match status.as_str() {
+                "todo" => MissionTaskStatus::Todo,
+                "in_progress" => MissionTaskStatus::InProgress,
+                "done" => MissionTaskStatus::Done,
+                "blocked" => MissionTaskStatus::Blocked,
+                "cancelled" => MissionTaskStatus::Cancelled,
+                _ => {
+                    return Err(rusqlite::Error::FromSqlConversionFailure(
+                        7,
+                        rusqlite::types::Type::Text,
+                        format!("Unknown mission task status: {status}").into(),
+                    ));
+                }
+            };
+            Ok(MissionTaskDto {
+                task_id: row.get(0)?,
+                thread_id: row.get(1)?,
+                seq: row.get(2)?,
+                task_revision: row.get(3)?,
+                title: row.get(4)?,
+                description: row.get(5)?,
+                assignee_worker_id: row.get(6)?,
+                status,
+                result_message_id: row.get(8)?,
+                completed_run_id: row.get(9)?,
+            })
+        })
+        .map_err(map_sqlite_error)?;
+    rows.collect::<Result<_, _>>().map_err(map_sqlite_error)
 }
 
 fn parse_trigger_kind(raw: &str) -> RunTriggerKind {

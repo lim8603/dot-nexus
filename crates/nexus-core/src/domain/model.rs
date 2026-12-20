@@ -289,6 +289,11 @@ pub enum DomainEvent {
     ThreadCreated(ThreadSummary),
     /// Thread transitioned.
     ThreadStateChanged(ThreadSummary),
+    /// The mission checklist changed in the committed plan.
+    MissionTasksUpdated {
+        /// Owning thread identifier.
+        thread_id: String,
+    },
     /// Worker connectivity or metrics updated.
     WorkerPresenceChanged(WorkerSummary),
     /// Worker run updated.

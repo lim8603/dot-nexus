@@ -9,6 +9,8 @@ pub mod dispatch;
 pub mod eval;
 pub mod handoff;
 pub mod lock;
+pub(crate) mod mission;
+pub(crate) mod mission_completion;
 pub mod orchestrator;
 pub mod room;
 pub mod worker;

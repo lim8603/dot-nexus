@@ -259,6 +259,8 @@ pub enum McpMilestoneGate {
     V0_1Base,
     /// `v0.1` `MS-4` (`TASK-013`): +2 thread read tools (12 total).
     V0_1Threads,
+    /// Mission checklist mutation is available before the conclusion workflow (13 tools).
+    V0_2MissionTasks,
     /// `v0.2` `MS-5` (`TASK-017`): +2 moderator mission/conclude tools (14 total).
     V0_2Orchestration,
     /// `v0.3` `MS-6` (`TASK-019`): +1 read-only skill listing tool (15 total).
@@ -332,7 +334,7 @@ pub const APPROVED_MCP_TOOL_CATALOG: &[McpCatalogEntry] = &[
     // v0.2 MS-5 (TASK-017): +2 moderator tools (14 total)
     McpCatalogEntry {
         name: "upsert_mission_task",
-        min_gate: McpMilestoneGate::V0_2Orchestration,
+        min_gate: McpMilestoneGate::V0_2MissionTasks,
     },
     McpCatalogEntry {
         name: "conclude_thread",
@@ -483,6 +485,7 @@ mod tests {
         };
         assert_eq!(count_at(McpMilestoneGate::V0_1Base), 10);
         assert_eq!(count_at(McpMilestoneGate::V0_1Threads), 12);
+        assert_eq!(count_at(McpMilestoneGate::V0_2MissionTasks), 13);
         assert_eq!(count_at(McpMilestoneGate::V0_2Orchestration), 14);
         assert_eq!(count_at(McpMilestoneGate::V0_3Skills), 15);
     }

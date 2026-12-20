@@ -19,7 +19,7 @@ use nexus_protocol::{
     DomainError, ErrorCode, HandoffTriggerKind, MessageDto, TriggerHandoffRequest,
     TriggerHandoffResponse, WorkerSummary, new_uuid_v7,
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::domain::auth::validate_worker_id;
 use crate::domain::model::{ActorContext, DEFAULT_ROOM_ID, DomainEvent, MAX_MESSAGE_BYTES};
@@ -257,6 +257,7 @@ impl HandoffService {
     /// currently holds Room Leader status (`403 ERR_NOT_LEADER` otherwise).
     ///
     /// - Rejects `mcp_only` workers with `409 ERR_HANDOFF_CONFLICT` + manual summary prompt hint.
+    /// - Rejects workers with queued or running mission planning with `409 ERR_PLAN_LOCKED`.
     /// - Rejects offline workers or workers with an existing scheduled/pending handoff with `409`.
     /// - Schedules `handoff_requested = 1` when `Busy` (`status = "scheduled"`), or immediately
     ///   dispatches `handoff.trigger` via `WorkerOutboundGate` when `Idle` (`status = "pending"`).
@@ -471,6 +472,13 @@ impl HandoffService {
                             ),
                         ));
                     };
+
+                    if has_active_planning_run(tx, &worker_id_owned)? {
+                        return Err(DomainError::new(
+                            ErrorCode::ErrPlanLocked,
+                            "Context handoff is blocked while mission planning is queued or running.",
+                        ));
+                    }
 
                     let has_pending: bool = tx
                         .query_row(
@@ -2361,6 +2369,21 @@ impl HandoffService {
             }
         }
     }
+}
+
+/// Reports whether a normal-mode context handoff would interfere with mission planning.
+pub(crate) fn has_active_planning_run(
+    conn: &Connection,
+    worker_id: &str,
+) -> Result<bool, DomainError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM worker_runs WHERE worker_id = ?1
+             AND trigger_kind = 'mission' AND mission_phase = 'planning'
+             AND status IN ('queued', 'running'))",
+        [worker_id],
+        |row| row.get(0),
+    )
+    .map_err(map_sqlite_err)
 }
 
 fn load_recent_handoff_context_in_tx(

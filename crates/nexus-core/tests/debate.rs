@@ -60,7 +60,10 @@ async fn recovering_debate_waits_for_workers_before_reserving_another_round() {
         state.dispatch.tick_debates().await.unwrap();
         clock.advance(Duration::milliseconds(250));
     }
-    assert_eq!(read(&state, &id).await.debate.unwrap().current_round, 1);
+    assert_eq!(
+        read(&state, &id).await.debate.unwrap().current_round,
+        Some(1)
+    );
 
     state
         .store
@@ -74,14 +77,20 @@ async fn recovering_debate_waits_for_workers_before_reserving_another_round() {
         .await
         .unwrap();
     state.dispatch.tick_debates().await.unwrap();
-    assert_eq!(read(&state, &id).await.debate.unwrap().current_round, 1);
+    assert_eq!(
+        read(&state, &id).await.debate.unwrap().current_round,
+        Some(1)
+    );
 
     state.store.write(|tx| {
         tx.execute("UPDATE workers SET status='idle',connection_id=worker_id WHERE worker_id IN ('beta','chair')", [])
             .map_err(map_sqlite_error)
     }).await.unwrap();
     state.dispatch.tick_debates().await.unwrap();
-    assert_eq!(read(&state, &id).await.debate.unwrap().current_round, 2);
+    assert_eq!(
+        read(&state, &id).await.debate.unwrap().current_round,
+        Some(2)
+    );
     let queued: i64 = state
         .store
         .read(|conn| {
@@ -114,7 +123,10 @@ async fn recovering_debate_waits_for_workers_before_reserving_another_round() {
         .await
         .unwrap();
     state.dispatch.tick_debates().await.unwrap();
-    assert_eq!(read(&state, &id).await.debate.unwrap().current_round, 3);
+    assert_eq!(
+        read(&state, &id).await.debate.unwrap().current_round,
+        Some(3)
+    );
 }
 
 #[tokio::test]

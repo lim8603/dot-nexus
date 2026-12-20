@@ -574,7 +574,7 @@ impl LockService {
                                 }
                             }
 
-                            if is_worker_in_gated_mission_plan_in_tx(tx, &worker_id_owned)? {
+                            if is_worker_plan_locked_in_tx(tx, &worker_id_owned)? {
                                 // Also remove any pre-existing waiter entry for this resource so a
                                 // worker entering Planning/AwaitingApproval cannot stay queued (`REQ-034 R3`).
                                 let pruned = tx
@@ -592,7 +592,7 @@ impl LockService {
                                 }
                                 return Ok(BusinessCheck::Rejected(DomainError::new(
                                     ErrorCode::ErrPlanLocked,
-                                    "Lock acquisition is blocked while executing a mission in Planning or AwaitingApproval phase.",
+                                    "Lock acquisition is blocked by a mission in Planning or AwaitingApproval.",
                                 )));
                             }
 
@@ -885,7 +885,7 @@ impl LockService {
                             // mission `Planning`/`AwaitingApproval` phase, purge any remaining wait
                             // entry and abort bounded wait with `409 ERR_PLAN_LOCKED`
                             // (`REQ-034 R3`, `REQ-035 R1`, `R5`).
-                            if is_worker_in_gated_mission_plan_in_tx(tx, &worker_id_owned)? {
+                            if is_worker_plan_locked_in_tx(tx, &worker_id_owned)? {
                                 let pruned = tx
                                     .execute(
                                         "DELETE FROM lock_waiters
@@ -2269,10 +2269,7 @@ fn verify_worker_connection_in_tx(
     Ok(BusinessCheck::Allowed(()))
 }
 
-fn is_worker_in_gated_mission_plan_in_tx(
-    tx: &Transaction<'_>,
-    worker_id: &str,
-) -> Result<bool, DomainError> {
+fn is_worker_plan_locked_in_tx(tx: &Transaction<'_>, worker_id: &str) -> Result<bool, DomainError> {
     tx.query_row(
         "SELECT EXISTS(
             SELECT 1
@@ -2284,6 +2281,19 @@ fn is_worker_in_gated_mission_plan_in_tx(
               AND (
                   wr.mission_phase = 'planning'
                   OR t.status IN ('planning', 'awaiting_approval')
+              )
+        ) OR EXISTS(
+            SELECT 1
+            FROM threads t
+            WHERE t.kind = 'mission'
+              AND t.require_plan_approval = 1
+              AND t.status IN ('planning', 'awaiting_approval')
+              AND (
+                  (t.moderator_type = 'worker' AND t.moderator_id = ?1)
+                  OR EXISTS (
+                      SELECT 1 FROM thread_participants p
+                      WHERE p.thread_id = t.thread_id AND p.worker_id = ?1
+                  )
               )
         )",
         params![worker_id],
@@ -2697,7 +2707,7 @@ fn promote_head_waiter_counting_in_tx(
         }
 
         // 2. Re-check gated mission `Planning`/`AwaitingApproval` restriction at promotion time (`REQ-034 R3`).
-        if is_worker_in_gated_mission_plan_in_tx(tx, &candidate.worker_id)? {
+        if is_worker_plan_locked_in_tx(tx, &candidate.worker_id)? {
             pruned_plan_blocked += 1;
             side_effects
                 .notify_resources

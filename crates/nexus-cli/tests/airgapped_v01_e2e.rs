@@ -1580,6 +1580,8 @@ async fn nfr002_airgapped_v01_full_e2e_with_generic_adapter_and_mcp() {
             prompt_md: "BLIND_HOLD_ALPHA: Independently report your offline status.".to_owned(),
             participant_worker_ids: Some(vec!["alpha".to_owned(), "beta".to_owned()]),
             blind_mode: Some(true),
+            max_turns: None,
+            require_plan_approval: None,
         })
         .send()
         .await

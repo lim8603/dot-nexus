@@ -197,6 +197,7 @@ mod tests {
         let gates_and_expected = [
             (McpMilestoneGate::V0_1Base, 10usize),
             (McpMilestoneGate::V0_1Threads, 12usize),
+            (McpMilestoneGate::V0_2MissionTasks, 13usize),
             (McpMilestoneGate::V0_2Orchestration, 14usize),
             (McpMilestoneGate::V0_3Skills, 15usize),
         ];

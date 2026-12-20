@@ -131,6 +131,3739 @@ fn sample_register(worker_id: &str, instance_id: &str) -> WorkerRegisterPayload 
     }
 }
 
+mod mission_planning {
+    use super::*;
+    use nexus_protocol::ws::{DispatchRequestPayload, WorkerRegisteredPayload};
+    use nexus_protocol::{
+        CreateThreadResponse, ErrorEnvelope, ExecutionMode, HumanWithTokenResponse, MissionPhase,
+        MissionTaskDto, MissionTaskStatus, RoomSummary, RunTriggerKind, ThreadSummary,
+    };
+    use reqwest::{Method, Response, StatusCode};
+    use rusqlite::OptionalExtension;
+    use serde_json::{Value, json};
+    use tokio::net::TcpStream;
+    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+    type WorkerSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+    struct MissionHub {
+        state: Arc<AppState>,
+        client: reqwest::Client,
+        base: String,
+        ws_url: String,
+        admin: SecretToken,
+        worker: SecretToken,
+        shutdown: CancellationToken,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl MissionHub {
+        async fn start() -> Self {
+            let (state, base, ws_url, admin, worker, shutdown, server) =
+                start_test_hub(make_temp_nexus_dir("dot-nexus-mission-planning"), true).await;
+            Self {
+                state,
+                client: reqwest::Client::new(),
+                base: format!("{base}/api/v1"),
+                ws_url,
+                admin: admin.unwrap(),
+                worker: worker.unwrap(),
+                shutdown,
+                server,
+            }
+        }
+
+        async fn connect(
+            &self,
+            id: &str,
+            supports_readonly_plan: bool,
+        ) -> (WorkerSocket, WorkerRegisteredPayload) {
+            self.connect_mode(id, WorkerMode::Daemon, supports_readonly_plan)
+                .await
+        }
+
+        async fn connect_mode(
+            &self,
+            id: &str,
+            mode: WorkerMode,
+            supports_readonly_plan: bool,
+        ) -> (WorkerSocket, WorkerRegisteredPayload) {
+            let mut request = self.ws_url.as_str().into_client_request().unwrap();
+            request.headers_mut().insert(
+                "Authorization",
+                format!("Bearer {}", self.worker.expose()).parse().unwrap(),
+            );
+            let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+            let mut registration = sample_register(id, id);
+            registration.mode = mode;
+            registration.supports_readonly_plan = supports_readonly_plan;
+            send_worker_frame(&mut socket, &WorkerClientFrame::Register(registration)).await;
+            let WorkerServerFrame::Registered(registration) = next_worker_frame(&mut socket).await
+            else {
+                panic!("expected worker registration");
+            };
+            (socket, registration)
+        }
+
+        async fn request(
+            &self,
+            method: Method,
+            path: &str,
+            token: &SecretToken,
+            payload: Value,
+        ) -> Response {
+            self.client
+                .request(method, format!("{}{path}", self.base))
+                .bearer_auth(token.expose())
+                .json(&payload)
+                .send()
+                .await
+                .unwrap()
+        }
+
+        async fn create(&self, moderator: &str, turns: u32, approval: bool) -> Response {
+            self.create_with_time_limit(moderator, turns, approval, 120)
+                .await
+        }
+
+        async fn create_with_time_limit(
+            &self,
+            moderator: &str,
+            turns: u32,
+            approval: bool,
+            seconds: u32,
+        ) -> Response {
+            self.request(
+                Method::POST,
+                "/rooms/general/threads",
+                &self.admin,
+                json!({
+                    "kind": "mission",
+                    "prompt_md": "Audit the proposed process",
+                    "completion_criteria": "List risks",
+                    "moderator_id": moderator,
+                    "moderator_type": "worker",
+                    "participant_worker_ids": [moderator, "peer"],
+                    "max_turns": turns,
+                    "time_limit_sec": seconds,
+                    "require_plan_approval": approval,
+                }),
+            )
+            .await
+        }
+
+        async fn other_member(&self) -> SecretToken {
+            let member: HumanWithTokenResponse = self
+                .request(
+                    Method::POST,
+                    "/admin/humans",
+                    &self.admin,
+                    json!({"human_id":"other-member","display_name":"Other member","role":"member"}),
+                )
+                .await
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            member.token
+        }
+
+        async fn detail(&self, thread: &str) -> ThreadDetailResponse {
+            self.client
+                .get(format!("{}/threads/{thread}", self.base))
+                .bearer_auth(self.admin.expose())
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap()
+        }
+
+        async fn timer(&self, thread: &str) -> (Option<String>, Option<u32>) {
+            let thread = thread.to_owned();
+            self.state
+                .store
+                .read(move |db| {
+                    db.query_row(
+                        "SELECT deadline_at, remaining_time_sec FROM threads WHERE thread_id = ?1",
+                        [thread],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .map_err(nexus_core::infra::store::map_sqlite_error)
+                })
+                .await
+                .unwrap()
+        }
+
+        async fn finish(self) {
+            self.shutdown.cancel();
+            self.server.await.unwrap();
+        }
+    }
+
+    async fn expect_error(response: Response, status: StatusCode, code: ErrorCode) {
+        let actual = response.status();
+        let error: ErrorEnvelope = response.json().await.unwrap();
+        assert_eq!(actual, status, "{error:?}");
+        assert_eq!(error.error.code, code, "{error:?}");
+    }
+
+    async fn expect_create(response: Response) -> CreateThreadResponse {
+        assert_eq!(response.status(), StatusCode::CREATED);
+        response.json().await.unwrap()
+    }
+
+    async fn expect_planning(socket: &mut WorkerSocket, thread: &str) -> DispatchRequestPayload {
+        let frame = next_worker_frame(socket).await;
+        let WorkerServerFrame::DispatchRequest(run) = frame else {
+            panic!("expected planning run, got {frame:?}");
+        };
+        assert_eq!(run.thread_id.as_deref(), Some(thread));
+        assert_eq!(run.trigger_kind, RunTriggerKind::Mission);
+        assert_eq!(run.mission_phase, Some(MissionPhase::Planning));
+        assert_eq!(run.execution_mode, ExecutionMode::ReadOnlyPlan);
+        assert!(run.mission_task_id.is_none());
+        assert!(run.mission_task_revision.is_none());
+        assert!(run.prompt_md.contains("nexus-plan"));
+        assert!(run.prompt_md.contains("List risks"));
+        run
+    }
+
+    fn planning_result(
+        registration: &WorkerRegisteredPayload,
+        run: &DispatchRequestPayload,
+        output: &str,
+        request_handoff: bool,
+    ) -> WorkerClientFrame {
+        WorkerClientFrame::RunCompleted(RunCompletedPayload {
+            run_id: run.run_id.clone(),
+            conn_epoch: registration.conn_epoch,
+            generation: run.generation,
+            final_text: output.into(),
+            reasoning_text: None,
+            session_handle: None,
+            usage: None,
+            context_pct: None,
+            context_metric_kind: None,
+            request_handoff,
+        })
+    }
+
+    async fn finish_plan(
+        socket: &mut WorkerSocket,
+        registration: &WorkerRegisteredPayload,
+        run: &DispatchRequestPayload,
+        output: &str,
+    ) {
+        send_worker_frame(socket, &planning_result(registration, run, output, false)).await;
+        expect_plan_acknowledgement(socket, run).await;
+    }
+
+    async fn expect_plan_acknowledgement(socket: &mut WorkerSocket, run: &DispatchRequestPayload) {
+        let frame = next_worker_frame(socket).await;
+        let WorkerServerFrame::RunAcked(acknowledgement) = frame else {
+            panic!("expected planning acknowledgement, got {frame:?}");
+        };
+        assert_eq!(acknowledgement.run_id, run.run_id);
+    }
+
+    fn valid_plan(expected_plan_version: Option<u32>) -> String {
+        let mut plan = json!({
+            "tasks": [{
+                "title":"Check inputs",
+                "description":"Review supplied facts",
+                "assignee_worker_id":"peer",
+            }],
+        });
+        if let Some(version) = expected_plan_version {
+            plan["expected_plan_version"] = json!(version);
+        }
+        format!("Planning notes\n```nexus-plan\n{plan}\n```")
+    }
+
+    async fn approve_execution(
+        hub: &MissionHub,
+        thread: &str,
+        version: u32,
+    ) -> ThreadDetailResponse {
+        hub.request(
+            Method::POST,
+            &format!("/threads/{thread}/approve"),
+            &hub.admin,
+            json!({"action": "approve", "expected_plan_version": version}),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        let approved = hub.detail(thread).await;
+        assert_eq!(approved.thread.summary.status, ThreadStatus::Executing);
+        assert_eq!(approved.thread.summary.approved_plan_version, Some(version));
+        approved
+    }
+
+    async fn plan_approved_task(
+        hub: &MissionHub,
+        moderator: &mut WorkerSocket,
+        registration: &WorkerRegisteredPayload,
+        turns: u32,
+    ) -> (String, MissionTaskDto) {
+        let (thread, planned) =
+            submit_prepared_plan(hub, moderator, registration, turns, &valid_plan(None)).await;
+        approve_execution(hub, &thread, planned.thread.summary.plan_version).await;
+        (thread, planned.tasks.into_iter().next().unwrap())
+    }
+
+    async fn submit_prepared_plan(
+        hub: &MissionHub,
+        moderator: &mut WorkerSocket,
+        registration: &WorkerRegisteredPayload,
+        turns: u32,
+        output: &str,
+    ) -> (String, ThreadDetailResponse) {
+        let created = expect_create(hub.create("planner", turns, true).await).await;
+        let thread = created.thread.summary.thread_id;
+        let planning = expect_planning(moderator, &thread).await;
+        finish_plan(moderator, registration, &planning, output).await;
+        let planned = hub.detail(&thread).await;
+        assert_eq!(
+            planned.thread.summary.status,
+            ThreadStatus::AwaitingApproval
+        );
+        let id = thread.clone();
+        let premature: u32 = hub.state.store.read(move |db| {
+            db.query_row("SELECT COUNT(*) FROM worker_runs WHERE thread_id=?1 AND mission_phase='executing'", [&id], |row| row.get(0))
+                .map_err(nexus_core::infra::store::map_sqlite_error)
+        }).await.unwrap();
+        assert_eq!(premature, 0);
+        (thread, planned)
+    }
+
+    async fn expect_assignment(
+        socket: &mut WorkerSocket,
+        task: &MissionTaskDto,
+    ) -> DispatchRequestPayload {
+        let frame = next_worker_frame(socket).await;
+        let WorkerServerFrame::DispatchRequest(run) = frame else {
+            panic!("expected mission assignment, got {frame:?}");
+        };
+        assert_assignment(&run, task);
+        run
+    }
+
+    fn assert_assignment(run: &DispatchRequestPayload, task: &MissionTaskDto) {
+        assert_eq!(run.thread_id.as_deref(), Some(task.thread_id.as_str()));
+        assert_eq!(run.trigger_kind, RunTriggerKind::Mission);
+        assert_eq!(run.mission_phase, Some(MissionPhase::Executing));
+        assert_eq!(run.execution_mode, ExecutionMode::Normal);
+        assert_eq!(run.mission_task_id.as_deref(), Some(task.task_id.as_str()));
+        assert_eq!(run.mission_task_revision, Some(task.task_revision));
+        assert!(run.prompt_md.contains("nexus-task-result"));
+        assert!(run.prompt_md.contains(&task.description));
+    }
+
+    fn task_result(task: &MissionTaskDto, revision: u32, outcome: &str) -> String {
+        let data = json!({
+            "task_id": task.task_id,
+            "task_revision": revision,
+            "outcome": outcome,
+            "summary_md": "Checked supplied facts",
+        });
+        format!("Execution notes\n```nexus-task-result\n{data}\n```")
+    }
+
+    async fn finish_assignment(
+        socket: &mut WorkerSocket,
+        registration: &WorkerRegisteredPayload,
+        run: &DispatchRequestPayload,
+        output: &str,
+    ) {
+        send_worker_frame(socket, &planning_result(registration, run, output, false)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match next_worker_frame(socket).await {
+                    WorkerServerFrame::RunAcked(ack) if ack.run_id == run.run_id => {
+                        assert_eq!(ack.status, WorkerRunStatus::Succeeded);
+                        break;
+                    }
+                    WorkerServerFrame::Error(error) => {
+                        panic!("mission result was rejected: {error:?}")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("mission run acknowledgement");
+    }
+
+    async fn evidence_patch(
+        hub: &MissionHub,
+        task: &MissionTaskDto,
+        token: &SecretToken,
+        run: &str,
+    ) -> Response {
+        hub.request(
+            Method::PATCH,
+            &format!("/threads/{}/tasks", task.thread_id),
+            token,
+            json!({"task_id": task.task_id, "status":"done", "completed_run_id":run}),
+        )
+        .await
+    }
+
+    async fn recorded_outcome(hub: &MissionHub, run: &str) -> (String, String, u32) {
+        let run = run.to_owned();
+        hub.state.store.read(move |db| {
+            db.query_row("SELECT status, mission_task_outcome, mission_task_revision FROM worker_runs WHERE run_id=?1", [&run], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .map_err(nexus_core::infra::store::map_sqlite_error)
+        }).await.unwrap()
+    }
+
+    async fn change_task_scope(hub: &MissionHub, task: &MissionTaskDto) -> MissionTaskDto {
+        let patch: Value = hub
+            .request(
+                Method::PATCH,
+                &format!("/threads/{}/tasks", task.thread_id),
+                &hub.admin,
+                json!({"task_id": task.task_id,"description":"Review only independently verified facts"}),
+            )
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        serde_json::from_value(patch["task"].clone()).unwrap()
+    }
+
+    async fn wait_for_mission_status(
+        hub: &MissionHub,
+        thread: &str,
+        status: ThreadStatus,
+    ) -> ThreadDetailResponse {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let detail = hub.detail(thread).await;
+                if detail.thread.summary.status == status {
+                    return detail;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("mission did not reach {status:?}"))
+    }
+
+    async fn task_completion_snapshot(
+        hub: &MissionHub,
+        task: &MissionTaskDto,
+    ) -> [Option<String>; 5] {
+        let id = task.task_id.clone();
+        hub.state
+            .store
+            .read(move |db| {
+                db.query_row(
+                    "SELECT completed_run_id,completed_by_worker_id,completed_adapter_kind,
+                completed_model_id,completed_at FROM mission_tasks WHERE task_id=?1",
+                    [&id],
+                    |row| {
+                        Ok([
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ])
+                    },
+                )
+                .map_err(nexus_core::infra::store::map_sqlite_error)
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn mission_manual_completion_has_no_run_attribution_and_reopening_clears_the_snapshot() {
+        let hub = MissionHub::start().await;
+        let (mut chair, moderator) = hub.connect("planner", true).await;
+        let (mut peer, worker) = hub.connect("peer", false).await;
+        let (thread, task) = plan_approved_task(&hub, &mut chair, &moderator, 10).await;
+        let run = expect_assignment(&mut peer, &task).await;
+        let before = hub.detail(&thread).await;
+        let note = &before.messages[0].message_id;
+        let path = format!("/threads/{thread}/tasks");
+        hub.request(
+            Method::PATCH,
+            &path,
+            &hub.admin,
+            json!({
+                "task_id":task.task_id,"status":"done","result_message_id":note,
+            }),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        let manual = hub.detail(&thread).await;
+        assert_eq!(
+            manual.thread.summary.plan_version,
+            before.thread.summary.plan_version
+        );
+        assert_eq!(manual.tasks[0].status, MissionTaskStatus::Done);
+        assert_eq!(manual.tasks[0].task_revision, task.task_revision);
+        assert_eq!(manual.tasks[0].result_message_id.as_ref(), Some(note));
+        let [run_id, worker_id, adapter, model, completed_at] =
+            task_completion_snapshot(&hub, &task).await;
+        assert_eq!(
+            [run_id, worker_id, adapter, model],
+            [None, None, None, None]
+        );
+        assert!(completed_at.is_some());
+
+        hub.request(
+            Method::PATCH,
+            &path,
+            &hub.admin,
+            json!({"task_id":task.task_id,"status":"blocked"}),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        let reopened = hub.detail(&thread).await;
+        assert_eq!(reopened.tasks[0].status, MissionTaskStatus::Blocked);
+        assert_eq!(reopened.tasks[0].task_revision, task.task_revision + 1);
+        assert!(reopened.tasks[0].result_message_id.is_none());
+        assert_eq!(
+            task_completion_snapshot(&hub, &task).await,
+            [None, None, None, None, None]
+        );
+        finish_assignment(
+            &mut peer,
+            &worker,
+            &run,
+            &task_result(&task, task.task_revision, "done"),
+        )
+        .await;
+        assert_eq!(hub.detail(&thread).await.tasks, reopened.tasks);
+        drop((chair, peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mission_result_messages_must_match_the_evidence_and_belong_to_the_task_thread() {
+        let hub = MissionHub::start().await;
+        let (mut chair, moderator) = hub.connect("planner", true).await;
+        let (mut peer, worker) = hub.connect("peer", false).await;
+        let (_, other_thread) =
+            submit_prepared_plan(&hub, &mut chair, &moderator, 10, &valid_plan(None)).await;
+        let other_room: RoomSummary = hub
+            .request(
+                Method::POST,
+                "/rooms",
+                &hub.admin,
+                json!({"name":"other-messages"}),
+            )
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let other_room_message: nexus_protocol::MessageDto = hub
+            .request(
+                Method::POST,
+                &format!("/rooms/{}/messages", other_room.room_id),
+                &hub.admin,
+                json!({"body_md":"Outside the mission room"}),
+            )
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let plan = json!({"tasks":[
+            {"title":"First task","description":"Check records","assignee_worker_id":"peer"},
+            {"title":"Second task","description":"Write report","assignee_worker_id":"peer"}
+        ]});
+        let (thread, planned) = submit_prepared_plan(
+            &hub,
+            &mut chair,
+            &moderator,
+            10,
+            &format!("```nexus-plan\n{plan}\n```"),
+        )
+        .await;
+        approve_execution(&hub, &thread, planned.thread.summary.plan_version).await;
+        let first = &planned.tasks[0];
+        let run = expect_assignment(&mut peer, first).await;
+        finish_assignment(
+            &mut peer,
+            &worker,
+            &run,
+            &task_result(first, first.task_revision, "done"),
+        )
+        .await;
+        let path = format!("/threads/{thread}/tasks");
+        let same_thread_wrong_message = &planned.messages[0].message_id;
+        expect_error(
+            hub.request(
+                Method::PATCH,
+                &path,
+                &moderator.conn_token,
+                json!({
+                    "task_id":first.task_id,"status":"done","completed_run_id":run.run_id,
+                    "result_message_id":same_thread_wrong_message,
+                }),
+            )
+            .await,
+            StatusCode::BAD_REQUEST,
+            ErrorCode::ErrValidation,
+        )
+        .await;
+        for foreign_message in [
+            &other_thread.messages[0].message_id,
+            &other_room_message.message_id,
+        ] {
+            expect_error(
+                hub.request(
+                    Method::PATCH,
+                    &path,
+                    &moderator.conn_token,
+                    json!({
+                        "task_id":planned.tasks[1].task_id,"result_message_id":foreign_message,
+                    }),
+                )
+                .await,
+                StatusCode::BAD_REQUEST,
+                ErrorCode::ErrCrossRoomReference,
+            )
+            .await;
+        }
+        let checked = hub.detail(&thread).await;
+        assert_eq!(
+            checked.tasks[0].completed_run_id.as_deref(),
+            Some(run.run_id.as_str())
+        );
+        assert_ne!(
+            checked.tasks[0].result_message_id.as_ref(),
+            Some(same_thread_wrong_message)
+        );
+        assert!(checked.tasks[1].result_message_id.is_none());
+        assert!(
+            task_completion_snapshot(&hub, first)
+                .await
+                .iter()
+                .all(Option::is_some)
+        );
+        hub.request(
+            Method::PATCH,
+            &path,
+            &hub.admin,
+            json!({"task_id":first.task_id,"status":"blocked"}),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        let reopened = hub.detail(&thread).await;
+        assert_eq!(reopened.tasks[0].status, MissionTaskStatus::Blocked);
+        assert_eq!(reopened.tasks[0].task_revision, first.task_revision + 1);
+        assert!(reopened.tasks[0].result_message_id.is_none());
+        assert_eq!(
+            task_completion_snapshot(&hub, first).await,
+            [None, None, None, None, None]
+        );
+        drop((chair, peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mission_execution_moderator_disconnect_requires_current_approval_to_resume_or_replace()
+    {
+        let hub = MissionHub::start().await;
+        let (mut chair, moderator) = hub.connect("planner", true).await;
+        let (mut peer, _) = hub.connect("peer", false).await;
+        let (thread, task) = plan_approved_task(&hub, &mut chair, &moderator, 10).await;
+        expect_assignment(&mut peer, &task).await;
+        chair.close(None).await.unwrap();
+        drop(chair);
+        let paused = wait_for_mission_status(&hub, &thread, ThreadStatus::Paused)
+            .await
+            .thread
+            .summary;
+        let (deadline, remaining) = hub.timer(&thread).await;
+        assert!(deadline.is_none());
+        assert!(remaining.is_some_and(|value| value > 0));
+        let approved_version = paused.approved_plan_version.unwrap();
+        let resume_path = format!("/threads/{thread}/resume");
+        let moderator_path = format!("/threads/{thread}/moderator");
+        let replacement = json!({"moderator_id":"peer","resume":true});
+        expect_error(
+            hub.request(Method::POST, &resume_path, &hub.admin, json!({}))
+                .await,
+            StatusCode::BAD_REQUEST,
+            ErrorCode::ErrValidation,
+        )
+        .await;
+        let id = thread.clone();
+        hub.state
+            .store
+            .write(move |db| {
+                db.execute(
+                    "UPDATE threads SET plan_version=plan_version+1 WHERE thread_id=?1",
+                    [&id],
+                )
+                .map_err(nexus_core::infra::store::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        expect_error(
+            hub.request(Method::POST, &resume_path, &hub.admin, json!({}))
+                .await,
+            StatusCode::CONFLICT,
+            ErrorCode::ErrPlanVersionMismatch,
+        )
+        .await;
+        expect_error(
+            hub.request(
+                Method::PUT,
+                &moderator_path,
+                &hub.admin,
+                replacement.clone(),
+            )
+            .await,
+            StatusCode::CONFLICT,
+            ErrorCode::ErrPlanVersionMismatch,
+        )
+        .await;
+        let id = thread.clone();
+        hub.state
+            .store
+            .write(move |db| {
+                db.execute(
+                    "UPDATE threads SET plan_version=?2 WHERE thread_id=?1",
+                    rusqlite::params![id, approved_version],
+                )
+                .map_err(nexus_core::infra::store::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let (mut chair, _) = hub.connect("planner", true).await;
+        hub.request(Method::POST, &resume_path, &hub.admin, json!({}))
+            .await
+            .error_for_status()
+            .unwrap();
+        assert!(hub.timer(&thread).await.0.is_some());
+        assert_eq!(
+            hub.detail(&thread).await.thread.summary.status,
+            ThreadStatus::Executing
+        );
+
+        chair.close(None).await.unwrap();
+        drop(chair);
+        wait_for_mission_status(&hub, &thread, ThreadStatus::Paused).await;
+        hub.request(Method::PUT, &moderator_path, &hub.admin, replacement)
+            .await
+            .error_for_status()
+            .unwrap();
+        let resumed = hub.detail(&thread).await.thread.summary;
+        assert_eq!(resumed.status, ThreadStatus::Executing);
+        assert_eq!(resumed.moderator_id.as_deref(), Some("peer"));
+        assert_eq!(resumed.approved_plan_version, paused.approved_plan_version);
+        assert_eq!(resumed.approved_by_human_id, paused.approved_by_human_id);
+        assert_eq!(resumed.approved_at, paused.approved_at);
+        assert!(hub.timer(&thread).await.0.is_some());
+        drop(peer);
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mission_unassigned_task_prefers_daemon_moderator_and_falls_back_for_mcp_moderator() {
+        let hub = MissionHub::start().await;
+        let (mut chair, moderator) = hub.connect("planner", true).await;
+        let (mut peer, _) = hub.connect("peer", false).await;
+        let (mcp, _) = hub
+            .connect_mode("mcp-chair", WorkerMode::McpOnly, false)
+            .await;
+        let plan = r#"```nexus-plan
+{"tasks":[{"title":"Unassigned task","description":"Find a suitable worker"}]}
+```"#;
+        let (thread, planned) = submit_prepared_plan(&hub, &mut chair, &moderator, 10, plan).await;
+        let task = &planned.tasks[0];
+        assert!(task.assignee_worker_id.is_none());
+        approve_execution(&hub, &thread, planned.thread.summary.plan_version).await;
+        let first = expect_assignment(&mut chair, task).await;
+        hub.request(
+            Method::PUT,
+            &format!("/threads/{thread}/moderator"),
+            &hub.admin,
+            json!({"moderator_id":"mcp-chair","resume":false}),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        finish_assignment(
+            &mut chair,
+            &moderator,
+            &first,
+            &task_result(task, task.task_revision, "in_progress"),
+        )
+        .await;
+        let fallback = expect_assignment(&mut peer, task).await;
+        assert_ne!(fallback.run_id, first.run_id);
+        let detail = hub.detail(&thread).await;
+        assert_eq!(
+            detail.thread.summary.moderator_id.as_deref(),
+            Some("mcp-chair")
+        );
+        assert_eq!(
+            detail.thread.summary.approved_plan_version,
+            Some(planned.thread.summary.plan_version)
+        );
+        assert!(detail.tasks[0].assignee_worker_id.is_none());
+        drop((chair, peer, mcp));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mission_approval_dispatches_an_immutable_assignment_and_records_one_verified_completion()
+     {
+        let hub = MissionHub::start().await;
+        let (mut chair, moderator) = hub.connect("planner", true).await;
+        let (mut peer, worker) = hub.connect("peer", false).await;
+        hub.request(
+            Method::POST,
+            "/rooms/general/messages",
+            &hub.admin,
+            json!({"body_md":"@peer Hold this slot for ordinary work"}),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        let frame = next_worker_frame(&mut peer).await;
+        let WorkerServerFrame::DispatchRequest(ordinary) = frame else {
+            panic!("expected an ordinary dispatch, got {frame:?}");
+        };
+        assert_eq!(ordinary.trigger_kind, RunTriggerKind::Mention);
+        let (thread, task) = plan_approved_task(&hub, &mut chair, &moderator, 3).await;
+        let (queued_id, queued_adapter, queued_model): (String, String, String) =
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let thread_id = thread.clone();
+                    let queued = hub
+                        .state
+                        .store
+                        .read(move |db| {
+                            db.query_row(
+                                "SELECT run_id, adapter_kind, model_id FROM worker_runs
+                            WHERE thread_id=?1 AND mission_phase='executing' AND status='queued'",
+                                [&thread_id],
+                                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                            )
+                            .optional()
+                            .map_err(nexus_core::infra::store::map_sqlite_error)
+                        })
+                        .await
+                        .unwrap();
+                    if let Some(queued) = queued {
+                        break queued;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("assignment must wait behind the ordinary run");
+        assert_eq!(queued_adapter, "claude_code");
+        assert_eq!(queued_model, "claude-sonnet-4-6");
+        hub.state.store.write(|db| {
+            db.execute("UPDATE workers SET adapter_kind='codex', model_id='model-at-dispatch' WHERE worker_id='peer'", [])
+                .map_err(nexus_core::infra::store::map_sqlite_error)?;
+            Ok(())
+        }).await.unwrap();
+        send_worker_frame(
+            &mut peer,
+            &planning_result(&worker, &ordinary, "Ordinary work finished", false),
+        )
+        .await;
+        let run = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut acknowledged = false;
+            let mut assignment = None;
+            while !acknowledged || assignment.is_none() {
+                match next_worker_frame(&mut peer).await {
+                    WorkerServerFrame::RunAcked(ack) if ack.run_id == ordinary.run_id => {
+                        assert_eq!(ack.status, WorkerRunStatus::Succeeded);
+                        acknowledged = true;
+                    }
+                    WorkerServerFrame::DispatchRequest(run) if run.run_id == queued_id => {
+                        assignment = Some(run);
+                    }
+                    frame => panic!("unexpected worker frame: {frame:?}"),
+                }
+            }
+            assignment.unwrap()
+        })
+        .await
+        .expect("ordinary acknowledgement and queued assignment dispatch");
+        assert_assignment(&run, &task);
+        let id = run.run_id.clone();
+        let runtime_attribution: (String, String) = hub.state.store.read(move |db| {
+            db.query_row("SELECT adapter_kind, model_id FROM worker_runs WHERE run_id=?1 AND status='running'", [&id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(nexus_core::infra::store::map_sqlite_error)
+        }).await.unwrap();
+        assert_eq!(
+            runtime_attribution,
+            ("codex".into(), "model-at-dispatch".into())
+        );
+        expect_error(
+            evidence_patch(&hub, &task, &moderator.conn_token, &run.run_id).await,
+            StatusCode::CONFLICT,
+            ErrorCode::ErrRunNotSucceeded,
+        )
+        .await;
+        hub.state
+            .store
+            .write(|db| {
+                db.execute(
+                    "UPDATE workers SET adapter_kind='gemini', model_id='model-after-dispatch' WHERE worker_id='peer'",
+                    [],
+                )
+                .map_err(nexus_core::infra::store::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let output = task_result(&task, task.task_revision, "done");
+        finish_assignment(&mut peer, &worker, &run, &output).await;
+        let confirmed = wait_for_mission_status(&hub, &thread, ThreadStatus::Summarizing).await;
+        // Planning, the assignment and the reserved conclusion run.
+        assert_eq!(confirmed.thread.summary.used_turns, 3);
+        let completed = &confirmed.tasks[0];
+        assert_eq!(completed.status, MissionTaskStatus::Done);
+        assert_eq!(completed.task_revision, task.task_revision);
+        assert_eq!(
+            completed.completed_run_id.as_deref(),
+            Some(run.run_id.as_str())
+        );
+        let message = confirmed
+            .messages
+            .iter()
+            .find(|message| message.body_md == output)
+            .unwrap();
+        assert_eq!(
+            completed.result_message_id.as_deref(),
+            Some(message.message_id.as_str())
+        );
+        let id = run.run_id.clone();
+        let evidence: (String, String, String, String, String, String) = hub.state.store.read(move |db| {
+            db.query_row("SELECT r.status, r.mission_task_outcome, t.completed_by_worker_id,
+                 t.completed_adapter_kind, t.completed_model_id, t.completed_at
+                 FROM worker_runs r JOIN mission_tasks t ON t.completed_run_id=r.run_id WHERE r.run_id=?1", [&id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)))
+                .map_err(nexus_core::infra::store::map_sqlite_error)
+        }).await.unwrap();
+        let (status, outcome, worker_id, adapter, model, completed_at) = evidence;
+        assert_eq!(
+            (status.as_str(), outcome.as_str(), worker_id.as_str()),
+            ("succeeded", "done", "peer")
+        );
+        assert_eq!(adapter, "codex");
+        assert_eq!(model, "model-at-dispatch");
+        assert!(!completed_at.is_empty());
+
+        finish_assignment(&mut peer, &worker, &run, &output).await;
+        let duplicate = hub.detail(&thread).await;
+        assert_eq!(duplicate.tasks, confirmed.tasks);
+        assert_eq!(
+            duplicate
+                .messages
+                .iter()
+                .filter(|message| message.body_md == output)
+                .count(),
+            1
+        );
+        let replay: Value = evidence_patch(&hub, &task, &moderator.conn_token, &run.run_id)
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            replay["plan_version"],
+            confirmed.thread.summary.plan_version
+        );
+        assert_eq!(replay["task"]["completed_run_id"], run.run_id);
+        drop((chair, peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mission_result_requires_a_done_outcome_and_the_assigned_revision() {
+        for case in ["blocked", "in_progress", "invalid", "wrong_revision"] {
+            let hub = MissionHub::start().await;
+            let (mut chair, moderator) = hub.connect("planner", true).await;
+            let (mut peer, worker) = hub.connect("peer", false).await;
+            let (thread, task) = plan_approved_task(&hub, &mut chair, &moderator, 10).await;
+            let run = expect_assignment(&mut peer, &task).await;
+            let (output, expected) = match case {
+                "invalid" => ("No structured result was returned".to_owned(), "invalid"),
+                "wrong_revision" => (
+                    task_result(&task, task.task_revision + 1, "done"),
+                    "invalid",
+                ),
+                outcome => (task_result(&task, task.task_revision, outcome), outcome),
+            };
+            finish_assignment(&mut peer, &worker, &run, &output).await;
+            assert_eq!(
+                recorded_outcome(&hub, &run.run_id).await,
+                ("succeeded".into(), expected.into(), task.task_revision)
+            );
+            let detail = hub.detail(&thread).await;
+            let current = &detail.tasks[0];
+            assert_ne!(current.status, MissionTaskStatus::Done);
+            assert!(current.completed_run_id.is_none());
+            match expected {
+                "blocked" => assert_eq!(current.status, MissionTaskStatus::Blocked),
+                "in_progress" => assert_eq!(current.status, MissionTaskStatus::InProgress),
+                _ => assert!(
+                    detail
+                        .messages
+                        .iter()
+                        .any(|message| message.sender_type == nexus_protocol::SenderType::System)
+                ),
+            }
+            expect_error(
+                evidence_patch(&hub, &task, &moderator.conn_token, &run.run_id).await,
+                StatusCode::CONFLICT,
+                ErrorCode::ErrRunOutcomeNotDone,
+            )
+            .await;
+            drop((chair, peer));
+            hub.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn mission_scope_edit_keeps_approval_history_and_rejects_the_old_run_as_evidence() {
+        let hub = MissionHub::start().await;
+        let (mut chair, moderator) = hub.connect("planner", true).await;
+        let (mut peer, worker) = hub.connect("peer", false).await;
+        let (thread, task) = plan_approved_task(&hub, &mut chair, &moderator, 10).await;
+        let original = hub.detail(&thread).await.thread.summary;
+        let run = expect_assignment(&mut peer, &task).await;
+        let changed = change_task_scope(&hub, &task).await;
+        assert_eq!(changed.task_revision, task.task_revision + 1);
+        let awaiting = hub.detail(&thread).await.thread.summary;
+        assert_eq!(awaiting.status, ThreadStatus::AwaitingApproval);
+        assert_eq!(
+            awaiting.approved_plan_version,
+            original.approved_plan_version
+        );
+        assert_eq!(awaiting.approved_by_human_id, original.approved_by_human_id);
+        assert_eq!(awaiting.approved_at, original.approved_at);
+        assert_eq!(awaiting.plan_version, original.plan_version + 1);
+        assert!(hub.timer(&thread).await.0.is_none());
+
+        finish_assignment(
+            &mut peer,
+            &worker,
+            &run,
+            &task_result(&task, task.task_revision, "done"),
+        )
+        .await;
+        assert_eq!(
+            recorded_outcome(&hub, &run.run_id).await,
+            ("succeeded".into(), "done".into(), task.task_revision)
+        );
+        assert_eq!(hub.detail(&thread).await.tasks, vec![changed.clone()]);
+
+        approve_execution(&hub, &thread, awaiting.plan_version).await;
+        let replacement = expect_assignment(&mut peer, &changed).await;
+        assert_ne!(replacement.run_id, run.run_id);
+        expect_error(
+            evidence_patch(&hub, &changed, &moderator.conn_token, &run.run_id).await,
+            StatusCode::CONFLICT,
+            ErrorCode::ErrStaleTaskRevision,
+        )
+        .await;
+        drop((chair, peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mission_incomplete_last_regular_turn_exhausts_budget_without_a_retry() {
+        let hub = MissionHub::start().await;
+        let (mut chair, moderator) = hub.connect("planner", true).await;
+        let (mut peer, worker) = hub.connect("peer", false).await;
+        let (thread, task) = plan_approved_task(&hub, &mut chair, &moderator, 3).await;
+        let run = expect_assignment(&mut peer, &task).await;
+        finish_assignment(
+            &mut peer,
+            &worker,
+            &run,
+            &task_result(&task, task.task_revision, "in_progress"),
+        )
+        .await;
+        let exhausted = wait_for_mission_status(&hub, &thread, ThreadStatus::BudgetExhausted).await;
+        assert_eq!(exhausted.thread.summary.used_turns, 2);
+        assert_eq!(exhausted.tasks[0].status, MissionTaskStatus::InProgress);
+        let executions: u32 = hub.state.store.read(move |db| {
+            db.query_row("SELECT COUNT(*) FROM worker_runs WHERE thread_id=?1 AND mission_phase='executing'", [&thread], |row| row.get(0))
+                .map_err(nexus_core::infra::store::map_sqlite_error)
+        }).await.unwrap();
+        assert_eq!(executions, 1);
+        drop((chair, peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mission_execution_deadline_archives_the_active_turn_without_marking_done() {
+        let hub = MissionHub::start().await;
+        let (mut chair, moderator) = hub.connect("planner", true).await;
+        let (mut peer, worker) = hub.connect("peer", false).await;
+        let (thread, task) = plan_approved_task(&hub, &mut chair, &moderator, 5).await;
+        let run = expect_assignment(&mut peer, &task).await;
+        let thread_id = thread.clone();
+        hub.state
+            .store
+            .write(move |db| {
+                db.execute(
+                    "UPDATE threads SET deadline_at='2000-01-01T00:00:00.000Z' WHERE thread_id=?1",
+                    [&thread_id],
+                )
+                .map_err(nexus_core::infra::store::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            hub.detail(&thread).await.thread.summary.status,
+            ThreadStatus::Executing
+        );
+        let output = task_result(&task, task.task_revision, "done");
+        finish_assignment(&mut peer, &worker, &run, &output).await;
+        let timed_out = wait_for_mission_status(&hub, &thread, ThreadStatus::TimedOut).await;
+        assert_eq!(timed_out.thread.summary.used_turns, 2);
+        assert_ne!(timed_out.tasks[0].status, MissionTaskStatus::Done);
+        assert!(timed_out.tasks[0].completed_run_id.is_none());
+        assert!(
+            timed_out
+                .messages
+                .iter()
+                .any(|message| message.body_md == output)
+        );
+        assert_eq!(
+            recorded_outcome(&hub, &run.run_id).await,
+            ("succeeded".into(), "done".into(), task.task_revision)
+        );
+        drop((chair, peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn reapproval_revise_or_budget_exhaustion_cancels_the_previous_assignment() {
+        for (turns, action, next) in [
+            (5, "revise", ThreadStatus::Planning),
+            (3, "approve", ThreadStatus::BudgetExhausted),
+            (3, "revise", ThreadStatus::BudgetExhausted),
+        ] {
+            let hub = MissionHub::start().await;
+            let (mut chair, moderator) = hub.connect("planner", true).await;
+            let (peer, _) = hub.connect("peer", false).await;
+            let output = format!(
+                "```nexus-plan\n{}\n```",
+                json!({"tasks":[{
+                    "title":"Check inputs", "description":"Review supplied facts", "assignee_worker_id":"planner"
+                }]})
+            );
+            let (thread, planned) =
+                submit_prepared_plan(&hub, &mut chair, &moderator, turns, &output).await;
+            let task = &planned.tasks[0];
+            approve_execution(&hub, &thread, planned.thread.summary.plan_version).await;
+            let old_run = expect_assignment(&mut chair, task).await;
+            let changed = change_task_scope(&hub, task).await;
+            let awaiting = hub.detail(&thread).await.thread.summary;
+            assert_eq!(awaiting.status, ThreadStatus::AwaitingApproval);
+            hub.request(
+                Method::POST,
+                &format!("/threads/{thread}/approve"),
+                &hub.admin,
+                json!({"action":action,"expected_plan_version":awaiting.plan_version}),
+            )
+            .await
+            .error_for_status()
+            .unwrap();
+
+            let WorkerServerFrame::DispatchCancel(cancel) = next_worker_frame(&mut chair).await
+            else {
+                panic!("{action} must cancel the normal execution before sending another plan");
+            };
+            assert_eq!(cancel.run_id, old_run.run_id);
+            assert_eq!(
+                cancel.reason,
+                nexus_protocol::ws::CancelReason::ThreadCancelled
+            );
+            let transitioned = hub.detail(&thread).await;
+            assert_eq!(transitioned.thread.summary.status, next);
+            assert_eq!(
+                transitioned.thread.summary.approved_plan_version,
+                awaiting.approved_plan_version
+            );
+            assert_eq!(transitioned.tasks, vec![changed]);
+            if next == ThreadStatus::Planning {
+                let planning = expect_planning(&mut chair, &thread).await;
+                assert_ne!(planning.run_id, old_run.run_id);
+            } else {
+                assert_eq!(transitioned.thread.summary.used_turns, 2);
+                let id = thread.clone();
+                let run_count: u32 = hub
+                    .state
+                    .store
+                    .read(move |db| {
+                        db.query_row(
+                            "SELECT COUNT(*) FROM worker_runs WHERE thread_id=?1",
+                            [&id],
+                            |row| row.get(0),
+                        )
+                        .map_err(nexus_core::infra::store::map_sqlite_error)
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(run_count, 2);
+            }
+            let late = task_result(task, task.task_revision, "done");
+            send_worker_frame(
+                &mut chair,
+                &planning_result(&moderator, &old_run, &late, false),
+            )
+            .await;
+            let WorkerServerFrame::Error(error) = next_worker_frame(&mut chair).await else {
+                panic!("expected cancelled run to reject a late result");
+            };
+            assert_eq!(error.code, ErrorCode::ErrRunCancelled);
+            assert!(
+                !hub.detail(&thread)
+                    .await
+                    .messages
+                    .iter()
+                    .any(|message| message.body_md == late)
+            );
+            drop((chair, peer));
+            hub.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn mission_reapproval_rejects_an_empty_checklist() {
+        let hub = MissionHub::start().await;
+        let (mut chair, moderator) = hub.connect("planner", true).await;
+        let (mut peer, _) = hub.connect("peer", false).await;
+        let (thread, task) = plan_approved_task(&hub, &mut chair, &moderator, 10).await;
+        expect_assignment(&mut peer, &task).await;
+        hub.request(
+            Method::DELETE,
+            &format!("/threads/{thread}/tasks"),
+            &hub.admin,
+            json!({"task_id":task.task_id}),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        let frozen = hub.detail(&thread).await;
+        assert_eq!(frozen.thread.summary.status, ThreadStatus::AwaitingApproval);
+        assert!(frozen.tasks.is_empty());
+        expect_error(hub.request(Method::POST, &format!("/threads/{thread}/approve"), &hub.admin,
+            json!({"action":"approve","expected_plan_version":frozen.thread.summary.plan_version})).await,
+            StatusCode::BAD_REQUEST, ErrorCode::ErrValidation).await;
+        let unchanged = hub.detail(&thread).await;
+        assert_eq!(unchanged.thread.summary, frozen.thread.summary);
+        assert!(unchanged.tasks.is_empty());
+        drop((chair, peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn autonomous_mission_keeps_its_last_task() {
+        let hub = MissionHub::start().await;
+        let (mut chair, moderator) = hub.connect("planner", true).await;
+        let (mut peer, _) = hub.connect("peer", false).await;
+        let created = expect_create(hub.create("planner", 10, false).await).await;
+        let thread = created.thread.summary.thread_id;
+        let planning = expect_planning(&mut chair, &thread).await;
+        finish_plan(&mut chair, &moderator, &planning, &valid_plan(None)).await;
+        let task = hub.detail(&thread).await.tasks.remove(0);
+        expect_assignment(&mut peer, &task).await;
+        let before = hub.detail(&thread).await;
+        expect_error(
+            hub.request(
+                Method::DELETE,
+                &format!("/threads/{thread}/tasks"),
+                &hub.admin,
+                json!({"task_id":task.task_id}),
+            )
+            .await,
+            StatusCode::BAD_REQUEST,
+            ErrorCode::ErrValidation,
+        )
+        .await;
+        let after = hub.detail(&thread).await;
+        assert_eq!(after.thread.summary, before.thread.summary);
+        assert_eq!(after.tasks, before.tasks);
+        drop((chair, peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn an_existing_empty_execution_pauses_for_plan_repair() {
+        let hub = MissionHub::start().await;
+        let (mut chair, moderator) = hub.connect("planner", true).await;
+        let (peer, _) = hub.connect_mode("peer", WorkerMode::McpOnly, false).await;
+        let created = expect_create(hub.create("planner", 10, false).await).await;
+        let thread = created.thread.summary.thread_id;
+        let planning = expect_planning(&mut chair, &thread).await;
+        finish_plan(&mut chair, &moderator, &planning, &valid_plan(None)).await;
+        let id = thread.clone();
+        hub.state
+            .store
+            .write(move |tx| {
+                tx.execute("DELETE FROM mission_tasks WHERE thread_id=?1", [&id])
+                    .map_err(nexus_core::infra::store::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let paused = wait_for_mission_status(&hub, &thread, ThreadStatus::Paused).await;
+        assert!(paused.tasks.is_empty());
+        assert!(hub.timer(&thread).await.0.is_none());
+        assert_eq!(
+            hub.request(
+                Method::POST,
+                &format!("/threads/{thread}/tasks"),
+                &hub.admin,
+                json!({"title":"Recover the checklist"})
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+        let repaired = hub.detail(&thread).await;
+        assert_eq!(repaired.thread.summary.status, ThreadStatus::Paused);
+        assert_eq!(repaired.tasks[0].title, "Recover the checklist");
+        drop((chair, peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_checklist_entries_do_not_prevent_mission_summary() {
+        let hub = MissionHub::start().await;
+        let (mut chair, moderator) = hub.connect("planner", true).await;
+        let (mut peer, registration) = hub.connect("peer", false).await;
+        let output = format!(
+            "```nexus-plan\n{}\n```",
+            json!({"tasks":[
+                {"title":"Check inputs","description":"Review supplied facts","assignee_worker_id":"peer"},
+                {"title":"Optional follow-up","assignee_worker_id":"peer"}
+            ]})
+        );
+        let (thread, planned) =
+            submit_prepared_plan(&hub, &mut chair, &moderator, 10, &output).await;
+        approve_execution(&hub, &thread, planned.thread.summary.plan_version).await;
+        let run = expect_assignment(&mut peer, &planned.tasks[0]).await;
+        for status in ["blocked", "cancelled"] {
+            hub.request(
+                Method::PATCH,
+                &format!("/threads/{thread}/tasks"),
+                &hub.admin,
+                json!({"task_id":planned.tasks[1].task_id,"status":status}),
+            )
+            .await
+            .error_for_status()
+            .unwrap();
+            if status == "blocked" {
+                finish_assignment(
+                    &mut peer,
+                    &registration,
+                    &run,
+                    &task_result(&planned.tasks[0], planned.tasks[0].task_revision, "done"),
+                )
+                .await;
+                assert_eq!(
+                    hub.detail(&thread).await.thread.summary.status,
+                    ThreadStatus::Executing
+                );
+            }
+        }
+        let ready = hub.detail(&thread).await;
+        assert_eq!(ready.thread.summary.status, ThreadStatus::Summarizing);
+        // Planning, the assignment and the reserved conclusion run.
+        assert_eq!(ready.thread.summary.used_turns, 3);
+        assert_eq!(ready.tasks[0].status, MissionTaskStatus::Done);
+        assert_eq!(ready.tasks[1].status, MissionTaskStatus::Cancelled);
+        assert!(ready.tasks[1].completed_run_id.is_none());
+        drop((chair, peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn an_all_cancelled_checklist_reaches_summary_without_completion_evidence() {
+        for (mode, queue_behind_ordinary_run) in [
+            (WorkerMode::McpOnly, false),
+            (WorkerMode::Daemon, true),
+            (WorkerMode::Daemon, false),
+        ] {
+            let hub = MissionHub::start().await;
+            let (mut chair, moderator) = hub.connect("planner", true).await;
+            let (mut peer, registration) = hub.connect_mode("peer", mode, false).await;
+            let ordinary_run = if queue_behind_ordinary_run {
+                hub.request(
+                    Method::POST,
+                    "/rooms/general/messages",
+                    &hub.admin,
+                    json!({"body_md":"@peer Keep this worker busy"}),
+                )
+                .await
+                .error_for_status()
+                .unwrap();
+                let WorkerServerFrame::DispatchRequest(run) = next_worker_frame(&mut peer).await
+                else {
+                    panic!("expected ordinary dispatch");
+                };
+                Some(run)
+            } else {
+                None
+            };
+            let (thread, planned) =
+                submit_prepared_plan(&hub, &mut chair, &moderator, 10, &valid_plan(None)).await;
+            approve_execution(&hub, &thread, planned.thread.summary.plan_version).await;
+            let task = &planned.tasks[0];
+            let running = if queue_behind_ordinary_run {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let id = thread.clone();
+                        let queued: bool = hub.state.store.read(move |db| {
+                            db.query_row("SELECT EXISTS(SELECT 1 FROM worker_runs WHERE thread_id=?1 AND mission_phase='executing' AND status='queued')", [&id], |row| row.get(0))
+                                .map_err(nexus_core::infra::store::map_sqlite_error)
+                        }).await.unwrap();
+                        if queued { break; }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }).await.expect("mission execution must queue behind the ordinary run");
+                None
+            } else if mode == WorkerMode::Daemon {
+                Some(expect_assignment(&mut peer, task).await)
+            } else {
+                None
+            };
+            hub.request(
+                Method::PATCH,
+                &format!("/threads/{thread}/tasks"),
+                &hub.admin,
+                json!({"task_id":task.task_id,"status":"cancelled"}),
+            )
+            .await
+            .error_for_status()
+            .unwrap();
+            if let Some(run) = running {
+                assert_eq!(
+                    hub.detail(&thread).await.thread.summary.status,
+                    ThreadStatus::Executing
+                );
+                finish_assignment(
+                    &mut peer,
+                    &registration,
+                    &run,
+                    &task_result(task, task.task_revision, "done"),
+                )
+                .await;
+                assert_eq!(
+                    recorded_outcome(&hub, &run.run_id).await,
+                    ("succeeded".into(), "done".into(), task.task_revision)
+                );
+            }
+            let ready = hub.detail(&thread).await;
+            assert_eq!(ready.thread.summary.status, ThreadStatus::Summarizing);
+            assert_eq!(
+                ready.thread.summary.used_turns,
+                // The reserved conclusion run counts; an MCP peer never receives an assignment.
+                if mode == WorkerMode::Daemon { 3 } else { 2 }
+            );
+            assert_eq!(ready.tasks[0].status, MissionTaskStatus::Cancelled);
+            assert!(ready.tasks[0].completed_run_id.is_none());
+            if let Some(run) = ordinary_run {
+                finish_assignment(&mut peer, &registration, &run, "Ordinary work is done.").await;
+            }
+            drop((chair, peer));
+            hub.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn mission_cancel_during_reapproval_cancels_the_previous_assignment() {
+        let hub = MissionHub::start().await;
+        let (mut chair, moderator) = hub.connect("planner", true).await;
+        let (mut peer, worker) = hub.connect("peer", false).await;
+        let (thread, task) = plan_approved_task(&hub, &mut chair, &moderator, 10).await;
+        let run = expect_assignment(&mut peer, &task).await;
+        let changed = change_task_scope(&hub, &task).await;
+        let awaiting = hub.detail(&thread).await.thread.summary;
+        assert_eq!(awaiting.status, ThreadStatus::AwaitingApproval);
+        hub.request(
+            Method::POST,
+            &format!("/threads/{thread}/approve"),
+            &hub.admin,
+            json!({"action":"cancel","expected_plan_version":awaiting.plan_version}),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        let frame = next_worker_frame(&mut peer).await;
+        let WorkerServerFrame::DispatchCancel(cancel) = frame else {
+            panic!("expected reapproval cancellation of the existing run, got {frame:?}");
+        };
+        assert_eq!(cancel.run_id, run.run_id);
+        assert_eq!(
+            cancel.reason,
+            nexus_protocol::ws::CancelReason::ThreadCancelled
+        );
+        let output = task_result(&task, task.task_revision, "done");
+        send_worker_frame(&mut peer, &planning_result(&worker, &run, &output, false)).await;
+        let frame = next_worker_frame(&mut peer).await;
+        let WorkerServerFrame::Error(error) = frame else {
+            panic!("expected late result rejection after cancellation, got {frame:?}");
+        };
+        assert_eq!(error.code, ErrorCode::ErrRunCancelled);
+        let cancelled = hub.detail(&thread).await;
+        assert_eq!(cancelled.thread.summary.status, ThreadStatus::Cancelled);
+        assert_eq!(cancelled.tasks, vec![changed]);
+        assert!(
+            !cancelled
+                .messages
+                .iter()
+                .any(|message| message.body_md == output)
+        );
+        drop((chair, peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mission_deadline_retires_the_disconnected_assignment_without_dispatching_another() {
+        let hub = MissionHub::start().await;
+        let (mut chair, moderator) = hub.connect("planner", true).await;
+        let (mut peer, _) = hub.connect("peer", false).await;
+        let created = expect_create(hub.create("planner", 10, true).await).await;
+        let thread = created.thread.summary.thread_id;
+        let planning = expect_planning(&mut chair, &thread).await;
+        let plan = json!({"tasks":[
+            {"title":"First task","description":"Check the records","assignee_worker_id":"peer"},
+            {"title":"Second task","description":"Write the report","assignee_worker_id":"planner"}
+        ]});
+        finish_plan(
+            &mut chair,
+            &moderator,
+            &planning,
+            &format!("```nexus-plan\n{plan}\n```"),
+        )
+        .await;
+        let planned = hub.detail(&thread).await;
+        approve_execution(&hub, &thread, planned.thread.summary.plan_version).await;
+        let active = expect_assignment(&mut peer, &planned.tasks[0]).await;
+        let thread_id = thread.clone();
+        hub.state
+            .store
+            .write(move |db| {
+                db.execute(
+                    "UPDATE threads SET deadline_at='2000-01-01T00:00:00.000Z' WHERE thread_id=?1",
+                    [&thread_id],
+                )
+                .map_err(nexus_core::infra::store::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        peer.close(None).await.unwrap();
+        drop(peer);
+        let timed_out = wait_for_mission_status(&hub, &thread, ThreadStatus::TimedOut).await;
+        assert_eq!(timed_out.thread.summary.used_turns, 2);
+        assert_eq!(timed_out.tasks[1].status, MissionTaskStatus::Todo);
+        let run_id = active.run_id;
+        let status: (String, bool, u32) = hub.state.store.read(move |db| {
+            db.query_row("SELECT r.status,
+                EXISTS(SELECT 1 FROM workers WHERE worker_id='planner' AND connection_id IS NOT NULL AND status!='offline'),
+                (SELECT COUNT(*) FROM worker_runs WHERE thread_id=r.thread_id AND mission_phase='executing')
+                FROM worker_runs r WHERE r.run_id=?1", [&run_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .map_err(nexus_core::infra::store::map_sqlite_error)
+        }).await.unwrap();
+        assert!(matches!(status.0.as_str(), "cancelled" | "failed"));
+        assert!(status.1, "the moderator must remain connected");
+        assert_eq!(status.2, 1);
+        drop(chair);
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mission_creation_enforces_readonly_and_records_plan_approval() {
+        let hub = MissionHub::start().await;
+        let (mut chair, registration) = hub.connect("planner", true).await;
+        let (peer, _) = hub.connect("peer", false).await;
+        for require_approval in [false, true] {
+            expect_error(
+                hub.create("planner", 2, require_approval).await,
+                StatusCode::BAD_REQUEST,
+                ErrorCode::ErrValidation,
+            )
+            .await;
+        }
+        expect_error(
+            hub.create("peer", 3, true).await,
+            StatusCode::BAD_REQUEST,
+            ErrorCode::ErrReadonlyPlanUnsupported,
+        )
+        .await;
+
+        let created = expect_create(hub.create("planner", 3, true).await).await;
+        let thread = created.thread.summary.thread_id;
+        assert_eq!(created.thread.summary.status, ThreadStatus::Planning);
+        assert_eq!(created.thread.summary.max_turns, 3);
+        let run = expect_planning(&mut chair, &thread).await;
+        let output = valid_plan(None)
+            .replace("```nexus-plan\n", "```nexus-plan \t\n")
+            .replace('\n', "\r\n");
+        assert!(hub.timer(&thread).await.0.is_some());
+        expect_error(
+            hub.request(
+                Method::POST,
+                "/locks/mission-planning/acquire",
+                &registration.conn_token,
+                json!({}),
+            )
+            .await,
+            StatusCode::CONFLICT,
+            ErrorCode::ErrPlanLocked,
+        )
+        .await;
+        send_worker_frame(
+            &mut chair,
+            &planning_result(&registration, &run, &output, true),
+        )
+        .await;
+        expect_plan_acknowledgement(&mut chair, &run).await;
+        let handoff_requested: bool = hub
+            .state
+            .store
+            .read(|db| {
+                db.query_row(
+                    "SELECT handoff_requested FROM workers WHERE worker_id='planner'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(nexus_core::infra::store::map_sqlite_error)
+            })
+            .await
+            .unwrap();
+        assert!(!handoff_requested);
+        let confirmed = hub.detail(&thread).await;
+        finish_plan(&mut chair, &registration, &run, &output).await;
+        let detail = hub.detail(&thread).await;
+        assert_eq!(
+            confirmed.thread.summary.plan_version,
+            detail.thread.summary.plan_version
+        );
+        assert_eq!(confirmed.tasks, detail.tasks);
+        assert_eq!(confirmed.messages, detail.messages);
+        let summary = detail.thread.summary;
+        assert_eq!(summary.status, ThreadStatus::AwaitingApproval);
+        assert_eq!(summary.used_turns, 1);
+        assert!(summary.approved_plan_version.is_none());
+        assert_eq!(detail.tasks.len(), 1);
+        assert_eq!(detail.tasks[0].title, "Check inputs");
+        assert_eq!(detail.tasks[0].assignee_worker_id.as_deref(), Some("peer"));
+        assert_eq!(detail.tasks[0].task_revision, 1);
+        let (deadline, remaining) = hub.timer(&thread).await;
+        assert!(deadline.is_none());
+        assert!(remaining.is_some_and(|seconds| seconds > 0 && seconds <= 120));
+
+        let approve_path = format!("/threads/{thread}/approve");
+        let payload = json!({"action": "approve", "expected_plan_version": summary.plan_version});
+        expect_error(
+            hub.request(
+                Method::POST,
+                &approve_path,
+                &registration.conn_token,
+                payload.clone(),
+            )
+            .await,
+            StatusCode::FORBIDDEN,
+            ErrorCode::ErrHumanPrivilegeRequired,
+        )
+        .await;
+        let member = hub.other_member().await;
+        expect_error(
+            hub.request(Method::POST, &approve_path, &member, payload.clone())
+                .await,
+            StatusCode::FORBIDDEN,
+            ErrorCode::ErrForbiddenNotOwnerOrAdmin,
+        )
+        .await;
+        expect_error(
+            hub.request(
+                Method::POST,
+                &approve_path,
+                &hub.admin,
+                json!({"action":"approve","expected_plan_version":summary.plan_version + 1}),
+            )
+            .await,
+            StatusCode::CONFLICT,
+            ErrorCode::ErrPlanVersionMismatch,
+        )
+        .await;
+        let approved: Value = hub
+            .request(Method::POST, &approve_path, &hub.admin, payload)
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(approved["thread"]["status"], "executing");
+        let summary = hub.detail(&thread).await.thread.summary;
+        assert_eq!(summary.status, ThreadStatus::Executing);
+        assert_eq!(summary.approved_by_human_id.as_deref(), Some("admin"));
+        assert_eq!(summary.approved_plan_version, Some(summary.plan_version));
+        assert!(summary.approved_at.is_some());
+        assert!(hub.timer(&thread).await.0.is_some());
+
+        drop((chair, peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn malformed_mission_plan_can_be_repaired_and_frozen_before_approval() {
+        let hub = MissionHub::start().await;
+        let (mut chair, registration) = hub.connect("planner", true).await;
+        let (peer, _) = hub.connect("peer", false).await;
+        let created = expect_create(hub.create("planner", 5, true).await).await;
+        let thread = created.thread.summary.thread_id;
+        let run = expect_planning(&mut chair, &thread).await;
+        let bad_plan = "Planning notes\n```nexus-plan\n{invalid}\n```";
+        finish_plan(&mut chair, &registration, &run, bad_plan).await;
+        let detail = hub.detail(&thread).await;
+        assert_eq!(detail.thread.summary.status, ThreadStatus::Paused);
+        assert!(detail.tasks.is_empty());
+        assert!(
+            detail
+                .messages
+                .iter()
+                .any(|message| message.body_md == bad_plan)
+        );
+        let timer = hub.timer(&thread).await;
+        assert!(timer.0.is_none());
+        assert!(timer.1.is_some());
+
+        let tasks_path = format!("/threads/{thread}/tasks");
+        expect_error(
+            hub.request(
+                Method::POST,
+                &tasks_path,
+                &registration.conn_token,
+                json!({"title":"Cannot edit a paused plan"}),
+            )
+            .await,
+            StatusCode::CONFLICT,
+            ErrorCode::ErrPlanLocked,
+        )
+        .await;
+        let initial_version = detail.thread.summary.plan_version;
+        let added: Value = hub
+            .request(
+                Method::POST,
+                &tasks_path,
+                &hub.admin,
+                json!({"title":"  Check records  ","assignee_worker_id":"peer","seq":1}),
+            )
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let task: MissionTaskDto = serde_json::from_value(added["task"].clone()).unwrap();
+        assert_eq!(added["plan_version"], initial_version + 1);
+        assert_eq!(task.task_revision, 1);
+        assert_eq!(task.title, "Check records");
+        let revised: Value = hub
+            .request(
+                Method::PATCH,
+                &tasks_path,
+                &hub.admin,
+                json!({"task_id":task.task_id,"description":"Compare with notes","assignee_worker_id":null}),
+            )
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(revised["plan_version"], initial_version + 2);
+        let revised: MissionTaskDto = serde_json::from_value(revised["task"].clone()).unwrap();
+        assert_eq!(revised.task_revision, 2);
+        assert!(revised.assignee_worker_id.is_none());
+        let unchanged: Value = hub
+            .request(
+                Method::PATCH,
+                &tasks_path,
+                &hub.admin,
+                json!({"task_id":task.task_id,"title":"  Check records  ","description":"Compare with notes","assignee_worker_id":null,"seq":1}),
+            )
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(unchanged["plan_version"], initial_version + 2);
+        assert_eq!(unchanged["task"], serde_json::to_value(&revised).unwrap());
+        let disposable: Value = hub
+            .request(
+                Method::POST,
+                &tasks_path,
+                &hub.admin,
+                json!({"title":"Draft item"}),
+            )
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let removed: Value = hub
+            .request(
+                Method::DELETE,
+                &tasks_path,
+                &hub.admin,
+                json!({"task_id": disposable["task"]["task_id"]}),
+            )
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let current_version = initial_version + 4;
+        assert_eq!(removed["plan_version"], current_version);
+        assert_eq!(hub.timer(&thread).await, timer);
+
+        let ready_path = format!("/threads/{thread}/ready-for-approval");
+        let member = hub.other_member().await;
+        let resume_path = format!("/threads/{thread}/resume");
+        let moderator_path = format!("/threads/{thread}/moderator");
+        for (method, path, payload) in [
+            (Method::POST, &tasks_path, json!({"title":"Not the owner"})),
+            (
+                Method::PATCH,
+                &tasks_path,
+                json!({"task_id":task.task_id,"seq":2}),
+            ),
+            (Method::DELETE, &tasks_path, json!({"task_id":task.task_id})),
+            (
+                Method::POST,
+                &ready_path,
+                json!({"expected_plan_version":current_version}),
+            ),
+            (Method::POST, &resume_path, json!({})),
+            (
+                Method::PUT,
+                &moderator_path,
+                json!({"moderator_id":"planner","resume":true}),
+            ),
+        ] {
+            expect_error(
+                hub.request(method, path, &member, payload).await,
+                StatusCode::FORBIDDEN,
+                ErrorCode::ErrForbiddenNotOwnerOrAdmin,
+            )
+            .await;
+        }
+        assert_eq!(
+            hub.detail(&thread).await.thread.summary.plan_version,
+            current_version
+        );
+        assert_eq!(hub.timer(&thread).await, timer);
+        expect_error(
+            hub.request(
+                Method::POST,
+                &ready_path,
+                &hub.admin,
+                json!({"expected_plan_version": current_version - 1}),
+            )
+            .await,
+            StatusCode::CONFLICT,
+            ErrorCode::ErrPlanVersionMismatch,
+        )
+        .await;
+        hub.request(
+            Method::POST,
+            &ready_path,
+            &hub.admin,
+            json!({"expected_plan_version": current_version}),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        assert_eq!(hub.timer(&thread).await, timer);
+        expect_error(
+            hub.request(
+                Method::DELETE,
+                &tasks_path,
+                &hub.admin,
+                json!({"task_id":task.task_id}),
+            )
+            .await,
+            StatusCode::CONFLICT,
+            ErrorCode::ErrPlanLocked,
+        )
+        .await;
+        let detail = hub.detail(&thread).await;
+        assert_eq!(detail.thread.summary.status, ThreadStatus::AwaitingApproval);
+        assert_eq!(detail.tasks, vec![revised]);
+
+        drop((chair, peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mission_time_limit_boundaries_and_failed_plan_notice() {
+        let hub = MissionHub::start().await;
+        let (mut chair, registration) = hub.connect("planner", true).await;
+        let (peer, _) = hub.connect("peer", false).await;
+
+        for seconds in [59, 14_401] {
+            expect_error(
+                hub.create_with_time_limit("planner", 5, true, seconds)
+                    .await,
+                StatusCode::BAD_REQUEST,
+                ErrorCode::ErrValidation,
+            )
+            .await;
+        }
+        for seconds in [60, 14_400] {
+            let created = expect_create(
+                hub.create_with_time_limit("planner", 5, true, seconds)
+                    .await,
+            )
+            .await;
+            let thread = created.thread.summary.thread_id;
+            let run = expect_planning(&mut chair, &thread).await;
+            let detail = "Planner adapter failed to start";
+            send_worker_frame(
+                &mut chair,
+                &WorkerClientFrame::RunFailed {
+                    run_id: run.run_id.clone(),
+                    conn_epoch: registration.conn_epoch,
+                    generation: run.generation,
+                    error_message: detail.to_owned(),
+                },
+            )
+            .await;
+            assert!(matches!(
+                next_worker_frame(&mut chair).await,
+                WorkerServerFrame::RunAcked(ack)
+                    if ack.run_id == run.run_id && ack.status == WorkerRunStatus::Failed
+            ));
+            let paused = hub.detail(&thread).await;
+            assert_eq!(paused.thread.summary.status, ThreadStatus::Paused);
+            assert_eq!(paused.messages.len(), 1);
+            assert_eq!(
+                paused.messages[0].sender_type,
+                nexus_protocol::SenderType::System
+            );
+            assert!(paused.messages[0].body_md.contains(detail));
+        }
+
+        drop((chair, peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn only_moderator_worker_may_edit_a_plan_in_progress() {
+        let hub = MissionHub::start().await;
+        let (mut chair, moderator) = hub.connect("planner", true).await;
+        let (peer, participant) = hub.connect("peer", false).await;
+        let created = expect_create(hub.create("planner", 5, true).await).await;
+        let thread = created.thread.summary.thread_id;
+        let run = expect_planning(&mut chair, &thread).await;
+        let path = format!("/threads/{thread}/tasks");
+
+        let added: Value = hub
+            .request(
+                Method::POST,
+                &path,
+                &moderator.conn_token,
+                json!({"title":"Task"}),
+            )
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let task = &added["task"]["task_id"];
+        for (method, payload) in [
+            (Method::POST, json!({"title":"Not the moderator"})),
+            (Method::PATCH, json!({"task_id":task,"seq":2})),
+            (Method::DELETE, json!({"task_id":task})),
+        ] {
+            expect_error(
+                hub.request(method, &path, &participant.conn_token, payload)
+                    .await,
+                StatusCode::FORBIDDEN,
+                ErrorCode::ErrNotLeader,
+            )
+            .await;
+        }
+        assert_eq!(hub.detail(&thread).await.thread.summary.plan_version, 1);
+        let edited: Value = hub
+            .request(
+                Method::PATCH,
+                &path,
+                &moderator.conn_token,
+                json!({"task_id":task,"title":" New title "}),
+            )
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(edited["plan_version"], 2);
+        assert_eq!(edited["task"]["title"], "New title");
+        assert_eq!(edited["task"]["task_revision"], 2);
+        let removed: Value = hub
+            .request(
+                Method::DELETE,
+                &path,
+                &moderator.conn_token,
+                json!({"task_id":task}),
+            )
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(removed["plan_version"], 3);
+        assert!(hub.detail(&thread).await.tasks.is_empty());
+        finish_plan(&mut chair, &moderator, &run, &valid_plan(Some(3))).await;
+        assert_eq!(
+            hub.detail(&thread).await.thread.summary.status,
+            ThreadStatus::AwaitingApproval
+        );
+
+        drop((chair, peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mission_revision_replans_without_spending_the_reserved_conclusion_turn() {
+        let hub = MissionHub::start().await;
+        let (mut chair, registration) = hub.connect("planner", true).await;
+        let (peer, _) = hub.connect("peer", false).await;
+        let created = expect_create(hub.create("planner", 3, true).await).await;
+        let thread = created.thread.summary.thread_id;
+        let first = expect_planning(&mut chair, &thread).await;
+        let first_id = first.run_id.clone();
+        finish_plan(&mut chair, &registration, &first, &valid_plan(None)).await;
+        let version = hub.detail(&thread).await.thread.summary.plan_version;
+        hub.request(
+            Method::POST,
+            &format!("/threads/{thread}/approve"),
+            &hub.admin,
+            json!({"expected_plan_version":version,"action":"revise","note":"Check new records"}),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        let second = expect_planning(&mut chair, &thread).await;
+        assert_ne!(first_id, second.run_id);
+        assert!(
+            second.prompt_md.contains("Check new records")
+                || second
+                    .recent_context
+                    .iter()
+                    .any(|message| message.to_string().contains("Check new records"))
+        );
+        finish_plan(
+            &mut chair,
+            &registration,
+            &second,
+            &valid_plan(Some(version)),
+        )
+        .await;
+        let summary = hub.detail(&thread).await.thread.summary;
+        assert_eq!(summary.status, ThreadStatus::BudgetExhausted);
+        assert_eq!(summary.used_turns, 2);
+        assert!(summary.approved_plan_version.is_none());
+
+        drop((chair, peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn reapproval_preserves_previous_approval_and_completed_tasks() {
+        let hub = MissionHub::start().await;
+        let (mut chair, registration) = hub.connect("planner", true).await;
+        let (peer, _) = hub.connect("peer", false).await;
+        let created = expect_create(hub.create("planner", 5, true).await).await;
+        let thread = created.thread.summary.thread_id;
+        let first = expect_planning(&mut chair, &thread).await;
+        finish_plan(&mut chair, &registration, &first, &valid_plan(None)).await;
+        let version = hub.detail(&thread).await.thread.summary.plan_version;
+        let approve_path = format!("/threads/{thread}/approve");
+        hub.request(
+            Method::POST,
+            &approve_path,
+            &hub.admin,
+            json!({"expected_plan_version":version,"action":"approve"}),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        let approved = hub.detail(&thread).await.thread.summary;
+        assert_eq!(approved.approved_plan_version, Some(version));
+        assert_eq!(approved.approved_by_human_id.as_deref(), Some("admin"));
+        assert!(approved.approved_at.is_some());
+
+        // Seed the reapproval checkpoint and completed work that execution will persist.
+        let id = thread.clone();
+        hub.state
+            .store
+            .write(move |db| {
+                db.execute(
+                    "UPDATE threads SET status='awaiting_approval', plan_version=plan_version+1,
+                        deadline_at=NULL, remaining_time_sec=120 WHERE thread_id=?1",
+                    [&id],
+                )
+                .map_err(nexus_core::infra::store::map_sqlite_error)?;
+                db.execute(
+                    "UPDATE mission_tasks SET seq=3, task_revision=7, status='done',
+                        completed_at='2026-12-19T03:00:00.000Z' WHERE thread_id=?1",
+                    [&id],
+                )
+                .map_err(nexus_core::infra::store::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let completed = hub.detail(&thread).await.tasks.remove(0);
+        for (iteration, (action, status)) in [
+            ("revise", ThreadStatus::Planning),
+            ("revise", ThreadStatus::Planning),
+            ("cancel", ThreadStatus::Cancelled),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let version = hub.detail(&thread).await.thread.summary.plan_version;
+            hub.request(
+                Method::POST,
+                &approve_path,
+                &hub.admin,
+                json!({"expected_plan_version":version,"action":action}),
+            )
+            .await
+            .error_for_status()
+            .unwrap();
+            let summary = hub.detail(&thread).await.thread.summary;
+            assert_eq!(summary.status, status);
+            assert_eq!(
+                summary.approved_plan_version,
+                approved.approved_plan_version
+            );
+            assert_eq!(summary.approved_by_human_id, approved.approved_by_human_id);
+            assert_eq!(summary.approved_at, approved.approved_at);
+            if action == "revise" {
+                let retry = expect_planning(&mut chair, &thread).await;
+                let mut tasks = vec![json!({"title":"Check follow-up"})];
+                if iteration == 0 {
+                    tasks.push(json!({
+                        "task_id":completed.task_id,
+                        "title":completed.title,
+                        "description":completed.description,
+                        "assignee_worker_id":completed.assignee_worker_id,
+                    }));
+                }
+                let plan = json!({"expected_plan_version":version,"tasks":tasks});
+                let output = format!("```nexus-plan\n{plan}\n```");
+                finish_plan(&mut chair, &registration, &retry, &output).await;
+                let updated = hub.detail(&thread).await;
+                assert_eq!(
+                    updated.thread.summary.status,
+                    ThreadStatus::AwaitingApproval
+                );
+                assert_eq!(updated.tasks.len(), 2);
+                assert_eq!(updated.tasks[0], completed);
+                assert_eq!(updated.tasks[1].title, "Check follow-up");
+                assert_eq!(updated.tasks[1].seq, 4);
+            }
+        }
+
+        drop((chair, peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn failed_last_regular_plan_turn_exhausts_budget_on_submit_or_resume() {
+        let hub = MissionHub::start().await;
+        let (mut chair, registration) = hub.connect("planner", true).await;
+        let (peer, _) = hub.connect("peer", false).await;
+        for action in ["ready-for-approval", "resume"] {
+            let created = expect_create(hub.create("planner", 3, true).await).await;
+            let thread = created.thread.summary.thread_id;
+            let first = expect_planning(&mut chair, &thread).await;
+            finish_plan(&mut chair, &registration, &first, &valid_plan(None)).await;
+            let version = hub.detail(&thread).await.thread.summary.plan_version;
+            hub.request(
+                Method::POST,
+                &format!("/threads/{thread}/approve"),
+                &hub.admin,
+                json!({"expected_plan_version":version,"action":"revise"}),
+            )
+            .await
+            .error_for_status()
+            .unwrap();
+            let second = expect_planning(&mut chair, &thread).await;
+            finish_plan(&mut chair, &registration, &second, "Invalid second plan").await;
+            let detail = hub.detail(&thread).await;
+            assert_eq!(detail.thread.summary.status, ThreadStatus::Paused);
+            assert_eq!(detail.thread.summary.used_turns, 2);
+            let payload = if action == "ready-for-approval" {
+                json!({"expected_plan_version":version})
+            } else {
+                json!({})
+            };
+            hub.request(
+                Method::POST,
+                &format!("/threads/{thread}/{action}"),
+                &hub.admin,
+                payload,
+            )
+            .await
+            .error_for_status()
+            .unwrap();
+            let exhausted = hub.detail(&thread).await;
+            assert_eq!(
+                exhausted.thread.summary.status,
+                ThreadStatus::BudgetExhausted
+            );
+            assert_eq!(exhausted.thread.summary.used_turns, 2);
+            assert_eq!(hub.timer(&thread).await, (None, None));
+        }
+
+        drop((chair, peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn autonomous_plan_skips_approval_and_pending_plan_can_be_cancelled() {
+        let hub = MissionHub::start().await;
+        let (mut chair, registration) = hub.connect("planner", true).await;
+        let (peer, _) = hub.connect("peer", false).await;
+        for approval in [false, true] {
+            let created = expect_create(hub.create("planner", 5, approval).await).await;
+            let thread = created.thread.summary.thread_id;
+            let run = expect_planning(&mut chair, &thread).await;
+            finish_plan(&mut chair, &registration, &run, &valid_plan(None)).await;
+            let mut summary = hub.detail(&thread).await.thread.summary;
+            if approval {
+                assert_eq!(summary.status, ThreadStatus::AwaitingApproval);
+                hub.request(
+                    Method::POST,
+                    &format!("/threads/{thread}/approve"),
+                    &hub.admin,
+                    json!({"expected_plan_version":summary.plan_version,"action":"cancel"}),
+                )
+                .await
+                .error_for_status()
+                .unwrap();
+                summary = hub.detail(&thread).await.thread.summary;
+                assert_eq!(summary.status, ThreadStatus::Cancelled);
+                assert!(hub.timer(&thread).await.0.is_none());
+            } else {
+                assert_eq!(summary.status, ThreadStatus::Executing);
+                assert!(hub.timer(&thread).await.0.is_some());
+            }
+            assert!(summary.approved_plan_version.is_none());
+            assert!(summary.approved_by_human_id.is_none());
+        }
+        drop((chair, peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn disconnected_mission_moderator_can_be_replaced_and_planning_resumes() {
+        let hub = MissionHub::start().await;
+        let (mut chair, _) = hub.connect("planner", true).await;
+        let (mut peer, registration) = hub.connect("peer", true).await;
+        let created = expect_create(hub.create("planner", 5, true).await).await;
+        let thread = created.thread.summary.thread_id;
+        let abandoned = expect_planning(&mut chair, &thread).await;
+        chair.close(None).await.unwrap();
+        drop(chair);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if hub.detail(&thread).await.thread.summary.status == ThreadStatus::Paused {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("disconnected moderator's mission should pause");
+        assert!(hub.timer(&thread).await.0.is_none());
+
+        hub.request(
+            Method::PUT,
+            &format!("/threads/{thread}/moderator"),
+            &hub.admin,
+            json!({"moderator_id":"peer","resume":true}),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        let retry = expect_planning(&mut peer, &thread).await;
+        assert_ne!(retry.run_id, abandoned.run_id);
+        assert!(hub.timer(&thread).await.0.is_some());
+        finish_plan(&mut peer, &registration, &retry, &valid_plan(None)).await;
+        let summary = hub.detail(&thread).await.thread.summary;
+        assert_eq!(summary.status, ThreadStatus::AwaitingApproval);
+        assert_eq!(summary.moderator_id.as_deref(), Some("peer"));
+        assert_eq!(summary.used_turns, 2);
+
+        drop(peer);
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mission_planning_deadline_cancels_the_run_and_discards_a_late_plan() {
+        use nexus_protocol::ws::CancelReason;
+
+        let hub = MissionHub::start().await;
+        let (mut chair, registration) = hub.connect("planner", true).await;
+        let (peer, _) = hub.connect("peer", false).await;
+        let created = expect_create(hub.create_with_time_limit("planner", 5, true, 60).await).await;
+        let thread = created.thread.summary.thread_id;
+        let run = expect_planning(&mut chair, &thread).await;
+        let id = thread.clone();
+        hub.state
+            .store
+            .write(move |db| {
+                db.execute(
+                    "UPDATE threads SET deadline_at='2000-01-01T00:00:00.000Z' WHERE thread_id=?1",
+                    [id],
+                )
+                .map_err(nexus_core::infra::store::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let frame = next_worker_frame(&mut chair).await;
+        let WorkerServerFrame::DispatchCancel(cancel) = frame else {
+            panic!("expected timed-out planning cancellation, got {frame:?}");
+        };
+        assert_eq!(cancel.run_id, run.run_id);
+        assert_eq!(cancel.reason, CancelReason::Timeout);
+        let output = valid_plan(None);
+        send_worker_frame(
+            &mut chair,
+            &planning_result(&registration, &run, &output, false),
+        )
+        .await;
+        let frame = next_worker_frame(&mut chair).await;
+        let WorkerServerFrame::Error(error) = frame else {
+            panic!("expected late planning result rejection, got {frame:?}");
+        };
+        assert_eq!(error.code, ErrorCode::ErrRunCancelled);
+        let detail = hub.detail(&thread).await;
+        assert_eq!(detail.thread.summary.status, ThreadStatus::TimedOut);
+        assert!(detail.tasks.is_empty());
+        assert!(
+            detail
+                .messages
+                .iter()
+                .all(|message| message.body_md != output)
+        );
+
+        drop((chair, peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn stale_worker_plan_cannot_replace_a_concurrent_human_edit() {
+        let hub = MissionHub::start().await;
+        let (mut chair, registration) = hub.connect("planner", true).await;
+        let (peer, _) = hub.connect("peer", false).await;
+        let created = expect_create(hub.create("planner", 5, true).await).await;
+        let initial_version = created.thread.summary.plan_version;
+        let thread = created.thread.summary.thread_id;
+        let run = expect_planning(&mut chair, &thread).await;
+        let added: Value = hub
+            .request(
+                Method::POST,
+                &format!("/threads/{thread}/tasks"),
+                &hub.admin,
+                json!({"title":"Keep the owner's manual task"}),
+            )
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let task: MissionTaskDto = serde_json::from_value(added["task"].clone()).unwrap();
+        finish_plan(
+            &mut chair,
+            &registration,
+            &run,
+            &valid_plan(Some(initial_version)),
+        )
+        .await;
+        let detail = hub.detail(&thread).await;
+        assert_eq!(detail.thread.summary.status, ThreadStatus::Paused);
+        assert_eq!(detail.thread.summary.plan_version, initial_version + 1);
+        assert_eq!(detail.tasks, vec![task]);
+
+        drop((chair, peer));
+        hub.finish().await;
+    }
+
+    struct Summarizing {
+        thread: String,
+        chair: WorkerSocket,
+        moderator: WorkerRegisteredPayload,
+        peer: WorkerSocket,
+        run: DispatchRequestPayload,
+    }
+
+    async fn expect_summary(socket: &mut WorkerSocket, thread: &str) -> DispatchRequestPayload {
+        let frame = next_worker_frame(socket).await;
+        let WorkerServerFrame::DispatchRequest(run) = frame else {
+            panic!("expected the conclusion run, got {frame:?}");
+        };
+        assert_eq!(run.thread_id.as_deref(), Some(thread));
+        assert_eq!(run.trigger_kind, RunTriggerKind::Mission);
+        assert_eq!(run.mission_phase, Some(MissionPhase::Summarizing));
+        assert_eq!(run.execution_mode, ExecutionMode::Normal);
+        assert!(run.mission_task_id.is_none());
+        assert!(run.mission_task_revision.is_none());
+        assert!(run.prompt_md.contains("nexus-conclude"));
+        assert!(run.prompt_md.contains("Check inputs"));
+        run
+    }
+
+    fn conclusion_output() -> String {
+        let data = json!({
+            "summary_md": "Checked the facts",
+            "consensus_md": "No disagreement",
+            "conclusion_md": "Process approved",
+        });
+        format!("Final notes\n```nexus-conclude\n{data}\n```")
+    }
+
+    /// Completes the only checklist task so the chair holds the reserved conclusion run.
+    async fn reach_summary(hub: &MissionHub, turns: u32) -> Summarizing {
+        let (mut chair, moderator) = hub.connect("planner", true).await;
+        let (mut peer, peer_registration) = hub.connect("peer", false).await;
+        let (thread, task) = plan_approved_task(hub, &mut chair, &moderator, turns).await;
+        let run = expect_assignment(&mut peer, &task).await;
+        finish_assignment(
+            &mut peer,
+            &peer_registration,
+            &run,
+            &task_result(&task, task.task_revision, "done"),
+        )
+        .await;
+        let run = expect_summary(&mut chair, &thread).await;
+        Summarizing {
+            thread,
+            chair,
+            moderator,
+            peer,
+            run,
+        }
+    }
+
+    struct Conclusion {
+        pin: Option<String>,
+        pin_kind: Option<String>,
+        fallback: bool,
+        /// `(status, result_message_id, error_message)` of every conclusion run.
+        runs: Vec<(String, Option<String>, Option<String>)>,
+        conclusion_messages: u32,
+    }
+
+    async fn conclusion(hub: &MissionHub, thread: &str) -> Conclusion {
+        let id = thread.to_owned();
+        hub.state
+            .store
+            .read(move |db| {
+                let map = nexus_core::infra::store::map_sqlite_error;
+                let (pin, fallback): (Option<String>, bool) = db
+                    .query_row(
+                        "SELECT conclusion_message_id, conclusion_fallback FROM threads WHERE thread_id=?1",
+                        [&id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .map_err(map)?;
+                let pin_kind = match &pin {
+                    Some(pin) => db
+                        .query_row("SELECT kind FROM messages WHERE message_id=?1", [pin], |row| {
+                            row.get::<_, String>(0)
+                        })
+                        .optional()
+                        .map_err(map)?,
+                    None => None,
+                };
+                let runs = db
+                    .prepare(
+                        "SELECT status, result_message_id, error_message FROM worker_runs
+                         WHERE thread_id=?1 AND mission_phase='summarizing' ORDER BY rowid",
+                    )
+                    .map_err(map)?
+                    .query_map([&id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                    .map_err(map)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(map)?;
+                let conclusion_messages = db
+                    .query_row(
+                        "SELECT COUNT(*) FROM messages WHERE thread_id=?1 AND kind='conclusion'",
+                        [&id],
+                        |row| row.get(0),
+                    )
+                    .map_err(map)?;
+                Ok(Conclusion {
+                    pin,
+                    pin_kind,
+                    fallback,
+                    runs,
+                    conclusion_messages,
+                })
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn write_thread(hub: &MissionHub, thread: &str, set: &'static str) {
+        let id = thread.to_owned();
+        hub.state
+            .store
+            .write(move |db| {
+                db.execute(
+                    &format!("UPDATE threads SET {set} WHERE thread_id=?1"),
+                    [&id],
+                )
+                .map_err(nexus_core::infra::store::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    /// A late chair result must be rejected without storing anything.
+    async fn expect_late_result_rejected(
+        socket: &mut WorkerSocket,
+        registration: &WorkerRegisteredPayload,
+        run: &DispatchRequestPayload,
+    ) {
+        send_worker_frame(
+            socket,
+            &planning_result(registration, run, &conclusion_output(), false),
+        )
+        .await;
+        loop {
+            match next_worker_frame(socket).await {
+                WorkerServerFrame::DispatchCancel(_) => continue,
+                WorkerServerFrame::Error(error) => {
+                    assert_eq!(error.code, ErrorCode::ErrRunCancelled);
+                    break;
+                }
+                other => panic!("expected cancellation error, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mission_conclusion_is_one_message_shared_by_the_run_and_the_thread() {
+        let hub = MissionHub::start().await;
+        let mut ready = reach_summary(&hub, 3).await;
+        let before = hub.detail(&ready.thread).await;
+        assert_eq!(before.thread.summary.status, ThreadStatus::Summarizing);
+        // Planning, one execution and the reserved conclusion consume the whole budget.
+        assert_eq!(before.thread.summary.used_turns, 3);
+        assert_eq!(before.thread.summary.max_turns, 3);
+        let pending = before.thread.summary.debate.as_ref().unwrap();
+        assert!(pending.summary_deadline_at.is_some());
+        assert!(pending.conclusion_message_id.is_none());
+        assert_eq!(
+            conclusion(&hub, &ready.thread).await.runs.len(),
+            1,
+            "exactly one conclusion run is reserved"
+        );
+
+        let output = conclusion_output();
+        finish_assignment(&mut ready.chair, &ready.moderator, &ready.run, &output).await;
+        let done = wait_for_mission_status(&hub, &ready.thread, ThreadStatus::Completed).await;
+        let info = done.thread.summary.debate.as_ref().unwrap();
+        assert!(!info.conclusion_fallback);
+        assert!(info.conclusion_message_id.is_some());
+        let pin = info.conclusion_message_id.clone().unwrap();
+        assert_eq!(done.thread.summary.used_turns, 3);
+        let row = conclusion(&hub, &ready.thread).await;
+        assert_eq!(row.pin.as_deref(), Some(pin.as_str()));
+        assert_eq!(row.pin_kind.as_deref(), Some("conclusion"));
+        assert!(!row.fallback);
+        assert_eq!(
+            row.runs,
+            vec![("succeeded".to_owned(), Some(pin.clone()), None)]
+        );
+        let message = done
+            .messages
+            .iter()
+            .find(|message| message.message_id == pin)
+            .unwrap();
+        assert!(message.body_md.starts_with("## Summary\nChecked the facts"));
+        assert!(message.body_md.contains("No disagreement"));
+        assert!(message.body_md.contains("Process approved"));
+        assert!(
+            done.messages
+                .iter()
+                .all(|message| !message.body_md.contains("nexus-conclude"))
+        );
+        assert_eq!(done.tasks[0].status, MissionTaskStatus::Done);
+        assert_eq!(hub.timer(&ready.thread).await.0, None);
+
+        // A duplicate delivery of the same result is acknowledged without a second conclusion.
+        finish_assignment(&mut ready.chair, &ready.moderator, &ready.run, &output).await;
+        let after = hub.detail(&ready.thread).await;
+        assert_eq!(after.messages.len(), done.messages.len());
+        assert_eq!(conclusion(&hub, &ready.thread).await.conclusion_messages, 1);
+        drop((ready.chair, ready.peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn unstructured_chair_conclusion_is_kept_as_a_hub_fallback() {
+        let hub = MissionHub::start().await;
+        let mut ready = reach_summary(&hub, 10).await;
+        let raw = "The checklist went fine, but this reply has no fenced block.";
+        finish_assignment(&mut ready.chair, &ready.moderator, &ready.run, raw).await;
+        let done = wait_for_mission_status(&hub, &ready.thread, ThreadStatus::Completed).await;
+        let info = done.thread.summary.debate.as_ref().unwrap();
+        assert!(info.conclusion_fallback);
+        let pin = info.conclusion_message_id.clone().unwrap();
+        let message = done
+            .messages
+            .iter()
+            .find(|message| message.message_id == pin)
+            .unwrap();
+        assert!(
+            message
+                .body_md
+                .starts_with("Warning: unstructured moderator response.")
+        );
+        assert!(message.body_md.ends_with(raw));
+        let row = conclusion(&hub, &ready.thread).await;
+        assert_eq!(row.runs, vec![("succeeded".to_owned(), Some(pin), None)]);
+        drop((ready.chair, ready.peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn disconnected_chair_gets_one_hub_fallback_conclusion() {
+        let hub = MissionHub::start().await;
+        let ready = reach_summary(&hub, 10).await;
+        drop(ready.chair);
+        let done = wait_for_mission_status(&hub, &ready.thread, ThreadStatus::Completed).await;
+        assert!(
+            done.thread
+                .summary
+                .debate
+                .as_ref()
+                .unwrap()
+                .conclusion_fallback
+        );
+        let row = conclusion(&hub, &ready.thread).await;
+        assert_eq!(row.pin_kind.as_deref(), Some("conclusion"));
+        assert!(row.fallback);
+        assert_eq!(row.conclusion_messages, 1);
+        assert_eq!(row.runs.len(), 1, "the used slot is never called again");
+        assert!(matches!(row.runs[0].0.as_str(), "failed" | "cancelled"));
+        assert!(row.runs[0].1.is_none());
+        let pin = row.pin.unwrap();
+        let message = done
+            .messages
+            .iter()
+            .find(|message| message.message_id == pin)
+            .unwrap();
+        assert!(
+            message
+                .body_md
+                .starts_with("Warning: moderator unavailable")
+        );
+        assert!(
+            message
+                .body_md
+                .contains("1 of 1 checklist tasks are complete.")
+        );
+        assert!(message.body_md.contains("- [done] Check inputs"));
+        drop(ready.peer);
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn conclusion_slot_overrun_falls_back_and_discards_the_late_answer() {
+        let hub = MissionHub::start().await;
+        let mut ready = reach_summary(&hub, 10).await;
+        write_thread(&hub, &ready.thread, "updated_at='2000-01-01T00:00:00.000Z'").await;
+        let done = wait_for_mission_status(&hub, &ready.thread, ThreadStatus::Completed).await;
+        assert!(
+            done.thread
+                .summary
+                .debate
+                .as_ref()
+                .unwrap()
+                .conclusion_fallback
+        );
+        expect_late_result_rejected(&mut ready.chair, &ready.moderator, &ready.run).await;
+        let row = conclusion(&hub, &ready.thread).await;
+        assert!(row.fallback);
+        assert_eq!(
+            row.runs,
+            vec![("cancelled".to_owned(), None, Some("timeout".to_owned()))]
+        );
+        let after = hub.detail(&ready.thread).await;
+        assert_eq!(after.messages.len(), done.messages.len());
+        assert!(
+            after
+                .messages
+                .iter()
+                .all(|message| !message.body_md.contains("Process approved"))
+        );
+        drop((ready.chair, ready.peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn deadline_during_summary_times_out_and_discards_the_late_conclusion() {
+        let hub = MissionHub::start().await;
+        let mut ready = reach_summary(&hub, 10).await;
+        write_thread(
+            &hub,
+            &ready.thread,
+            "deadline_at='2000-01-01T00:00:00.000Z'",
+        )
+        .await;
+        let timed_out = wait_for_mission_status(&hub, &ready.thread, ThreadStatus::TimedOut).await;
+        let info = timed_out.thread.summary.debate.as_ref().unwrap();
+        assert!(info.conclusion_message_id.is_none());
+        assert!(!info.conclusion_fallback);
+        expect_late_result_rejected(&mut ready.chair, &ready.moderator, &ready.run).await;
+        let row = conclusion(&hub, &ready.thread).await;
+        assert!(row.pin.is_none());
+        assert_eq!(row.conclusion_messages, 0);
+        assert_eq!(
+            row.runs,
+            vec![("cancelled".to_owned(), None, Some("timeout".to_owned()))]
+        );
+        let after = hub.detail(&ready.thread).await;
+        assert!(
+            after
+                .messages
+                .iter()
+                .any(|message| message.body_md.contains("reached its time limit"))
+        );
+        assert!(
+            after
+                .messages
+                .iter()
+                .all(|message| !message.body_md.contains("Process approved"))
+        );
+        drop((ready.chair, ready.peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn kill_switch_during_summary_cancels_without_a_fallback() {
+        let hub = MissionHub::start().await;
+        let ready = reach_summary(&hub, 10).await;
+        hub.state
+            .dispatch
+            .trigger_kill_switch(
+                &admin_actor(),
+                KillSwitchRequest {
+                    scope: KillSwitchScope::Room,
+                    room_id: Some("general".to_owned()),
+                    reason: None,
+                },
+            )
+            .await
+            .unwrap();
+        // Even a passed slot or deadline cannot turn the cancelled mission into a conclusion.
+        write_thread(&hub, &ready.thread, "updated_at='2000-01-01T00:00:00.000Z'").await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let cancelled = hub.detail(&ready.thread).await;
+        assert_eq!(cancelled.thread.summary.status, ThreadStatus::Cancelled);
+        // While the Kill Switch is on, no conclusion is accepted; afterwards a late one is discarded.
+        let path = format!("/threads/{}/conclude", ready.thread);
+        let late = json!({"summary_md":"Reviewed","conclusion_md":"Too late"});
+        expect_error(
+            hub.request(Method::POST, &path, &hub.admin, late.clone())
+                .await,
+            StatusCode::CONFLICT,
+            ErrorCode::ErrKillSwitchActive,
+        )
+        .await;
+        hub.state
+            .store
+            .write(|db| {
+                db.execute("UPDATE rooms SET kill_switch=0", [])
+                    .map_err(nexus_core::infra::store::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let discarded: ThreadSummary = hub
+            .request(Method::POST, &path, &hub.admin, late)
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(discarded.status, ThreadStatus::Cancelled);
+        assert!(discarded.debate.unwrap().conclusion_message_id.is_none());
+        let row = conclusion(&hub, &ready.thread).await;
+        assert!(row.pin.is_none());
+        assert_eq!(row.conclusion_messages, 0);
+        assert_eq!(row.runs.len(), 1);
+        assert_eq!(row.runs[0].0, "cancelled");
+        drop((ready.chair, ready.peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn rest_conclude_accepts_only_the_chair_in_summarizing_and_is_idempotent() {
+        let hub = MissionHub::start().await;
+        let (mut chair, moderator) = hub.connect("planner", true).await;
+        let (mut peer, worker) = hub.connect("peer", false).await;
+        let (thread, task) = plan_approved_task(&hub, &mut chair, &moderator, 10).await;
+        let path = format!("/threads/{thread}/conclude");
+        let body =
+            json!({"summary_md":"Checked","consensus_md":"Agreed","conclusion_md":"Ship it"});
+
+        // The mission is still executing, so no conclusion is accepted yet.
+        let run = expect_assignment(&mut peer, &task).await;
+        for token in [&hub.admin, &moderator.conn_token] {
+            expect_error(
+                hub.request(Method::POST, &path, token, body.clone()).await,
+                StatusCode::CONFLICT,
+                ErrorCode::ErrPlanLocked,
+            )
+            .await;
+        }
+        finish_assignment(
+            &mut peer,
+            &worker,
+            &run,
+            &task_result(&task, task.task_revision, "done"),
+        )
+        .await;
+        let summary_run = expect_summary(&mut chair, &thread).await;
+
+        let member = hub.other_member().await;
+        expect_error(
+            hub.request(Method::POST, &path, &member, body.clone())
+                .await,
+            StatusCode::FORBIDDEN,
+            ErrorCode::ErrForbiddenNotOwnerOrAdmin,
+        )
+        .await;
+        expect_error(
+            hub.request(Method::POST, &path, &worker.conn_token, body.clone())
+                .await,
+            StatusCode::FORBIDDEN,
+            ErrorCode::ErrNotLeader,
+        )
+        .await;
+        for incomplete in [json!({}), json!({"summary_md":"Checked"})] {
+            let response = hub
+                .request(Method::POST, &path, &moderator.conn_token, incomplete)
+                .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let error: ErrorEnvelope = response.json().await.unwrap();
+            assert_eq!(error.error.code, ErrorCode::ErrValidation);
+            assert!(error.error.message.contains("summary_md and conclusion_md"));
+            assert!(!error.error.message.contains("empty request"));
+        }
+        assert_eq!(
+            hub.detail(&thread).await.thread.summary.status,
+            ThreadStatus::Summarizing
+        );
+
+        let session_before = worker_session(&hub, "planner").await;
+        let first: ThreadSummary = hub
+            .request(Method::POST, &path, &moderator.conn_token, body.clone())
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(first.status, ThreadStatus::Completed);
+        let info = first.debate.as_ref().unwrap();
+        assert!(!info.conclusion_fallback);
+        let pin = info.conclusion_message_id.clone().unwrap();
+
+        // A repeated or competing submission returns the first committed conclusion.
+        let other = json!({"summary_md":"Other","conclusion_md":"Different"});
+        for (token, payload) in [(&moderator.conn_token, other.clone()), (&hub.admin, other)] {
+            let again: ThreadSummary = hub
+                .request(Method::POST, &path, token, payload)
+                .await
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(again.status, ThreadStatus::Completed);
+            assert_eq!(
+                again.debate.unwrap().conclusion_message_id.as_deref(),
+                Some(pin.as_str())
+            );
+        }
+        let row = conclusion(&hub, &thread).await;
+        assert_eq!(row.pin.as_deref(), Some(pin.as_str()));
+        assert_eq!(row.pin_kind.as_deref(), Some("conclusion"));
+        assert_eq!(row.conclusion_messages, 1);
+        // The chair's own run was never answered, so it is closed as cancelled, not succeeded.
+        assert_eq!(
+            row.runs,
+            vec![(
+                "cancelled".to_owned(),
+                None,
+                Some("mission_concluded".to_owned())
+            )]
+        );
+
+        // The daemon is told to stop the run it can no longer complete.
+        let WorkerServerFrame::DispatchCancel(cancel) = next_worker_frame(&mut chair).await else {
+            panic!("expected a dispatch.cancel for the conclusion run");
+        };
+        assert_eq!(cancel.run_id, summary_run.run_id);
+
+        // Its late answer, carrying new session state, is rejected and changes nothing.
+        let detail = hub.detail(&thread).await;
+        send_worker_frame(
+            &mut chair,
+            &WorkerClientFrame::RunCompleted(RunCompletedPayload {
+                run_id: summary_run.run_id.clone(),
+                conn_epoch: moderator.conn_epoch,
+                generation: summary_run.generation,
+                final_text: conclusion_output(),
+                reasoning_text: None,
+                session_handle: Some("late-session-handle".to_owned()),
+                usage: None,
+                context_pct: Some(77.0),
+                context_metric_kind: None,
+                request_handoff: false,
+            }),
+        )
+        .await;
+        loop {
+            match next_worker_frame(&mut chair).await {
+                WorkerServerFrame::Error(error) => {
+                    assert_eq!(error.code, ErrorCode::ErrRunCancelled);
+                    break;
+                }
+                WorkerServerFrame::RunAcked(ack) => {
+                    panic!("a late result must not be acknowledged: {ack:?}")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(worker_session(&hub, "planner").await, session_before);
+        assert_eq!(
+            hub.detail(&thread).await.messages.len(),
+            detail.messages.len()
+        );
+        assert_eq!(conclusion(&hub, &thread).await.conclusion_messages, 1);
+        let message = detail
+            .messages
+            .iter()
+            .find(|message| message.message_id == pin)
+            .unwrap();
+        assert!(message.body_md.contains("Ship it"));
+        assert_eq!(message.sender_id, "planner");
+        drop((chair, peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn human_conclusion_cancels_the_pending_chair_run() {
+        let hub = MissionHub::start().await;
+        let mut ready = reach_summary(&hub, 10).await;
+        let path = format!("/threads/{}/conclude", ready.thread);
+        let summary: ThreadSummary = hub
+            .request(
+                Method::POST,
+                &path,
+                &hub.admin,
+                json!({"summary_md":"Reviewed","conclusion_md":"Owner decision"}),
+            )
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(summary.status, ThreadStatus::Completed);
+        let row = conclusion(&hub, &ready.thread).await;
+        assert!(!row.fallback);
+        assert_eq!(
+            row.runs,
+            vec![(
+                "cancelled".to_owned(),
+                None,
+                Some("mission_concluded".to_owned())
+            )]
+        );
+        expect_late_result_rejected(&mut ready.chair, &ready.moderator, &ready.run).await;
+        let detail = hub.detail(&ready.thread).await;
+        let pin = row.pin.unwrap();
+        let message = detail
+            .messages
+            .iter()
+            .find(|message| message.message_id == pin)
+            .unwrap();
+        assert_eq!(message.sender_id, "admin");
+        assert!(message.body_md.contains("Owner decision"));
+        assert_eq!(conclusion(&hub, &ready.thread).await.conclusion_messages, 1);
+        drop((ready.chair, ready.peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn chair_without_a_daemon_connection_concludes_through_rest_or_falls_back() {
+        for chair_concludes in [true, false] {
+            let hub = MissionHub::start().await;
+            let (mut chair, moderator) = hub.connect("planner", true).await;
+            let (mut peer, worker) = hub.connect("peer", false).await;
+            let (thread, task) = plan_approved_task(&hub, &mut chair, &moderator, 10).await;
+            let run = expect_assignment(&mut peer, &task).await;
+            hub.state
+                .store
+                .write(|db| {
+                    db.execute(
+                        "UPDATE workers SET mode='mcp_only' WHERE worker_id='planner'",
+                        [],
+                    )
+                    .map_err(nexus_core::infra::store::map_sqlite_error)?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            finish_assignment(
+                &mut peer,
+                &worker,
+                &run,
+                &task_result(&task, task.task_revision, "done"),
+            )
+            .await;
+            let waiting = wait_for_mission_status(&hub, &thread, ThreadStatus::Summarizing).await;
+            // Nothing can be dispatched, but the reserved conclusion turn is still spent.
+            assert_eq!(waiting.thread.summary.used_turns, 3);
+            assert!(conclusion(&hub, &thread).await.runs.is_empty());
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            assert_eq!(
+                hub.detail(&thread).await.thread.summary.status,
+                ThreadStatus::Summarizing
+            );
+            if chair_concludes {
+                hub.request(
+                    Method::POST,
+                    &format!("/threads/{thread}/conclude"),
+                    &moderator.conn_token,
+                    json!({"summary_md":"Checked","conclusion_md":"Done over MCP"}),
+                )
+                .await
+                .error_for_status()
+                .unwrap();
+            } else {
+                write_thread(&hub, &thread, "updated_at='2000-01-01T00:00:00.000Z'").await;
+            }
+            let done = wait_for_mission_status(&hub, &thread, ThreadStatus::Completed).await;
+            assert_eq!(
+                done.thread.summary.debate.unwrap().conclusion_fallback,
+                !chair_concludes
+            );
+            assert!(conclusion(&hub, &thread).await.runs.is_empty());
+            drop((chair, peer));
+            hub.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn used_conclusion_slot_is_not_called_again_after_a_hub_restart() {
+        let hub = MissionHub::start().await;
+        let mut ready = reach_summary(&hub, 10).await;
+        let recovered = hub
+            .state
+            .store
+            .recover_on_boot(chrono::Utc::now())
+            .await
+            .unwrap();
+        assert!(recovered.cancelled_runs >= 1);
+        let done = wait_for_mission_status(&hub, &ready.thread, ThreadStatus::Completed).await;
+        assert!(
+            done.thread
+                .summary
+                .debate
+                .as_ref()
+                .unwrap()
+                .conclusion_fallback
+        );
+        let row = conclusion(&hub, &ready.thread).await;
+        assert_eq!(row.runs.len(), 1);
+        assert_eq!(row.runs[0].0, "cancelled");
+        assert_eq!(row.conclusion_messages, 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), ready.chair.next())
+                .await
+                .is_err(),
+            "the chair must not receive another conclusion call"
+        );
+        drop((ready.chair, ready.peer));
+        hub.finish().await;
+    }
+    async fn summary_run_id(hub: &MissionHub, thread: &str) -> String {
+        let id = thread.to_owned();
+        hub.state
+            .store
+            .read(move |db| {
+                db.query_row(
+                    "SELECT run_id FROM worker_runs WHERE thread_id=?1 AND mission_phase='summarizing'",
+                    [&id],
+                    |row| row.get(0),
+                )
+                .map_err(nexus_core::infra::store::map_sqlite_error)
+            })
+            .await
+            .unwrap()
+    }
+
+    /// Stops the background timers and waits for an in-flight tick to finish.
+    async fn pause_timers(hub: &MissionHub) {
+        hub.state.orchestrator.pause_timers_for_test(true);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+
+    const PAST_DEADLINE: &str = "deadline_at='2000-01-01T00:00:00.000Z'";
+    const PAST_SLOT: &str = "updated_at='2000-01-01T00:00:00.000Z'";
+
+    #[tokio::test]
+    async fn receive_guard_rejects_a_late_conclusion_while_the_run_is_still_running() {
+        for (expired, outcome) in [
+            (PAST_DEADLINE, ThreadStatus::TimedOut),
+            (PAST_SLOT, ThreadStatus::Completed),
+        ] {
+            let hub = MissionHub::start().await;
+            let mut ready = reach_summary(&hub, 10).await;
+            pause_timers(&hub).await;
+            write_thread(&hub, &ready.thread, expired).await;
+            expect_late_result_rejected(&mut ready.chair, &ready.moderator, &ready.run).await;
+            // Only the guard acted: the timer has not touched the run or the thread.
+            let row = conclusion(&hub, &ready.thread).await;
+            assert_eq!(row.runs, vec![("running".to_owned(), None, None)]);
+            assert!(row.pin.is_none());
+            assert_eq!(row.conclusion_messages, 0);
+            assert_eq!(
+                hub.detail(&ready.thread).await.thread.summary.status,
+                ThreadStatus::Summarizing
+            );
+            hub.state.orchestrator.pause_timers_for_test(false);
+            wait_for_mission_status(&hub, &ready.thread, outcome).await;
+            drop((ready.chair, ready.peer));
+            hub.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn send_guard_never_dispatches_an_expired_conclusion_run() {
+        for (expired, outcome) in [
+            (PAST_DEADLINE, ThreadStatus::TimedOut),
+            (PAST_SLOT, ThreadStatus::Completed),
+        ] {
+            let hub = MissionHub::start().await;
+            let (mut chair, moderator) = hub.connect("planner", true).await;
+            let (mut peer, worker) = hub.connect("peer", false).await;
+            let (thread, task) = plan_approved_task(&hub, &mut chair, &moderator, 10).await;
+            let assignment = expect_assignment(&mut peer, &task).await;
+            // Keep the chair busy so the conclusion run waits in the queue.
+            hub.request(
+                Method::POST,
+                "/rooms/general/messages",
+                &hub.admin,
+                json!({"body_md":"@planner Keep the chair busy"}),
+            )
+            .await
+            .error_for_status()
+            .unwrap();
+            let WorkerServerFrame::DispatchRequest(ordinary) = next_worker_frame(&mut chair).await
+            else {
+                panic!("expected the ordinary run");
+            };
+            finish_assignment(
+                &mut peer,
+                &worker,
+                &assignment,
+                &task_result(&task, task.task_revision, "done"),
+            )
+            .await;
+            wait_for_mission_status(&hub, &thread, ThreadStatus::Summarizing).await;
+            assert_eq!(
+                conclusion(&hub, &thread).await.runs,
+                vec![("queued".to_owned(), None, None)]
+            );
+
+            pause_timers(&hub).await;
+            write_thread(&hub, &thread, expired).await;
+            finish_assignment(&mut chair, &moderator, &ordinary, "Ordinary work is done.").await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(500), chair.next())
+                    .await
+                    .is_err(),
+                "an expired conclusion run must not be sent"
+            );
+            let run = summary_run_id(&hub, &thread).await;
+            assert_eq!(
+                hub.state
+                    .worker
+                    .dispatch_queued_run("planner", &run)
+                    .await
+                    .unwrap(),
+                nexus_core::service::dispatch::DispatchStartOutcome::SkippedNotQueued
+            );
+            assert_eq!(
+                conclusion(&hub, &thread).await.runs,
+                vec![("queued".to_owned(), None, None)]
+            );
+            hub.state.orchestrator.pause_timers_for_test(false);
+            wait_for_mission_status(&hub, &thread, outcome).await;
+            assert_eq!(conclusion(&hub, &thread).await.runs[0].0, "cancelled");
+            drop((chair, peer));
+            hub.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn kill_switch_flag_blocks_rest_conclusion_but_not_the_deadline() {
+        let hub = MissionHub::start().await;
+        let ready = reach_summary(&hub, 10).await;
+        hub.state
+            .store
+            .write(|db| {
+                db.execute("UPDATE rooms SET kill_switch=1 WHERE room_id='general'", [])
+                    .map_err(nexus_core::infra::store::map_sqlite_error)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let path = format!("/threads/{}/conclude", ready.thread);
+        for token in [&hub.admin, &ready.moderator.conn_token] {
+            expect_error(
+                hub.request(
+                    Method::POST,
+                    &path,
+                    token,
+                    json!({"summary_md":"Reviewed","conclusion_md":"Too late"}),
+                )
+                .await,
+                StatusCode::CONFLICT,
+                ErrorCode::ErrKillSwitchActive,
+            )
+            .await;
+        }
+        // The Kill Switch suppresses the fallback, so the slot alone cannot end the mission.
+        write_thread(&hub, &ready.thread, PAST_SLOT).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(
+            hub.detail(&ready.thread).await.thread.summary.status,
+            ThreadStatus::Summarizing
+        );
+        // The absolute deadline still ends it.
+        write_thread(&hub, &ready.thread, PAST_DEADLINE).await;
+        wait_for_mission_status(&hub, &ready.thread, ThreadStatus::TimedOut).await;
+        drop((ready.chair, ready.peer));
+        hub.finish().await;
+    }
+
+    /// The hub's committed session state for `worker`: `(session handle, turns in generation)`.
+    async fn worker_session(hub: &MissionHub, worker: &str) -> (Option<String>, i64) {
+        let worker = worker.to_owned();
+        hub.state
+            .store
+            .read(move |db| {
+                db.query_row(
+                    "SELECT active_session_handle, turn_count_in_gen FROM workers WHERE worker_id=?1",
+                    [&worker],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(nexus_core::infra::store::map_sqlite_error)
+            })
+            .await
+            .unwrap()
+    }
+
+    /// Completes the last task while the chair is disconnected, so the mission enters
+    /// `summarizing` without a dispatchable chair, then lets the timer run for a while.
+    async fn summary_without_chair(hub: &MissionHub) -> (String, WorkerSocket) {
+        let (mut chair, moderator) = hub.connect("planner", true).await;
+        let (mut peer, worker) = hub.connect("peer", false).await;
+        let (thread, task) = plan_approved_task(hub, &mut chair, &moderator, 10).await;
+        let run = expect_assignment(&mut peer, &task).await;
+        pause_timers(hub).await;
+        drop(chair);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let offline: bool = hub
+                    .state
+                    .store
+                    .read(|db| {
+                        db.query_row(
+                            "SELECT status='offline' FROM workers WHERE worker_id='planner'",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .map_err(nexus_core::infra::store::map_sqlite_error)
+                    })
+                    .await
+                    .unwrap();
+                if offline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the chair must be detected as offline");
+        finish_assignment(
+            &mut peer,
+            &worker,
+            &run,
+            &task_result(&task, task.task_revision, "done"),
+        )
+        .await;
+        let waiting = wait_for_mission_status(hub, &thread, ThreadStatus::Summarizing).await;
+        // The reserved turn is spent on entry even though no run could be reserved.
+        assert_eq!(waiting.thread.summary.used_turns, 3);
+        assert!(conclusion(hub, &thread).await.runs.is_empty());
+        hub.state.orchestrator.pause_timers_for_test(false);
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(
+            hub.detail(&thread).await.thread.summary.status,
+            ThreadStatus::Summarizing,
+            "an absent chair gets the slot, not an immediate fallback"
+        );
+        assert!(conclusion(hub, &thread).await.runs.is_empty());
+        (thread, peer)
+    }
+
+    #[tokio::test]
+    async fn chair_reconnecting_within_the_slot_receives_and_pins_the_conclusion() {
+        let hub = MissionHub::start().await;
+        let (thread, peer) = summary_without_chair(&hub).await;
+        let (mut chair, registration) = hub.connect("planner", true).await;
+        let run = expect_summary(&mut chair, &thread).await;
+        finish_assignment(&mut chair, &registration, &run, &conclusion_output()).await;
+        let done = wait_for_mission_status(&hub, &thread, ThreadStatus::Completed).await;
+        let info = done.thread.summary.debate.as_ref().unwrap();
+        assert!(!info.conclusion_fallback);
+        let pin = info.conclusion_message_id.clone().unwrap();
+        assert_eq!(done.thread.summary.used_turns, 3);
+        let row = conclusion(&hub, &thread).await;
+        assert_eq!(row.runs, vec![("succeeded".to_owned(), Some(pin), None)]);
+        assert_eq!(row.conclusion_messages, 1);
+        drop((chair, peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn owner_concludes_within_the_slot_while_the_chair_is_away() {
+        let hub = MissionHub::start().await;
+        let (thread, peer) = summary_without_chair(&hub).await;
+        let summary: ThreadSummary = hub
+            .request(
+                Method::POST,
+                &format!("/threads/{thread}/conclude"),
+                &hub.admin,
+                json!({"summary_md":"Reviewed","conclusion_md":"Owner decision"}),
+            )
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(summary.status, ThreadStatus::Completed);
+        assert!(!summary.debate.as_ref().unwrap().conclusion_fallback);
+        let row = conclusion(&hub, &thread).await;
+        assert_eq!(row.pin_kind.as_deref(), Some("conclusion"));
+        assert!(row.runs.is_empty());
+        assert_eq!(row.conclusion_messages, 1);
+        drop(peer);
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn chair_that_never_returns_ends_in_the_hub_fallback_at_the_slot_end() {
+        let hub = MissionHub::start().await;
+        let (thread, peer) = summary_without_chair(&hub).await;
+        write_thread(&hub, &thread, PAST_SLOT).await;
+        let done = wait_for_mission_status(&hub, &thread, ThreadStatus::Completed).await;
+        assert!(
+            done.thread
+                .summary
+                .debate
+                .as_ref()
+                .unwrap()
+                .conclusion_fallback
+        );
+        let row = conclusion(&hub, &thread).await;
+        assert!(row.runs.is_empty());
+        assert_eq!(row.conclusion_messages, 1);
+        drop(peer);
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn late_conclusion_response_does_not_depend_on_timer_ordering() {
+        let mut outcomes = Vec::new();
+        for request_first in [true, false] {
+            let hub = MissionHub::start().await;
+            let ready = reach_summary(&hub, 10).await;
+            if request_first {
+                pause_timers(&hub).await;
+            }
+            write_thread(&hub, &ready.thread, PAST_DEADLINE).await;
+            if !request_first {
+                wait_for_mission_status(&hub, &ready.thread, ThreadStatus::TimedOut).await;
+            }
+            let path = format!("/threads/{}/conclude", ready.thread);
+            let mut responses = Vec::new();
+            for token in [&ready.moderator.conn_token, &hub.admin] {
+                let summary: ThreadSummary = hub
+                    .request(
+                        Method::POST,
+                        &path,
+                        token,
+                        json!({"summary_md":"Reviewed","conclusion_md":"Too late"}),
+                    )
+                    .await
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                let info = summary.debate.unwrap();
+                responses.push((
+                    summary.status,
+                    info.conclusion_message_id,
+                    info.conclusion_fallback,
+                ));
+            }
+            hub.state.orchestrator.pause_timers_for_test(false);
+            let row = conclusion(&hub, &ready.thread).await;
+            assert!(row.pin.is_none());
+            assert_eq!(row.conclusion_messages, 0);
+            outcomes.push(responses);
+            drop((ready.chair, ready.peer));
+            hub.finish().await;
+        }
+        assert_eq!(outcomes[0], outcomes[1]);
+        assert_eq!(outcomes[0], vec![(ThreadStatus::TimedOut, None, false); 2]);
+    }
+
+    #[tokio::test]
+    async fn failed_chair_run_falls_back_to_the_hub_report() {
+        let hub = MissionHub::start().await;
+        let mut ready = reach_summary(&hub, 10).await;
+        send_worker_frame(
+            &mut ready.chair,
+            &WorkerClientFrame::RunFailed {
+                run_id: ready.run.run_id.clone(),
+                conn_epoch: ready.moderator.conn_epoch,
+                generation: ready.run.generation,
+                error_message: "adapter crashed".to_owned(),
+            },
+        )
+        .await;
+        let done = wait_for_mission_status(&hub, &ready.thread, ThreadStatus::Completed).await;
+        assert!(
+            done.thread
+                .summary
+                .debate
+                .as_ref()
+                .unwrap()
+                .conclusion_fallback
+        );
+        let row = conclusion(&hub, &ready.thread).await;
+        assert_eq!(row.runs.len(), 1);
+        assert_eq!(row.runs[0].0, "failed");
+        assert_eq!(row.conclusion_messages, 1);
+        let pin = row.pin.unwrap();
+        let message = done
+            .messages
+            .iter()
+            .find(|message| message.message_id == pin)
+            .unwrap();
+        assert!(
+            message
+                .body_md
+                .contains("1 of 1 checklist tasks are complete.")
+        );
+        drop((ready.chair, ready.peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn failed_chair_run_outranks_a_conclusion_regardless_of_timer_ordering() {
+        let mut outcomes = Vec::new();
+        for request_first in [true, false] {
+            let hub = MissionHub::start().await;
+            let mut ready = reach_summary(&hub, 10).await;
+            if request_first {
+                pause_timers(&hub).await;
+            }
+            send_worker_frame(
+                &mut ready.chair,
+                &WorkerClientFrame::RunFailed {
+                    run_id: ready.run.run_id.clone(),
+                    conn_epoch: ready.moderator.conn_epoch,
+                    generation: ready.run.generation,
+                    error_message: "adapter crashed".to_owned(),
+                },
+            )
+            .await;
+            if request_first {
+                // The failure is recorded while the timer cannot observe it.
+                for _ in 0..200 {
+                    if conclusion(&hub, &ready.thread).await.runs[0].0 == "failed" {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(conclusion(&hub, &ready.thread).await.runs[0].0, "failed");
+            } else {
+                wait_for_mission_status(&hub, &ready.thread, ThreadStatus::Completed).await;
+            }
+            let summary: ThreadSummary = hub
+                .request(
+                    Method::POST,
+                    &format!("/threads/{}/conclude", ready.thread),
+                    &hub.admin,
+                    json!({"summary_md":"Reviewed","conclusion_md":"Owner decision"}),
+                )
+                .await
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            hub.state.orchestrator.pause_timers_for_test(false);
+            let row = conclusion(&hub, &ready.thread).await;
+            assert_eq!(row.conclusion_messages, 1);
+            let pin = row.pin.unwrap();
+            let sender: String = {
+                let pin = pin.clone();
+                hub.state
+                    .store
+                    .read(move |db| {
+                        db.query_row(
+                            "SELECT sender_type FROM messages WHERE message_id=?1",
+                            [pin],
+                            |r| r.get(0),
+                        )
+                        .map_err(nexus_core::infra::store::map_sqlite_error)
+                    })
+                    .await
+                    .unwrap()
+            };
+            outcomes.push((
+                summary.status,
+                summary.debate.unwrap().conclusion_fallback,
+                sender,
+            ));
+            drop((ready.chair, ready.peer));
+            hub.finish().await;
+        }
+        assert_eq!(outcomes[0], outcomes[1]);
+        assert_eq!(
+            outcomes[0],
+            (ThreadStatus::Completed, true, "system".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn blank_conclusion_fields_are_rejected_even_after_the_mission_ended() {
+        let hub = MissionHub::start().await;
+        let ready = reach_summary(&hub, 10).await;
+        write_thread(&hub, &ready.thread, PAST_DEADLINE).await;
+        wait_for_mission_status(&hub, &ready.thread, ThreadStatus::TimedOut).await;
+        let path = format!("/threads/{}/conclude", ready.thread);
+        for body in [
+            json!({"summary_md":"  ","conclusion_md":"Decision"}),
+            json!({"summary_md":"Reviewed","conclusion_md":"\n"}),
+        ] {
+            let response = hub.request(Method::POST, &path, &hub.admin, body).await;
+            expect_error(response, StatusCode::BAD_REQUEST, ErrorCode::ErrValidation).await;
+        }
+        drop((ready.chair, ready.peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn empty_chair_reply_becomes_the_hub_progress_report() {
+        let hub = MissionHub::start().await;
+        let mut ready = reach_summary(&hub, 10).await;
+        finish_assignment(&mut ready.chair, &ready.moderator, &ready.run, "  \n").await;
+        let done = wait_for_mission_status(&hub, &ready.thread, ThreadStatus::Completed).await;
+        assert!(
+            done.thread
+                .summary
+                .debate
+                .as_ref()
+                .unwrap()
+                .conclusion_fallback
+        );
+        let pin = conclusion(&hub, &ready.thread).await.pin.unwrap();
+        let message = done
+            .messages
+            .iter()
+            .find(|message| message.message_id == pin)
+            .unwrap();
+        assert!(message.body_md.contains("returned an empty response"));
+        assert!(message.body_md.contains("- [done] Check inputs"));
+        assert!(!message.body_md.contains("unstructured"));
+        drop((ready.chair, ready.peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn member_who_created_the_mission_may_conclude_it() {
+        let hub = MissionHub::start().await;
+        let member = hub.other_member().await;
+        let (mut chair, moderator) = hub.connect("planner", true).await;
+        let (mut peer, worker) = hub.connect("peer", false).await;
+        let created = expect_create(
+            hub.request(
+                Method::POST,
+                "/rooms/general/threads",
+                &member,
+                json!({
+                    "kind": "mission",
+                    "prompt_md": "Audit the proposed process",
+                    "completion_criteria": "List risks",
+                    "moderator_id": "planner",
+                    "moderator_type": "worker",
+                    "participant_worker_ids": ["planner", "peer"],
+                    "max_turns": 10,
+                    "time_limit_sec": 120,
+                    "require_plan_approval": true,
+                }),
+            )
+            .await,
+        )
+        .await;
+        let thread = created.thread.summary.thread_id;
+        let planning = expect_planning(&mut chair, &thread).await;
+        finish_plan(&mut chair, &moderator, &planning, &valid_plan(None)).await;
+        let planned = hub.detail(&thread).await;
+        hub.request(
+            Method::POST,
+            &format!("/threads/{thread}/approve"),
+            &member,
+            json!({"action": "approve", "expected_plan_version": planned.thread.summary.plan_version}),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        let task = planned.tasks[0].clone();
+        let run = expect_assignment(&mut peer, &task).await;
+        finish_assignment(
+            &mut peer,
+            &worker,
+            &run,
+            &task_result(&task, task.task_revision, "done"),
+        )
+        .await;
+        expect_summary(&mut chair, &thread).await;
+        let summary: ThreadSummary = hub
+            .request(
+                Method::POST,
+                &format!("/threads/{thread}/conclude"),
+                &member,
+                json!({"summary_md":"Reviewed","conclusion_md":"Owner decision"}),
+            )
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(summary.status, ThreadStatus::Completed);
+        let pin = summary.debate.unwrap().conclusion_message_id.unwrap();
+        let detail = hub.detail(&thread).await;
+        let message = detail
+            .messages
+            .iter()
+            .find(|message| message.message_id == pin)
+            .unwrap();
+        assert_eq!(message.sender_id, "other-member");
+        drop((chair, peer));
+        hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mission_summary_exposes_no_debate_round_fields() {
+        let hub = MissionHub::start().await;
+        let ready = reach_summary(&hub, 10).await;
+        let raw: Value = hub
+            .client
+            .get(format!("{}/threads/{}", hub.base, ready.thread))
+            .bearer_auth(hub.admin.expose())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let thread = &raw["thread"];
+        assert!(thread.get("current_round").is_none());
+        assert!(thread.get("max_rounds").is_none());
+        assert!(thread["summary_deadline_at"].is_string());
+        assert!(thread["deadline_at"].is_string());
+        drop((ready.chair, ready.peer));
+        hub.finish().await;
+    }
+}
+
 #[tokio::test]
 async fn blind_parallel_ask_keeps_failures_private_and_publishes_committed_terminal_events() {
     let dir = make_temp_nexus_dir("dot-nexus-ask-terminal");
@@ -376,8 +4109,10 @@ async fn human_chair_can_end_rounds_and_pin_a_single_conclusion() {
     let created:nexus_protocol::CreateThreadResponse=post(&format!("{base}/api/v1/rooms/general/threads"))
         .json(&serde_json::json!({"kind":"debate","prompt_md":"Choose","participant_worker_ids":["offline-a","offline-b"]}))
         .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
-    let config = created.thread.summary.debate.unwrap();
-    assert_eq!((config.max_rounds, config.time_limit_sec), (3, 300));
+    let config = created.thread.summary.debate.as_ref().unwrap();
+    assert_eq!((config.max_rounds, config.time_limit_sec), (Some(3), 300));
+    let shape = serde_json::to_value(&created.thread.summary).unwrap();
+    assert!(shape.get("max_rounds").is_some() && shape.get("current_round").is_some());
     let id = created.thread.summary.thread_id;
     let url = format!("{base}/api/v1/threads/{id}/conclude");
     let member: nexus_protocol::HumanWithTokenResponse = post(&format!("{base}/api/v1/admin/humans"))
@@ -522,7 +4257,10 @@ async fn debate_shares_rounds_and_reserves_exactly_one_moderator_call() {
             .await
             .unwrap();
         let id = created.thread.summary.thread_id;
-        assert_eq!(created.thread.summary.debate.unwrap().current_round, 1);
+        assert_eq!(
+            created.thread.summary.debate.unwrap().current_round,
+            Some(1)
+        );
         let url = format!("{base}/api/v1/threads/{id}");
         let denied = client
             .post(format!("{url}/conclude"))
@@ -701,7 +4439,7 @@ async fn debate_mcp_participant_continues_after_peer_disconnects() {
             .read_thread(&admin_actor(), &id)
             .await
             .unwrap();
-        if detail.thread.summary.debate.unwrap().current_round == 2 {
+        if detail.thread.summary.debate.unwrap().current_round == Some(2) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;

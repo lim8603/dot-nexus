@@ -14,9 +14,10 @@ use nexus_protocol::ws::{
     WorkerServerFrame,
 };
 use nexus_protocol::{
-    AdapterKind, ContextMetricKind, ErrorCode, HandoffTriggerKind, HumanRole, LeaderType,
-    PostMessageRequest, SecretToken, SetRoomLeaderRequest, TriggerHandoffRequest,
-    TriggerHandoffResponse, WorkerMode, WorkerStatus, new_uuid_v7,
+    AdapterKind, ContextMetricKind, CreateThreadResponse, ErrorCode, ErrorEnvelope, ExecutionMode,
+    HandoffTriggerKind, HumanRole, LeaderType, PostMessageRequest, SecretToken,
+    SetRoomLeaderRequest, TriggerHandoffRequest, TriggerHandoffResponse, WorkerMode, WorkerStatus,
+    new_uuid_v7,
 };
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -155,6 +156,173 @@ async fn connect_and_register(
         WorkerServerFrame::Registered(reg) => (ws, reg),
         other => panic!("expected worker.registered, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn mission_planning_and_context_handoff_reservations_are_mutually_exclusive() {
+    let data_dir = make_temp_nexus_dir("dnx-handoff-planning");
+    let (state, http_base, ws_url, admin_tok, worker_tok, shutdown, handle) =
+        start_test_hub(data_dir.clone()).await;
+    let admin_tok = admin_tok.expect("admin token");
+    let worker_tok = worker_tok.expect("worker token");
+    let (mut planner, planner_reg) = connect_and_register(
+        &ws_url,
+        &worker_tok,
+        sample_register("planner", WorkerMode::Daemon),
+    )
+    .await;
+    let (leader, leader_reg) = connect_and_register(
+        &ws_url,
+        &worker_tok,
+        sample_register("leader", WorkerMode::Daemon),
+    )
+    .await;
+    state
+        .room
+        .set_room_leader(
+            &admin_actor(),
+            "general",
+            SetRoomLeaderRequest {
+                leader_type: LeaderType::Worker,
+                leader_id: Some("leader".to_owned()),
+                reason: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let client = reqwest::Client::new();
+    let trigger_handoff = |token: &SecretToken| {
+        client
+            .post(format!("{http_base}/api/v1/workers/planner/handoff"))
+            .bearer_auth(token.expose())
+            .json(&TriggerHandoffRequest::default())
+            .send()
+    };
+    let create_mission = || {
+        client
+            .post(format!("{http_base}/api/v1/rooms/general/threads"))
+            .bearer_auth(admin_tok.expose())
+            .json(&serde_json::json!({
+                "kind": "mission", "prompt_md": "Plan the work",
+                "moderator_id": "planner", "participant_worker_ids": ["planner"]
+            }))
+            .send()
+    };
+
+    let handoff = trigger_handoff(&admin_tok).await.unwrap();
+    assert_eq!(handoff.status(), reqwest::StatusCode::ACCEPTED);
+    let handoff: TriggerHandoffResponse = handoff.json().await.unwrap();
+    assert!(matches!(next_worker_frame(&mut planner).await,
+        WorkerServerFrame::HandoffTrigger { handoff_id, .. } if handoff_id == handoff.handoff_id));
+    let conflict = create_mission().await.unwrap();
+    assert_eq!(conflict.status(), reqwest::StatusCode::CONFLICT);
+    let error: ErrorEnvelope = conflict.json().await.unwrap();
+    assert_eq!(error.error.code, ErrorCode::ErrHandoffConflict);
+    send_worker_frame(
+        &mut planner,
+        &WorkerClientFrame::HandoffFailed {
+            handoff_id: handoff.handoff_id.clone(),
+            conn_epoch: planner_reg.conn_epoch,
+            from_generation: planner_reg.active_generation,
+            error_message: "Test releases the handoff reservation".to_owned(),
+        },
+    )
+    .await;
+    assert!(matches!(next_worker_frame(&mut planner).await,
+        WorkerServerFrame::HandoffFailedAcked { handoff_id } if handoff_id == handoff.handoff_id));
+
+    state
+        .room
+        .post_message(
+            &admin_actor(),
+            "general",
+            PostMessageRequest {
+                body_md: "@planner Do the current task first".to_owned(),
+                thread_id: None,
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let WorkerServerFrame::DispatchRequest(current) = next_worker_frame(&mut planner).await else {
+        panic!("expected current task dispatch");
+    };
+    let mission = create_mission().await.unwrap();
+    assert_eq!(mission.status(), reqwest::StatusCode::CREATED);
+    let mission: CreateThreadResponse = mission.json().await.unwrap();
+    let mission_id = mission.thread.summary.thread_id;
+
+    for token in [&admin_tok, &leader_reg.conn_token] {
+        let response = trigger_handoff(token).await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+        let error: ErrorEnvelope = response.json().await.unwrap();
+        assert_eq!(error.error.code, ErrorCode::ErrPlanLocked);
+    }
+
+    let completed = |run_id: String, final_text: &str, request_handoff| {
+        WorkerClientFrame::RunCompleted(RunCompletedPayload {
+            run_id,
+            conn_epoch: planner_reg.conn_epoch,
+            generation: planner_reg.active_generation,
+            final_text: final_text.to_owned(),
+            reasoning_text: None,
+            session_handle: None,
+            usage: None,
+            context_pct: None,
+            context_metric_kind: None,
+            request_handoff,
+        })
+    };
+    send_worker_frame(
+        &mut planner,
+        &completed(current.run_id.clone(), "Current task done", true),
+    )
+    .await;
+    let mut plan = None;
+    let mut saw_ack = false;
+    for _ in 0..2 {
+        match next_worker_frame(&mut planner).await {
+            WorkerServerFrame::DispatchRequest(req) => plan = Some(req),
+            WorkerServerFrame::RunAcked(ack) if ack.run_id == current.run_id => saw_ack = true,
+            other => panic!("expected planning dispatch or current task ACK, got {other:?}"),
+        }
+    }
+    assert!(saw_ack);
+    let plan = plan.expect("queued mission planning should dispatch before any handoff");
+    assert_eq!(plan.thread_id.as_deref(), Some(mission_id.as_str()));
+    assert_eq!(plan.execution_mode, ExecutionMode::ReadOnlyPlan);
+
+    for token in [&admin_tok, &leader_reg.conn_token] {
+        let response = trigger_handoff(token).await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+        let error: ErrorEnvelope = response.json().await.unwrap();
+        assert_eq!(error.error.code, ErrorCode::ErrPlanLocked);
+    }
+
+    send_worker_frame(
+        &mut planner,
+        &completed(
+            plan.run_id.clone(),
+            "```nexus-plan\n{\"tasks\":[{\"title\":\"Do work\"}]}\n```",
+            false,
+        ),
+    )
+    .await;
+    assert!(matches!(next_worker_frame(&mut planner).await,
+        WorkerServerFrame::RunAcked(ack) if ack.run_id == plan.run_id));
+    let recovered = trigger_handoff(&leader_reg.conn_token).await.unwrap();
+    assert_eq!(recovered.status(), reqwest::StatusCode::ACCEPTED);
+    assert!(matches!(
+        next_worker_frame(&mut planner).await,
+        WorkerServerFrame::HandoffTrigger { .. }
+    ));
+
+    drop(planner);
+    drop(leader);
+    shutdown.cancel();
+    let _ = handle.await;
+    let _ = std::fs::remove_dir_all(&data_dir);
 }
 
 #[tokio::test]

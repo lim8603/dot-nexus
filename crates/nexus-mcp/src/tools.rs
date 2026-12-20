@@ -9,10 +9,12 @@ use std::time::{Duration, SystemTime};
 use nexus_protocol::mcp::{McpMilestoneGate, McpToolDefinition};
 use nexus_protocol::{
     AcquireLockRequest, AcquireLockResponse, CancelLockWaitResponse, ConfirmLockDeliveryRequest,
-    ConfirmLockDeliveryResponse, ConfirmLockStage, DomainError, ErrorCode, LeaderType,
-    LockListResponse, MessageDto, MessageListResponse, PostMessageRequest, ReleaseLockRequest,
+    ConfirmLockDeliveryResponse, ConfirmLockStage, CreateMissionTaskRequest, DomainError,
+    ErrorCode, LeaderType, LockListResponse, MessageDto, MessageListResponse,
+    MissionTaskMutationResponse, MissionTaskStatus, PostMessageRequest, ReleaseLockRequest,
     ReleaseLockResponse, RenewLockRequest, ResourceLockDto, RoomListResponse, RoomSummary,
-    SecretToken, ThreadStatus, TransferLeaderRequest, WorkerListResponse, new_uuid_v7,
+    SecretToken, ThreadStatus, ThreadSummary, TransferLeaderRequest, UpdateMissionTaskRequest,
+    WorkerListResponse, new_uuid_v7,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1572,6 +1574,44 @@ pub(crate) fn build_tool_registry(gate: McpMilestoneGate) -> Result<McpToolRegis
             }),
         })?;
     }
+    if gate >= McpMilestoneGate::V0_2MissionTasks {
+        registry.register(McpToolDefinition {
+            name: "upsert_mission_task".to_owned(),
+            description: "Create or edit a checklist task as the mission moderator. A done report requires a successful run for the current task revision.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "thread_id": { "type": "string", "minLength": 1 },
+                    "task_id": { "type": "string", "minLength": 1 },
+                    "title": { "type": "string", "minLength": 1, "maxLength": MAX_POST_BODY_BYTES },
+                    "description": { "type": "string", "maxLength": MAX_POST_BODY_BYTES },
+                    "assignee_worker_id": { "type": ["string", "null"] },
+                    "status": { "type": "string", "enum": ["todo", "in_progress", "done", "blocked", "cancelled"] },
+                    "result_message_id": { "type": ["string", "null"] },
+                    "completed_run_id": { "type": "string", "minLength": 1 }
+                },
+                "required": ["thread_id", "title"],
+                "additionalProperties": false
+            }),
+        })?;
+    }
+    if gate >= McpMilestoneGate::V0_2Orchestration {
+        registry.register(McpToolDefinition {
+            name: "conclude_thread".to_owned(),
+            description: "Submit the structured conclusion of a summarizing mission or debate as its moderator.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "thread_id": { "type": "string", "minLength": 1 },
+                    "summary_md": { "type": "string", "minLength": 1, "maxLength": MAX_POST_BODY_BYTES },
+                    "consensus_md": { "type": "string", "maxLength": MAX_POST_BODY_BYTES },
+                    "conclusion_md": { "type": "string", "minLength": 1, "maxLength": MAX_POST_BODY_BYTES }
+                },
+                "required": ["thread_id", "summary_md", "conclusion_md"],
+                "additionalProperties": false
+            }),
+        })?;
+    }
     Ok(registry)
 }
 
@@ -1758,6 +1798,38 @@ struct ReadThreadArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct UpsertMissionTaskArgs {
+    thread_id: String,
+    task_id: Option<String>,
+    title: String,
+    description: Option<String>,
+    #[serde(default, deserialize_with = "explicit_nullable_field")]
+    assignee_worker_id: Option<Option<String>>,
+    status: Option<MissionTaskStatus>,
+    #[serde(default, deserialize_with = "explicit_nullable_field")]
+    result_message_id: Option<Option<String>>,
+    completed_run_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConcludeThreadArgs {
+    thread_id: String,
+    summary_md: String,
+    consensus_md: Option<String>,
+    conclusion_md: String,
+}
+
+fn explicit_nullable_field<'de, D, T>(input: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(input).map(Some)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct AcquireLockArgs {
     resource: String,
     #[serde(default)]
@@ -1918,6 +1990,45 @@ pub(crate) fn parse_and_validate_tool_call(
                 .map_err(|err| ToolExecError::InvalidParams(err.message))?;
             Ok(ValidatedToolCall::ReadThread(args.thread_id))
         }
+        "upsert_mission_task" => {
+            let args: UpsertMissionTaskArgs = parse_args(raw_args)?;
+            validate_path_segment(&args.thread_id)
+                .map_err(|err| ToolExecError::InvalidParams(err.message))?;
+            if args.task_id.is_none()
+                && (args
+                    .status
+                    .is_some_and(|status| status != MissionTaskStatus::Todo)
+                    || args.result_message_id.is_some()
+                    || args.completed_run_id.is_some())
+            {
+                return Err(ToolExecError::InvalidParams(
+                    "Execution fields require an existing task_id.".to_owned(),
+                ));
+            }
+            Ok(ValidatedToolCall::UpsertMissionTask(args))
+        }
+        "conclude_thread" => {
+            let args: ConcludeThreadArgs = parse_args(raw_args)?;
+            validate_path_segment(&args.thread_id)
+                .map_err(|err| ToolExecError::InvalidParams(err.message))?;
+            for (name, text) in [
+                ("summary_md", Some(&args.summary_md)),
+                ("conclusion_md", Some(&args.conclusion_md)),
+                ("consensus_md", args.consensus_md.as_ref()),
+            ] {
+                if text.is_some_and(|text| text.len() > MAX_POST_BODY_BYTES) {
+                    return Err(ToolExecError::InvalidParams(format!(
+                        "'{name}' exceeds maximum length of {MAX_POST_BODY_BYTES} bytes."
+                    )));
+                }
+            }
+            if args.summary_md.trim().is_empty() || args.conclusion_md.trim().is_empty() {
+                return Err(ToolExecError::InvalidParams(
+                    "'summary_md' and 'conclusion_md' must not be empty.".to_owned(),
+                ));
+            }
+            Ok(ValidatedToolCall::ConcludeThread(args))
+        }
         "acquire_lock" => {
             let args: AcquireLockArgs = parse_args(raw_args)?;
             validate_slug_param("resource", &args.resource)?;
@@ -2012,6 +2123,8 @@ pub(crate) enum ValidatedToolCall {
     ListRooms,
     ListThreads(ListThreadsArgs),
     ReadThread(String),
+    UpsertMissionTask(UpsertMissionTaskArgs),
+    ConcludeThread(ConcludeThreadArgs),
     AcquireLock(AcquireLockArgs),
     CancelLockWait(CancelLockWaitArgs),
     RenewLock(RenewLockArgs),
@@ -2150,6 +2263,73 @@ pub(crate) async fn execute_validated_tool_call(
                 .await
                 .map_err(ToolExecError::HubError)?;
             Ok((result, None))
+        }
+        ValidatedToolCall::UpsertMissionTask(args) => {
+            let path = ["api", "v1", "threads", &args.thread_id, "tasks"];
+            let response: MissionTaskMutationResponse = if let Some(task_id) = args.task_id {
+                let request = UpdateMissionTaskRequest {
+                    task_id,
+                    title: Some(args.title),
+                    description: args.description,
+                    assignee_worker_id: args.assignee_worker_id,
+                    seq: None,
+                    status: args.status,
+                    result_message_id: args.result_message_id,
+                    completed_run_id: args.completed_run_id,
+                };
+                rest.patch_json(
+                    &path,
+                    &request,
+                    conn_token,
+                    DEFAULT_REST_TIMEOUT,
+                    req_cancel,
+                )
+                .await
+            } else {
+                let request = CreateMissionTaskRequest {
+                    title: args.title,
+                    description: args.description.unwrap_or_default(),
+                    assignee_worker_id: args.assignee_worker_id.flatten(),
+                    seq: None,
+                };
+                rest.post_json(
+                    &path,
+                    &request,
+                    conn_token,
+                    DEFAULT_REST_TIMEOUT,
+                    req_cancel,
+                )
+                .await
+            }
+            .map_err(ToolExecError::HubError)?;
+            Ok((json!(response), None))
+        }
+        ValidatedToolCall::ConcludeThread(args) => {
+            let mut body = json!({
+                "summary_md": args.summary_md,
+                "conclusion_md": args.conclusion_md,
+            });
+            if let Some(consensus) = args.consensus_md {
+                body["consensus_md"] = json!(consensus);
+            }
+            let thread: ThreadSummary = rest
+                .post_json(
+                    &["api", "v1", "threads", &args.thread_id, "conclude"],
+                    &body,
+                    conn_token,
+                    DEFAULT_REST_TIMEOUT,
+                    req_cancel,
+                )
+                .await
+                .map_err(ToolExecError::HubError)?;
+            let conclusion_message_id = thread
+                .debate
+                .as_ref()
+                .and_then(|info| info.conclusion_message_id.clone());
+            Ok((
+                json!({ "thread": thread, "conclusion_message_id": conclusion_message_id }),
+                None,
+            ))
         }
         ValidatedToolCall::AcquireLock(args) => {
             execute_acquire_lock_with_request_id(

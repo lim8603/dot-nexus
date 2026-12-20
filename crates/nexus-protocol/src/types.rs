@@ -578,10 +578,12 @@ pub struct ThreadDto {
 pub struct DebateProgress {
     /// Human or worker chair.
     pub moderator_type: String,
-    /// Current regular round, starting at one.
-    pub current_round: u32,
-    /// Maximum regular rounds, excluding the conclusion.
-    pub max_rounds: u32,
+    /// Current regular round, starting at one. Absent for missions, which have no rounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_round: Option<u32>,
+    /// Maximum regular rounds, excluding the conclusion. Absent for missions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rounds: Option<u32>,
     /// Total time budget.
     pub time_limit_sec: u32,
     /// Absolute UTC deadline while active.
@@ -627,6 +629,12 @@ pub struct CreateThreadRequest {
     /// Defaults to true for Parallel Ask.
     #[serde(default)]
     pub blind_mode: Option<bool>,
+    /// Shared turn budget for mission planning, execution and conclusion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
+    /// Whether the mission requires a Human to approve its plan before execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_plan_approval: Option<bool>,
 }
 
 /// Result of creating a thread and its question card.
@@ -684,6 +692,114 @@ pub struct MissionTaskDto {
     pub result_message_id: Option<String>,
     /// Verified run identifier that completed this task, if any.
     pub completed_run_id: Option<String>,
+}
+
+/// Adds one task to a mutable mission plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateMissionTaskRequest {
+    /// Task title.
+    pub title: String,
+    /// Task description.
+    #[serde(default)]
+    pub description: String,
+    /// Assigned mission participant, if known.
+    pub assignee_worker_id: Option<String>,
+    /// Display sequence, appended to the checklist by default.
+    pub seq: Option<u32>,
+}
+
+/// Edits a mission task subject to the current plan or execution phase.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateMissionTaskRequest {
+    /// Task to edit.
+    pub task_id: String,
+    /// Replacement title.
+    pub title: Option<String>,
+    /// Replacement description.
+    pub description: Option<String>,
+    /// Replacement assignee. An explicitly null field removes the assignment.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub assignee_worker_id: Option<Option<String>>,
+    /// Replacement display sequence.
+    pub seq: Option<u32>,
+    /// Execution status. Plan edits cannot set a status.
+    pub status: Option<MissionTaskStatus>,
+    /// Result message in the same mission. An explicit null removes the link.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub result_message_id: Option<Option<String>>,
+    /// Successful run evidence required for a worker to mark a task done.
+    pub completed_run_id: Option<String>,
+}
+
+fn deserialize_present_option<'de, D, T>(input: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(input).map(Some)
+}
+
+/// Identifies a task to remove from a mutable mission plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteMissionTaskRequest {
+    /// Task to remove.
+    pub task_id: String,
+}
+
+/// Version and task returned after a checklist mutation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionTaskMutationResponse {
+    /// New checklist version.
+    pub plan_version: u32,
+    /// Created or updated task, omitted on deletion.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<MissionTaskDto>,
+}
+
+/// Identifies the manually corrected plan version to freeze.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadyForMissionApprovalRequest {
+    /// Checklist version reviewed by the caller.
+    pub expected_plan_version: u32,
+}
+
+/// Decides what to do with a frozen mission plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecideMissionPlanRequest {
+    /// Checklist version reviewed by the caller.
+    pub expected_plan_version: u32,
+    /// Approval decision.
+    pub action: ApprovalAction,
+    /// Optional instructions for the next planning attempt.
+    pub note: Option<String>,
+}
+
+/// Replaces the lead of a paused mission and optionally retries the planning run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplaceMissionModeratorRequest {
+    /// New moderator worker identifier.
+    pub moderator_id: String,
+    /// Whether to retry the paused planning run immediately.
+    #[serde(default)]
+    pub resume: bool,
+}
+
+/// Mission thread after an approval or recovery transition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionThreadResponse {
+    /// Current thread metadata and participants.
+    pub thread: ThreadDto,
 }
 
 /// Worker summary DTO.

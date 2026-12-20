@@ -595,6 +595,8 @@ async fn worker_run_history_enforces_blind_guard_against_peer_workers() {
             prompt_md: "Give your independent estimate.".to_owned(),
             participant_worker_ids: Some(vec!["blind-alpha".to_owned(), "blind-beta".to_owned()]),
             blind_mode: Some(true),
+            max_turns: None,
+            require_plan_approval: None,
         })
         .send()
         .await

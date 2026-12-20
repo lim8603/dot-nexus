@@ -13,9 +13,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::domain::blind_guard::is_blind_active;
 use crate::domain::model::{ActorContext, DomainEvent, MAX_MESSAGE_BYTES};
 use crate::infra::fs::NexusDataDir;
-use crate::infra::orchestration::{query_thread_summary, query_worker_run_dto_in_tx};
+use crate::infra::orchestration::{
+    query_mission_tasks, query_thread_summary, query_worker_run_dto_in_tx,
+};
 use crate::infra::store::{HubStore, format_utc_ts, map_sqlite_error};
 use crate::ports::{Clock, EventPublisher};
+use crate::service::dispatch::mission::{MissionCreation, reserve_planning};
 use crate::service::room::{
     map_message_row, query_messages_page, query_room_by_id, verify_active_worker_connection_in_tx,
 };
@@ -27,6 +30,7 @@ pub struct OrchestratorService {
     clock: Arc<dyn Clock>,
     events: Arc<dyn EventPublisher>,
     pub(crate) debate_wake: Arc<tokio::sync::Notify>,
+    timers_paused: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl OrchestratorService {
@@ -42,7 +46,22 @@ impl OrchestratorService {
             clock,
             events,
             debate_wake: Arc::new(tokio::sync::Notify::new()),
+            timers_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Test hook: stops or resumes the background thread timers so a test can observe the
+    /// guards that reject late work independently of the timer cadence.
+    #[doc(hidden)]
+    pub fn pause_timers_for_test(&self, paused: bool) {
+        self.timers_paused
+            .store(paused, std::sync::atomic::Ordering::SeqCst);
+        // An idle timer sleeps until woken; make it observe the new state now.
+        self.debate_wake.notify_one();
+    }
+
+    pub(crate) fn timers_paused(&self) -> bool {
+        self.timers_paused.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Returns a reference to the backing `HubStore`.
@@ -72,8 +91,14 @@ impl OrchestratorService {
     ) -> Result<CreateThreadResponse, DomainError> {
         let human = actor.human_identity()?;
         NexusDataDir::validate_single_segment(room_id, "room_id")?;
-        require_supported_kind(req.kind)?;
+        if req.kind == ThreadKind::Chat {
+            return Err(thread_kind_not_available());
+        }
         let debate = req.kind == ThreadKind::Debate;
+        let mission = (req.kind == ThreadKind::Mission)
+            .then(|| MissionCreation::from_request(&req))
+            .transpose()?;
+        let wake_timer = debate || mission.is_some();
         if req.prompt_md.trim().is_empty() || req.prompt_md.len() > MAX_MESSAGE_BYTES {
             return Err(DomainError::validation(format!(
                 "A non-empty prompt of at most {MAX_MESSAGE_BYTES} bytes is required."
@@ -113,6 +138,15 @@ impl OrchestratorService {
                         ));
                     }
 
+                    let mission_moderator = mission
+                        .as_ref()
+                        .map(|options| options.moderator(tx, selected.as_ref()))
+                        .transpose()?;
+                    let mut selected = selected;
+                    if let (Some(ids), Some(moderator)) = (&mut selected, &mission_moderator) {
+                        ids.insert(moderator.clone());
+                    }
+
                     let mut stmt = tx
                         .prepare(
                             "SELECT worker_id, active_generation, adapter_kind, model_id,
@@ -141,7 +175,7 @@ impl OrchestratorService {
                     if selected.as_ref().is_some_and(|ids| ids.len() != participants.len()) {
                         return Err(DomainError::not_found("A selected worker was not found."));
                     }
-                    if participants.len() < 2 {
+                    if mission.is_none() && participants.len() < 2 {
                         return Err(DomainError::validation("Select at least two distinct workers."));
                     }
 
@@ -149,20 +183,24 @@ impl OrchestratorService {
                     let timestamp = format_utc_ts(now);
                     let thread_id = new_uuid_v7();
                     let message_id = new_uuid_v7();
-                    let status = if debate { "executing" } else if participants.iter().any(|worker| worker.4) {
-                        "open"
-                    } else {
-                        "completed"
+                    let (kind, root_kind, status) = match req.kind {
+                        ThreadKind::Mission => ("mission", "mission_root", "planning"),
+                        ThreadKind::Debate => ("debate", "debate_root", "executing"),
+                        ThreadKind::ParallelAsk => (
+                            "parallel_ask",
+                            "parallel_ask_root",
+                            if participants.iter().any(|worker| worker.4) { "open" } else { "completed" },
+                        ),
+                        ThreadKind::Chat => return Err(thread_kind_not_available()),
                     };
-                    let kind = if debate { "debate" } else { "parallel_ask" };
-                    let root_kind = if debate { "debate_root" } else { "parallel_ask_root" };
+                    let blind_mode = req.kind == ThreadKind::ParallelAsk && req.blind_mode.unwrap_or(true);
+                    let max_turns = mission.as_ref().map(|options| options.max_turns);
                     let prompt_preview: String = req.prompt_md.chars().take(240).collect();
                     tx.execute(
                         "INSERT INTO threads (
-                             thread_id, room_id, kind, status, blind_mode, created_by, created_at, updated_at
-                         ) VALUES (?1, ?2, ?7, ?3, ?4, ?5, ?6, ?6)",
-                        params![thread_id, room_id, status, !debate && req.blind_mode.unwrap_or(true),
-                                human.human_id, timestamp, kind],
+                             thread_id, room_id, kind, status, blind_mode, created_by, created_at, updated_at, max_turns
+                         ) VALUES (?1, ?2, ?7, ?3, ?4, ?5, ?6, ?6, ?8)",
+                        params![thread_id, room_id, status, blind_mode, human.human_id, timestamp, kind, max_turns],
                     ).map_err(map_sqlite_error)?;
                     tx.execute(
                         "INSERT INTO messages (
@@ -176,14 +214,19 @@ impl OrchestratorService {
                         params![message_id, thread_id],
                     ).map_err(map_sqlite_error)?;
 
-                    let worker_chair = if debate {
-                        super::dispatch::debate::configure(tx, &thread_id, &human.human_id, req.debate, now)?
-                    } else {
-                        None
+                    let worker_chair = match (mission.as_ref(), mission_moderator) {
+                        (Some(options), Some(moderator)) => {
+                            options.configure(tx, &thread_id, &moderator, now)?;
+                            Some(moderator)
+                        }
+                        _ if debate => super::dispatch::debate::configure(
+                            tx, &thread_id, &human.human_id, req.debate, now,
+                        )?,
+                        _ => None,
                     };
                     let mut runs = Vec::with_capacity(participants.len());
                     for (worker_id, generation, adapter_kind, model_id, active) in participants {
-                        let response_status = if active { "pending" } else { "failed" };
+                        let response_status = if active || mission.is_some() { "pending" } else { "failed" };
                         let role = if worker_chair.as_ref() == Some(&worker_id) { "moderator" } else { "participant" };
                         tx.execute(
                             "INSERT INTO thread_participants (
@@ -191,6 +234,9 @@ impl OrchestratorService {
                              ) VALUES (?1, ?2, ?3, ?4, ?5)",
                             params![thread_id, worker_id, role, response_status, timestamp],
                         ).map_err(map_sqlite_error)?;
+                        if mission.is_some() {
+                            continue;
+                        }
                         let run_id = new_uuid_v7();
                         let run_status = if active { "queued" } else { "failed" };
                         let finished_at = (!active).then_some(timestamp.as_str());
@@ -210,6 +256,12 @@ impl OrchestratorService {
                             runs.push(run);
                         }
                     }
+                    if mission.is_some() {
+                        let run = reserve_planning(tx, &thread_id, now)?.ok_or_else(|| {
+                            DomainError::new(ErrorCode::ErrInternal, "Could not reserve mission planning.")
+                        })?;
+                        runs.push(run);
+                    }
 
                     let summary = find_thread(tx, &thread_id)?;
                     let thread = read_thread_metadata(tx, &actor, summary)?;
@@ -228,7 +280,7 @@ impl OrchestratorService {
                     Ok((CreateThreadResponse { thread, root_message }, runs))
                 },
                 move |(response, runs)| {
-                    if debate { wake.notify_one(); }
+                    if wake_timer { wake.notify_one(); }
                     events.publish(DomainEvent::ThreadCreated(response.thread.summary.clone()));
                     events.publish(DomainEvent::MessagePosted(response.root_message.clone()));
                     for run in runs {
@@ -258,7 +310,7 @@ impl OrchestratorService {
                 }
                 let mut stmt = conn
                     .prepare(
-                        "SELECT thread_id FROM threads WHERE room_id = ?1 AND kind IN ('parallel_ask','debate')
+                        "SELECT thread_id FROM threads WHERE room_id = ?1 AND kind IN ('parallel_ask','debate','mission')
                  ORDER BY updated_at DESC, thread_id DESC",
                     )
                     .map_err(map_sqlite_error)?;
@@ -277,7 +329,7 @@ impl OrchestratorService {
             .await
     }
 
-    /// Reads the question and participant replies from a consistent, actor-filtered snapshot.
+    /// Reads the question, replies and mission checklist from a consistent, actor-filtered snapshot.
     pub async fn read_thread(
         &self,
         actor: &ActorContext,
@@ -290,7 +342,14 @@ impl OrchestratorService {
             .read(move |conn| {
                 let viewer = verify_thread_viewer(conn, &actor)?;
                 let summary = find_thread(conn, &thread_id)?;
-                require_supported_kind(summary.kind)?;
+                if summary.kind == ThreadKind::Chat {
+                    return Err(thread_kind_not_available());
+                }
+                let tasks = if summary.kind == ThreadKind::Mission {
+                    query_mission_tasks(conn, &thread_id)?
+                } else {
+                    Vec::new()
+                };
                 let thread = read_thread_metadata(conn, &actor, summary)?;
                 let room_id = &thread.summary.room_id;
                 let root_message = conn.query_row(
@@ -322,7 +381,7 @@ impl OrchestratorService {
                 let mut debate_rounds = Vec::new();
                 if let Some(progress) = &thread.summary.debate {
                     // Count offline reservations before filtering missing replies, excluding the chair slot.
-                    debate_rounds.resize_with(progress.current_round.min(20) as usize, Vec::new);
+                    debate_rounds.resize_with(progress.current_round.unwrap_or_default().min(20) as usize, Vec::new);
                     let mut stmt = conn.prepare(
                         "SELECT n, result_message_id FROM (
                             SELECT row_number() OVER (PARTITION BY r.worker_id ORDER BY r.rowid) AS n,
@@ -339,7 +398,7 @@ impl OrchestratorService {
                 Ok(ThreadDetailResponse {
                     debate_rounds,
                     thread,
-                    tasks: Vec::new(),
+                    tasks,
                     root_message,
                     messages,
                 })
@@ -348,14 +407,8 @@ impl OrchestratorService {
     }
 }
 
-fn require_supported_kind(kind: ThreadKind) -> Result<(), DomainError> {
-    if matches!(kind, ThreadKind::ParallelAsk | ThreadKind::Debate) {
-        Ok(())
-    } else {
-        Err(DomainError::feature_not_enabled(
-            "This thread kind is not available.",
-        ))
-    }
+fn thread_kind_not_available() -> DomainError {
+    DomainError::feature_not_enabled("This thread kind is not available.")
 }
 
 fn find_thread(conn: &Connection, thread_id: &str) -> Result<ThreadSummary, DomainError> {
@@ -380,7 +433,7 @@ fn verify_thread_viewer<'a>(
     }
 }
 
-fn read_thread_metadata(
+pub(super) fn read_thread_metadata(
     conn: &Connection,
     actor: &ActorContext,
     summary: ThreadSummary,
@@ -405,7 +458,7 @@ fn read_thread_metadata(
             "SELECT p.worker_id, w.display_name, p.response_status,
                 (SELECT r.error_message FROM worker_runs r
                  WHERE r.thread_id = p.thread_id AND r.worker_id = p.worker_id
-                   AND r.trigger_kind IN ('parallel_ask','debate')
+                   AND r.trigger_kind IN ('parallel_ask','debate','mission')
                  ORDER BY r.created_at DESC, r.run_id DESC LIMIT 1)
          FROM thread_participants p JOIN workers w ON w.worker_id = p.worker_id
          WHERE p.thread_id = ?1 ORDER BY p.worker_id",

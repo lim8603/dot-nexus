@@ -15,6 +15,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 pub(crate) mod debate;
+pub(crate) mod mission;
+pub(crate) mod mission_execution;
+pub(crate) mod mission_lifecycle;
+pub(crate) mod mission_summary;
 
 use chrono::{DateTime, Utc};
 use nexus_protocol::ws::{
@@ -1131,6 +1135,7 @@ impl DispatchService {
             let run_id_owned = run_id.clone();
             let clock_tx = Arc::clone(&svc.clock);
             let events_post = Arc::clone(&svc.events);
+            let is_mission_assignment = payload.mission_task_id.is_some();
 
             enum CasStep {
                 PromotedToRunning,
@@ -1170,7 +1175,12 @@ impl DispatchService {
                             )));
                         }
 
-                        if status=="queued" && debate::expired(tx,&run_id_owned,&now_str)? {
+                        if status == "queued"
+                            && (debate::expired(tx, &run_id_owned, &now_str)?
+                                || mission_lifecycle::stale_planning_run(tx, &run_id_owned, &now_str)?
+                                || mission_execution::stale_execution_run(tx, &run_id_owned, &now_str)?
+                                || mission_summary::stale_summary_run(tx, &run_id_owned, &now_str)?)
+                        {
                             return Ok((CasStep::NotQueued,None));
                         }
                         match status.as_str() {
@@ -1262,6 +1272,9 @@ impl DispatchService {
                             .map_err(map_sqlite_err)?;
                         if updated != 1 {
                             return Ok((CasStep::NotQueued, None));
+                        }
+                        if is_mission_assignment {
+                            mission_execution::bind_execution_model(tx, &run_id_owned)?;
                         }
 
                         let dto = query_worker_run_dto_in_tx(tx, &run_id_owned)?;
@@ -1522,7 +1535,19 @@ impl DispatchService {
                                 continue;
                             }
 
-                            if debate::expired(tx, &cand_run_id, &now_str)? {
+                            if debate::expired(tx, &cand_run_id, &now_str)?
+                                || mission_lifecycle::stale_planning_run(
+                                    tx,
+                                    &cand_run_id,
+                                    &now_str,
+                                )?
+                                || mission_execution::stale_execution_run(
+                                    tx,
+                                    &cand_run_id,
+                                    &now_str,
+                                )?
+                                || mission_summary::stale_summary_run(tx, &cand_run_id, &now_str)?
+                            {
                                 continue;
                             }
                             let mut payload = if let Some(builder) = build_opt.take() {
@@ -1553,6 +1578,9 @@ impl DispatchService {
                                 .map_err(map_sqlite_err)?;
                             if updated != 1 {
                                 continue;
+                            }
+                            if payload.mission_task_id.is_some() {
+                                mission_execution::bind_execution_model(tx, &cand_run_id)?;
                             }
 
                             tx.execute(
@@ -2579,7 +2607,7 @@ pub(crate) fn query_kill_switch_state(
     })
 }
 
-fn record_cancelled_runs(
+pub(crate) fn record_cancelled_runs(
     tx: &Transaction<'_>,
     cancelled: &[(String, String, bool)],
     reason: CancelReason,

@@ -316,7 +316,7 @@ pub struct McpServerConfig {
     pub tls_pin: Option<String>,
     /// Explicitly allow plaintext HTTP/WS to non-loopback hub hosts.
     pub allow_insecure_http: bool,
-    /// Active milestone feature gate (`REQ-002 R10`, defaults to `V0_1Threads`).
+    /// Active milestone feature gate (`REQ-002 R10`, defaults to `V0_2Orchestration`).
     pub active_gate: McpMilestoneGate,
     /// WS Ping interval (defaults to `5s`).
     pub ws_ping_interval: Duration,
@@ -331,7 +331,7 @@ pub struct McpServerConfig {
 }
 
 impl McpServerConfig {
-    /// Constructs a configuration with standard contract defaults (`V0_1Threads`, `5s`/`15s`/`30s`).
+    /// Constructs a configuration with standard contract defaults (`V0_2Orchestration`, `5s`/`15s`/`30s`).
     #[must_use]
     pub fn with_defaults(hub_url: impl Into<String>, worker_id: impl Into<String>) -> Self {
         Self {
@@ -342,7 +342,7 @@ impl McpServerConfig {
             tls_ca: None,
             tls_pin: None,
             allow_insecure_http: false,
-            active_gate: McpMilestoneGate::V0_1Threads,
+            active_gate: McpMilestoneGate::V0_2Orchestration,
             ws_ping_interval: DEFAULT_WS_PING_INTERVAL,
             ws_pong_timeout: DEFAULT_WS_PONG_TIMEOUT,
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,

@@ -92,10 +92,36 @@ impl HubRestClient {
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<T, DomainError> {
+        self.write_json(Method::POST, segments, body, conn_token, timeout, cancel)
+            .await
+    }
+
+    /// Sends a `PATCH` request with a JSON body, authenticating with `conn_token`.
+    pub(crate) async fn patch_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        segments: &[&str],
+        body: &B,
+        conn_token: &SecretToken,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<T, DomainError> {
+        self.write_json(Method::PATCH, segments, body, conn_token, timeout, cancel)
+            .await
+    }
+
+    async fn write_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        method: Method,
+        segments: &[&str],
+        body: &B,
+        conn_token: &SecretToken,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<T, DomainError> {
         let url = self.build_url(segments)?;
         let req = self
             .http
-            .request(Method::POST, &url)
+            .request(method, &url)
             .bearer_auth(conn_token.expose())
             .json(body)
             .timeout(timeout);

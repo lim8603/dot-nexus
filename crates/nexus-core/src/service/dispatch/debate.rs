@@ -18,7 +18,7 @@ use crate::infra::orchestration::{query_thread_summary, query_worker_run_dto_in_
 use crate::infra::store::{format_utc_ts, map_sqlite_error as sql};
 use crate::service::room::{query_worker_by_id, verify_active_worker_connection_in_tx};
 
-const SLOT_SECONDS: i64 = 60;
+pub(super) const SLOT_SECONDS: i64 = 60;
 
 pub(crate) fn configure(
     tx: &Transaction<'_>,
@@ -82,7 +82,7 @@ pub(crate) struct Conclusion {
 }
 
 impl Conclusion {
-    fn render(&self) -> Result<String, DomainError> {
+    pub(super) fn render(&self) -> Result<String, DomainError> {
         let consensus = self.consensus_md.as_deref().unwrap_or("Not specified.");
         let body = format!(
             "## Summary\n{}\n\n## Agreement and differences\n{consensus}\n\n## Conclusion\n{}",
@@ -100,7 +100,7 @@ impl Conclusion {
     }
 }
 
-fn parse_request(body: &[u8]) -> Result<Option<Conclusion>, DomainError> {
+pub(super) fn parse_request(body: &[u8]) -> Result<Option<Conclusion>, DomainError> {
     let validation = || {
         DomainError::validation(
             "Provide summary_md and conclusion_md, or send an empty request to end the rounds.",
@@ -122,7 +122,7 @@ fn parse_request(body: &[u8]) -> Result<Option<Conclusion>, DomainError> {
         .map_err(|_| validation())
 }
 
-fn parse_conclusion(raw: &str) -> Option<String> {
+pub(super) fn parse_conclusion(raw: &str) -> Option<String> {
     let (_, rest) = raw.split_once("```nexus-conclude")?;
     let mut json = serde_json::Deserializer::from_str(rest).into_iter::<Conclusion>();
     let input = json.next()?.ok()?;
@@ -132,7 +132,7 @@ fn parse_conclusion(raw: &str) -> Option<String> {
     input.render().ok()
 }
 
-fn unstructured_report(raw: &str) -> String {
+pub(super) fn unstructured_report(raw: &str) -> String {
     let mut report = format!("Warning: unstructured moderator response.\n\n{raw}");
     if report.len() > MAX_MESSAGE_BYTES {
         let mut end = MAX_MESSAGE_BYTES;
@@ -194,7 +194,8 @@ pub(crate) fn prompt(conn: &Connection, id: &str, topic: &str) -> Result<String,
     } else {
         format!(
             "Round {} of {}. Give your position and address the other participants' arguments. Do not write the final conclusion.",
-            info.current_round, info.max_rounds
+            info.current_round.unwrap_or_default(),
+            info.max_rounds.unwrap_or_default()
         )
     };
     Ok(format!(
@@ -412,6 +413,10 @@ fn advance(
         .debate
         .as_ref()
         .ok_or_else(|| DomainError::validation("Expected a debate."))?;
+    let (round, max_rounds) = (
+        info.current_round.unwrap_or_default(),
+        info.max_rounds.unwrap_or_default(),
+    );
     let id = &thread.thread_id;
     let chair = thread.moderator_id.as_deref().unwrap_or_default();
     let stamp = format_utc_ts(now);
@@ -528,7 +533,7 @@ fn advance(
                 [id], |r| r.get(0),
             ).map_err(sql)?;
             let waiting_for_chair =
-                info.current_round == info.max_rounds && info.moderator_type == "worker" && !online;
+                round == max_rounds && info.moderator_type == "worker" && !online;
             if waiting_for_peer || waiting_for_chair {
                 return Ok(reason);
             }
@@ -537,7 +542,7 @@ fn advance(
         if pending && request.is_none() {
             return Ok(reason);
         }
-        if request.is_none() && info.current_round < info.max_rounds {
+        if request.is_none() && round < max_rounds {
             tx.execute(
                 "UPDATE threads SET current_round=current_round+1,updated_at=?2 WHERE thread_id=?1",
                 params![id, stamp],
@@ -702,11 +707,14 @@ impl DispatchService {
             .store
             .read(move |conn| Ok(summary(conn, &key)?.kind))
             .await?;
-        if kind != ThreadKind::Debate {
-            return self.conclude_parallel_ask(actor, id).await;
+        match kind {
+            ThreadKind::Debate => {
+                self.advance_debate(id.to_owned(), Some((actor.clone(), body.to_vec())))
+                    .await
+            }
+            ThreadKind::Mission => self.conclude_mission(actor, id, body).await,
+            _ => self.conclude_parallel_ask(actor, id).await,
         }
-        self.advance_debate(id.to_owned(), Some((actor.clone(), body.to_vec())))
-            .await
     }
 }
 
@@ -717,12 +725,41 @@ pub(crate) fn spawn_timer(state: Weak<AppState>) {
                 break;
             };
             let wake = Arc::clone(&hub.orchestrator.debate_wake);
-            let active = hub.dispatch.poll_debates().await.unwrap_or_else(|err| {
+            if hub.orchestrator.timers_paused() {
+                drop(hub);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                continue;
+            }
+            let debate_active = hub.dispatch.poll_debates().await.unwrap_or_else(|err| {
                 tracing::warn!(code=?err.code,"Could not advance debates");
                 true
             });
+            let mission_active = hub
+                .dispatch
+                .poll_mission_plans()
+                .await
+                .unwrap_or_else(|err| {
+                    tracing::warn!(code=?err.code, "Could not advance mission plans");
+                    true
+                });
+            let execution_active =
+                hub.dispatch
+                    .poll_mission_execution()
+                    .await
+                    .unwrap_or_else(|err| {
+                        tracing::warn!(code=?err.code, "Could not advance mission execution");
+                        true
+                    });
+            let summary_active =
+                hub.dispatch
+                    .poll_mission_summaries()
+                    .await
+                    .unwrap_or_else(|err| {
+                        tracing::warn!(code=?err.code, "Could not advance mission conclusions");
+                        true
+                    });
             drop(hub);
-            if active {
+            if debate_active || mission_active || execution_active || summary_active {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             } else {
                 tokio::select! {

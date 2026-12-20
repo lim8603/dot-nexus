@@ -16,7 +16,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use nexus_core::domain::model::HubConfig;
 use nexus_core::infra::fs::NexusDataDir;
-use nexus_core::infra::store::HubStore;
+use nexus_core::infra::store::{HubStore, map_sqlite_error};
 use nexus_core::infra::tls::{TlsConfig, prepare_tls_runtime};
 use nexus_core::ports::{BroadcastEventPublisher, Clock, OffsetClock, SystemClock};
 use nexus_core::{AppState, BoundHubServer, build_router};
@@ -45,6 +45,8 @@ fn make_temp_dir(prefix: &str) -> PathBuf {
 
 struct TestHub {
     addr: SocketAddr,
+    state: Arc<AppState>,
+    store: Arc<HubStore>,
     admin_token: String,
     worker_token: SecretToken,
     shutdown: CancellationToken,
@@ -113,7 +115,7 @@ impl TestHub {
                 lock_publishing_grace_sec,
                 ..HubConfig::default()
             },
-            store,
+            Arc::clone(&store),
             clock,
             events,
         );
@@ -146,6 +148,8 @@ impl TestHub {
 
         Self {
             addr,
+            state,
+            store,
             admin_token,
             worker_token,
             shutdown,
@@ -408,6 +412,411 @@ async fn mcp_stdio_protocol_boundaries_and_staged_tool_gating() {
 }
 
 #[tokio::test]
+async fn mission_checklist_is_shared_by_rest_and_mcp() {
+    let hub = TestHub::start(false).await;
+    hub.store
+        .write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO threads (thread_id, room_id, kind, status, max_turns,
+                                      created_by, created_at, updated_at)
+                 SELECT id, 'general', 'mission', 'planning', 3, human_id,
+                        '2026-12-19T00:00:00Z', '2026-12-19T00:00:00Z'
+                 FROM humans CROSS JOIN (SELECT 'mission-a' AS id UNION ALL SELECT 'mission-b')
+                 WHERE role = 'admin';
+                 INSERT INTO mission_tasks (task_id, thread_id, seq, task_revision, title,
+                                            status, created_at, updated_at)
+                 VALUES ('report', 'mission-a', 2, 1, 'Write report', 'todo', 'now', 'now'),
+                        ('verify', 'mission-a', 1, 3, 'Verify inputs', 'blocked', 'now', 'now'),
+                        ('other', 'mission-b', 1, 1, 'Other mission', 'todo', 'now', 'now');",
+            )
+            .map_err(map_sqlite_error)
+        })
+        .await
+        .unwrap();
+
+    let rest: nexus_protocol::ThreadDetailResponse = reqwest::Client::new()
+        .get(format!("{}/api/v1/threads/mission-a", hub.base_url()))
+        .bearer_auth(&hub.admin_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rest.tasks.len(), 2);
+    assert_eq!(rest.tasks[0].task_id, "verify");
+    assert_eq!(rest.tasks[0].task_revision, 3);
+    assert_eq!(
+        rest.tasks[0].status,
+        nexus_protocol::MissionTaskStatus::Blocked
+    );
+    assert_eq!(rest.tasks[1].task_id, "report");
+
+    let mut cfg = McpServerConfig::with_defaults(hub.base_url(), "mission-reader");
+    cfg.worker_token = Some(hub.worker_token.clone());
+    let mut worker = McpClientHarness::spawn(cfg).await;
+    worker.wait_connected().await;
+    let listed = worker
+        .call_tool(
+            json!(1),
+            "list_threads",
+            json!({ "room_id": "general", "status": "planning" }),
+        )
+        .await;
+    let threads = listed["result"]["structuredContent"]["threads"]
+        .as_array()
+        .unwrap();
+    assert_eq!(threads.len(), 2);
+    assert!(
+        threads
+            .iter()
+            .any(|t| t["thread_id"] == "mission-a" && t["kind"] == "mission")
+    );
+    let read = worker
+        .call_tool(json!(2), "read_thread", json!({ "thread_id": "mission-a" }))
+        .await;
+    assert_eq!(
+        read["result"]["structuredContent"]["tasks"],
+        serde_json::to_value(&rest.tasks).unwrap()
+    );
+    worker.close_stdin_and_join().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_mission_task_completion_uses_the_same_run_evidence_as_rest() {
+    let hub = TestHub::start(false).await;
+    let mut cfg = McpServerConfig::with_defaults(hub.base_url(), "mission-chair");
+    cfg.worker_token = Some(hub.worker_token.clone());
+    let mut moderator = McpClientHarness::spawn(cfg).await;
+    moderator.wait_connected().await;
+    let mut cfg = McpServerConfig::with_defaults(hub.base_url(), "mission-peer");
+    cfg.worker_token = Some(hub.worker_token.clone());
+    let mut peer = McpClientHarness::spawn(cfg).await;
+    peer.wait_connected().await;
+
+    hub.store.write(|tx| {
+        tx.execute_batch(
+            "INSERT INTO threads (thread_id, room_id, kind, status, moderator_type, moderator_id,
+                                  max_turns, used_turns, plan_version, approved_plan_version,
+                                  approved_by_human_id, approved_at, deadline_at, created_by,
+                                  created_at, updated_at)
+             SELECT 'mission-proof', 'general', 'mission', 'executing', 'worker', 'mission-peer',
+                    20, 1, 1, 1, human_id, '2026-12-19T00:00:00.000Z', strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 hour'),
+                    human_id, 'now', 'now' FROM humans WHERE role='admin';
+             INSERT INTO thread_participants (thread_id, worker_id, role, joined_at)
+             VALUES ('mission-proof','mission-chair','participant','now'),
+                    ('mission-proof','mission-peer','moderator','now');
+             INSERT INTO mission_tasks (task_id, thread_id, seq, task_revision, title, status, created_at, updated_at)
+             VALUES ('check-proof','mission-proof',1,2,'Review output','blocked','now','now');
+             INSERT INTO messages (message_id, room_id, thread_id, sender_type, sender_id, body_md, created_at)
+             VALUES ('proof-output','general','mission-proof','worker','mission-chair','Verified output.','2026-12-19T00:00:01.000Z');
+             INSERT INTO worker_runs (run_id, worker_id, generation, adapter_kind, model_id, room_id,
+                     thread_id, result_message_id, trigger_kind, mission_phase, mission_task_id, mission_task_revision,
+                     mission_task_outcome, origin_actor_type, status, created_at)
+             SELECT run, 'mission-chair', 1, 'codex', 'proof-model', 'general', 'mission-proof',
+                    CASE WHEN run='valid-proof' THEN 'proof-output' END,
+                    'mission', 'executing', 'check-proof', revision, outcome, 'orchestrator', 'succeeded', 'now'
+             FROM (SELECT 'blocked-proof' AS run, 2 AS revision, 'blocked' AS outcome
+                   UNION ALL SELECT 'unfinished-proof', 2, 'in_progress'
+                   UNION ALL SELECT 'invalid-proof', 2, 'invalid'
+                   UNION ALL SELECT 'empty-proof', 2, NULL
+                   UNION ALL SELECT 'stale-proof', 1, 'done'
+                   UNION ALL SELECT 'valid-proof', 2, 'done');",
+        ).map_err(map_sqlite_error)
+    }).await.unwrap();
+
+    let delegation: nexus_protocol::MissionThreadResponse = reqwest::Client::new()
+        .put(format!(
+            "{}/api/v1/threads/mission-proof/moderator",
+            hub.base_url()
+        ))
+        .bearer_auth(&hub.admin_token)
+        .json(&json!({"moderator_id": "mission-chair", "resume": false}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        delegation.thread.summary.moderator_id.as_deref(),
+        Some("mission-chair")
+    );
+    assert_eq!(delegation.thread.summary.approved_plan_version, Some(1));
+    assert!(delegation.thread.summary.approved_at.is_some());
+
+    let done_args = |run_id: &str| {
+        json!({
+            "thread_id": "mission-proof", "task_id": "check-proof", "title": "Review output",
+            "status": "done", "completed_run_id": run_id
+        })
+    };
+    let forbidden = peer
+        .call_tool(json!(1), "upsert_mission_task", done_args("valid-proof"))
+        .await;
+    assert_eq!(
+        forbidden["result"]["structuredContent"]["error"]["code"],
+        "ERR_NOT_LEADER"
+    );
+    for (slot, run_id) in [
+        "blocked-proof",
+        "unfinished-proof",
+        "invalid-proof",
+        "empty-proof",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let result = moderator
+            .call_tool(json!(10 + slot), "upsert_mission_task", done_args(run_id))
+            .await;
+        assert_eq!(
+            result["result"]["structuredContent"]["error"]["code"],
+            "ERR_RUN_OUTCOME_NOT_DONE"
+        );
+    }
+    let stale = moderator
+        .call_tool(json!(15), "upsert_mission_task", done_args("stale-proof"))
+        .await;
+    assert_eq!(
+        stale["result"]["structuredContent"]["error"]["code"],
+        "ERR_STALE_TASK_REVISION"
+    );
+    let success = moderator
+        .call_tool(json!(16), "upsert_mission_task", done_args("valid-proof"))
+        .await;
+    assert_eq!(success["result"]["isError"], false, "{success}");
+    assert_eq!(
+        success["result"]["structuredContent"]["task"]["completed_run_id"],
+        "valid-proof"
+    );
+    assert_eq!(
+        success["result"]["structuredContent"]["task"]["result_message_id"],
+        "proof-output"
+    );
+    let duplicate = moderator
+        .call_tool(json!(17), "upsert_mission_task", done_args("valid-proof"))
+        .await;
+    assert_eq!(
+        duplicate["result"]["structuredContent"],
+        success["result"]["structuredContent"]
+    );
+    let credit = hub.store.read(|conn| {
+        conn.query_row(
+            "SELECT completed_by_worker_id, completed_model_id FROM mission_tasks WHERE task_id='check-proof'",
+            [], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        ).map_err(map_sqlite_error)
+    }).await.unwrap();
+    assert_eq!(
+        credit,
+        ("mission-chair".to_owned(), "proof-model".to_owned())
+    );
+
+    peer.close_stdin_and_join().await;
+    moderator.close_stdin_and_join().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_conclude_thread_is_mission_chair_only_and_idempotent() {
+    let hub = TestHub::start(false).await;
+    let mut chair_cfg = McpServerConfig::with_defaults(hub.base_url(), "conclude-chair");
+    chair_cfg.worker_token = Some(hub.worker_token.clone());
+    let mut chair = McpClientHarness::spawn(chair_cfg).await;
+    chair.wait_connected().await;
+    let mut peer_cfg = McpServerConfig::with_defaults(hub.base_url(), "conclude-peer");
+    peer_cfg.worker_token = Some(hub.worker_token.clone());
+    let mut peer = McpClientHarness::spawn(peer_cfg).await;
+    peer.wait_connected().await;
+
+    hub.store
+        .write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO threads (thread_id, room_id, kind, status, moderator_type, moderator_id,
+                                      max_turns, used_turns, deadline_at, created_by, created_at, updated_at)
+                 SELECT 'mission-conclude', 'general', 'mission', 'summarizing', 'worker', 'conclude-chair',
+                        5, 3, strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 hour'), human_id, 'now',
+                        strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM humans WHERE role='admin';
+                 INSERT INTO thread_participants (thread_id, worker_id, role, joined_at)
+                 VALUES ('mission-conclude','conclude-chair','moderator','now'),
+                        ('mission-conclude','conclude-peer','participant','now');
+                 INSERT INTO mission_tasks (task_id, thread_id, seq, title, status, created_at, updated_at)
+                 VALUES ('review','mission-conclude',1,'Review output','cancelled','now','now');",
+            )
+            .map_err(map_sqlite_error)
+        })
+        .await
+        .unwrap();
+
+    let arguments = |conclusion: &str| {
+        json!({
+            "thread_id": "mission-conclude", "summary_md": "Reviewed everything",
+            "consensus_md": "No disagreement", "conclusion_md": conclusion
+        })
+    };
+    let missing_conclusion = chair
+        .call_tool(
+            json!(1),
+            "conclude_thread",
+            json!({ "thread_id": "mission-conclude", "summary_md": "Only a summary" }),
+        )
+        .await;
+    assert_eq!(
+        missing_conclusion["error"]["code"],
+        JSONRPC_ERR_INVALID_PARAMS
+    );
+
+    let forbidden = peer
+        .call_tool(json!(2), "conclude_thread", arguments("Peer decision"))
+        .await;
+    assert_eq!(forbidden["result"]["isError"], true);
+    assert_eq!(
+        forbidden["result"]["structuredContent"]["error"]["code"],
+        "ERR_NOT_LEADER"
+    );
+
+    let success = chair
+        .call_tool(json!(3), "conclude_thread", arguments("Ship the process"))
+        .await;
+    assert_eq!(success["result"]["isError"], false, "{success}");
+    let result = &success["result"]["structuredContent"];
+    assert_eq!(result["thread"]["status"], "completed");
+    assert_eq!(result["thread"]["conclusion_fallback"], false);
+    let pin = result["conclusion_message_id"].as_str().unwrap().to_owned();
+    assert_eq!(result["thread"]["conclusion_message_id"], pin);
+
+    let repeated = chair
+        .call_tool(json!(4), "conclude_thread", arguments("A different answer"))
+        .await;
+    assert_eq!(repeated["result"]["isError"], false, "{repeated}");
+    assert_eq!(
+        repeated["result"]["structuredContent"]["conclusion_message_id"],
+        pin
+    );
+
+    let stored = hub
+        .store
+        .read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*), MIN(sender_id), MIN(body_md) FROM messages
+                 WHERE thread_id='mission-conclude' AND kind='conclusion'",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, u32>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .map_err(map_sqlite_error)
+        })
+        .await
+        .unwrap();
+    assert_eq!(stored.0, 1);
+    assert_eq!(stored.1, "conclude-chair");
+    assert!(stored.2.contains("Ship the process"));
+
+    peer.close_stdin_and_join().await;
+    chair.close_stdin_and_join().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_late_conclusion_answers_the_same_whether_the_timer_ran_first() {
+    let hub = TestHub::start(false).await;
+    let mut chair_cfg = McpServerConfig::with_defaults(hub.base_url(), "conclude-chair");
+    chair_cfg.worker_token = Some(hub.worker_token.clone());
+    let mut chair = McpClientHarness::spawn(chair_cfg).await;
+    chair.wait_connected().await;
+
+    // The request reaches the expired mission first when the timers are paused.
+    hub.state.orchestrator.pause_timers_for_test(true);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    hub.store
+        .write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO threads (thread_id, room_id, kind, status, moderator_type, moderator_id,
+                                      max_turns, used_turns, deadline_at, created_by, created_at, updated_at)
+                 SELECT id, 'general', 'mission', 'summarizing', 'worker', 'conclude-chair',
+                        5, 3, '2000-01-01T00:00:00.000Z', human_id, 'now',
+                        strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                 FROM humans CROSS JOIN (SELECT 'late-request-first' AS id UNION ALL SELECT 'late-timer-first')
+                 WHERE role='admin';",
+            )
+            .map_err(map_sqlite_error)
+        })
+        .await
+        .unwrap();
+    let arguments = |thread: &str| {
+        json!({
+            "thread_id": thread, "summary_md": "Reviewed everything",
+            "conclusion_md": "Too late to count"
+        })
+    };
+    let request_first = chair
+        .call_tool(json!(1), "conclude_thread", arguments("late-request-first"))
+        .await;
+
+    // Now let the timer end the other mission before its request arrives.
+    hub.state.orchestrator.pause_timers_for_test(false);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status: String = hub
+                .store
+                .read(|conn| {
+                    conn.query_row(
+                        "SELECT status FROM threads WHERE thread_id='late-timer-first'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(map_sqlite_error)
+                })
+                .await
+                .unwrap();
+            if status == "timed_out" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the timer must time the mission out");
+    let timer_first = chair
+        .call_tool(json!(2), "conclude_thread", arguments("late-timer-first"))
+        .await;
+
+    for response in [&request_first, &timer_first] {
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let result = &response["result"]["structuredContent"];
+        assert_eq!(result["thread"]["status"], "timed_out");
+        assert!(result["conclusion_message_id"].is_null());
+        assert!(result["thread"]["conclusion_message_id"].is_null());
+    }
+    let stored: u32 = hub
+        .store
+        .read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM messages WHERE kind='conclusion'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(map_sqlite_error)
+        })
+        .await
+        .unwrap();
+    assert_eq!(stored, 0);
+
+    chair.close_stdin_and_join().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
 async fn mcp_parallel_ask_tools_hide_peer_replies_until_all_workers_answer() {
     let hub = TestHub::start(false).await;
     let mut request = format!("ws://{}/ws/ui", hub.addr)
@@ -432,8 +841,15 @@ async fn mcp_parallel_ask_tools_hide_peer_replies_until_all_workers_answer() {
         .await;
     let tools = first.recv_json().await;
     let tools = tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 14);
     assert!(tools.iter().any(|tool| tool["name"] == "read_thread"));
+    assert!(
+        tools
+            .iter()
+            .any(|tool| tool["name"] == "upsert_mission_task")
+    );
+    assert!(tools.iter().any(|tool| tool["name"] == "conclude_thread"));
+    assert!(!tools.iter().any(|tool| tool["name"] == "list_skills"));
 
     let client = reqwest::Client::new();
     let created: nexus_protocol::CreateThreadResponse = client

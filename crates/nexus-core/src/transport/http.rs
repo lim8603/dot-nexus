@@ -9,7 +9,7 @@ use std::io::SeekFrom;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use axum::body::Body;
-use axum::extract::rejection::QueryRejection;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Multipart, Path, Query, Request, State};
 use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::request::Parts;
@@ -22,17 +22,19 @@ use cap_std::fs::Dir;
 use nexus_protocol::{
     AcquireLockRequest, AcquireLockResponse, AttachmentDto, AuthModeResponse,
     CancelLockWaitResponse, ConfirmLockDeliveryRequest, ConfirmLockDeliveryResponse,
-    CreateHumanRequest, CreateRoomRequest, CreateThreadRequest, CreateThreadResponse, DomainError,
+    CreateHumanRequest, CreateMissionTaskRequest, CreateRoomRequest, CreateThreadRequest,
+    CreateThreadResponse, DecideMissionPlanRequest, DeleteMissionTaskRequest, DomainError,
     ErrorCode, HealthResponse, HumanAccountDto, HumanIdentity, HumanListResponse,
     HumanWithTokenResponse, HumansPresenceResponse, KillSwitchRequest, KillSwitchResponse,
     KillSwitchStateDto, LockListResponse, LoginRequest, LogoutResponse, MessageDto,
-    MessageListResponse, NoAuthSessionRequest, PostMessageRequest, ReleaseLockRequest,
-    ReleaseLockResponse, RenewLockRequest, ResourceLockDto, ResumeKillSwitchRequest,
+    MessageListResponse, MissionTaskMutationResponse, MissionThreadResponse, NoAuthSessionRequest,
+    PostMessageRequest, ReadyForMissionApprovalRequest, ReleaseLockRequest, ReleaseLockResponse,
+    RenewLockRequest, ReplaceMissionModeratorRequest, ResourceLockDto, ResumeKillSwitchRequest,
     RevokeHumanResponse, RoomListResponse, RoomSummary, SecretToken, SetRoomBudgetRequest,
     SetRoomLeaderRequest, TakeoverTicketResponse, ThreadDetailResponse, ThreadListResponse,
     ThreadStatus, ThreadSummary, TransferLeaderRequest, TriggerHandoffRequest,
-    TriggerHandoffResponse, UpdateHumanRequest, WorkerKickResponse, WorkerListResponse,
-    WorkerRunListResponse, WorkerRunStatus, WorkerTokenResponse, new_uuid_v7,
+    TriggerHandoffResponse, UpdateHumanRequest, UpdateMissionTaskRequest, WorkerKickResponse,
+    WorkerListResponse, WorkerRunListResponse, WorkerRunStatus, WorkerTokenResponse, new_uuid_v7,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -50,6 +52,7 @@ use crate::domain::media::{
 use crate::infra::fs::NexusDataDir;
 use crate::infra::store::InFlightUploadGuard;
 use crate::service::auth::{AuthHeaders, AuthenticatedRequest, RouteAuthTier};
+use crate::service::mission::{PlanTransition, TaskEdit};
 use crate::service::room::{
     MessageListQuery, PublishedAttachmentCleanup, RoomService, UploadedAttachmentCommit,
 };
@@ -214,6 +217,28 @@ pub fn build_router_with(state: Arc<AppState>, host_routes: Router<Arc<AppState>
             get(list_threads_handler).post(create_thread_handler),
         )
         .route("/api/v1/threads/{thread_id}", get(read_thread_handler))
+        .route(
+            "/api/v1/threads/{thread_id}/tasks",
+            post(create_mission_task_handler)
+                .patch(update_mission_task_handler)
+                .delete(delete_mission_task_handler),
+        )
+        .route(
+            "/api/v1/threads/{thread_id}/ready-for-approval",
+            post(ready_for_mission_approval_handler),
+        )
+        .route(
+            "/api/v1/threads/{thread_id}/approve",
+            post(approve_mission_handler),
+        )
+        .route(
+            "/api/v1/threads/{thread_id}/resume",
+            post(resume_mission_handler),
+        )
+        .route(
+            "/api/v1/threads/{thread_id}/moderator",
+            put(replace_mission_moderator_handler),
+        )
         .route(
             "/api/v1/threads/{thread_id}/conclude",
             post(conclude_thread_handler),
@@ -579,6 +604,158 @@ async fn conclude_thread_handler(
             .conclude_thread(&auth.actor, &thread_id, &body)
             .await?,
     ))
+}
+
+fn mission_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
+    body.map(|Json(value)| value).map_err(|err| {
+        ApiError(DomainError::validation(format!(
+            "Invalid mission request: {err}"
+        )))
+    })
+}
+
+async fn create_mission_task_handler(
+    State(state): State<Arc<AppState>>,
+    SharedActor(auth): SharedActor,
+    Path(id): Path<String>,
+    body: Result<Json<CreateMissionTaskRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<MissionTaskMutationResponse>), ApiError> {
+    let result = apply_mission_task_edit(
+        &state,
+        auth.actor,
+        id,
+        TaskEdit::Create(mission_body(body)?),
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(result)))
+}
+
+async fn update_mission_task_handler(
+    State(state): State<Arc<AppState>>,
+    SharedActor(auth): SharedActor,
+    Path(id): Path<String>,
+    body: Result<Json<UpdateMissionTaskRequest>, JsonRejection>,
+) -> Result<Json<MissionTaskMutationResponse>, ApiError> {
+    Ok(Json(
+        apply_mission_task_edit(
+            &state,
+            auth.actor,
+            id,
+            TaskEdit::Update(mission_body(body)?),
+        )
+        .await?,
+    ))
+}
+
+async fn delete_mission_task_handler(
+    State(state): State<Arc<AppState>>,
+    SharedActor(auth): SharedActor,
+    Path(id): Path<String>,
+    body: Result<Json<DeleteMissionTaskRequest>, JsonRejection>,
+) -> Result<Json<MissionTaskMutationResponse>, ApiError> {
+    Ok(Json(
+        apply_mission_task_edit(
+            &state,
+            auth.actor,
+            id,
+            TaskEdit::Delete(mission_body(body)?.task_id),
+        )
+        .await?,
+    ))
+}
+
+async fn apply_mission_task_edit(
+    state: &AppState,
+    actor: crate::domain::model::ActorContext,
+    id: String,
+    edit: TaskEdit,
+) -> Result<MissionTaskMutationResponse, ApiError> {
+    let orchestrator = state.orchestrator.clone();
+    Ok(state
+        .dispatch
+        .serialize_mission_task_edit(async move {
+            orchestrator.edit_mission_task(&actor, &id, edit).await
+        })
+        .await?)
+}
+
+async fn ready_for_mission_approval_handler(
+    State(state): State<Arc<AppState>>,
+    HumanActor(auth): HumanActor,
+    Path(id): Path<String>,
+    body: Result<Json<ReadyForMissionApprovalRequest>, JsonRejection>,
+) -> Result<Json<MissionThreadResponse>, ApiError> {
+    let req = mission_body(body)?;
+    Ok(Json(
+        apply_mission_transition(
+            &state,
+            auth.actor,
+            id,
+            PlanTransition::Ready(req.expected_plan_version),
+        )
+        .await?,
+    ))
+}
+
+async fn approve_mission_handler(
+    State(state): State<Arc<AppState>>,
+    HumanActor(auth): HumanActor,
+    Path(id): Path<String>,
+    body: Result<Json<DecideMissionPlanRequest>, JsonRejection>,
+) -> Result<Json<MissionThreadResponse>, ApiError> {
+    Ok(Json(
+        apply_mission_transition(
+            &state,
+            auth.actor,
+            id,
+            PlanTransition::Decide(mission_body(body)?),
+        )
+        .await?,
+    ))
+}
+
+async fn resume_mission_handler(
+    State(state): State<Arc<AppState>>,
+    HumanActor(auth): HumanActor,
+    Path(id): Path<String>,
+) -> Result<Json<MissionThreadResponse>, ApiError> {
+    Ok(Json(
+        apply_mission_transition(&state, auth.actor, id, PlanTransition::Resume).await?,
+    ))
+}
+
+async fn replace_mission_moderator_handler(
+    State(state): State<Arc<AppState>>,
+    HumanActor(auth): HumanActor,
+    Path(id): Path<String>,
+    body: Result<Json<ReplaceMissionModeratorRequest>, JsonRejection>,
+) -> Result<Json<MissionThreadResponse>, ApiError> {
+    Ok(Json(
+        apply_mission_transition(
+            &state,
+            auth.actor,
+            id,
+            PlanTransition::ReplaceModerator(mission_body(body)?),
+        )
+        .await?,
+    ))
+}
+
+async fn apply_mission_transition(
+    state: &AppState,
+    actor: crate::domain::model::ActorContext,
+    id: String,
+    transition: PlanTransition,
+) -> Result<MissionThreadResponse, ApiError> {
+    let orchestrator = state.orchestrator.clone();
+    Ok(state
+        .dispatch
+        .serialize_mission_transition(async move {
+            orchestrator
+                .transition_mission_plan(&actor, &id, transition)
+                .await
+        })
+        .await?)
 }
 
 async fn list_workers_handler(

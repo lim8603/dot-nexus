@@ -683,7 +683,9 @@ impl WorkerService {
 
                 // A moderator's structured payload is shown only after it becomes a conclusion.
                 if trigger_kind == "ambient" || (trigger_kind == "debate" &&
-                    super::dispatch::debate::is_moderator_run(conn, &run_id_owned)?) {
+                    super::dispatch::debate::is_moderator_run(conn, &run_id_owned)?)
+                    || (trigger_kind == "mission" &&
+                    super::dispatch::mission_summary::is_summary_run(conn, &run_id_owned)?) {
                     return Ok(None);
                 }
 
@@ -797,6 +799,7 @@ impl WorkerService {
             system_message: Option<MessageDto>,
             updated_room: Option<RoomSummary>,
             concluded_thread: Option<ThreadSummary>,
+            mission_events: Vec<DomainEvent>,
             run_updates: Vec<WorkerRunDto>,
             worker_summary: Option<WorkerSummary>,
             threshold_handoff: Option<ThresholdHandoffReservation>,
@@ -838,13 +841,14 @@ impl WorkerService {
                         room_id: String,
                         thread_id: Option<String>,
                         trigger_kind: String,
+                        mission_phase: Option<String>,
                         status: String,
                         started_at: Option<String>,
                     }
                     let run_row: Option<RunRow> = tx
                         .query_row(
                             "SELECT worker_id, generation, connection_id, room_id, thread_id,
-                                    trigger_kind, status, started_at
+                                    trigger_kind, status, started_at, mission_phase
                              FROM worker_runs
                              WHERE run_id = ?1",
                             params![run_id],
@@ -859,6 +863,7 @@ impl WorkerService {
                                     trigger_kind: r.get(5)?,
                                     status: r.get(6)?,
                                     started_at: r.get(7)?,
+                                    mission_phase: r.get(8)?,
                                 })
                             },
                         )
@@ -875,7 +880,14 @@ impl WorkerService {
                             "Worker run '{run_id}' does not belong to '@{worker_id}'."
                         )));
                     }
-                    if run.status == "cancelled" || (run.status=="running" && run.trigger_kind=="debate" && super::dispatch::debate::expired(tx,&run_id,&now_str)?) {
+                    let planning = run.mission_phase.as_deref() == Some("planning");
+                    let executing = run.mission_phase.as_deref() == Some("executing");
+                    let summarizing = run.mission_phase.as_deref() == Some("summarizing");
+                    if run.status == "cancelled" || (run.status == "running" && (
+                        (run.trigger_kind == "debate" && super::dispatch::debate::expired(tx, &run_id, &now_str)?)
+                        || (planning && super::dispatch::mission_lifecycle::stale_planning_run(tx, &run_id, &now_str)?)
+                        || (summarizing && super::dispatch::mission_summary::stale_summary_run(tx, &run_id, &now_str)?)
+                    )) {
                         return Err(DomainError::new(
                             ErrorCode::ErrRunCancelled,
                             format!(
@@ -894,6 +906,7 @@ impl WorkerService {
                             system_message: None,
                             updated_room: None,
                             concluded_thread: None,
+                            mission_events: Vec::new(),
                             run_updates: Vec::new(),
                             worker_summary: None,
                             threshold_handoff: None,
@@ -924,6 +937,7 @@ impl WorkerService {
                     let mut system_message = None;
                     let mut updated_room = None;
                     let mut concluded_thread = None;
+                    let mut mission_events = Vec::new();
                     let mut run_updates = Vec::new();
 
                     let suppress_no_reply =
@@ -1002,11 +1016,13 @@ impl WorkerService {
                             registered_map.keys().cloned().collect();
                         let report = if run.trigger_kind == "debate" {
                             super::dispatch::debate::moderator_report(tx, &run_id, &final_text)?
+                        } else if summarizing {
+                            super::dispatch::mission_summary::moderator_report(tx, &run_id, &final_text)?
                         } else {
                             None
                         };
                         let (body_md, kind) = report.as_ref().map_or((final_text.as_str(), "text"), |(body, _)| (body.as_str(), "conclusion"));
-                        let valid_mentions = if report.is_some() { Vec::new() } else {
+                        let valid_mentions = if report.is_some() || planning || executing || summarizing { Vec::new() } else {
                             extract_dispatchable_mentions(&final_text, Some(&worker_id), &registered_ids)
                         };
                         let mentions_json = serde_json::to_string(&valid_mentions)
@@ -1032,9 +1048,15 @@ impl WorkerService {
                         .map_err(map_sqlite_err)?;
 
                         if let (Some(thread_id), Some((_, fallback))) = (&run.thread_id, &report) {
-                            concluded_thread = Some(super::dispatch::debate::pin_conclusion(
-                                tx, thread_id, &message_id, *fallback, &now_str,
-                            )?);
+                            concluded_thread = Some(if summarizing {
+                                super::dispatch::mission_summary::pin_conclusion(
+                                    tx, thread_id, &message_id, *fallback, &now_str,
+                                )?
+                            } else {
+                                super::dispatch::debate::pin_conclusion(
+                                    tx, thread_id, &message_id, *fallback, &now_str,
+                                )?
+                            });
                         }
                         let seq_id = tx.last_insert_rowid();
 
@@ -1070,6 +1092,21 @@ impl WorkerService {
                             attachments: Vec::new(),
                             created_at: now,
                         });
+
+                        if planning && let Some(thread_id) = &run.thread_id {
+                            mission_events = super::dispatch::mission_lifecycle::finish_planning_run(
+                                tx, thread_id, now, Ok(&final_text),
+                            )?;
+                        } else if executing {
+                            mission_events = super::mission_completion::record_daemon_task_outcome(
+                                tx, &run_id, &final_text, now,
+                            )?;
+                            if let Some(id) = &run.thread_id
+                                && let Some(entry) = super::dispatch::mission_execution::enter_summary_if_ready(tx, id, now)?
+                            {
+                                mission_events.extend(entry.into_events());
+                            }
+                        }
 
                         // Reserve follow-up `@worker-id` mentions on main timeline under room
                         // turn budget and Fan-out 4 guardrails (`BR-006`, `ADR-006`).
@@ -1298,7 +1335,10 @@ impl WorkerService {
                     // overwrite the active generation's session handle, context %, or turn counter.
                     let mut threshold_handoff = None;
                     if generation == active_gen {
-                        let reserve_threshold = if request_handoff && !handoff_already_requested {
+                        // Handoff resumes the session in normal mode, outside the planning budget.
+                        let reserve_threshold = if !planning && request_handoff && !handoff_already_requested
+                            && !super::handoff::has_active_planning_run(tx, &worker_id)?
+                        {
                             let has_pending: bool = tx
                                 .query_row(
                                     "SELECT EXISTS(
@@ -1370,6 +1410,7 @@ impl WorkerService {
                         system_message,
                         updated_room,
                         concluded_thread,
+                        mission_events,
                         run_updates,
                         worker_summary,
                         threshold_handoff,
@@ -1390,6 +1431,9 @@ impl WorkerService {
                     }
                     if let Some(thread) = &commit.concluded_thread {
                         events_post.publish(DomainEvent::ThreadStateChanged(thread.clone()));
+                    }
+                    for event in &commit.mission_events {
+                        events_post.publish(event.clone());
                     }
                     if let Some(worker) = &commit.worker_summary {
                         events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
@@ -1449,6 +1493,7 @@ impl WorkerService {
             run_dto: Option<WorkerRunDto>,
             system_message: Option<MessageDto>,
             worker_summary: Option<WorkerSummary>,
+            mission_events: Vec<DomainEvent>,
         }
 
         self.store
@@ -1472,10 +1517,11 @@ impl WorkerService {
                         status: String,
                         started_at: Option<String>,
                         trigger_kind: String,
+                        mission_phase: Option<String>,
                     }
                     let run_row: Option<FailedRunRow> = tx
                         .query_row(
-                            "SELECT worker_id, generation, connection_id, room_id, thread_id, status, started_at, trigger_kind
+                            "SELECT worker_id, generation, connection_id, room_id, thread_id, status, started_at, trigger_kind, mission_phase
                              FROM worker_runs
                              WHERE run_id = ?1",
                             params![run_id_owned],
@@ -1489,6 +1535,7 @@ impl WorkerService {
                                     status: r.get(5)?,
                                     started_at: r.get(6)?,
                                     trigger_kind: r.get(7)?,
+                                    mission_phase: r.get(8)?,
                                 })
                             },
                         )
@@ -1504,6 +1551,7 @@ impl WorkerService {
                         status: db_status,
                         started_at,
                         trigger_kind,
+                        mission_phase,
                     }) = run_row
                     else {
                         return Err(DomainError::not_found(format!(
@@ -1515,7 +1563,13 @@ impl WorkerService {
                             "Worker run '{run_id_owned}' does not belong to '@{worker_id}'."
                         )));
                     }
-                    if db_status == "cancelled" || (db_status=="running" && trigger_kind=="debate" && super::dispatch::debate::expired(tx,&run_id_owned,&now_str)?) {
+                    let planning = mission_phase.as_deref() == Some("planning");
+                    let summarizing = mission_phase.as_deref() == Some("summarizing");
+                    if db_status == "cancelled" || (db_status == "running" && (
+                        (trigger_kind == "debate" && super::dispatch::debate::expired(tx, &run_id_owned, &now_str)?)
+                        || (planning && super::dispatch::mission_lifecycle::stale_planning_run(tx, &run_id_owned, &now_str)?)
+                        || (summarizing && super::dispatch::mission_summary::stale_summary_run(tx, &run_id_owned, &now_str)?)
+                    )) {
                         return Err(DomainError::new(
                             ErrorCode::ErrRunCancelled,
                             format!(
@@ -1533,6 +1587,7 @@ impl WorkerService {
                             run_dto: None,
                             system_message: None,
                             worker_summary: None,
+                            mission_events: Vec::new(),
                         });
                     }
                     if db_status != "running" {
@@ -1567,8 +1622,19 @@ impl WorkerService {
                     )
                     .map_err(map_sqlite_err)?;
 
-                    // Parallel Ask exposes failures through actor-filtered participant progress.
-                    let system_message = if trigger_kind == "parallel_ask" {
+                    let planning_thread = thread_id.as_deref().filter(|_| planning);
+                    let mission_events = if let Some(id) = planning_thread {
+                        super::dispatch::mission_lifecycle::finish_planning_run(tx, id, now, Err(&err_display))?
+                    } else if mission_phase.as_deref() == Some("executing") && let Some(id) = &thread_id {
+                        super::dispatch::mission_execution::enter_summary_if_ready(tx, id, now)?
+                            .map(super::dispatch::mission_execution::SummaryEntry::into_events)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+
+                    // Planning publishes its own failure notice. Parallel Ask uses participant progress.
+                    let system_message = if planning_thread.is_some() || trigger_kind == "parallel_ask" {
                         None
                     } else {
                         let sys_body = format!(
@@ -1623,6 +1689,7 @@ impl WorkerService {
                         run_dto,
                         system_message,
                         worker_summary,
+                        mission_events,
                     })
                 },
                 move |commit| {
@@ -1631,6 +1698,9 @@ impl WorkerService {
                     }
                     if let Some(sys) = &commit.system_message {
                         events_post.publish(DomainEvent::MessagePosted(sys.clone()));
+                    }
+                    for event in &commit.mission_events {
+                        events_post.publish(event.clone());
                     }
                     if let Some(worker) = &commit.worker_summary {
                         events_post.publish(DomainEvent::WorkerPresenceChanged(worker.clone()));
@@ -1790,6 +1860,28 @@ fn build_dispatch_payload_in_conn(
     let prompt_md = match (meta.trigger_kind, meta.thread_id.as_deref()) {
         (RunTriggerKind::Debate, Some(tid)) => {
             super::dispatch::debate::prompt(conn, tid, &prompt_md)?
+        }
+        (RunTriggerKind::Mission, Some(tid))
+            if meta.mission_phase == Some(MissionPhase::Planning) =>
+        {
+            super::dispatch::mission::prompt(conn, tid, &prompt_md)?
+        }
+        (RunTriggerKind::Mission, Some(tid))
+            if meta.mission_phase == Some(MissionPhase::Summarizing) =>
+        {
+            super::dispatch::mission_summary::prompt(conn, tid, &prompt_md)?
+        }
+        (RunTriggerKind::Mission, Some(tid))
+            if meta.mission_phase == Some(MissionPhase::Executing) =>
+        {
+            match (meta.mission_task_id.as_deref(), meta.mission_task_revision) {
+                (Some(task_id), Some(revision)) => {
+                    super::dispatch::mission_execution::execution_prompt(
+                        conn, tid, task_id, revision, &prompt_md,
+                    )?
+                }
+                _ => prompt_md,
+            }
         }
         _ => prompt_md,
     };

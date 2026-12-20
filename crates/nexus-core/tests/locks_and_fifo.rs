@@ -815,7 +815,7 @@ async fn disconnect_purges_orphan_waiter_while_preserving_owner_lock_and_wakes_b
 }
 
 #[tokio::test]
-async fn gated_mission_planning_and_awaiting_approval_block_lock_acquire() {
+async fn running_readonly_plan_blocks_lock_acquire_in_autonomous_mission() {
     let start = Utc.with_ymd_and_hms(2026, 12, 2, 13, 0, 0).unwrap();
     let clock = Arc::new(FixedClock::new(start));
     let recorder = Arc::new(RecordingEventPublisher::new());
@@ -846,7 +846,7 @@ async fn gated_mission_planning_and_awaiting_approval_block_lock_acquire() {
                     require_plan_approval, plan_version, created_by, created_at, updated_at
                  ) VALUES (
                     ?1, 'general', NULL, 'mission', 'Plan Gate Test', 'planning',
-                    'worker', 'worker-plan', 10, 0, 1, 0, 'admin', ?2, ?2
+                    'worker', 'worker-plan', 10, 0, 0, 0, 'admin', ?2, ?2
                  )",
                 rusqlite::params![tid_c, ts_c],
             )
@@ -925,6 +925,110 @@ async fn gated_mission_planning_and_awaiting_approval_block_lock_acquire() {
         .await
         .expect("executing mission may acquire lock");
     assert!(matches!(ok_res, AcquireLockResponse::Acquired { .. }));
+}
+
+#[tokio::test]
+async fn gated_mission_locks_participants_until_approval_after_the_planning_run_completes() {
+    let start = Utc.with_ymd_and_hms(2026, 12, 19, 9, 0, 0).unwrap();
+    let now = format_utc_ts(start);
+    let store = Arc::new(HubStore::in_memory().expect("in-memory store"));
+    let state = AppState::new(
+        HubConfig::default(),
+        store.clone(),
+        Arc::new(FixedClock::new(start)),
+        Arc::new(RecordingEventPublisher::new()),
+    );
+    let boot = state.auth.bootstrap().await.expect("bootstrap");
+    let worker_tok = boot.initial_worker_token.expect("worker token");
+    seed_workers(&store, &now, &["planner", "peer", "outsider"]).await;
+    let (planner, _) = connect_worker(&state, "planner", "planner-inst", &worker_tok).await;
+    let (peer, _) = connect_worker(&state, "peer", "peer-inst", &worker_tok).await;
+    let (outsider, _) = connect_worker(&state, "outsider", "outside-inst", &worker_tok).await;
+
+    let mission = state
+        .orchestrator
+        .create_thread(
+            &admin_actor(),
+            "general",
+            serde_json::from_value(serde_json::json!({
+                "kind": "mission",
+                "prompt_md": "Plan the shared build",
+                "moderator_id": "planner",
+                "participant_worker_ids": ["planner", "peer"],
+            }))
+            .expect("valid mission request"),
+        )
+        .await
+        .expect("create gated mission");
+    let thread_id = mission.thread.summary.thread_id;
+    let request = || AcquireLockRequest {
+        wait_timeout_sec: Some(0),
+        ..AcquireLockRequest::default()
+    };
+
+    for actor in [&planner, &peer] {
+        let err = state
+            .lock
+            .acquire_lock(actor, "planning-slot", request())
+            .await
+            .expect_err("a participant is blocked while planning");
+        assert_eq!(err.code, ErrorCode::ErrPlanLocked);
+    }
+    let id = thread_id.clone();
+    store
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE worker_runs SET status = 'succeeded' WHERE thread_id = ?1",
+                [&id],
+            )
+            .expect("finish planning run");
+            tx.execute(
+                "UPDATE threads SET status = 'awaiting_approval', plan_version = 1 WHERE thread_id = ?1",
+                [&id],
+            )
+            .expect("freeze plan for approval");
+            Ok(())
+        })
+        .await
+        .expect("complete planning");
+
+    for actor in [&planner, &peer] {
+        let err = state
+            .lock
+            .acquire_lock(actor, "planning-slot", request())
+            .await
+            .expect_err("a participant is blocked after planning and before approval");
+        assert_eq!(err.code, ErrorCode::ErrPlanLocked);
+    }
+    assert!(matches!(
+        state
+            .lock
+            .acquire_lock(&outsider, "unrelated-slot", request())
+            .await
+            .unwrap(),
+        AcquireLockResponse::Acquired { .. }
+    ));
+
+    store
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE threads SET status = 'executing', approved_plan_version = plan_version,
+                    approved_by_human_id = 'admin', approved_at = ?2 WHERE thread_id = ?1",
+                rusqlite::params![thread_id, now],
+            )
+            .expect("approve plan");
+            Ok(())
+        })
+        .await
+        .expect("commit approval");
+    assert!(matches!(
+        state
+            .lock
+            .acquire_lock(&peer, "planning-slot", request())
+            .await
+            .unwrap(),
+        AcquireLockResponse::Acquired { .. }
+    ));
 }
 
 #[tokio::test]
@@ -2163,8 +2267,9 @@ async fn fifo_promotion_blocks_waiter_entering_gated_mission_plan_on_release_exp
     assert_eq!(snap1.locks[0].owner_worker_id, "w-c");
 
     // --- Path 2: TTL expiry sweep skips queued head B in `awaiting_approval` and promotes C ---
-    // Temporarily complete w-b's run so w-b can legally queue on `res-exp` first.
+    // Finish the planning run and move out of the gate before B queues again.
     {
+        let tid = thread_id.clone();
         let rid = run_id.clone();
         store
             .write(move |tx| {
@@ -2173,6 +2278,11 @@ async fn fifo_promotion_blocks_waiter_entering_gated_mission_plan_on_release_exp
                     rusqlite::params![rid],
                 )
                 .expect("finish run");
+                tx.execute(
+                    "UPDATE threads SET status = 'executing' WHERE thread_id = ?1",
+                    [&tid],
+                )
+                .expect("move thread out of the gate");
                 Ok(())
             })
             .await
@@ -2241,31 +2351,24 @@ async fn fifo_promotion_blocks_waiter_entering_gated_mission_plan_on_release_exp
         AcquireLockResponse::Queued { position: 2, .. }
     ));
 
-    // Now B enters an `awaiting_approval` gated mission run while queued.
+    // B is a non-moderator participant in the frozen plan, with no active run.
     {
         let tid = thread_id.clone();
-        let rid2 = new_uuid_v7();
         let ts = now_str.clone();
         store
             .write(move |tx| {
                 tx.execute(
-                    "UPDATE threads SET status = 'awaiting_approval' WHERE thread_id = ?1",
+                    "UPDATE threads SET status = 'awaiting_approval', moderator_id = 'w-a'
+                     WHERE thread_id = ?1",
                     rusqlite::params![tid],
                 )
                 .expect("update thread awaiting_approval");
                 tx.execute(
-                    "INSERT INTO worker_runs (
-                        run_id, worker_id, generation, connection_id, adapter_kind, model_id,
-                        room_id, thread_id, trigger_kind, mission_phase,
-                        origin_actor_type, status, created_at
-                     ) VALUES (
-                        ?1, 'w-b', 1, NULL, 'claude_code', 'claude',
-                        'general', ?2, 'mission', 'executing',
-                        'orchestrator', 'running', ?3
-                     )",
-                    rusqlite::params![rid2, tid, ts],
+                    "INSERT INTO thread_participants (thread_id, worker_id, role, joined_at)
+                     VALUES (?1, 'w-b', 'participant', ?2)",
+                    rusqlite::params![tid, ts],
                 )
-                .expect("insert awaiting_approval run");
+                .expect("insert participant");
                 Ok(())
             })
             .await
