@@ -20,7 +20,7 @@
 
 | Task ID | 제목 | 관련 Milestone | 상태 | 진행률 | 블로커 |
 |---|---|---|---|---|---|
-| `TASK-017` | [자율 미션](../../../04_implementation/tasks/TASK-017_autonomous-mission.md) | `MS-5` | In Progress | 계획·실행·결론 전 범위 독립 재검증 통과 | 없음. 커밋 후 원격 CI 확인 |
+| `TASK-017` | [자율 미션](../../../04_implementation/tasks/TASK-017_autonomous-mission.md) | `MS-5` | Done | 100% | 없음 (전 범위 Sage 통과 권고, CI `50563281005` 6/6) |
 | `TASK-004` | 허브 HTTP/WS(`axum` + `tokio-rustls`) 방·메시지·스트리밍 파일·Human Presence·mDNS | `MS-1` | Done | 100% | 없음 (`REQ-029` 0/0/0 사인오프) |
 | `TASK-005` | 내장 Web UI(Preact + Signals + Vite → `rust-embed`, `T2` `embedded-ui` feature) | `MS-1` | Done | 100% | 없음 (`REQ-033` 0/0/0 사인오프) |
 | `TASK-006` | 공유 자원 락 · Fencing Token(`lease_id`) · FIFO 대기 큐 원자 승격 · 복구 엔진 | `MS-2` | Done | 100% | 없음 (`REQ-037` 0/0/2 사인오프 + R1·R2 보완 및 테스트 도메인 리네임 `199d15c`, Rust 98/98 통과) |

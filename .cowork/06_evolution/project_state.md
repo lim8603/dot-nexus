@@ -19,7 +19,7 @@
 | 현재 Phase | Build |
 | 활성 Intent | `INT-001` |
 | 활성 Milestone | `MS-5` 진행 중 (`v0.2` 오케스트레이션 — `MS-1`~`MS-4` `v0.1.0` Pre-release 완료) |
-| 활성 Task | `TASK-017` 자율 미션 (`In Progress`) |
+| 활성 Task | 없음 (`TASK-017` 자율 미션 `Done`, 다음 후보 `TASK-018`) |
 | 상태 | Green |
 | 대화 언어 | 한국어 |
 | 작업 문서 언어 | 한국어 |
@@ -29,7 +29,7 @@
 | 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-12-19_004.md` |
 
 ### 한 줄 상태
-- **`v0.1.0` Pre-release 공개 완료. `v0.2` 오케스트레이션(`MS-5`)의 라운드테이블 토론(`TASK-016`)을 완료하고 자율 미션(`TASK-017`)에 착수했다.** `v0.1.0` 실사용 점검(`GAP-002`)은 `DEC-021` 승인에 따라 후속으로 진행한다.
+- **`v0.1.0` Pre-release 공개 완료. `v0.2` 오케스트레이션(`MS-5`)의 라운드테이블 토론(`TASK-016`)과 자율 미션(`TASK-017`)을 완료했다.** `v0.1.0` 실사용 점검(`GAP-002`)은 `DEC-021` 승인에 따라 후속으로 진행한다.
 
 ### 현재 작업 스트림
 - **`MS-1`~`MS-4` (`v0.1.0` Pre-release) 완료:** `TASK-001`~`TASK-015` 전수 `Done` (`REQ-089` 사인오프 · CI 6/6 · 5타깃 Release · `DEC-021`). 다음 스트림: **`MS-5` (`v0.2` 오케스트레이션 — `TASK-023` 선행, `TASK-016`~`TASK-018`, `TASK-022`)**.
@@ -46,14 +46,14 @@
 | `TASK-014` | 워커 업무 이력(`worker_runs`) 조회 API 및 Web UI 워커 이력 드로어(`SCR-004`) · 모바일 반응형(`SCR-005`) 구현 | AI | Done | 2026-12-09 | `REQ-085` 통과 권고(0/0/1 · 기준점 `a329267` 전진 · `e224cb3`) 수락 및 Minor R1 보완·푸시(`84f1828`) 완료 |
 | `TASK-015` | `v0.1` 폐쇄망 종단 검증 · Tier 2 OS 접근 거부 · Win/Linux(`x64`/`arm64`)/macOS(`aarch64`/`x86_64`) CI·릴리즈 게이트(`T3`) | Joint | Done | 2026-12-11 | `REQ-089` 사인오프 + CI 6/6(`48772406175`) + 5타깃 Release(`48772535921`) + `GAP-002` 조건부 예외 승인(`DEC-021`)으로 `v0.1.0` Pre-release 발행 및 `MS-4` 완료 |
 | `TASK-016` | 라운드테이블 토론 | AI | Done | 2026-12-19 | Sage 로컬 재검증 0/0/0 및 `4e32e29` 원격 CI `50310560352` 6/6 통과 |
-| `TASK-017` | 자율 미션 | AI | In Progress | 2026-12-20 | 결론 실행·대체 보고·MCP `conclude_thread` 구현. `514408d`·`b559bdb` 푸시, CI SIGBUS(기존 저장소 잠금 결함)를 `d50db54`로 수정해 CI `50561987787` 6/6 통과. 저장소 수정 Sage 통과 권고(0/0/2) 및 R1 반영. `Done` 전환은 Human 확인 대기 |
+| `TASK-017` | 자율 미션 | AI | Done | 2026-12-20 | 전 범위 Sage 통과 권고 및 Minor 반영, 저장소 잠금 수정(`d50db54`·`7bd62ff`) 포함 `10a29df` 원격 CI `50563281005` 6/6 통과. Human 지시로 완료 |
 | `TASK-023` | 허브 PC 관리자용 웹 LLM 연결 설정 · 모델 연결 확인 · 워커 기동/중지 | AI | Review | 2026-12-14 | Sage 로컬 재검증 통과 권고. 8건 해소, 잔여 지적 0건. Linux 기동 및 실제 모델 서버 연동 미확인 |
 
 ---
 
 ## 다음 시작점
 
-1. **[TASK-017 자율 미션](../04_implementation/tasks/TASK-017_autonomous-mission.md)** — 결론 실행·대체 보고·MCP 의장 결론 도구까지 구현했다(미커밋, 리뷰 패치 5). 전 범위 Sage 통과 권고 후 커밋·푸시했다. 원격 CI에서 드러난 Unix SQLite 잠금 유실(SIGBUS)을 `d50db54`로 고쳐 CI `50561987787` 6/6 통과. 저장소 수정도 Sage 통과 권고(`review_2026-12-20_003`)를 받아 R1을 반영했다. Human 확인으로 `Done` 전환한다. 토론 쪽 같은 결함은 이월 `B3`.
+1. **`TASK-018` 토론·자율 미션 Web UI** — `TASK-017`이 완료돼 착수할 수 있다(`SCR-003` 옵션 바·`Paused` 인라인 편집기·승인자 배지·체크리스트). 미션 스레드는 `current_round`·`max_rounds`를 내보내지 않는다. 토론 결론의 같은 연결 REST 결함은 이월 `B3`.
 2. **[TASK-023 웹 LLM 연결 설정](../04_implementation/tasks/TASK-023_web-llm-connection-setup.md)** — Sage 재검증 통과 권고(8건 해소) 후 f77f4ca 커밋 및 원격 main 반영 확인. Linux 실기동과 실제 모델 서버 연동은 미확인이다.
 3. **`GAP-002` 실사용 스모크 후속 확인(`DEC-021`):** `v0.1.0` Pre-release 바이너리로 격리망 브라우저·LAN 원격 CA 신뢰·실기기 PWA·멀티 디바이스 mDNS·이기종 OS 혼합 연동을 순차 확인해 `verification_evidence.md`에 반영한다.
 
