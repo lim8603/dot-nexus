@@ -1805,8 +1805,12 @@ pub fn create_owner_only_file_if_missing(path: &Path) -> Result<(), DomainError>
     cap_opts.mode(0o600);
     match parent_handle.open_with(file_name, &cap_opts) {
         Ok(file) => {
+            use std::os::unix::fs::PermissionsExt;
             let file = file.into_std();
             ensure_opened_file_non_link(&file)?;
+            // The umask may also clear owner bits; nothing holds a lock on the new file yet.
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(map_cap_dir_error)?;
             verify_owner_only_permissions(&file)
         }
         Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
