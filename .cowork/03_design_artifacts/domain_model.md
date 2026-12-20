@@ -192,7 +192,7 @@ stateDiagram-v2
 | `Executing` | 기한 내 정상 완료 미충족 AND `used_turns >= regular_turn_cap` | `BudgetExhausted` | 추가 LLM 호출 0회, 허브 결정론적 중간 보고 즉시 생성 (`REQ-005 R3`) |
 | `Summarizing` | 요약 진행 중 `now >= deadline_at` 도달 | `TimedOut` | 진행 중 요약 호출 즉시 취소, 늦은 응답 폐기(`ERR_RUN_CANCELLED`, 미저장), 허브 중간 보고 마감 |
 | `Summarizing` | 기한 내 의장 결론 정상 수신 | `Completed` | `conclusion_message_id` 고정 (`conclusion_fallback=0`) |
-| `Summarizing` | 기한 내 의장 오프라인 · 호출 실패 · `60s` 슬롯 타임아웃 · `nexus-conclude` 파싱 오류 | `Completed` | 허브 결정론적 폴백 보고(또는 원문 마크다운 저장) + `conclusion_fallback=1` + 경고 게시 |
+| `Summarizing` | 기한 내 예약된 결론 호출의 의장 이탈 · 호출 실패 · `60s` 슬롯 타임아웃 · `nexus-conclude` 파싱 오류 (미션 진입 시 의장이 미접속·MCP 전용이면 호출 없이 슬롯 끝까지 REST·MCP 결론과 데몬 의장 재접속을 기다린 뒤 폴백) | `Completed` | 허브 결정론적 폴백 보고(또는 원문 마크다운 저장) + `conclusion_fallback=1` + 경고 게시 |
 | `Open`/`Planning`/`AwaitingApproval`/`Executing`/`Paused`/`Summarizing` | `Admin` Kill Switch | `Cancelled` | 실행 중 호출 취소(단절 시 데몬 최대 `disconnect_grace_sec=30s` 내 자발 종료), 늦은 완료 거부(`ERR_RUN_CANCELLED`) |
 
 **불변식 (Invariants):**

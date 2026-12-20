@@ -10,9 +10,9 @@
 |---|---|
 | 이름 | lim8603 |
 | 역할 (Role ID) | 프로젝트 오너 (Master) |
-| 활성 Milestone | `MS-3` (`project_state.md` 기준; `MS-1`·`MS-2` 완료) |
-| 마지막 갱신일 | 2026-12-05 |
-| 참조 세션 로그 | `session_2026-12-05_001.md` |
+| 활성 Milestone | `MS-5` (`v0.2` 오케스트레이션) |
+| 마지막 갱신일 | 2026-12-20 |
+| 참조 세션 로그 | [2026-12-19 실행 리뷰 보완 기록](session_logs/session_2026-12-19_004.md) |
 
 ---
 
@@ -20,6 +20,7 @@
 
 | Task ID | 제목 | 관련 Milestone | 상태 | 진행률 | 블로커 |
 |---|---|---|---|---|---|
+| `TASK-017` | [자율 미션](../../../04_implementation/tasks/TASK-017_autonomous-mission.md) | `MS-5` | In Progress | 계획·실행·결론 전 범위 독립 재검증 통과 | 없음. 커밋 후 원격 CI 확인 |
 | `TASK-004` | 허브 HTTP/WS(`axum` + `tokio-rustls`) 방·메시지·스트리밍 파일·Human Presence·mDNS | `MS-1` | Done | 100% | 없음 (`REQ-029` 0/0/0 사인오프) |
 | `TASK-005` | 내장 Web UI(Preact + Signals + Vite → `rust-embed`, `T2` `embedded-ui` feature) | `MS-1` | Done | 100% | 없음 (`REQ-033` 0/0/0 사인오프) |
 | `TASK-006` | 공유 자원 락 · Fencing Token(`lease_id`) · FIFO 대기 큐 원자 승격 · 복구 엔진 | `MS-2` | Done | 100% | 없음 (`REQ-037` 0/0/2 사인오프 + R1·R2 보완 및 테스트 도메인 리네임 `199d15c`, Rust 98/98 통과) |
@@ -45,6 +46,7 @@
 | #010 | 2026-12-03 | `TASK-006` `REQ-035`~`037` 사인오프(`Done`) · 테스트 도메인 리네임(`199d15c`), `TASK-007` 구현(`55ed789`) 및 `REQ-038`~`040` 전수 해소(`880d74f`, Rust 117/117) → `REQ-041` 최종 재검증 발송 후 마감 | `MS-2` | `TASK-006` (`Done`), `TASK-007` (`Review`) | 완료(마감) |
 | #011 | 2026-12-04 | `TASK-007` `REQ-041`~`043` 사인오프(`Done`) · Minor 1 보완(`41ee246`), `TASK-008` 구현(`237499e`) 및 `REQ-044`~`046` 전수 해소(`5a3c629`·`1fe2191`, Web 27/27 · 52.40 kB gzip · Rust 121/121) · `interface_contract.md` 리비전 계약 보강 → **`TASK-008` `Done` · `MS-2` 완료** 후 `MS-3` 경계에서 인계 마감 | `MS-2` | `TASK-007` (`Done`), `TASK-008` (`Done`) | 완료(마감) |
 | #012 | 2026-12-05 | `MS-3` `TASK-009` (`WS /ws/worker` · `WorkerService` · `AgentDaemon` · `--tls-ca`/`--tls-pin` · `rebound_runs` 재귀속 · `30s` 데드맨 · `cancelled_run_ids` 툼스톤 · `up`/`hub` `StdoutLock` 데드락 수정, `bcb2dcb`, 양 feature Rust 136/136 · 실측 유휴 RSS 10.27 MB) 구현 및 `REQ-047` 발송 후 채팅 모드 세션 스위치 마감 | `MS-3` | `TASK-009` (`Review`) | 완료(마감) |
+| #013 | 2026-12-05 | `TASK-009` 독립 리뷰 5라운드(`REQ-047`~`REQ-051`) 전수 해소(`3399049`·`c648c0d`·`46eac6f`·`4a92100`) · `REQ-051` 통과 권고(0/0/1 · 기준점 `858bb02` 전진) 수락 및 Minor 1 보완(`ee22e49`, 양 feature Rust 150/150 · 최신 릴리즈 인증 `idle` 유휴 RSS 10.20 MB) → **`TASK-009` `Done` 확정** 후 `TASK-010` 경계 마감 | `MS-3` | `TASK-009` (`Done`) | 완료(마감) |
 
 ---
 

@@ -19,21 +19,21 @@
 | 현재 Phase | Build |
 | 활성 Intent | `INT-001` |
 | 활성 Milestone | `MS-5` 진행 중 (`v0.2` 오케스트레이션 — `MS-1`~`MS-4` `v0.1.0` Pre-release 완료) |
-| 활성 Task | `TASK-016` 라운드테이블 토론 (`Review`) |
+| 활성 Task | `TASK-017` 자율 미션 (`In Progress`) |
 | 상태 | Green |
 | 대화 언어 | 한국어 |
 | 작업 문서 언어 | 한국어 |
 | 공식 산출물 문서 언어 | 영어 (소스코드·주석 영어) |
-| 마지막 갱신일 | 2026-12-18 |
+| 마지막 갱신일 | 2026-12-20 |
 | 마지막 갱신자 | AI |
-| 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-12-12_001.md` |
+| 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-12-19_004.md` |
 
 ### 한 줄 상태
-- **`v0.1.0` Pre-release 완료 (`MS-1`~`MS-4` Done · Public 공개).** `REQ-089` 독립 리뷰 사인오프(0/0/1) · Public 원격 CI 6/6(`48772406175`) · `release.yml` 5타깃 드라이런(`48772535921`) 전원 통과로 `GAP-001`·`T3`를 완전 해소(Gate 4 `Ready`)하고, `GAP-002` 수동 환경 스모크는 후속 보완 조건부 예외 승인(`DEC-021`)으로 Gate 5를 통과해 `TASK-015`·`MS-4`를 마감하고 `v0.1.0` Pre-release 태그를 발행했다. `MS-5`는 `TASK-023` 웹 LLM 연결 설정을 거쳐 `TASK-016` 라운드테이블 토론으로 이어간다.
+- **`v0.1.0` Pre-release 공개 완료. `v0.2` 오케스트레이션(`MS-5`)의 라운드테이블 토론(`TASK-016`)을 완료하고 자율 미션(`TASK-017`)에 착수했다.** `v0.1.0` 실사용 점검(`GAP-002`)은 `DEC-021` 승인에 따라 후속으로 진행한다.
 
 ### 현재 작업 스트림
 - **`MS-1`~`MS-4` (`v0.1.0` Pre-release) 완료:** `TASK-001`~`TASK-015` 전수 `Done` (`REQ-089` 사인오프 · CI 6/6 · 5타깃 Release · `DEC-021`). 다음 스트림: **`MS-5` (`v0.2` 오케스트레이션 — `TASK-023` 선행, `TASK-016`~`TASK-018`, `TASK-022`)**.
-- **운영 방식:** 1인(`lim8603`, `solo`) + `dot-probe`(`PROP-006`) 준용 메인 작업 AI 세션 및 독립 리뷰 AI 세션(`../dot-nexus-review`, `review.py`). **메인 개발은 Antigravity(`dot-nexus`), 독립 리뷰(`Sage`)는 Codex(`dot-nexus-review`, `orca_session_id:e6e7e0ae-ea28-4583-9bc4-650bb6b7381e`)가 맡는다.** Task 단위 완료 시마다 분리 커밋·푸시 → `REQ-NNN` 발행 → Orca(`orca.exe orchestration send`)로 독립 리뷰 요청·응답 수신 → `review.py pull` 반입 → 반영/재검증 사이클 적용.
+- **운영 방식:** 1인(`lim8603`, `solo`) + `dot-probe`(`PROP-006`) 준용 메인 작업 AI 세션 및 독립 리뷰 AI 세션(`../dot-nexus-review`, `review.py`). **개발(`dot-nexus`)과 독립 리뷰(`Sage`, `dot-nexus-review`)는 Codex · Antigravity · Claude가 돌아가며 맡고, 개발 모델과 리뷰 모델은 계열을 달리한다. 2026-12-20 기준 개발은 Claude, 리뷰는 Codex(GPT)다.** 같은 조합을 고정하면 리뷰가 길게 반복될 수 있어(관측: 약 10회 → 역할 교대 후 3~4회) 정체되면 역할을 바꾼다. 리뷰어 세션 ID는 고정하지 않고 `orca.exe agent list --json`에서 `dot-nexus-review`의 활성(마감 아닌) 세션으로 찾는다. Task 단위 완료 시마다 분리 커밋·푸시 → `REQ-NNN` 발행 → Orca(`orca.exe orchestration send`)로 독립 리뷰 요청·응답 수신 → `review.py pull` 반입 → 반영/재검증 사이클 적용.
 
 ---
 
@@ -45,14 +45,15 @@
 | `TASK-013` | 스레드 기반 `개별 응답(Parallel Ask)` · 전 경로 `BlindGuard`(프롬프트/REST/MCP/WS) · MCP 스레드 2종 툴(`list_threads`/`read_thread`) 구현 | AI | Done | 2026-12-09 | `REQ-082` 지적 0건 통과 및 보고서 `review_2026-12-08_008.md`(`f7ba93d`) 반입·수락 완료 |
 | `TASK-014` | 워커 업무 이력(`worker_runs`) 조회 API 및 Web UI 워커 이력 드로어(`SCR-004`) · 모바일 반응형(`SCR-005`) 구현 | AI | Done | 2026-12-09 | `REQ-085` 통과 권고(0/0/1 · 기준점 `a329267` 전진 · `e224cb3`) 수락 및 Minor R1 보완·푸시(`84f1828`) 완료 |
 | `TASK-015` | `v0.1` 폐쇄망 종단 검증 · Tier 2 OS 접근 거부 · Win/Linux(`x64`/`arm64`)/macOS(`aarch64`/`x86_64`) CI·릴리즈 게이트(`T3`) | Joint | Done | 2026-12-11 | `REQ-089` 사인오프 + CI 6/6(`48772406175`) + 5타깃 Release(`48772535921`) + `GAP-002` 조건부 예외 승인(`DEC-021`)으로 `v0.1.0` Pre-release 발행 및 `MS-4` 완료 |
-| `TASK-016` | 라운드테이블 토론 | AI | Review | 2026-12-18 | 구현 `889fb98`, 1차 리뷰 7건 보완 및 Sage 로컬 재검증 0/0/0. 검증 결과는 작업 상세 참조 |
+| `TASK-016` | 라운드테이블 토론 | AI | Done | 2026-12-19 | Sage 로컬 재검증 0/0/0 및 `4e32e29` 원격 CI `50310560352` 6/6 통과 |
+| `TASK-017` | 자율 미션 | AI | In Progress | 2026-12-20 | 결론 실행·대체 보고·MCP `conclude_thread` 구현. Sage 재검증 통과 권고(`msg_39ccadc6c6cf`, 0/0/3) 및 Minor 3건 반영. 다음은 전체 커밋·CI(Human 지시 대기) |
 | `TASK-023` | 허브 PC 관리자용 웹 LLM 연결 설정 · 모델 연결 확인 · 워커 기동/중지 | AI | Review | 2026-12-14 | Sage 로컬 재검증 통과 권고. 8건 해소, 잔여 지적 0건. Linux 기동 및 실제 모델 서버 연동 미확인 |
 
 ---
 
 ## 다음 시작점
 
-1. **[TASK-016 라운드테이블 토론](../04_implementation/tasks/TASK-016_roundtable-debate.md)** — 구현 커밋 `889fb98`. Sage 재검증(`msg_e826ad65c679`)에서 1차 리뷰 7건 해소와 잔여 지적 0건을 확인했다. 원격 CI(`50277020120`, `50298609256`)의 웹 오프라인 감사, 재기동 HTTP 준비 확인, Windows MCP 시험 준비를 보완했다. 로컬 검증과 원격 실패 원인은 작업 상세의 2026-12-18 기록을 참조한다.
+1. **[TASK-017 자율 미션](../04_implementation/tasks/TASK-017_autonomous-mission.md)** — 결론 실행·대체 보고·MCP 의장 결론 도구까지 구현했다(미커밋, 리뷰 패치 5). Sage 재검증 통과 권고(`review_2026-12-20_002`, 0/0/3)를 받고 Minor 3건을 반영했다. 남은 일은 TASK-017 전체(미커밋)의 커밋·푸시와 원격 CI 확인이며 Human 지시를 기다린다. 토론 쪽 같은 결함은 이월 `B3`.
 2. **[TASK-023 웹 LLM 연결 설정](../04_implementation/tasks/TASK-023_web-llm-connection-setup.md)** — Sage 재검증 통과 권고(8건 해소) 후 f77f4ca 커밋 및 원격 main 반영 확인. Linux 실기동과 실제 모델 서버 연동은 미확인이다.
 3. **`GAP-002` 실사용 스모크 후속 확인(`DEC-021`):** `v0.1.0` Pre-release 바이너리로 격리망 브라우저·LAN 원격 CA 신뢰·실기기 PWA·멀티 디바이스 mDNS·이기종 OS 혼합 연동을 순차 확인해 `verification_evidence.md`에 반영한다.
 
@@ -64,7 +65,7 @@
 
 ## 이월 백로그 (Carryover Backlog)
 
-**채번:** 다음 `T` = `T4` · 다음 `B` = `B3`
+**채번:** 다음 `T` = `T4` · 다음 `B` = `B4`
 
 **트리거 대기 (T) — 무엇이 풀려야 착수할 수 있는 일**
 
@@ -80,6 +81,7 @@
 |---|---|---|---|---|---|
 | B1 | CLI 연동 스파이크 | **[1차 완료]** Claude Code(`2.1.330`) 실측 완료(`-p`, `--resume`, `stream-json`, 컨텍스트 % 함정 검증) + Codex/Gemini/`agy` 사양 조사 + 로컬 LLM(Qwen/DeepSeek) `OpenAiCompatibleAdapter` 설계 기준 도출(`knowledge_base.md`). 미설치 CLI 실기기 검증은 `T1`으로 이관 | 완료(1차) | `INT-001` | `session_2026-11-25_001.md` |
 | B2 | Phase 2+ 확장 클라이언트 | VS Code 확장 패널(Webview), SSH 관제용 `dot-nexus tui`, 사내 메신저 브리지 어댑터, **동일 LAN 기반 모바일/태블릿 네이티브 앱 및 로컬 알림** (`FR-013`) | 기록 | `INT-001` | `session_2026-11-24_001.md` |
+| B3 | 토론 결론의 같은 연결 REST 확정 | 토론 의장이 자기 연결로 REST 결론을 내면 의장 실행을 `succeeded`로 바꿔, 늦은 데몬 결과가 성공 ACK를 받고 허브가 커밋하지 않은 세션 메타를 데몬이 반영할 수 있다. 미션은 `TASK-017`에서 실행 취소·취소 프레임으로 고쳤다(Sage `review_2026-12-20_001` R1). 같은 방식으로 토론에 적용하고 `TASK-016` 범위를 재리뷰한다 | 결함 | `TASK-016`, `TASK-017` | 2026-12-20 Sage R1 |
 
 ---
 
