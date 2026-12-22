@@ -2445,7 +2445,7 @@ pub(crate) fn query_messages_page(
 
         // Ambient listeners only post to the main timeline.
         if thread_id.is_none() {
-            mark_interjections(conn, room_id, &mut raw_messages)?;
+            mark_interjections(conn, &mut raw_messages)?;
         }
         for msg in &mut raw_messages {
             if let Some(atts) = att_by_msg.remove(&msg.message_id) {
@@ -2459,22 +2459,22 @@ pub(crate) fn query_messages_page(
 
 fn mark_interjections(
     conn: &rusqlite::Connection,
-    room_id: &str,
     messages: &mut [MessageDto],
 ) -> Result<(), DomainError> {
     let mut stmt = conn
         .prepare_cached(
-            "SELECT result_message_id FROM worker_runs
-             WHERE room_id = ?1 AND trigger_kind = 'ambient' AND result_message_id IS NOT NULL",
+            "SELECT EXISTS(
+                 SELECT 1 FROM worker_runs
+                 WHERE result_message_id = ?1 AND trigger_kind = 'ambient'
+             )",
         )
         .map_err(map_sqlite_err)?;
-    let ids: HashSet<String> = stmt
-        .query_map(params![room_id], |r| r.get(0))
-        .map_err(map_sqlite_err)?
-        .collect::<Result<_, _>>()
-        .map_err(map_sqlite_err)?;
     for message in messages {
-        message.is_interjection = ids.contains(&message.message_id);
+        if message.sender_type == SenderType::Worker {
+            message.is_interjection = stmt
+                .query_row(params![message.message_id], |r| r.get(0))
+                .map_err(map_sqlite_err)?;
+        }
     }
     Ok(())
 }

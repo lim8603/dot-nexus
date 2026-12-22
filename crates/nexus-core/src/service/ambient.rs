@@ -12,7 +12,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use nexus_protocol::{
     AmbientWorkerDto, AmbientWorkersResponse, DomainError, KillSwitchStateDto, MessageDto,
-    RoomSummary, SenderType, SetAmbientWorkerRequest, WorkerRunDto, new_uuid_v7,
+    RoomSummary, SenderType, SetAmbientWorkerRequest, WorkerRunDto, WorkerStatus, new_uuid_v7,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::broadcast::error::RecvError;
@@ -50,8 +50,14 @@ const RETRY_DELAY: Duration = Duration::from_millis(50);
 /// Result of [`AmbientService::reserve_due`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AmbientReservation {
-    /// Workers that received a `queued` run, in `worker_id` order. Empty when nobody was eligible.
-    Reserved(Vec<String>),
+    /// The trigger was handled.
+    Settled {
+        /// Workers that received a `queued` run, in `worker_id` order.
+        reserved: Vec<String>,
+        /// Workers that must hear this Human message later, and the cooldown still to wait.
+        /// `None` means the worker is still busy.
+        later: Vec<(String, Option<Duration>)>,
+    },
     /// A Kill Switch or Resume committed after the caller last read the Kill Switch state.
     /// Nothing was written.
     StaleKillSwitch,
@@ -267,13 +273,18 @@ impl AmbientService {
     ///
     /// Settings, Kill Switch, idleness, and cooldown are re-checked in the write transaction that
     /// inserts the runs. A trigger sent by a worker also spends the message's shared fan-out and
-    /// the room turn budget, by the number of runs actually inserted. Listeners that are not
-    /// eligible lose this trigger: they see the message as context of the next one.
+    /// the room turn budget, by the number of runs actually inserted. Listeners busy with another
+    /// run are returned to hear a Human message later; others that are not eligible lose it and
+    /// see the message as context of the next one.
+    ///
+    /// `is_retry` marks such a later attempt: worker messages posted since, usually the listener's
+    /// own answer, do not replace the trigger, and a cooldown postpones it again.
     pub async fn reserve_due(
         &self,
         trigger_message_id: &str,
         due_worker_ids: BTreeSet<String>,
         known_kill_revision: u64,
+        is_retry: bool,
     ) -> Result<AmbientReservation, DomainError> {
         let trigger_id = trigger_message_id.to_owned();
         let clock = Arc::clone(&self.clock);
@@ -286,7 +297,8 @@ impl AmbientService {
                     if kill.revision != known_kill_revision {
                         return Ok(ReservationCommit::stale());
                     }
-                    reserve_in_tx(tx, &trigger_id, &due_worker_ids, &kill, clock.now_utc())
+                    let now = clock.now_utc();
+                    reserve_in_tx(tx, &trigger_id, &due_worker_ids, &kill, now, is_retry)
                 },
                 move |commit| {
                     if let Some(room) = &commit.updated_room {
@@ -304,13 +316,14 @@ impl AmbientService {
         Ok(commit.outcome)
     }
 
-    /// Debounce window of each enabled listener, or `None` when the message only opens a thread:
+    /// Each enabled listener with its debounce window and whether it was busy when the message
+    /// arrived, or `None` when the message only opens a thread:
     /// that question belongs to the thread's participants.
     async fn debounce_windows(
         &self,
         room_id: &str,
         message_id: &str,
-    ) -> Result<Option<Vec<(String, Duration)>>, DomainError> {
+    ) -> Result<Option<Vec<Listener>>, DomainError> {
         let room_id = room_id.to_owned();
         let message_id = message_id.to_owned();
         self.store
@@ -326,16 +339,21 @@ impl AmbientService {
                     return Ok(None);
                 }
                 let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT worker_id, debounce_ms FROM room_ambient_workers
-                         WHERE room_id = ?1 AND enabled = 1",
-                    )
-                    .map_err(map_sqlite_err)?;
-                stmt.query_map(params![room_id], |r| {
-                    Ok((
-                        r.get(0)?,
-                        Duration::from_millis(u64::from(r.get::<_, u32>(1)?)),
+                    .prepare_cached(&format!(
+                        "SELECT a.worker_id, a.debounce_ms, {IS_BUSY},
+                                COALESCE(a.last_triggered_at >= m.created_at, 0)
+                         FROM room_ambient_workers a JOIN workers w ON w.worker_id = a.worker_id
+                              JOIN messages m ON m.message_id = ?2
+                         WHERE a.room_id = ?1 AND a.enabled = 1"
                     ))
+                    .map_err(map_sqlite_err)?;
+                stmt.query_map(params![room_id, message_id], |r| {
+                    Ok(Listener {
+                        worker_id: r.get(0)?,
+                        window: Duration::from_millis(u64::from(r.get::<_, u32>(1)?)),
+                        is_busy: r.get(2)?,
+                        has_answered_since: r.get(3)?,
+                    })
                 })
                 .map_err(map_sqlite_err)?
                 .collect::<Result<_, _>>()
@@ -359,7 +377,8 @@ impl AmbientService {
                 // SQLite takes the bare columns from the row that holds MAX().
                 let mut stmt = conn
                     .prepare(
-                        "SELECT room_id, message_id, MAX(seq_id) FROM messages
+                        "SELECT room_id, message_id, sender_type = 'human', MAX(seq_id)
+                         FROM messages
                          WHERE seq_id > ?1 AND thread_id IS NULL AND sender_type != 'system'
                            AND kind = 'text'
                            AND room_id IN (
@@ -369,7 +388,9 @@ impl AmbientService {
                     )
                     .map_err(map_sqlite_err)?;
                 let triggers = stmt
-                    .query_map(params![after_seq], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .query_map(params![after_seq], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
                     .map_err(map_sqlite_err)?
                     .collect::<Result<_, _>>()
                     .map_err(map_sqlite_err)?;
@@ -382,6 +403,13 @@ impl AmbientService {
             .await
     }
 }
+
+/// SQL condition on `workers w`: executing, about to execute, or handing its context over.
+const IS_BUSY: &str = "(w.status = 'busy' OR w.handoff_requested = 1
+    OR EXISTS (SELECT 1 FROM handoffs h
+               WHERE h.worker_id = w.worker_id AND h.status = 'pending')
+    OR EXISTS (SELECT 1 FROM worker_runs q
+               WHERE q.worker_id = w.worker_id AND q.status IN ('queued', 'running')))";
 
 struct ReservationCommit {
     outcome: AmbientReservation,
@@ -405,7 +433,14 @@ impl ReservationCommit {
     }
 
     fn none() -> Self {
-        Self::unchanged(AmbientReservation::Reserved(Vec::new()))
+        Self::later(Vec::new())
+    }
+
+    fn later(later: Vec<(String, Option<Duration>)>) -> Self {
+        Self::unchanged(AmbientReservation::Settled {
+            reserved: Vec::new(),
+            later,
+        })
     }
 }
 
@@ -434,16 +469,16 @@ fn reserve_in_tx(
     due: &BTreeSet<String>,
     kill: &KillSwitchStateDto,
     now: DateTime<Utc>,
+    is_retry: bool,
 ) -> Result<ReservationCommit, DomainError> {
-    let Some(trigger) = query_latest_trigger(tx, trigger_id)? else {
+    let Some(trigger) = query_latest_trigger(tx, trigger_id, is_retry)? else {
         return Ok(ReservationCommit::none());
     };
     if kill.global || kill.rooms.contains(&trigger.room_id) {
         return Ok(ReservationCommit::none());
     }
 
-    let mut selected = query_candidates(tx, trigger_id, &trigger, now)?;
-    selected.retain(|candidate| due.contains(&candidate.worker_id));
+    let (mut selected, later) = query_candidates(tx, trigger_id, &trigger, due, now, is_retry)?;
     if trigger.from_worker {
         let allowed = MAX_AUTO_FANOUT
             .saturating_sub(trigger.fanout_used)
@@ -451,7 +486,7 @@ fn reserve_in_tx(
         selected.truncate(allowed as usize);
     }
     if selected.is_empty() {
-        return Ok(ReservationCommit::none());
+        return Ok(ReservationCommit::later(later));
     }
 
     let now_str = format_utc_ts(now);
@@ -531,7 +566,10 @@ fn reserve_in_tx(
     }
 
     Ok(ReservationCommit {
-        outcome: AmbientReservation::Reserved(selected.into_iter().map(|c| c.worker_id).collect()),
+        outcome: AmbientReservation::Settled {
+            reserved: selected.into_iter().map(|c| c.worker_id).collect(),
+            later,
+        },
         run_updates,
         updated_room,
         budget_notice,
@@ -540,10 +578,11 @@ fn reserve_in_tx(
 
 /// Loads the trigger, or `None` when it is gone or a newer Human or Worker message replaced it.
 /// The newest message decides whether a batch counts as Human or Worker input, so a replaced
-/// trigger must not reserve anything.
+/// trigger must not reserve anything. On a retry only a newer Human message replaces it.
 fn query_latest_trigger(
     tx: &Transaction<'_>,
     trigger_id: &str,
+    is_retry: bool,
 ) -> Result<Option<Trigger>, DomainError> {
     let row: Option<(Trigger, String)> = tx
         .query_row(
@@ -556,9 +595,9 @@ fn query_latest_trigger(
                    SELECT 1 FROM messages newer
                    WHERE newer.room_id = m.room_id AND newer.seq_id > m.seq_id
                      AND newer.thread_id IS NULL AND newer.sender_type != 'system'
-                     AND newer.kind = 'text'
+                     AND newer.kind = 'text' AND (?2 = 0 OR newer.sender_type = 'human')
                )",
-            params![trigger_id],
+            params![trigger_id, is_retry],
             |r| {
                 Ok((
                     Trigger {
@@ -589,33 +628,32 @@ fn query_latest_trigger(
     .transpose()
 }
 
-/// Enabled listeners that may take this trigger now, in `worker_id` order.
+type Candidates = (Vec<Candidate>, Vec<(String, Option<Duration>)>);
+
+/// Due listeners that may take this trigger now, and those that must hear it later, both in
+/// `worker_id` order.
 fn query_candidates(
     tx: &Transaction<'_>,
     trigger_id: &str,
     trigger: &Trigger,
+    due: &BTreeSet<String>,
     now: DateTime<Utc>,
-) -> Result<Vec<Candidate>, DomainError> {
+    is_retry: bool,
+) -> Result<Candidates, DomainError> {
     let mut stmt = tx
-        .prepare_cached(
+        .prepare_cached(&format!(
             "SELECT w.worker_id, w.active_generation, w.connection_id, w.adapter_kind, w.model_id,
-                    a.cooldown_sec, a.last_triggered_at
+                    a.cooldown_sec, a.last_triggered_at, {IS_BUSY}
              FROM room_ambient_workers a JOIN workers w ON w.worker_id = a.worker_id
              WHERE a.room_id = ?1 AND a.enabled = 1 AND (?2 = 0 OR a.listen_worker_messages = 1)
-               AND w.mode = 'daemon' AND w.status = 'idle' AND w.connection_id IS NOT NULL
-               AND w.handoff_requested = 0
-               AND NOT EXISTS (
-                   SELECT 1 FROM handoffs h
-                   WHERE h.worker_id = w.worker_id AND h.status = 'pending'
-               )
+               AND w.mode = 'daemon' AND w.status != 'offline' AND w.connection_id IS NOT NULL
                AND NOT EXISTS (
                    SELECT 1 FROM worker_runs r
                    WHERE r.worker_id = w.worker_id
-                     AND (r.status IN ('queued', 'running')
-                          OR (r.trigger_kind = 'ambient' AND r.trigger_message_id = ?3))
+                     AND r.trigger_kind = 'ambient' AND r.trigger_message_id = ?3
                )
-             ORDER BY w.worker_id",
-        )
+             ORDER BY w.worker_id"
+        ))
         .map_err(map_sqlite_err)?;
     let rows = stmt
         .query_map(
@@ -632,21 +670,37 @@ fn query_candidates(
                     },
                     r.get::<_, u32>(5)?,
                     last.map(|raw| parse_utc_ts_sql(&raw, 6)).transpose()?,
+                    r.get::<_, bool>(7)?,
                 ))
             },
         )
         .map_err(map_sqlite_err)?;
     let mut candidates = Vec::new();
+    let mut later = Vec::new();
     for row in rows {
-        let (candidate, cooldown_sec, last_triggered_at) = row.map_err(map_sqlite_err)?;
-        let cooling_down = last_triggered_at
-            .is_some_and(|at| now - at < chrono::Duration::seconds(i64::from(cooldown_sec)));
+        let (candidate, cooldown_sec, last_triggered_at, busy) = row.map_err(map_sqlite_err)?;
         let is_author = trigger.from_worker && candidate.worker_id == trigger.sender_id;
-        if !cooling_down && !is_author && !trigger.mentions.contains(&candidate.worker_id) {
+        if !due.contains(&candidate.worker_id)
+            || is_author
+            || trigger.mentions.contains(&candidate.worker_id)
+        {
+            continue;
+        }
+        let cooldown_left = last_triggered_at
+            .map(|at| at + chrono::Duration::seconds(i64::from(cooldown_sec)) - now)
+            .and_then(|left| left.to_std().ok())
+            .filter(|left| !left.is_zero());
+        if busy {
+            if !trigger.from_worker {
+                later.push((candidate.worker_id, None));
+            }
+        } else if cooldown_left.is_none() {
             candidates.push(candidate);
+        } else if is_retry {
+            later.push((candidate.worker_id, cooldown_left));
         }
     }
-    Ok(candidates)
+    Ok((candidates, later))
 }
 
 fn require_room(conn: &Connection, room_id: &str) -> Result<(), DomainError> {
@@ -710,7 +764,31 @@ fn map_sqlite_err(err: rusqlite::Error) -> DomainError {
 struct Resync {
     kill: KillSwitchStateDto,
     max_seq: i64,
-    triggers: Vec<(String, String)>,
+    /// Room, message, and whether a Human sent it.
+    triggers: Vec<(String, String, bool)>,
+}
+
+struct Listener {
+    worker_id: String,
+    window: Duration,
+    is_busy: bool,
+    /// It posted an interjection after the message, so it was busy when the message arrived.
+    has_answered_since: bool,
+}
+
+impl Listener {
+    fn was_busy(&self) -> bool {
+        self.is_busy || self.has_answered_since
+    }
+}
+
+/// The latest Human message of a room that some listeners could not hear because they were busy.
+struct Missed {
+    message_id: String,
+    /// End of the debounce windows opened by the message.
+    quiet_at: Instant,
+    /// When to try again, or `None` until the worker reports that it is no longer busy.
+    retry_at: BTreeMap<String, Option<Instant>>,
 }
 
 /// Messages of one room collected until each listener's debounce window ends.
@@ -722,6 +800,7 @@ struct Batch {
 #[derive(Default)]
 struct Coordinator {
     batches: HashMap<String, Batch>,
+    missed: HashMap<String, Missed>,
     kill: KillSwitchStateDto,
     /// Newest message already handled, so events still buffered after a resync are not replayed.
     handled_seq: i64,
@@ -736,30 +815,67 @@ impl Coordinator {
 
     fn apply_kill_state(&mut self, kill: KillSwitchStateDto) {
         if kill.revision <= self.kill.revision {
+            // Replayed at startup: the first snapshot already includes this transition, so the
+            // messages buffered before it were posted before or during a stop.
+            self.drop_pending();
             return;
         }
         self.kill = kill;
         if self.kill.global {
-            self.batches.clear();
+            self.drop_pending();
         }
         for room in &self.kill.rooms {
             self.batches.remove(room);
+            self.missed.remove(room);
         }
+    }
+
+    fn drop_pending(&mut self) {
+        self.batches.clear();
+        self.missed.clear();
     }
 
     /// Restarts the room's windows on a new chat message. A batch without listeners is harmless:
     /// it is never due and the next reservation pass drops it.
-    async fn start_batch(&mut self, svc: &AmbientService, room_id: &str, message_id: String) {
+    async fn start_batch(
+        &mut self,
+        svc: &AmbientService,
+        room_id: &str,
+        message_id: String,
+        from_human: bool,
+    ) {
         let received = Instant::now();
         if self.is_killed(room_id) {
             return;
         }
         match svc.debounce_windows(room_id, &message_id).await {
             Ok(None) => {}
-            Ok(Some(windows)) => {
-                let due = windows
+            Ok(Some(listeners)) => {
+                if from_human {
+                    // Remembered at once: the busy listener's own answer may replace this batch.
+                    let window = listeners.iter().map(|listener| listener.window).max();
+                    let quiet_at = received + window.unwrap_or_default();
+                    let retry_at = listeners
+                        .iter()
+                        .filter(|listener| listener.was_busy())
+                        .map(|listener| {
+                            let at = (!listener.is_busy).then_some(quiet_at);
+                            (listener.worker_id.clone(), at)
+                        })
+                        .collect();
+                    self.missed.insert(
+                        room_id.to_owned(),
+                        Missed {
+                            message_id: message_id.clone(),
+                            quiet_at,
+                            retry_at,
+                        },
+                    );
+                }
+                let due = listeners
                     .into_iter()
-                    .map(|(worker, window)| (worker, received + window))
+                    .filter(|listener| !(from_human && listener.was_busy()))
+                    .map(|listener| (listener.worker_id, received + listener.window))
                     .collect();
                 self.batches.insert(
                     room_id.to_owned(),
@@ -781,11 +897,28 @@ impl Coordinator {
                 self.handled_seq = msg.seq_id;
                 self.resync_after_seq = self.resync_after_seq.max(msg.seq_id);
                 if msg.thread_id.is_none() && msg.sender_type != SenderType::System {
-                    self.start_batch(svc, &msg.room_id, msg.message_id).await;
+                    let from_human = msg.sender_type == SenderType::Human;
+                    self.start_batch(svc, &msg.room_id, msg.message_id, from_human)
+                        .await;
                 }
             }
             DomainEvent::KillSwitchChanged { state, .. } => self.apply_kill_state(state),
+            DomainEvent::WorkerPresenceChanged(worker) if worker.status != WorkerStatus::Busy => {
+                self.retry_now(Some(&worker.worker_id));
+            }
             _ => {}
+        }
+    }
+
+    /// Ends the wait for one worker, or for all. The reservation finds out whether it is free.
+    fn retry_now(&mut self, worker_id: Option<&str>) {
+        let now = Instant::now();
+        for missed in self.missed.values_mut() {
+            for (worker, at) in &mut missed.retry_at {
+                if at.is_none() && worker_id.is_none_or(|id| id == worker) {
+                    *at = Some(now.max(missed.quiet_at));
+                }
+            }
         }
     }
 
@@ -796,13 +929,15 @@ impl Coordinator {
         self.handled_seq = self.handled_seq.max(resync.max_seq);
         self.resync_after_seq = self.handled_seq;
         if resync.kill.revision != self.kill.revision {
-            self.batches.clear();
+            self.drop_pending();
             self.kill = resync.kill;
             return Ok(());
         }
-        for (room_id, message_id) in resync.triggers {
-            self.start_batch(svc, &room_id, message_id).await;
+        for (room_id, message_id, from_human) in resync.triggers {
+            self.start_batch(svc, &room_id, message_id, from_human)
+                .await;
         }
+        self.retry_now(None);
         Ok(())
     }
 
@@ -810,6 +945,11 @@ impl Coordinator {
         self.batches
             .values()
             .flat_map(|batch| batch.due.values())
+            .chain(
+                self.missed
+                    .values()
+                    .flat_map(|missed| missed.retry_at.values().flatten()),
+            )
             .min()
             .copied()
     }
@@ -831,10 +971,20 @@ impl Coordinator {
             }
             batch.due.retain(|worker, _| !due.contains(worker));
             match svc
-                .reserve_due(&batch.trigger_message_id, due.clone(), revision)
+                .reserve_due(&batch.trigger_message_id, due.clone(), revision, false)
                 .await
             {
-                Ok(AmbientReservation::Reserved(_)) => {}
+                Ok(AmbientReservation::Settled { reserved, later }) => {
+                    if let Some(missed) = self.missed.get_mut(room_id) {
+                        // A run on a newer message shows the missed one as context.
+                        missed.retry_at.retain(|id, _| !reserved.contains(id));
+                        if missed.message_id == batch.trigger_message_id {
+                            missed
+                                .retry_at
+                                .extend(later.into_iter().map(|(id, _)| (id, None)));
+                        }
+                    }
+                }
                 // The transition's event is already in the channel and decides whether this
                 // batch survives.
                 Ok(AmbientReservation::StaleKillSwitch) => batch
@@ -846,6 +996,42 @@ impl Coordinator {
             }
         }
         self.batches.retain(|_, batch| !batch.due.is_empty());
+    }
+
+    /// Tries again for listeners that were busy when a Human message arrived.
+    async fn reserve_missed(&mut self, svc: &AmbientService) {
+        let now = Instant::now();
+        let revision = self.kill.revision;
+        for (room_id, missed) in &mut self.missed {
+            let due: BTreeSet<String> = missed
+                .retry_at
+                .iter()
+                .filter(|(_, at)| at.is_some_and(|at| at <= now))
+                .map(|(worker, _)| worker.clone())
+                .collect();
+            if due.is_empty() {
+                continue;
+            }
+            missed.retry_at.retain(|worker, _| !due.contains(worker));
+            match svc
+                .reserve_due(&missed.message_id, due.clone(), revision, true)
+                .await
+            {
+                Ok(AmbientReservation::Settled { later, .. }) => {
+                    missed.retry_at.extend(
+                        later
+                            .into_iter()
+                            .map(|(id, wait)| (id, wait.map(|wait| now + wait.max(RETRY_DELAY)))),
+                    );
+                }
+                Ok(AmbientReservation::StaleKillSwitch) => missed
+                    .retry_at
+                    .extend(due.into_iter().map(|id| (id, Some(now + RETRY_DELAY)))),
+                Err(err) => {
+                    tracing::warn!(room_id, error = %err, "could not reserve ambient runs");
+                }
+            }
+        }
     }
 }
 
@@ -906,6 +1092,7 @@ pub(crate) fn spawn_coordinator(state: &Arc<AppState>) {
                 {
                     let Some(svc) = service() else { return };
                     coordinator.reserve_expired(&svc).await;
+                    coordinator.reserve_missed(&svc).await;
                 }
             }
         }

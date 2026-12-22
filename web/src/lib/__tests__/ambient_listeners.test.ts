@@ -342,6 +342,24 @@ describe("ambient listener dialog", () => {
     expect(root.textContent).not.toContain("Name alpha");
   });
 
+  it("keeps the newest error when an older list arrives late", async () => {
+    await click("Ambient");
+    const slow = deferred();
+    fetchMock.mockImplementationOnce(() => slow.promise);
+    await ambientUpdated();
+    fetchMock.mockImplementationOnce(async () => Response.json(
+      { error: { code: "ERR_INTERNAL", message: "Hub storage failed." } }, { status: 500 },
+    ));
+    await ambientUpdated();
+    expect(root.textContent).toContain("Hub storage failed.");
+    await act(async () => { slow.resolve(list([binding("beta")])); });
+    await flush();
+    expect(root.textContent).toContain("Hub storage failed.");
+    expect(root.textContent).toContain("Name alpha");
+    await click("Retry");
+    expect(root.textContent).not.toContain("Hub storage failed.");
+  });
+
   it("never shows one room's slow response under another room", async () => {
     const slow = deferred();
     fetchMock.mockImplementationOnce(() => slow.promise);

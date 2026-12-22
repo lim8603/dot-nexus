@@ -81,7 +81,7 @@ function AmbientDialog({ roomId, roomName, onClose }: {
   const [removing, setRemoving] = useState<string | null>(null);
   const keepButton = useRef<HTMLButtonElement>(null);
   const closed = useRef(new AbortController());
-  // Orders responses so that an older list never replaces a newer one.
+  // Orders responses, failures included, so that an older list never replaces a newer outcome.
   const issued = useRef(0);
   const applied = useRef(0);
 
@@ -95,7 +95,9 @@ function AmbientDialog({ roomId, roomName, onClose }: {
       setBindings(response.workers);
       setLoadError(null);
     } catch (error) {
-      if (!signal.aborted && request > applied.current) setLoadError(errorMessage(error));
+      if (signal.aborted || request <= applied.current) return;
+      applied.current = request;
+      setLoadError(errorMessage(error));
     }
   }
 

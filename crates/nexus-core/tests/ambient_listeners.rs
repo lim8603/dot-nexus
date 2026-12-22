@@ -12,6 +12,7 @@ use nexus_core::ports::{BroadcastEventPublisher, EventPublisher, FixedClock, Off
 use nexus_core::service::ambient::AmbientReservation;
 use nexus_core::service::dispatch::{DispatchNextOutcome, WorkerOutboundReceiver};
 use nexus_core::service::room::MessageListQuery;
+use nexus_core::service::worker::AttachedWorkerSession;
 use nexus_core::{AppState, BoundHubServer, build_router};
 use nexus_protocol::ws::{
     CancelReason, DispatchRequestPayload, RunCompletedPayload, UiServerFrame, WorkerClientFrame,
@@ -164,11 +165,11 @@ impl Hub {
         match self
             .state
             .ambient
-            .reserve_due(&trigger.message_id, due, revision)
+            .reserve_due(&trigger.message_id, due, revision, false)
             .await
             .unwrap()
         {
-            AmbientReservation::Reserved(workers) => workers,
+            AmbientReservation::Settled { reserved, .. } => reserved,
             AmbientReservation::StaleKillSwitch => panic!("unexpected stale Kill Switch state"),
         }
     }
@@ -522,6 +523,7 @@ async fn reservation_rechecks_every_condition_when_the_window_ends() {
             &new.message_id,
             BTreeSet::from(["b".to_owned()]),
             before.revision,
+            false,
         )
         .await
         .unwrap();
@@ -688,6 +690,182 @@ async fn kill_switch_drops_open_windows_even_when_resumed_at_once() {
     let after = hub.post(&admin(), "after").await;
     let runs = next_ambient_runs(&mut events, WINDOW).await;
     assert_eq!(runs, [("a".to_owned(), Some(after.message_id))]);
+}
+
+/// A coordinator with listener `a` running on the first message.
+struct Answering {
+    hub: Hub,
+    session: AttachedWorkerSession,
+    events: broadcast::Receiver<DomainEvent>,
+    run_id: String,
+}
+
+impl Answering {
+    async fn start() -> Self {
+        let hub = Hub::new().await;
+        hub.seed_worker("a", "daemon").await;
+        let mut session = hub
+            .state
+            .worker
+            .register_and_attach(registration("a", "a"), Some(hub.worker_token.clone()))
+            .await
+            .unwrap();
+        hub.listen("a", false).await;
+        let _router = build_router(Arc::clone(&hub.state));
+        let mut events = hub.state.events.subscribe_events().unwrap();
+        hub.post(&admin(), "first").await;
+        assert_eq!(next_ambient_runs(&mut events, WINDOW).await.len(), 1);
+        hub.state.worker.drain_next_queued_run("a").await.unwrap();
+        let Ok(WorkerServerFrame::DispatchRequest(request)) = session.outbound_rx.try_recv() else {
+            panic!("expected the first request");
+        };
+        Self {
+            hub,
+            session,
+            events,
+            run_id: request.run_id,
+        }
+    }
+
+    async fn finish(&mut self, text: &str) {
+        self.hub
+            .state
+            .worker
+            .handle_run_completed(
+                &self.session.session,
+                RunCompletedPayload {
+                    run_id: self.run_id.clone(),
+                    conn_epoch: self.session.session.conn_epoch,
+                    generation: 1,
+                    final_text: text.to_owned(),
+                    reasoning_text: None,
+                    session_handle: None,
+                    context_pct: None,
+                    context_metric_kind: None,
+                    usage: None,
+                    request_handoff: false,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn heard(&mut self) -> Vec<Option<String>> {
+        let runs = next_ambient_runs(&mut self.events, WINDOW).await;
+        runs.into_iter().map(|(_, trigger)| trigger).collect()
+    }
+}
+
+#[tokio::test]
+async fn a_busy_listener_hears_the_missed_message_once_after_it_finishes() {
+    let mut test = Answering::start().await;
+    test.hub.post(&admin(), "second").await;
+    let latest = test.hub.post(&admin(), "third").await;
+    assert!(test.heard().await.is_empty());
+    test.finish("[[NO_REPLY]]").await;
+    assert_eq!(test.heard().await, [Some(latest.message_id.clone())]);
+
+    // Heard once: finishing that run does not bring the message back.
+    test.hub
+        .state
+        .worker
+        .drain_next_queued_run("a")
+        .await
+        .unwrap();
+    let Ok(WorkerServerFrame::DispatchRequest(request)) = test.session.outbound_rx.try_recv()
+    else {
+        panic!("expected the second request");
+    };
+    test.run_id = request.run_id;
+    test.finish("[[NO_REPLY]]").await;
+    assert!(test.heard().await.is_empty());
+    assert_eq!(test.hub.spent(&latest).await, (0, 0));
+}
+
+#[tokio::test]
+async fn a_missed_message_outlives_the_answer_and_waits_for_the_cooldown() {
+    let mut test = Answering::start().await;
+    let missed = test.hub.post(&admin(), "second").await;
+    test.finish("Answer to the first").await;
+    test.hub.clock.advance_ms(14_900);
+    assert!(test.heard().await.is_empty());
+    test.hub.clock.advance_ms(100);
+    assert_eq!(test.heard().await, [Some(missed.message_id)]);
+}
+
+#[tokio::test]
+async fn a_missed_message_is_dropped_by_a_stop_or_when_the_listener_leaves() {
+    let mut test = Answering::start().await;
+    test.hub.post(&admin(), "second").await;
+    test.hub.kill().await;
+    test.hub.resume().await;
+    assert!(test.heard().await.is_empty());
+
+    let mut test = Answering::start().await;
+    test.hub.post(&admin(), "second").await;
+    let connection = &test.session.session.connection_id;
+    let auth = &test.hub.state.auth;
+    auth.disconnect_worker_session(connection).await.unwrap();
+    assert!(test.heard().await.is_empty());
+    test.hub.connect("a").await;
+    assert!(test.heard().await.is_empty());
+}
+
+#[tokio::test]
+async fn only_human_messages_are_kept_for_a_busy_listener() {
+    let mut test = Answering::start().await;
+    test.hub
+        .set(SetAmbientWorkerRequest {
+            listen_worker_messages: Some(true),
+            ..setting("a")
+        })
+        .await
+        .unwrap();
+    let (sender, _keep) = test.hub.worker("sender").await;
+    test.hub.post(&sender, "Deployed").await;
+    test.hub.post(&admin(), "@a look at this").await;
+    test.hub.post(&sender, "Deployed again").await;
+    assert!(test.heard().await.is_empty());
+    test.finish("[[NO_REPLY]]").await;
+    // The direct mention is still queued, and it is not repeated as an ambient run.
+    assert!(test.heard().await.is_empty());
+}
+
+/// Commits the steps before the coordinator exists, then replays their events between its
+/// subscription and its first look at the database.
+#[tokio::test]
+async fn events_buffered_during_startup_respect_a_finished_stop() {
+    const POST: u8 = 0;
+    const KILL: u8 = 1;
+    const RESUME: u8 = 2;
+    let cases: [(&[u8], usize); 4] = [
+        (&[POST], 1),
+        (&[POST, KILL, RESUME], 0),
+        (&[KILL, POST, RESUME], 0),
+        (&[KILL, RESUME, POST], 1),
+    ];
+    for (steps, expected) in cases {
+        let hub = Hub::new().await;
+        let (_, _rx) = hub.worker("a").await;
+        hub.listen("a", false).await;
+        let mut committed = hub.state.events.subscribe_events().unwrap();
+        for step in steps {
+            match *step {
+                POST => drop(hub.post(&admin(), "hello").await),
+                KILL => hub.kill().await,
+                _ => hub.resume().await,
+            }
+        }
+        let replay: Vec<_> = std::iter::from_fn(|| committed.try_recv().ok()).collect();
+        let mut events = hub.state.events.subscribe_events().unwrap();
+        // No await until every event is buffered: the coordinator task cannot run in between.
+        let _router = build_router(Arc::clone(&hub.state));
+        for event in replay {
+            hub.state.events.publish(event);
+        }
+        let runs = next_ambient_runs(&mut events, WINDOW).await;
+        assert_eq!(runs.len(), expected, "{steps:?}");
+    }
 }
 
 #[tokio::test]
@@ -882,6 +1060,49 @@ async fn disconnect_fails_the_unsent_run_once_and_keeps_the_spent_budget() {
 }
 
 #[tokio::test]
+async fn a_replacing_connection_does_not_inherit_the_unsent_run() {
+    let hub = Hub::new().await;
+    let (sender, _keep) = hub.worker("sender").await;
+    let (_, _old) = hub.worker("a").await;
+    hub.listen("a", true).await;
+    let trigger = hub.post(&sender, "Deployed").await;
+    assert_eq!(hub.reserve(&trigger, &["a"]).await, ["a"]);
+
+    // The same instance registers again before the hub noticed that the old socket is gone.
+    let mut events = hub.state.events.subscribe_events().unwrap();
+    let mut session = hub
+        .state
+        .worker
+        .register_and_attach(registration("a", "a"), Some(hub.worker_token.clone()))
+        .await
+        .unwrap();
+    let next = hub.state.worker.drain_next_queued_run("a").await.unwrap();
+    assert_eq!(next, DispatchNextOutcome::Empty);
+    assert!(session.outbound_rx.try_recv().is_err());
+    assert_eq!(hub.runs().await, ["a failed ERR_DISPATCH_SEND_FAILED"]);
+    assert_eq!(hub.spent(&trigger).await, (1, 1));
+    let mut failures = 0;
+    while let Ok(event) = events.try_recv() {
+        if let DomainEvent::WorkerRunUpdated(run) = event {
+            failures += usize::from(run.status == WorkerRunStatus::Failed);
+        }
+    }
+    assert_eq!(failures, 1);
+
+    // A direct mention waiting for the worker survives the same replacement.
+    hub.post(&admin(), "@a please check").await;
+    let mut session = hub
+        .state
+        .worker
+        .register_and_attach(registration("a", "a"), Some(hub.worker_token.clone()))
+        .await
+        .unwrap();
+    let next = hub.state.worker.drain_next_queued_run("a").await.unwrap();
+    assert_eq!(next, DispatchNextOutcome::Dispatched);
+    assert!(session.outbound_rx.try_recv().is_ok());
+}
+
+#[tokio::test]
 async fn restart_cancels_the_reserved_run_once_and_does_not_repeat_it() {
     let hub = Hub::new().await;
     let (sender, _keep) = hub.worker("sender").await;
@@ -897,6 +1118,23 @@ async fn restart_cancels_the_reserved_run_once_and_does_not_repeat_it() {
     assert!(hub.reserve(&trigger, &["a"]).await.is_empty());
     assert_eq!(hub.runs().await.len(), 1);
     assert_eq!(hub.spent(&trigger).await, (1, 1));
+}
+
+fn registration(worker_id: &str, instance_id: &str) -> WorkerRegisterPayload {
+    WorkerRegisterPayload {
+        worker_id: worker_id.to_owned(),
+        display_name: "A".to_owned(),
+        mode: WorkerMode::Daemon,
+        adapter_kind: AdapterKind::ClaudeCode,
+        model_id: "model".to_owned(),
+        supports_readonly_plan: false,
+        host_name: "host".to_owned(),
+        os_arch: "os".to_owned(),
+        worktree_path: None,
+        instance_id: instance_id.to_owned(),
+        takeover_ticket: None,
+        active_run_ids: Vec::new(),
+    }
 }
 
 type Socket =
@@ -973,20 +1211,7 @@ async fn connected_worker_stays_silent_interjects_and_fails_without_chat_noise()
     let serving = tokio::spawn(server.serve_until(shutdown.clone()));
 
     let mut worker = open_socket(&format!("ws://{addr}/ws/worker"), &worker_token).await;
-    let register = WorkerClientFrame::Register(WorkerRegisterPayload {
-        worker_id: "a".to_owned(),
-        display_name: "A".to_owned(),
-        mode: WorkerMode::Daemon,
-        adapter_kind: AdapterKind::ClaudeCode,
-        model_id: "model".to_owned(),
-        supports_readonly_plan: false,
-        host_name: "host".to_owned(),
-        os_arch: "os".to_owned(),
-        worktree_path: None,
-        instance_id: new_uuid_v7(),
-        takeover_ticket: None,
-        active_run_ids: Vec::new(),
-    });
+    let register = WorkerClientFrame::Register(registration("a", &new_uuid_v7()));
     send(&mut worker, &register).await;
     let WorkerServerFrame::Registered(registered) = next_frame(&mut worker).await else {
         panic!("expected registration");

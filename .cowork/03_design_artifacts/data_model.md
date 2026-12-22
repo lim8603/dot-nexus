@@ -411,7 +411,7 @@
 
 **인덱스:** `idx_room_ambient_enabled` on `(room_id) WHERE enabled = 1` (Partial B-Tree)
 
-**예약 후 미전송 정리:** 워커가 `offline`으로 바뀌면 허브 쓰기 연결의 TEMP 트리거가 그 워커의 `ambient` `queued` 실행을 같은 트랜잭션에서 `failed(ERR_DISPATCH_SEND_FAILED)`로 닫는다. 직접 멘션의 `queued`는 기존대로 재접속 때 수거한다.
+**예약 후 미전송 정리:** 워커가 `offline`으로 바뀌거나 연결 ID가 교체되면 허브 쓰기 연결의 TEMP 트리거가 그 워커의 `ambient` `queued` 실행을 같은 트랜잭션에서 `failed(ERR_DISPATCH_SEND_FAILED)`로 닫는다. 직접 멘션의 `queued`는 기존대로 재접속 때 수거한다.
 
 ### 1.18 `pending_file_deletions` (방 삭제 파일 정리 아웃박스, `REQ-004 R6`, `REQ-014 R1/R2`, `REQ-015 R1~R4`)
 | 필드 | 타입 | 제약 | 설명 |
@@ -531,7 +531,8 @@ erDiagram
 | `v14` (`0014_worker_handoff_reservation_meta`) | `workers.handoff_requested_{id,kind,room_id,note}` (`TEXT NULL`) 4컬럼 추가 — `handle_run_completed`와 `trigger_handoff`가 `handoff_requested = 1`과 예약 메타데이터를 단일 SQLite 트랜잭션에 원자 기록하고 `dispatch_scheduled_if_idle`·`handle_failed`가 DB 단일 원천으로 문맥 조립·소유권 검증 수행 (`REQ-074 R4/R6`) | Forward-compatible |
 | `v15` (`0015_parallel_ask_progress`) | 개별 응답 실행의 종결을 참여자 상태에 반영하고 마지막 참여자 종결 시 스레드를 완료하는 트리거 추가. Kill Switch는 기존 서비스가 스레드를 취소한다. 워커가 오프라인으로 바뀌면 그 워커의 진행 중 개별 응답 실행을 실패로 종결한다. | Forward-compatible |
 | `v16` (`0016_local_llm_profiles`) | `llm_profiles` 추가. 기존 워커의 등록 및 이력 스키마를 재사용한다. | Forward-compatible |
-| 향후 `v17+` | `nexus-core` 내장 SQL 파일(`include_str!`) 및 전진 전용 마이그레이션을 부팅 시 트랜잭션 내 순차 적용, `schema_migrations`로 버전 추적. 파괴적 컬럼 삭제 없이 Additive 마이그레이션 원칙 준수 | Forward-compatible |
+| `v17` (`0017_ambient_result_index`) | `worker_runs(result_message_id) WHERE trigger_kind = 'ambient'` 부분 색인 추가. 메시지마다 개입 여부를 방의 실행 이력 크기와 무관하게 조회한다. | Forward-compatible |
+| 향후 `v18+` | `nexus-core` 내장 SQL 파일(`include_str!`) 및 전진 전용 마이그레이션을 부팅 시 트랜잭션 내 순차 적용, `schema_migrations`로 버전 추적. 파괴적 컬럼 삭제 없이 Additive 마이그레이션 원칙 준수 | Forward-compatible |
 
 개별 응답의 완료 스레드와 오프라인 전환으로 실패한 실행의 ID는 SQLite 쓰기 연결의 임시 테이블에 같은 트랜잭션으로 기록한다. 허브는 커밋 전에 변경된 상태를 읽고, 커밋 성공 뒤 다음 쓰기 작업 전에 WebSocket 이벤트를 발행한다. 롤백 시 이벤트 기록도 되돌아간다.
 

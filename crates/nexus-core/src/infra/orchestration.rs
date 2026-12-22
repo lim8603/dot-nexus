@@ -434,8 +434,9 @@ fn parse_thread_status(raw: &str) -> ThreadStatus {
 // TEMP triggers are local to the hub's single SQLite writer. Committing or rolling back
 // a write applies the recorded IDs together with the corresponding persistent changes.
 //
-// The ambient trigger fails runs that were reserved but never sent when the worker goes offline.
-// Left queued, they would answer a long-past conversation after the next reconnect.
+// The ambient trigger fails runs that were reserved but never sent when the worker goes offline or
+// another connection replaces its own. Left queued, they would answer a past conversation on the
+// new connection.
 pub(super) fn track_parallel_ask_changes(conn: &Connection) -> Result<(), DomainError> {
     conn.execute_batch(
         "CREATE TEMP TABLE parallel_ask_changes (
@@ -452,9 +453,10 @@ pub(super) fn track_parallel_ask_changes(conn: &Connection) -> Result<(), Domain
              WHERE worker_id = OLD.worker_id AND trigger_kind = 'parallel_ask'
                AND status IN ('queued', 'running');
          END;
-         CREATE TEMP TRIGGER fail_queued_ambient_worker_offline
-         BEFORE UPDATE OF status ON main.workers
-         WHEN OLD.status != 'offline' AND NEW.status = 'offline'
+         CREATE TEMP TRIGGER fail_queued_ambient_connection_lost
+         BEFORE UPDATE OF status, connection_id ON main.workers
+         WHEN (OLD.status != 'offline' AND NEW.status = 'offline')
+           OR NEW.connection_id IS NOT OLD.connection_id
          BEGIN
              INSERT OR IGNORE INTO parallel_ask_changes (entity, id)
              SELECT 0, run_id FROM worker_runs
