@@ -138,7 +138,8 @@ export function ParallelAskThread({
     const request = new AbortController();
     void load(request.signal);
     return () => request.abort();
-  }, [load, revision]);
+    // A newly requested result also reloads: the first read may have failed or predate it.
+  }, [load, revision, focusMessageId, focusWorkerId]);
 
   const focused = useRef("");
   useEffect(() => {

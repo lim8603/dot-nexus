@@ -472,6 +472,30 @@ describe("manual plan correction", () => {
     expect(field('input[name="new-title"]').value).toBe("Unsaved task");
   });
 
+  it("reads the thread again when a result is requested after a failed load", async () => {
+    const server = hub(mission(), [task()]);
+    server.detail.messages = [message("result", "Planning notes")];
+    const fetchMock = vi.mocked(fetch);
+    const read = fetchMock.getMockImplementation()!;
+    let fail = true;
+    fetchMock.mockImplementation((url, init) => fail
+      ? Promise.resolve(Response.json({ error: { code: "ERR_INTERNAL", message: "First load failed" } }, { status: 500 }))
+      : read(url, init));
+    const scroll = vi.fn();
+    Element.prototype.scrollIntoView = scroll;
+    const panel = (focusMessageId: string | null) =>
+      h(ParallelAskThread, { key: "m1", threadId: "m1", focusMessageId, onClose: vi.fn() });
+    await act(async () => render(panel(null), container));
+    await vi.waitFor(() => expect(container.textContent).toContain("First load failed"));
+
+    fail = false;
+    await act(async () => render(panel("result"), container));
+    await vi.waitFor(() => expect(container.querySelector(".mission-thread")).not.toBeNull());
+    await vi.waitFor(() => expect(scroll.mock.contexts.map((element) => (element as Element).id))
+      .toContain("thread-msg-result"));
+    expect(container.textContent).not.toContain("First load failed");
+  });
+
   it("follows later plan changes in fields that are no longer edited", async () => {
     const server = hub(mission(), [task()]);
     await open();
