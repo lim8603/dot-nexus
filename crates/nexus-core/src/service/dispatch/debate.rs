@@ -482,46 +482,48 @@ fn advance(
     if let (Some((actor, _)), Some(input)) = (&request, input.filter(|_| !slot_expired)) {
         let body = input.render()?;
         let message = changes.report(tx, thread, now, body, false, Some(actor))?;
-        if let (
-            false,
+        // The chair's own slot points at the submitted conclusion. Only a slot that was never
+        // sent can succeed here. A running one is cancelled below, because ACKing its late
+        // completion as succeeded would let the daemon keep a session the hub never stored.
+        let chair_slot = match actor {
             ActorContext::Worker {
                 worker_id,
                 connection_id,
                 ..
-            },
-        ) = (regular, actor)
-        {
-            let completed_run = tx.query_row(
-                "UPDATE worker_runs SET status='succeeded',result_message_id=?1,
-                    connection_id=?2,finished_at=?3,
-                    duration_ms=CASE WHEN started_at IS NOT NULL THEN
-                     MAX(0, CAST(ROUND((julianday(?3)-julianday(started_at))*86400000) AS INTEGER)) END
-                 WHERE run_id=(SELECT run_id FROM worker_runs WHERE thread_id=?4 AND worker_id=?5
-                     AND trigger_kind='debate' AND (status='queued' OR (status='running' AND connection_id=?2))
-                     ORDER BY rowid DESC LIMIT 1) RETURNING run_id",
-                params![message, connection_id, stamp, id, worker_id], |r| r.get::<_,String>(0),
-            ).optional().map_err(sql)?;
-            if let Some(run_id) = completed_run {
-                if let Some(run) = query_worker_run_dto_in_tx(tx, &run_id)? {
-                    changes
-                        .events
-                        .push(DomainEvent::WorkerRunUpdated(Box::new(run)));
-                }
-                let released = tx.execute(
-                    "UPDATE workers SET status='idle',updated_at=?2 WHERE worker_id=?1 AND status='busy'
-                     AND NOT EXISTS(SELECT 1 FROM worker_runs WHERE worker_id=?1 AND status='running')",
-                    params![worker_id,stamp],
-                ).map_err(sql)?;
-                if released > 0 {
-                    if let Some(worker) = query_worker_by_id(tx, worker_id)? {
-                        changes
-                            .events
-                            .push(DomainEvent::WorkerPresenceChanged(worker));
-                    }
-                }
+            } if !regular => tx
+                .query_row(
+                    "UPDATE worker_runs SET result_message_id=?1, connection_id=?2,
+                        status=IIF(status='queued','succeeded',status),
+                        finished_at=IIF(status='queued',?3,finished_at)
+                     WHERE run_id=(SELECT run_id FROM worker_runs WHERE thread_id=?4 AND worker_id=?5
+                         AND trigger_kind='debate'
+                         AND (status='queued' OR (status='running' AND connection_id=?2))
+                         ORDER BY rowid DESC LIMIT 1)
+                     RETURNING run_id, status='running'",
+                    params![message, connection_id, stamp, id, worker_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+                )
+                .optional()
+                .map_err(sql)?,
+            _ => None,
+        };
+        changes.cancel(tx, id, &stamp, reason)?;
+        if let Some((run_id, interrupted)) = chair_slot {
+            if interrupted {
+                // The debate itself did not stop, so say why the run was closed.
+                tx.execute(
+                    "UPDATE worker_runs SET error_message='debate_concluded'
+                     WHERE run_id=?1 AND status='cancelled'",
+                    [&run_id],
+                )
+                .map_err(sql)?;
+            }
+            if let Some(run) = query_worker_run_dto_in_tx(tx, &run_id)? {
+                changes
+                    .events
+                    .push(DomainEvent::WorkerRunUpdated(Box::new(run)));
             }
         }
-        changes.cancel(tx, id, &stamp, reason)?;
         return Ok(reason);
     }
     let online:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM workers WHERE worker_id=?1 AND status!='offline' AND connection_id IS NOT NULL)",[chair],|r|r.get(0)).map_err(sql)?;

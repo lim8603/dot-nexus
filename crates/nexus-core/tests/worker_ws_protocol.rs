@@ -4306,6 +4306,10 @@ async fn debate_shares_rounds_and_reserves_exactly_one_moderator_call() {
                 .unwrap()
                 .error_for_status()
                 .unwrap();
+            let WorkerServerFrame::DispatchCancel(cancel) = next_worker_frame(ws).await else {
+                panic!("expected the chair's running slot to be cancelled")
+            };
+            assert_eq!(cancel.run_id, run_id);
         }
         let output = if fallback {
             "Unstructured notes".to_owned()
@@ -4313,10 +4317,18 @@ async fn debate_shares_rounds_and_reserves_exactly_one_moderator_call() {
             format!("```nexus-conclude\n{report}\n```")
         };
         send_worker_frame(ws, &respond(run, reg.conn_epoch, &output)).await;
-        assert!(matches!(
-            next_worker_frame(ws).await,
-            WorkerServerFrame::RunAcked(_)
-        ));
+        if direct {
+            // A success ACK would make the daemon keep a session the hub never stored.
+            let WorkerServerFrame::Error(error) = next_worker_frame(ws).await else {
+                panic!("expected the late completion to be rejected")
+            };
+            assert_eq!(error.code, ErrorCode::ErrRunCancelled);
+        } else {
+            assert!(matches!(
+                next_worker_frame(ws).await,
+                WorkerServerFrame::RunAcked(_)
+            ));
+        }
         state.dispatch.tick_debates().await.unwrap();
         state.dispatch.tick_debates().await.unwrap();
         let detail: ThreadDetailResponse = client
@@ -4349,19 +4361,24 @@ async fn debate_shares_rounds_and_reserves_exactly_one_moderator_call() {
                 && m.body_md
                     .contains(if fallback { "Warning" } else { "Plan A" })
         }));
-        let result: (String, String) = state
+        let result: (String, String, Option<String>) = state
             .store
             .read(move |db| {
                 db.query_row(
-                    "SELECT status,result_message_id FROM worker_runs WHERE run_id=?1",
+                    "SELECT status,result_message_id,error_message FROM worker_runs WHERE run_id=?1",
                     [run_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .map_err(nexus_core::infra::store::map_sqlite_error)
             })
             .await
             .unwrap();
-        assert_eq!(result, ("succeeded".into(), pin));
+        let expected = if direct {
+            ("cancelled".into(), pin, Some("debate_concluded".into()))
+        } else {
+            ("succeeded".into(), pin, None)
+        };
+        assert_eq!(result, expected);
         let calls: i64 = state
             .store
             .read(move |db| {
@@ -4383,155 +4400,161 @@ async fn debate_shares_rounds_and_reserves_exactly_one_moderator_call() {
 
 #[tokio::test]
 async fn debate_mcp_participant_continues_after_peer_disconnects() {
-    let (state, base, ws_url, admin, token, shutdown, server) =
-        start_test_hub(make_temp_nexus_dir("dot-nexus-debate-mcp"), true).await;
-    let admin = admin.unwrap();
-    let token = token.unwrap();
-    let client = reqwest::Client::new();
-    let mut workers = Vec::new();
-    for (id, mode) in [
-        ("mcp-speaker", WorkerMode::McpOnly),
-        ("peer", WorkerMode::Daemon),
-    ] {
-        let mut request = ws_url.as_str().into_client_request().unwrap();
-        request.headers_mut().insert(
-            "Authorization",
-            format!("Bearer {}", token.expose()).parse().unwrap(),
-        );
-        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-        let mut registration = sample_register(id, id);
-        registration.mode = mode;
-        send_worker_frame(&mut socket, &WorkerClientFrame::Register(registration)).await;
-        let WorkerServerFrame::Registered(session) = next_worker_frame(&mut socket).await else {
-            panic!("expected registration")
+    for direct in [false, true] {
+        let (state, base, ws_url, admin, token, shutdown, server) =
+            start_test_hub(make_temp_nexus_dir("dot-nexus-debate-mcp"), true).await;
+        let admin = admin.unwrap();
+        let token = token.unwrap();
+        let client = reqwest::Client::new();
+        let mut workers = Vec::new();
+        for (id, mode) in [
+            ("mcp-speaker", WorkerMode::McpOnly),
+            ("peer", WorkerMode::Daemon),
+        ] {
+            let mut request = ws_url.as_str().into_client_request().unwrap();
+            request.headers_mut().insert(
+                "Authorization",
+                format!("Bearer {}", token.expose()).parse().unwrap(),
+            );
+            let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+            let mut registration = sample_register(id, id);
+            registration.mode = mode;
+            send_worker_frame(&mut socket, &WorkerClientFrame::Register(registration)).await;
+            let WorkerServerFrame::Registered(session) = next_worker_frame(&mut socket).await
+            else {
+                panic!("expected registration")
+            };
+            workers.push((socket, session));
+        }
+        let (mut peer, _) = workers.pop().unwrap();
+        let (mcp_socket, mcp) = workers.pop().unwrap();
+        let created: nexus_protocol::CreateThreadResponse = client.post(format!("{base}/api/v1/rooms/general/threads"))
+            .bearer_auth(admin.expose())
+            .json(&serde_json::json!({"kind":"debate","prompt_md":"Discuss","participant_worker_ids":["mcp-speaker","peer"],"moderator_id":"mcp-speaker","moderator_type":"worker","max_rounds":2}))
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        let id = created.thread.summary.thread_id;
+        assert!(matches!(
+            next_worker_frame(&mut peer).await,
+            WorkerServerFrame::DispatchRequest(_)
+        ));
+        peer.close(None).await.unwrap();
+        drop(peer);
+        let post_answer = |body: &str| {
+            client
+                .post(format!("{base}/api/v1/rooms/general/messages"))
+                .bearer_auth(mcp.conn_token.expose())
+                .json(&serde_json::json!({"body_md":body,"thread_id":id}))
         };
-        workers.push((socket, session));
-    }
-    let (mut peer, _) = workers.pop().unwrap();
-    let (mcp_socket, mcp) = workers.pop().unwrap();
-    let created: nexus_protocol::CreateThreadResponse = client.post(format!("{base}/api/v1/rooms/general/threads"))
-        .bearer_auth(admin.expose())
-        .json(&serde_json::json!({"kind":"debate","prompt_md":"Discuss","participant_worker_ids":["mcp-speaker","peer"],"moderator_id":"mcp-speaker","moderator_type":"worker","max_rounds":2}))
-        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
-    let id = created.thread.summary.thread_id;
-    assert!(matches!(
-        next_worker_frame(&mut peer).await,
-        WorkerServerFrame::DispatchRequest(_)
-    ));
-    peer.close(None).await.unwrap();
-    drop(peer);
-    let post_answer = |body: &str| {
-        client
-            .post(format!("{base}/api/v1/rooms/general/messages"))
-            .bearer_auth(mcp.conn_token.expose())
-            .json(&serde_json::json!({"body_md":body,"thread_id":id}))
-    };
-    post_answer("MCP first round")
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    for _ in 0..50 {
-        state.dispatch.tick_debates().await.unwrap();
+        post_answer("MCP first round")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        for _ in 0..50 {
+            state.dispatch.tick_debates().await.unwrap();
+            let detail = state
+                .orchestrator
+                .read_thread(&admin_actor(), &id)
+                .await
+                .unwrap();
+            if detail.thread.summary.debate.unwrap().current_round == Some(2) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        post_answer("MCP second round")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        for _ in 0..50 {
+            state.dispatch.tick_debates().await.unwrap();
+            if state
+                .orchestrator
+                .read_thread(&admin_actor(), &id)
+                .await
+                .unwrap()
+                .thread
+                .summary
+                .status
+                == ThreadStatus::Summarizing
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let detail = state
             .orchestrator
             .read_thread(&admin_actor(), &id)
             .await
             .unwrap();
-        if detail.thread.summary.debate.unwrap().current_round == Some(2) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    post_answer("MCP second round")
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    for _ in 0..50 {
-        state.dispatch.tick_debates().await.unwrap();
-        if state
+        assert_eq!(detail.thread.summary.status, ThreadStatus::Summarizing);
+        // The chair may answer its queued slot by posting, or submit through `conclude`.
+        let request = if direct {
+            client
+                .post(format!("{base}/api/v1/threads/{id}/conclude"))
+                .bearer_auth(mcp.conn_token.expose())
+                .json(&serde_json::json!({"summary_md":"MCP summary","conclusion_md":"Continue"}))
+        } else {
+            post_answer(
+                "```nexus-conclude\n{\"summary_md\":\"MCP summary\",\"conclusion_md\":\"Continue\"}\n```",
+            )
+        };
+        request.send().await.unwrap().error_for_status().unwrap();
+        let detail = state
             .orchestrator
             .read_thread(&admin_actor(), &id)
             .await
-            .unwrap()
-            .thread
-            .summary
-            .status
-            == ThreadStatus::Summarizing
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let detail = state
-        .orchestrator
-        .read_thread(&admin_actor(), &id)
-        .await
-        .unwrap();
-    assert_eq!(detail.thread.summary.status, ThreadStatus::Summarizing);
-    let final_report: nexus_protocol::MessageDto = post_answer(
-        "```nexus-conclude\n{\"summary_md\":\"MCP summary\",\"conclusion_md\":\"Continue\"}\n```",
-    )
-    .send()
-    .await
-    .unwrap()
-    .error_for_status()
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
-    let detail = state
-        .orchestrator
-        .read_thread(&admin_actor(), &id)
-        .await
-        .unwrap();
-    assert_eq!(detail.thread.summary.status, ThreadStatus::Completed);
-    assert_eq!(
-        detail
+            .unwrap();
+        assert_eq!(detail.thread.summary.status, ThreadStatus::Completed);
+        let pin = detail
             .thread
             .summary
             .debate
             .unwrap()
             .conclusion_message_id
-            .as_deref(),
-        Some(final_report.message_id.as_str())
-    );
-    assert_eq!(detail.messages.len(), 3);
-    assert_eq!(final_report.sender_id, "mcp-speaker");
-    assert!(final_report.body_md.contains("MCP summary"));
-    assert!(!final_report.body_md.contains("nexus-conclude"));
-    let stored: (String, String) = state.store.read(move |db| {
-        db.query_row("SELECT p.role,r.status FROM thread_participants p JOIN worker_runs r USING(thread_id,worker_id)
-          WHERE r.thread_id=?1 AND r.result_message_id=?2", [id, final_report.message_id], |row| Ok((row.get(0)?,row.get(1)?)))
-            .map_err(nexus_core::infra::store::map_sqlite_error)
-    }).await.unwrap();
-    assert_eq!(stored, ("moderator".into(), "succeeded".into()));
-    assert!(
-        detail
+            .unwrap();
+        assert_eq!(detail.messages.len(), 3);
+        let final_report = detail
             .messages
             .iter()
-            .any(|m| m.body_md == "MCP first round")
-    );
-    assert!(
-        detail
-            .messages
-            .iter()
-            .any(|m| m.body_md == "MCP second round")
-    );
-    assert_eq!(
-        detail
-            .debate_rounds
-            .iter()
-            .map(Vec::len)
-            .collect::<Vec<_>>(),
-        vec![1, 1]
-    );
-    drop(mcp_socket);
-    shutdown.cancel();
-    server.await.unwrap();
+            .find(|message| message.message_id == pin)
+            .unwrap();
+        assert_eq!(final_report.sender_id, "mcp-speaker");
+        assert!(final_report.body_md.contains("MCP summary"));
+        assert!(!final_report.body_md.contains("nexus-conclude"));
+        let stored: (String, String) = state.store.read(move |db| {
+            db.query_row("SELECT p.role,r.status FROM thread_participants p JOIN worker_runs r USING(thread_id,worker_id)
+              WHERE r.thread_id=?1 AND r.result_message_id=?2", [id, pin], |row| Ok((row.get(0)?,row.get(1)?)))
+                .map_err(nexus_core::infra::store::map_sqlite_error)
+        }).await.unwrap();
+        assert_eq!(stored, ("moderator".into(), "succeeded".into()));
+        assert!(
+            detail
+                .messages
+                .iter()
+                .any(|m| m.body_md == "MCP first round")
+        );
+        assert!(
+            detail
+                .messages
+                .iter()
+                .any(|m| m.body_md == "MCP second round")
+        );
+        assert_eq!(
+            detail
+                .debate_rounds
+                .iter()
+                .map(Vec::len)
+                .collect::<Vec<_>>(),
+            vec![1, 1]
+        );
+        drop(mcp_socket);
+        shutdown.cancel();
+        server.await.unwrap();
+    }
 }
 
 #[tokio::test]
