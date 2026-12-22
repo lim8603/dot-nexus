@@ -19,14 +19,14 @@
 | 현재 Phase | Build |
 | 활성 Intent | `INT-001` |
 | 활성 Milestone | `MS-5` 진행 중 (`v0.2` 오케스트레이션 — `MS-1`~`MS-4` `v0.1.0` Pre-release 완료) |
-| 활성 Task | `TASK-022` 방별 상시 청취·자율 개입 (`Review`, `REQ-094` 독립 리뷰 대기) |
+| 활성 Task | `TASK-022` 방별 상시 청취·자율 개입 (`Review`, 다음 세션에서 `REQ-095` 재검증 요청) |
 | 상태 | Green |
 | 대화 언어 | 한국어 |
 | 작업 문서 언어 | 한국어 |
 | 공식 산출물 문서 언어 | 영어 (소스코드·주석 영어) |
 | 마지막 갱신일 | 2026-12-22 |
 | 마지막 갱신자 | AI |
-| 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-12-22_001.md` |
+| 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-12-22_002.md` |
 
 ### 한 줄 상태
 - **`v0.1.0` Pre-release 공개 완료. `v0.2` 오케스트레이션(`MS-5`)의 라운드테이블 토론(`TASK-016`), 자율 미션(`TASK-017`), 자율 미션 Web UI(`TASK-018`)를 완료했다.** `v0.1.0` 실사용 점검(`GAP-002`)은 `DEC-021` 승인에 따라 후속으로 진행한다.
@@ -48,14 +48,14 @@
 | `TASK-016` | 라운드테이블 토론 | AI | Done | 2026-12-19 | Sage 로컬 재검증 0/0/0 및 `4e32e29` 원격 CI `50310560352` 6/6 통과 |
 | `TASK-017` | 자율 미션 | AI | Done | 2026-12-20 | 전 범위 Sage 통과 권고 및 Minor 반영, 저장소 잠금 수정(`d50db54`·`7bd62ff`) 포함 `10a29df` 원격 CI `50563281005` 6/6 통과. Human 지시로 완료 |
 | `TASK-018` | 자율 미션 Web UI | AI | Done | 2026-12-22 | `REQ-093` 통과 권고, `476436d` 원격 CI `51052424088` 6/6 통과. Human 지시로 완료 |
-| `TASK-022` | [방별 상시 청취·자율 개입](../04_implementation/tasks/TASK-022_ambient-listeners.md) | AI | Review | 2026-12-22 | `REQ-094` 독립 리뷰 결과 반영, 원격 CI 확인. Human 확인 1건(아래) |
+| `TASK-022` | [방별 상시 청취·자율 개입](../04_implementation/tasks/TASK-022_ambient-listeners.md) | AI | Review | 2026-12-22 | `REQ-094` 지적 4건 반영. `REQ-095` 발송과 원격 CI 확인 |
 | `TASK-023` | 허브 PC 관리자용 웹 LLM 연결 설정 · 모델 연결 확인 · 워커 기동/중지 | AI | Review | 2026-12-14 | Sage 로컬 재검증 통과 권고. 8건 해소, 잔여 지적 0건. Linux 기동 및 실제 모델 서버 연동 미확인 |
 
 ---
 
 ## 다음 시작점
 
-1. **[TASK-022 방별 상시 청취·자율 개입](../04_implementation/tasks/TASK-022_ambient-listeners.md)** — 구현과 로컬 검증 완료. `REQ-094` 독립 리뷰와 원격 CI가 남았다.
+1. **[TASK-022 방별 상시 청취·자율 개입](../04_implementation/tasks/TASK-022_ambient-listeners.md)** — `REQ-094` 지적과 `DEC-022`를 반영했다. 요청서 `REQ-095`를 리뷰 세션에 보내는 일부터 이어간다. 재검증 통과와 원격 CI 6개 작업 통과를 확인한 뒤 Human 지시로 `Done`.
 2. **[TASK-023 웹 LLM 연결 설정](../04_implementation/tasks/TASK-023_web-llm-connection-setup.md)** — Sage 재검증 통과 권고(8건 해소) 후 f77f4ca 커밋 및 원격 main 반영 확인. Linux 실기동과 실제 모델 서버 연동은 미확인이다.
 3. **`GAP-002` 실사용 스모크 후속 확인(`DEC-021`):** `v0.1.0` Pre-release 바이너리로 격리망 브라우저·LAN 원격 CA 신뢰·실기기 PWA·멀티 디바이스 mDNS·이기종 OS 혼합 연동을 순차 확인해 `verification_evidence.md`에 반영한다.
 
@@ -102,7 +102,7 @@
 
 | ID | 항목 | 우선순위 | 관련 문서 | 상태 |
 |---|---|---|---|---|
-| H1 | 청취 워커가 답하는 중에 온 Human 메시지를 그 워커가 끝난 뒤 한 번 더 듣게 할지. 지금은 명세대로 넘긴다. 권고는 듣게 하는 것 | Medium | [TASK-022](../04_implementation/tasks/TASK-022_ambient-listeners.md) | 대기 |
+| 없음 | - | - | - | - |
 
 ---
 
@@ -141,6 +141,7 @@
 | DEC-019 | Human Design Gate 3 최종 승인 (`REQ-011` 0/0/0 사인오프 근거): Design 5대 기준 문서 `Approved` 전환, `Build` (`MS-1`) 진입 및 `TASK-001` 완료 | `04_implementation/task_registry.md` | 2026-11-27 |
 | DEC-020 | macOS(Apple Silicon `aarch64-apple-darwin` / Intel `x86_64-apple-darwin`, `macos-latest`) 공식 CI·릴리즈 검증 대상 추가 (`NFR-004`, `tech_stack.md`, `TASK-015`, 이월 트리거 `T3`) | `02_project_definition/requirement_spec.md` | 2026-11-28 |
 | DEC-021 | `lim8603/dot-nexus` GitHub Public 공개, `v0.*`/하이픈 태그 자동 `--prerelease` 정책 적용, Public CI 6/6(`48772406175`)·5타깃 Release 드라이런(`48772535921`) 통과(`GAP-001`·`T3` 해소) 및 `GAP-002` 실사용 스모크 후속 조건부 예외 승인으로 `TASK-015`·`MS-4` `Done` 마감 및 `v0.1.0` Pre-release 발행 | `05_verification/verification_evidence.md` | 2026-12-11 |
+| DEC-022 | 상시 청취 워커가 바쁜 동안 온 Human 메시지는 가장 최근 것 하나를 한가해진 뒤(개입했다면 쿨다운 뒤) 한 번 듣는다. 워커 메시지와 쿨다운만 걸린 경우는 기존대로 넘긴다 | `03_design_artifacts/adrs/ADR-006`, `04_implementation/tasks/TASK-022_ambient-listeners.md` | 2026-12-22 |
 
 ---
 
