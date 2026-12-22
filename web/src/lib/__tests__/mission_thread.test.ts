@@ -10,6 +10,7 @@ import {
   activeRoomId,
   handleWsFrame,
   me,
+  openWorkerHistory,
   rooms,
   signInWithHumanToken,
   signOut,
@@ -408,6 +409,107 @@ describe("manual plan correction", () => {
     expect(row.textContent).toContain("Show result");
   });
 
+  it("keeps plan drafts while run history and the timeline move within the open mission", async () => {
+    await signInWithHumanToken("test-mission", async () => ADMIN);
+    const thread = mission({ created_by: "admin" });
+    const root = {
+      message_id: "question", room_id: "general", thread_id: null, seq_id: 1, sender_type: "human",
+      sender_id: "admin", sender_display_name: "Admin", body_md: "Audit", attachments: [],
+      created_at: "2026-12-22T09:00:00Z",
+    };
+    rooms.value = [{
+      room_id: "general", name: "general", description: "", leader_type: "none", leader_id: null,
+      turn_budget: 6, auto_turn_count: 0, kill_switch: false, ambient_worker_count: 0,
+    }];
+    activeRoomId.value = "general";
+    timelines.value = { general: {
+      messages: [root as never], loaded: true, loading: false, loadingOlder: false, hasMore: false,
+      oldestCursor: null, lastRoomSeq: 1, stale: false, staleEpoch: 0, resyncCursor: null,
+      resyncInProgress: false, resyncError: null, jumpFocusWindow: null,
+    } };
+    vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL) => {
+      const path = String(url);
+      if (path.includes("/workers/chair/runs")) {
+        return Response.json({ has_more: false, next_before_run_id: null, runs: [{
+          run_id: "run", worker_id: "chair", generation: 1, adapter_kind: "claude_code", model_id: "model",
+          room_id: "general", thread_id: "m1", trigger_kind: "mission", status: "succeeded",
+          trigger_message_id: null, trigger_message_seq_id: null, result_message_id: "result",
+          result_message_seq_id: 2, prompt_preview: "Audit", duration_ms: null, input_tokens: null,
+          output_tokens: null, suppressed_no_reply: false, error_message: null,
+          created_at: "2026-12-22T09:00:00Z", started_at: null, finished_at: null,
+        }] });
+      }
+      if (path.endsWith("/rooms/general/threads")) return Response.json({ threads: [thread] });
+      if (path.includes("/threads/m1")) {
+        return Response.json({
+          thread, tasks: [task()], root_message: root, messages: [message("result", "Planning notes")],
+        });
+      }
+      return Response.json({ messages: [], has_more: false, next_seq: null });
+    }));
+    const scroll = vi.fn();
+    Element.prototype.scrollIntoView = scroll;
+    await act(async () => render(h(Workspace, {}), container));
+    const card = () => container.querySelector<HTMLButtonElement>(".thread-link")!;
+    await vi.waitFor(() => expect(card()).not.toBeNull());
+    await act(async () => card().click());
+    await vi.waitFor(() => expect(field('input[name="title"]')).not.toBeNull());
+    await type('input[name="title"]', "Unsaved title");
+    await type('input[name="new-title"]', "Unsaved task");
+
+    await act(async () => openWorkerHistory("chair"));
+    const jump = () => Array.from(container.querySelectorAll("button"))
+      .find((entry) => entry.textContent?.includes("Jump to Result"));
+    await vi.waitFor(() => expect(jump()).toBeDefined());
+    await act(async () => jump()!.click());
+    await vi.waitFor(() => expect(scroll.mock.contexts.map((element) => (element as Element).id))
+      .toContain("thread-msg-result"));
+    expect(field('input[name="title"]').value).toBe("Unsaved title");
+    expect(field('input[name="new-title"]').value).toBe("Unsaved task");
+
+    await act(async () => card().click());
+    expect(field('input[name="title"]').value).toBe("Unsaved title");
+    expect(field('input[name="new-title"]').value).toBe("Unsaved task");
+  });
+
+  it("follows later plan changes in fields that are no longer edited", async () => {
+    const server = hub(mission(), [task()]);
+    await open();
+    await type('input[name="title"]', "Changed and then reverted");
+    await type('input[name="title"]', "Check inputs");
+    await type('textarea[name="description"]', "Saved elsewhere");
+    server.detail.tasks = [task({ description: "Saved elsewhere" })];
+    server.detail.thread = mission({ plan_version: 3 });
+    await reload();
+    await vi.waitFor(() => expect(container.textContent).toContain("Plan v3"));
+
+    server.detail.thread = mission({ status: "planning", paused_from_status: null, pause_reason: null });
+    await reload();
+    await vi.waitFor(() => expect(container.querySelector(".mission-editor")).toBeNull());
+    server.detail.tasks = [task({ title: "Chair title", description: "Chair text" })];
+    server.detail.thread = mission({ plan_version: 4 });
+    await reload();
+    await vi.waitFor(() => expect(container.textContent).toContain("Plan v4"));
+    expect(field('input[name="title"]').value).toBe("Chair title");
+    expect(field('textarea[name="description"]').value).toBe("Chair text");
+    expect(button("Discard edits")).toBeUndefined();
+  });
+
+  it("keeps what is typed into a task while it is being saved", async () => {
+    const server = hub(mission(), [task()]);
+    let release!: (response: Response) => void;
+    server.reply = () => new Promise<Response>((resolve) => { release = resolve; });
+    await open();
+    await type('input[name="title"]', "First");
+    await click("Save task");
+    // Typing the old text again is a new edit once the save lands.
+    await type('input[name="title"]', "Check inputs");
+    server.detail.tasks = [task({ title: "First" })];
+    await act(async () => release(Response.json({})));
+    await vi.waitFor(() => expect(button("Discard edits")).toBeDefined());
+    expect(field('input[name="title"]').value).toBe("Check inputs");
+  });
+
   it("does not carry drafts to another mission", async () => {
     const server = hub(mission(), [task()]);
     await open();
@@ -575,6 +677,39 @@ describe("mission progress", () => {
     });
     expect(container.textContent).toContain("Latest load failed");
     expect(container.textContent).not.toContain("Turns 3/20");
+  });
+
+  it("counts a save as confirmed when an older reload fails after a newer one succeeded", async () => {
+    const server = hub(mission(), [task()]);
+    await open();
+    let release!: (response: Response) => void;
+    let gets = 0;
+    const fetchMock = vi.mocked(fetch);
+    const read = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((url, init) => {
+      if (init?.method && init.method !== "GET") return read(url, init);
+      gets += 1;
+      if (gets === 1) return new Promise<Response>((resolve) => { release = resolve; });
+      return read(url, init);
+    });
+    await type('input[name="title"]', "Saved title");
+    await click("Save task");
+    await vi.waitFor(() => expect(gets).toBe(1));
+    server.detail.tasks = [task({ title: "Saved title" })];
+    server.detail.thread = mission({ plan_version: 3 });
+    await reload();
+    await vi.waitFor(() => expect(container.textContent).toContain("Plan v3"));
+    await act(async () => {
+      release(Response.json({ error: { code: "ERR_INTERNAL", message: "Old load failed" } }, { status: 500 }));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(container.textContent).not.toContain("Old load failed");
+
+    server.detail.tasks = [task({ title: "Changed by someone else" })];
+    server.detail.thread = mission({ plan_version: 4 });
+    await reload();
+    await vi.waitFor(() => expect(container.textContent).toContain("Plan v4"));
+    expect(field('input[name="title"]').value).toBe("Changed by someone else");
   });
 
   const awaitingThread = () => mission({ status: "awaiting_approval", paused_from_status: null, pause_reason: null });

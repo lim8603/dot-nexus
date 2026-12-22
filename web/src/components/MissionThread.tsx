@@ -92,6 +92,8 @@ export function MissionThread({ detail, loadError, refresh, onClose }: Props) {
   const pin = messages.find((message) => message.message_id === thread.conclusion_message_id);
   const live = Object.values(threadStreams.value).filter((run) => run.thread_id === thread.thread_id);
   const counted = tasks.filter((task) => task.status !== "cancelled");
+  const saving = sending?.kind === "update_task" ? sending.task_id : undefined;
+  useEffect(() => setDrafts((current) => settleDrafts(current, tasks, saving)), [tasks]);
   const unsaved = tasks.some((task) => Object.keys(taskChanges(task, drafts)).length > 0)
     || Object.values(added).some((value) => value !== "");
   const discard = () => {
@@ -250,14 +252,28 @@ function withoutSent<T extends TaskDraft>(draft: T, sent: TaskDraft): TaskDraft 
   );
 }
 
+function savedFields(task: MissionTaskDto): Required<TaskDraft> {
+  return { title: task.title, description: task.description, assignee: task.assignee_worker_id ?? "" };
+}
+
 /** The fields a user typed that still differ from the saved task. Completed tasks are locked. */
 function taskChanges(task: MissionTaskDto, drafts: Drafts): TaskDraft {
-  const server: Required<TaskDraft> = {
-    title: task.title,
-    description: task.description,
-    assignee: task.assignee_worker_id ?? "",
-  };
-  return task.status === "done" ? {} : withoutSent(drafts[task.task_id] ?? {}, server);
+  return task.status === "done" ? {} : withoutSent(drafts[task.task_id] ?? {}, savedFields(task));
+}
+
+/**
+ * Forgets draft fields that match the saved task, so a later change to the task shows through.
+ * The task being saved is left alone because what is typed meanwhile is newer than the request.
+ */
+function settleDrafts(drafts: Drafts, tasks: MissionTaskDto[], saving: string | undefined): Drafts {
+  let next = drafts;
+  for (const task of tasks) {
+    const draft = drafts[task.task_id];
+    if (!draft || task.task_id === saving) continue;
+    const kept = withoutSent(draft, savedFields(task));
+    if (Object.keys(kept).length < Object.keys(draft).length) next = { ...next, [task.task_id]: kept };
+  }
+  return next;
 }
 
 /** Commands that take the plan out of the editor. */
@@ -280,8 +296,10 @@ function PlanEditor({ thread, tasks, sending, unsaved, act, drafts, setDrafts, a
 }) {
   const busy = sending !== undefined;
   const leaving = sending !== undefined && LEAVES_PLAN.includes(sending.kind);
-  const edit = (id: string, patch: TaskDraft) =>
-    setDrafts((current) => ({ ...current, [id]: { ...current[id], ...patch } }));
+  const saving = sending?.kind === "update_task" ? sending.task_id : undefined;
+  // Settled here, against the task on screen, so typing the saved text again is no longer an edit.
+  const edit = (id: string, patch: TaskDraft) => setDrafts((current) =>
+    settleDrafts({ ...current, [id]: { ...current[id], ...patch } }, tasks, saving));
 
   const save = async (task: MissionTaskDto) => {
     const sent = taskChanges(task, drafts);

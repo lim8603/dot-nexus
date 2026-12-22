@@ -123,16 +123,16 @@ export function ParallelAskThread({
         setDetail(response);
         setError(undefined);
       }
-      // A superseded success counts only if what replaced it is the current state.
-      return !order.current.failed;
     } catch (err) {
-      if (!signal.aborted && ticket > order.current.settled) {
+      if (signal.aborted) return false;
+      if (ticket > order.current.settled) {
         order.current.settled = ticket;
         order.current.failed = true;
         setError(err instanceof ApiClientError ? err.message : "Failed to load the thread.");
       }
-      return false;
     }
+    // A superseded reload counts only if what replaced it is the current state.
+    return !order.current.failed;
   }, [threadId]);
   useEffect(() => {
     const request = new AbortController();
@@ -140,17 +140,22 @@ export function ParallelAskThread({
     return () => request.abort();
   }, [load, revision]);
 
-  const focused = useRef(false);
+  const focused = useRef("");
   useEffect(() => {
-    if (!detail || (!focusMessageId && !focusWorkerId)) return;
-    // A mission reloads often, so scrolling back each time would interrupt plan editing.
-    if (detail.thread.kind === "mission" && focused.current) return;
-    focused.current = true;
+    if (!focusMessageId && !focusWorkerId) {
+      focused.current = "";
+      return;
+    }
+    if (!detail) return;
+    // A mission reloads often, so only a new target scrolls and plan editing stays put.
+    const wanted = `${focusMessageId}:${focusWorkerId}`;
+    if (detail.thread.kind === "mission" && focused.current === wanted) return;
     const raf = window.requestAnimationFrame(() => {
       const target =
         (focusMessageId ? document.getElementById(`thread-msg-${focusMessageId}`) : null) ??
         (focusWorkerId ? document.getElementById(`thread-worker-${focusWorkerId}`) : null);
       if (target) {
+        focused.current = wanted;
         const detailsEl = target.closest("details");
         if (detailsEl) detailsEl.open = true;
         target.scrollIntoView?.({ behavior: "smooth", block: "center" });

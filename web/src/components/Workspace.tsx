@@ -596,7 +596,7 @@ export function Workspace() {
 
           {selectedThread?.roomId === currentRoomId && (
             <ParallelAskThread
-              key={`${selectedThread.threadId}:${selectedThread.focusMessageId ?? ""}:${selectedThread.focusWorkerId ?? ""}`}
+              key={selectedThread.threadId}
               threadId={selectedThread.threadId}
               focusMessageId={selectedThread.focusMessageId}
               focusWorkerId={selectedThread.focusWorkerId}
