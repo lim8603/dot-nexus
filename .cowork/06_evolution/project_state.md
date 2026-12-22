@@ -19,7 +19,7 @@
 | 현재 Phase | Build |
 | 활성 Intent | `INT-001` |
 | 활성 Milestone | `MS-5` 진행 중 (`v0.2` 오케스트레이션 — `MS-1`~`MS-4` `v0.1.0` Pre-release 완료) |
-| 활성 Task | `TASK-018` 자율 미션 Web UI `Review` (리뷰 통과 권고, CI·완료 판단 대기) |
+| 활성 Task | 없음 (`TASK-018` 자율 미션 Web UI `Done`, 다음 후보 `TASK-022`) |
 | 상태 | Green |
 | 대화 언어 | 한국어 |
 | 작업 문서 언어 | 한국어 |
@@ -29,7 +29,7 @@
 | 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-12-20_001.md` |
 
 ### 한 줄 상태
-- **`v0.1.0` Pre-release 공개 완료. `v0.2` 오케스트레이션(`MS-5`)의 라운드테이블 토론(`TASK-016`)과 자율 미션(`TASK-017`)을 완료했다.** `v0.1.0` 실사용 점검(`GAP-002`)은 `DEC-021` 승인에 따라 후속으로 진행한다.
+- **`v0.1.0` Pre-release 공개 완료. `v0.2` 오케스트레이션(`MS-5`)의 라운드테이블 토론(`TASK-016`), 자율 미션(`TASK-017`), 자율 미션 Web UI(`TASK-018`)를 완료했다.** `v0.1.0` 실사용 점검(`GAP-002`)은 `DEC-021` 승인에 따라 후속으로 진행한다.
 
 ### 현재 작업 스트림
 - **`MS-1`~`MS-4` (`v0.1.0` Pre-release) 완료:** `TASK-001`~`TASK-015` 전수 `Done` (`REQ-089` 사인오프 · CI 6/6 · 5타깃 Release · `DEC-021`). 다음 스트림: **`MS-5` (`v0.2` 오케스트레이션 — `TASK-023` 선행, `TASK-016`~`TASK-018`, `TASK-022`)**.
@@ -47,14 +47,14 @@
 | `TASK-015` | `v0.1` 폐쇄망 종단 검증 · Tier 2 OS 접근 거부 · Win/Linux(`x64`/`arm64`)/macOS(`aarch64`/`x86_64`) CI·릴리즈 게이트(`T3`) | Joint | Done | 2026-12-11 | `REQ-089` 사인오프 + CI 6/6(`48772406175`) + 5타깃 Release(`48772535921`) + `GAP-002` 조건부 예외 승인(`DEC-021`)으로 `v0.1.0` Pre-release 발행 및 `MS-4` 완료 |
 | `TASK-016` | 라운드테이블 토론 | AI | Done | 2026-12-19 | Sage 로컬 재검증 0/0/0 및 `4e32e29` 원격 CI `50310560352` 6/6 통과 |
 | `TASK-017` | 자율 미션 | AI | Done | 2026-12-20 | 전 범위 Sage 통과 권고 및 Minor 반영, 저장소 잠금 수정(`d50db54`·`7bd62ff`) 포함 `10a29df` 원격 CI `50563281005` 6/6 통과. Human 지시로 완료 |
-| `TASK-018` | 자율 미션 Web UI | AI | Review | 2026-12-22 | `REQ-091` `REQ-093` 통과 권고, Minor 반영(`c3ae1cf`). 원격 CI·`Done` 판단 대기 |
+| `TASK-018` | 자율 미션 Web UI | AI | Done | 2026-12-22 | `REQ-093` 통과 권고, `476436d` 원격 CI `51052424088` 6/6 통과. Human 지시로 완료 |
 | `TASK-023` | 허브 PC 관리자용 웹 LLM 연결 설정 · 모델 연결 확인 · 워커 기동/중지 | AI | Review | 2026-12-14 | Sage 로컬 재검증 통과 권고. 8건 해소, 잔여 지적 0건. Linux 기동 및 실제 모델 서버 연동 미확인 |
 
 ---
 
 ## 다음 시작점
 
-1. **[TASK-018 자율 미션 Web UI](../04_implementation/tasks/TASK-018_mission-web-ui.md) 리뷰 처리** — `2c3fb12` 구현, `REQ-091` 지적 반영 `0a42dc5`, `REQ-093` 통과 권고, Minor 반영 `c3ae1cf`. 원격 CI 확인 뒤 `Done` 판단. 다음 구현 후보는 `TASK-022` 방별 상시 청취.
+1. **`TASK-022` 방별 상시 청취·자율 개입** — `MS-5`의 남은 구현이다(`US-012`, `FR-020`, `ADR-006`). `TASK-018`은 `Done`.
 2. **[TASK-023 웹 LLM 연결 설정](../04_implementation/tasks/TASK-023_web-llm-connection-setup.md)** — Sage 재검증 통과 권고(8건 해소) 후 f77f4ca 커밋 및 원격 main 반영 확인. Linux 실기동과 실제 모델 서버 연동은 미확인이다.
 3. **`GAP-002` 실사용 스모크 후속 확인(`DEC-021`):** `v0.1.0` Pre-release 바이너리로 격리망 브라우저·LAN 원격 CA 신뢰·실기기 PWA·멀티 디바이스 mDNS·이기종 OS 혼합 연동을 순차 확인해 `verification_evidence.md`에 반영한다.
 
@@ -66,7 +66,7 @@
 
 ## 이월 백로그 (Carryover Backlog)
 
-**채번:** 다음 `T` = `T4` · 다음 `B` = `B4`
+**채번:** 다음 `T` = `T4` · 다음 `B` = `B5`
 
 **트리거 대기 (T) — 무엇이 풀려야 착수할 수 있는 일**
 
@@ -83,6 +83,7 @@
 | B1 | CLI 연동 스파이크 | **[1차 완료]** Claude Code(`2.1.330`) 실측 완료(`-p`, `--resume`, `stream-json`, 컨텍스트 % 함정 검증) + Codex/Gemini/`agy` 사양 조사 + 로컬 LLM(Qwen/DeepSeek) `OpenAiCompatibleAdapter` 설계 기준 도출(`knowledge_base.md`). 미설치 CLI 실기기 검증은 `T1`으로 이관 | 완료(1차) | `INT-001` | `session_2026-11-25_001.md` |
 | B2 | Phase 2+ 확장 클라이언트 | VS Code 확장 패널(Webview), SSH 관제용 `dot-nexus tui`, 사내 메신저 브리지 어댑터, **동일 LAN 기반 모바일/태블릿 네이티브 앱 및 로컬 알림** (`FR-013`) | 기록 | `INT-001` | `session_2026-11-24_001.md` |
 | B3 | 토론 결론의 같은 연결 REST 확정 | 토론 의장이 자기 연결로 REST 결론을 내면 의장 실행을 `succeeded`로 바꿔, 늦은 데몬 결과가 성공 ACK를 받고 허브가 커밋하지 않은 세션 메타를 데몬이 반영할 수 있다. 미션은 `TASK-017`에서 실행 취소·취소 프레임으로 고쳤다(Sage `review_2026-12-20_001` R1). 같은 방식으로 토론에 적용하고 `TASK-016` 범위를 재리뷰한다 | 완료(2026-12-22) | `TASK-016`, `TASK-017` | 2026-12-20 Sage R1 · `36d07b8`·`144bd2d` · `REQ-090` 통과 권고 |
+| B4 | 스레드 시작 뒤 입력창 옵션 접기 | 토론·미션 모드는 시작한 뒤에도 옵션이 펼쳐져 있어 스레드 영역이 좁다(390px에서 특히) | 개선 | `TASK-016`, `TASK-018` | 2026-12-22 브라우저 확인 |
 
 ---
 
