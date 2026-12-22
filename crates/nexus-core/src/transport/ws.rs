@@ -1380,6 +1380,14 @@ fn domain_event_to_ui_frame(event: DomainEvent) -> Option<UiServerFrame> {
             Some(UiServerFrame::HumanPresenceUpdated { humans_online })
         }
         DomainEvent::RoomUpdated(room) => Some(UiServerFrame::RoomUpdated(room)),
+        DomainEvent::AmbientUpdated {
+            room_id,
+            ambient_worker_ids,
+        } => Some(UiServerFrame::AmbientUpdated {
+            room_id,
+            ambient_worker_count: u32::try_from(ambient_worker_ids.len()).unwrap_or(u32::MAX),
+            ambient_worker_ids,
+        }),
         DomainEvent::MessagePosted(msg) => Some(UiServerFrame::MessageCreated(msg)),
         DomainEvent::MessageStreamDelta {
             run_id,

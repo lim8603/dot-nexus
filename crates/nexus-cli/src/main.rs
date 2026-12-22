@@ -29,10 +29,11 @@ use nexus_core::transport::http::build_router_with;
 use nexus_core::{AppState, BoundHubServer, build_router};
 use nexus_mcp::{McpServer, McpServerConfig};
 use nexus_protocol::{
-    AdapterKind, AuthModeResponse, DomainError, ErrorCode, ErrorEnvelope, HealthResponse,
-    HumanWithTokenResponse, KillSwitchRequest, KillSwitchResponse, KillSwitchScope,
+    AdapterKind, AmbientWorkersResponse, AuthModeResponse, DomainError, ErrorCode, ErrorEnvelope,
+    HealthResponse, HumanWithTokenResponse, KillSwitchRequest, KillSwitchResponse, KillSwitchScope,
     KillSwitchStateDto, LeaderType, LockListResponse, ReleaseLockResponse, ResumeKillSwitchRequest,
-    RoomListResponse, RoomSummary, SecretToken, SetRoomBudgetRequest, SetRoomLeaderRequest,
+    RoomListResponse, RoomSummary, SecretToken, SetAmbientWorkerRequest, SetRoomBudgetRequest,
+    SetRoomLeaderRequest,
 };
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
@@ -300,6 +301,12 @@ enum AdminCommand {
         #[command(subcommand)]
         action: AdminBudgetCommand,
     },
+    /// Room ambient listeners (`/api/v1/admin/rooms/{room_id}/ambient-workers`, `FR-020`).
+    Ambient {
+        /// Ambient action subcommand.
+        #[command(subcommand)]
+        action: AdminAmbientCommand,
+    },
     /// Shared resource lock administrative overrides.
     Lock {
         /// Lock action subcommand.
@@ -334,6 +341,77 @@ enum AdminLeaderCommand {
         /// Optional reason note.
         #[arg(long)]
         reason: Option<String>,
+    },
+}
+
+/// `dot-nexus admin ambient <subcommand>` actions (`interface_contract.md` §6).
+#[derive(Debug, Subcommand)]
+enum AdminAmbientCommand {
+    /// List the ambient listeners of a room.
+    List {
+        /// Hub base URL.
+        #[arg(long, default_value = "http://127.0.0.1:7700")]
+        hub: String,
+        /// Admin token (`dnx_h_<id>_...`), redacted in `Debug`.
+        #[arg(long)]
+        token: Option<SecretToken>,
+        /// Custom CA PEM path for hub TLS verification.
+        #[arg(long)]
+        tls_ca: Option<PathBuf>,
+        /// Target room identifier.
+        #[arg(long)]
+        room_id: String,
+    },
+    /// Add a listener or change one. Omitted settings keep their current value.
+    Set {
+        /// Hub base URL.
+        #[arg(long, default_value = "http://127.0.0.1:7700")]
+        hub: String,
+        /// Admin token (`dnx_h_<id>_...`), redacted in `Debug`.
+        #[arg(long)]
+        token: Option<SecretToken>,
+        /// Custom CA PEM path for hub TLS verification.
+        #[arg(long)]
+        tls_ca: Option<PathBuf>,
+        /// Target room identifier.
+        #[arg(long)]
+        room_id: String,
+        /// Worker that listens.
+        #[arg(long)]
+        worker_id: String,
+        /// Whether the worker listens (`true` or `false`).
+        #[arg(long)]
+        enabled: Option<bool>,
+        /// Whether messages from other workers trigger it too (`true` or `false`).
+        #[arg(long)]
+        listen_worker_messages: Option<bool>,
+        /// Quiet time in milliseconds before the worker is asked (`500..=10000`).
+        #[arg(long)]
+        debounce_ms: Option<u32>,
+        /// Minimum seconds between two interjections (`5..=300`).
+        #[arg(long)]
+        cooldown_sec: Option<u32>,
+        /// When to interject. Pass an empty string to return to the built-in policy.
+        #[arg(long)]
+        policy: Option<String>,
+    },
+    /// Remove a listener.
+    Remove {
+        /// Hub base URL.
+        #[arg(long, default_value = "http://127.0.0.1:7700")]
+        hub: String,
+        /// Admin token (`dnx_h_<id>_...`), redacted in `Debug`.
+        #[arg(long)]
+        token: Option<SecretToken>,
+        /// Custom CA PEM path for hub TLS verification.
+        #[arg(long)]
+        tls_ca: Option<PathBuf>,
+        /// Target room identifier.
+        #[arg(long)]
+        room_id: String,
+        /// Worker to remove.
+        #[arg(long)]
+        worker_id: String,
     },
 }
 
@@ -1294,6 +1372,7 @@ async fn execute_admin(action: AdminCommand) -> Result<(), DomainError> {
                 ),
             )
         }
+        AdminCommand::Ambient { action } => run_admin_ambient(action).await,
         AdminCommand::Lock {
             action:
                 AdminLockCommand::ForceRelease {
@@ -1404,6 +1483,111 @@ fn build_admin_endpoint_url(hub: &str, segments: &[&str]) -> Result<reqwest::Url
         }
     }
     Ok(url)
+}
+
+async fn run_admin_ambient(action: AdminAmbientCommand) -> Result<(), DomainError> {
+    let (hub, token, tls_ca, room_id, method, remove_id, body) = match action {
+        AdminAmbientCommand::List {
+            hub,
+            token,
+            tls_ca,
+            room_id,
+        } => (
+            hub,
+            token,
+            tls_ca,
+            room_id,
+            reqwest::Method::GET,
+            None,
+            None,
+        ),
+        AdminAmbientCommand::Set {
+            hub,
+            token,
+            tls_ca,
+            room_id,
+            worker_id,
+            enabled,
+            listen_worker_messages,
+            debounce_ms,
+            cooldown_sec,
+            policy,
+        } => {
+            let body = SetAmbientWorkerRequest {
+                worker_id,
+                enabled,
+                listen_worker_messages,
+                debounce_ms,
+                cooldown_sec,
+                interjection_policy_md: policy,
+            };
+            (
+                hub,
+                token,
+                tls_ca,
+                room_id,
+                reqwest::Method::PUT,
+                None,
+                Some(body),
+            )
+        }
+        AdminAmbientCommand::Remove {
+            hub,
+            token,
+            tls_ca,
+            room_id,
+            worker_id,
+        } => {
+            let method = reqwest::Method::DELETE;
+            (hub, token, tls_ca, room_id, method, Some(worker_id), None)
+        }
+    };
+    nexus_core::domain::mention::validate_slug(&room_id, "room_id")?;
+    let client = build_cli_http_client(tls_ca.as_deref())?;
+    let mut url = build_admin_endpoint_url(
+        &hub,
+        &["api", "v1", "admin", "rooms", &room_id, "ambient-workers"],
+    )?;
+    if let Some(worker_id) = remove_id {
+        url.query_pairs_mut().append_pair("worker_id", &worker_id);
+    }
+    let settings: AmbientWorkersResponse =
+        send_admin_json_request(&client, method, url, token.as_ref(), &body).await?;
+
+    let mut stdout = std::io::stdout().lock();
+    if settings.workers.is_empty() {
+        return write_line_checked(
+            &mut stdout,
+            &format!("Room '{}' has no ambient listeners.", settings.room_id),
+        );
+    }
+    for worker in &settings.workers {
+        write_line_checked(
+            &mut stdout,
+            &format!(
+                "@{}: {}, listens to {}, debounce {} ms, cooldown {} s, {} policy",
+                worker.worker_id,
+                if worker.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                if worker.listen_worker_messages {
+                    "humans and workers"
+                } else {
+                    "humans"
+                },
+                worker.debounce_ms,
+                worker.cooldown_sec,
+                if worker.interjection_policy_md.trim().is_empty() {
+                    "built-in"
+                } else {
+                    "custom"
+                },
+            ),
+        )?;
+    }
+    Ok(())
 }
 
 async fn send_admin_json_request<B: serde::Serialize, R: serde::de::DeserializeOwned>(

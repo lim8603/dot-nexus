@@ -270,6 +270,13 @@ pub enum DomainEvent {
     HumanPresenceUpdated(Vec<HumanPresenceDto>),
     /// Room created or updated.
     RoomUpdated(RoomSummary),
+    /// Ambient listener settings of a room changed (`FR-020`).
+    AmbientUpdated {
+        /// Changed room.
+        room_id: String,
+        /// Enabled listeners after the change, in `worker_id` order.
+        ambient_worker_ids: Vec<String>,
+    },
     /// New message persisted to SQLite.
     MessagePosted(MessageDto),
     /// Ephemeral streaming delta from an active non-ambient worker run (`interface_contract.md` §3.1).

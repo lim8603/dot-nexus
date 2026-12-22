@@ -991,6 +991,7 @@ pub(crate) fn append_plan_message(
                 if human.is_some() { "human" } else { "system" }, sender_id, kind, body_md, format_utc_ts(now)],
     ).map_err(map_sqlite_error)?;
     Ok(MessageDto {
+        is_interjection: false,
         message_id,
         room_id: thread.room_id.clone(),
         thread_id: Some(thread.thread_id.clone()),

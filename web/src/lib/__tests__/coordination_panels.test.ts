@@ -219,7 +219,7 @@ function sampleRoom(overrides: Partial<RoomSummary> = {}): RoomSummary {
     turn_budget: 6,
     auto_turn_count: 0,
     kill_switch: false,
-    ambient_worker_count: 0,
+    ambient_worker_count: 0, ambient_worker_ids: [],
     ...overrides,
   };
 }

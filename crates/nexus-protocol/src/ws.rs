@@ -35,6 +35,8 @@ pub enum UiServerFrame {
         room_id: String,
         /// Number of enabled ambient workers.
         ambient_worker_count: u32,
+        /// Enabled ambient workers in `worker_id` order.
+        ambient_worker_ids: Vec<String>,
     },
     /// New persisted message committed to SQLite.
     #[serde(rename = "message.created")]

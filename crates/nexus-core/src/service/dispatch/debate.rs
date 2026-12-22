@@ -317,6 +317,7 @@ impl Changes {
         let seq_id = tx.last_insert_rowid();
         pin_conclusion(tx, &thread.thread_id, &id, fallback, &stamp)?;
         self.events.push(DomainEvent::MessagePosted(MessageDto {
+            is_interjection: false,
             message_id: id.clone(),
             room_id: thread.room_id.clone(),
             thread_id: Some(thread.thread_id.clone()),
@@ -346,6 +347,7 @@ impl Changes {
         tx.execute("UPDATE threads SET status='timed_out',conclusion_message_id=NULL,conclusion_fallback=0,
                   deadline_at=NULL,updated_at=?2 WHERE thread_id=?1", params![thread.thread_id,stamp]).map_err(sql)?;
         self.events.push(DomainEvent::MessagePosted(MessageDto {
+            is_interjection: false,
             message_id: id,
             room_id: thread.room_id.clone(),
             thread_id: Some(thread.thread_id.clone()),

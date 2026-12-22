@@ -451,6 +451,70 @@ pub struct RoomSummary {
     pub kill_switch: bool,
     /// Number of enabled ambient listener workers in this room (`0..=3`).
     pub ambient_worker_count: u32,
+    /// Enabled ambient listener workers in `worker_id` order.
+    #[serde(default)]
+    pub ambient_worker_ids: Vec<String>,
+}
+
+/// Ambient listener settings of one worker in one room (`FR-020`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AmbientWorkerDto {
+    /// Listened room.
+    pub room_id: String,
+    /// Listening worker.
+    pub worker_id: String,
+    /// Worker display name.
+    pub display_name: String,
+    /// Whether the worker currently listens (at most 3 enabled per room).
+    pub enabled: bool,
+    /// Whether messages from other workers also trigger it, spending the room turn budget.
+    pub listen_worker_messages: bool,
+    /// Quiet time after the last message before the worker is asked (`500..=10000`).
+    pub debounce_ms: u32,
+    /// Minimum time between two posted interjections (`5..=300`).
+    pub cooldown_sec: u32,
+    /// When to interject, as instructions to the worker. Empty means the built-in policy.
+    pub interjection_policy_md: String,
+    /// When the worker last posted an interjection. Silent runs do not count.
+    pub last_triggered_at: Option<DateTime<Utc>>,
+    /// Admin who last changed the settings.
+    pub updated_by_human_id: String,
+    /// Time of the last change.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Response of `GET | PUT | DELETE /api/v1/admin/rooms/{room_id}/ambient-workers`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AmbientWorkersResponse {
+    /// Listened room.
+    pub room_id: String,
+    /// All listeners of the room, enabled or not, in `worker_id` order.
+    pub workers: Vec<AmbientWorkerDto>,
+}
+
+/// Request body for `PUT /api/v1/admin/rooms/{room_id}/ambient-workers`.
+///
+/// Omitted settings keep their stored value, or take the default for a new listener.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetAmbientWorkerRequest {
+    /// Worker to add or change.
+    pub worker_id: String,
+    /// See [`AmbientWorkerDto::enabled`] (default `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// See [`AmbientWorkerDto::listen_worker_messages`] (default `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_worker_messages: Option<bool>,
+    /// See [`AmbientWorkerDto::debounce_ms`] (default `1500`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debounce_ms: Option<u32>,
+    /// See [`AmbientWorkerDto::cooldown_sec`] (default `15`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_sec: Option<u32>,
+    /// See [`AmbientWorkerDto::interjection_policy_md`] (default empty, at most 8 KiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interjection_policy_md: Option<String>,
 }
 
 /// Message DTO shared across REST and WebSocket payloads.
@@ -477,6 +541,9 @@ pub struct MessageDto {
     pub attachments: Vec<AttachmentDto>,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
+    /// Whether an ambient listener posted this without being addressed (`FR-020`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_interjection: bool,
 }
 
 /// Attachment metadata DTO.

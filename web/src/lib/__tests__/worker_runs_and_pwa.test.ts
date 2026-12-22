@@ -60,7 +60,7 @@ const GENERAL_ROOM: RoomSummary = {
   turn_budget: 6,
   auto_turn_count: 0,
   kill_switch: false,
-  ambient_worker_count: 0,
+  ambient_worker_count: 0, ambient_worker_ids: [],
 };
 
 const OPS_ROOM: RoomSummary = {
@@ -72,7 +72,7 @@ const OPS_ROOM: RoomSummary = {
   turn_budget: 6,
   auto_turn_count: 1,
   kill_switch: false,
-  ambient_worker_count: 0,
+  ambient_worker_count: 0, ambient_worker_ids: [],
 };
 
 const ALPHA_WORKER: WorkerSummary = {

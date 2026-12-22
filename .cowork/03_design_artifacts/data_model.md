@@ -411,6 +411,8 @@
 
 **인덱스:** `idx_room_ambient_enabled` on `(room_id) WHERE enabled = 1` (Partial B-Tree)
 
+**예약 후 미전송 정리:** 워커가 `offline`으로 바뀌면 허브 쓰기 연결의 TEMP 트리거가 그 워커의 `ambient` `queued` 실행을 같은 트랜잭션에서 `failed(ERR_DISPATCH_SEND_FAILED)`로 닫는다. 직접 멘션의 `queued`는 기존대로 재접속 때 수거한다.
+
 ### 1.18 `pending_file_deletions` (방 삭제 파일 정리 아웃박스, `REQ-004 R6`, `REQ-014 R1/R2`, `REQ-015 R1~R4`)
 | 필드 | 타입 | 제약 | 설명 |
 |---|---|---|---|

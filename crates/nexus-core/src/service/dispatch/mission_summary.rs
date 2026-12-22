@@ -351,6 +351,7 @@ impl Changes {
         let seq_id = tx.last_insert_rowid();
         pin_conclusion(tx, &thread.thread_id, &message_id, fallback, &stamp)?;
         self.events.push(DomainEvent::MessagePosted(MessageDto {
+            is_interjection: false,
             message_id: message_id.clone(),
             room_id: thread.room_id.clone(),
             thread_id: Some(thread.thread_id.clone()),

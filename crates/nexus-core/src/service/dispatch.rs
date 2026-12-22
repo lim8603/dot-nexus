@@ -26,9 +26,8 @@ use nexus_protocol::ws::{
 };
 use nexus_protocol::{
     DomainError, ErrorCode, InternalReasonCode, KillSwitchRequest, KillSwitchResponse,
-    KillSwitchScope, KillSwitchStateDto, LeaderType, MessageDto, ResumeKillSwitchRequest,
-    RoomSummary, SenderType, ThreadKind, ThreadStatus, ThreadSummary, WorkerRunDto, WorkerSummary,
-    new_uuid_v7,
+    KillSwitchScope, KillSwitchStateDto, MessageDto, ResumeKillSwitchRequest, RoomSummary,
+    SenderType, ThreadKind, ThreadStatus, ThreadSummary, WorkerRunDto, WorkerSummary, new_uuid_v7,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock as AsyncRwLock};
@@ -39,7 +38,7 @@ use crate::infra::fs::NexusDataDir;
 use crate::infra::orchestration::{query_thread_summary, query_worker_run_dto_in_tx};
 use crate::infra::store::{HubStore, format_utc_ts};
 use crate::ports::{Clock, EventPublisher};
-use crate::service::room::query_worker_by_id;
+use crate::service::room::{query_room_by_id, query_worker_by_id};
 
 /// Bounded single-FIFO outbound queue capacity per connected worker WebSocket (`REQ-009 R2`).
 pub const WORKER_OUTBOUND_QUEUE_CAPACITY: usize = 256;
@@ -2250,7 +2249,7 @@ impl DispatchService {
 
                         let state = query_kill_switch_state(tx)?;
                         let updated_room = match target_room.as_deref() {
-                            Some(rid) => query_room_summary_in_tx(tx, rid)?,
+                            Some(rid) => query_room_by_id(tx, rid)?,
                             None => None,
                         };
 
@@ -2404,7 +2403,7 @@ impl DispatchService {
 
                         let state = query_kill_switch_state(tx)?;
                         let updated_room = match target_room.as_deref() {
-                            Some(rid) => query_room_summary_in_tx(tx, rid)?,
+                            Some(rid) => query_room_by_id(tx, rid)?,
                             None => None,
                         };
 
@@ -2742,46 +2741,6 @@ fn collect_active_thread_ids_in_tx(
     Ok(out)
 }
 
-fn query_room_summary_in_tx(
-    tx: &Transaction<'_>,
-    room_id: &str,
-) -> Result<Option<RoomSummary>, DomainError> {
-    tx.query_row(
-        "SELECT r.room_id, r.name, r.description, r.leader_type, r.leader_id,
-                r.turn_budget, r.auto_turn_count, r.kill_switch,
-                COALESCE(a.cnt, 0)
-         FROM rooms r
-         LEFT JOIN (
-             SELECT room_id, COUNT(*) AS cnt
-             FROM room_ambient_workers
-             WHERE enabled = 1
-             GROUP BY room_id
-         ) a ON a.room_id = r.room_id
-         WHERE r.room_id = ?1",
-        params![room_id],
-        |row| {
-            let leader_s: String = row.get(3)?;
-            let turn_budget: i64 = row.get(5)?;
-            let auto_turn_count: i64 = row.get(6)?;
-            let ks: i64 = row.get(7)?;
-            let amb: i64 = row.get(8)?;
-            Ok(RoomSummary {
-                room_id: row.get(0)?,
-                name: row.get(1)?,
-                description: row.get(2)?,
-                leader_type: parse_leader_type(&leader_s),
-                leader_id: row.get(4)?,
-                turn_budget: u32::try_from(turn_budget).unwrap_or(6),
-                auto_turn_count: u32::try_from(auto_turn_count).unwrap_or(0),
-                kill_switch: ks != 0,
-                ambient_worker_count: u32::try_from(amb).unwrap_or(0),
-            })
-        },
-    )
-    .optional()
-    .map_err(map_sqlite_err)
-}
-
 fn insert_system_event_in_tx(
     tx: &Transaction<'_>,
     room_id: &str,
@@ -2812,6 +2771,7 @@ fn insert_system_event_in_tx(
     let seq_id = tx.last_insert_rowid();
 
     Ok(Some(MessageDto {
+        is_interjection: false,
         message_id,
         room_id: room_id.to_owned(),
         thread_id: None,
@@ -2823,14 +2783,6 @@ fn insert_system_event_in_tx(
         attachments: Vec::new(),
         created_at: now,
     }))
-}
-
-fn parse_leader_type(raw: &str) -> LeaderType {
-    match raw {
-        "human" => LeaderType::Human,
-        "worker" => LeaderType::Worker,
-        _ => LeaderType::None,
-    }
 }
 
 fn map_sqlite_err(err: rusqlite::Error) -> DomainError {

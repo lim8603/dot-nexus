@@ -27,8 +27,8 @@ use nexus_protocol::ws::{
 };
 use nexus_protocol::{
     AdapterKind, ContextMetric, ContextMetricKind, DomainError, ErrorCode, ExecutionMode,
-    HandoffTriggerKind, ResourceLockDto, SecretToken, WorkerMode, WorkerRunStatus, WorkerStatus,
-    new_uuid_v7,
+    HandoffTriggerKind, ResourceLockDto, RunTriggerKind, SecretToken, WorkerMode, WorkerRunStatus,
+    WorkerStatus, new_uuid_v7,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -4601,7 +4601,12 @@ fn compose_dispatch_prompt(req: &DispatchRequestPayload) -> String {
             sections.push(format!("### Recent Context\n{}", ctx_lines.join("\n")));
         }
     }
-    sections.push(format!("### Instruction\n{}", req.prompt_md));
+    let heading = if req.trigger_kind == RunTriggerKind::Ambient {
+        "Latest Room Message (not addressed to you)"
+    } else {
+        "Instruction"
+    };
+    sections.push(format!("### {heading}\n{}", req.prompt_md));
     sections.join("\n\n")
 }
 

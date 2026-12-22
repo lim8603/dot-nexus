@@ -33,6 +33,7 @@ use crate::infra::orchestration::{
 };
 use crate::infra::store::{HubStore, format_utc_ts};
 use crate::ports::{Clock, EventPublisher};
+use crate::service::ambient::{DEFAULT_INTERJECTION_POLICY, NO_REPLY_MARKER};
 use crate::service::auth::{AuthService, load_verified_worker_skills_in_tx};
 use crate::service::dispatch::{
     DispatchNextOutcome, DispatchService, DispatchStartOutcome, WorkerOutboundReceiver,
@@ -941,7 +942,7 @@ impl WorkerService {
                     let mut run_updates = Vec::new();
 
                     let suppress_no_reply =
-                        run.trigger_kind == "ambient" && final_text.trim() == "[[NO_REPLY]]";
+                        run.trigger_kind == "ambient" && final_text.trim() == NO_REPLY_MARKER;
 
                     if suppress_no_reply {
                         tx.execute(
@@ -1080,7 +1081,17 @@ impl WorkerService {
                         )
                         .map_err(map_sqlite_err)?;
 
+                        if run.trigger_kind == "ambient" {
+                            tx.execute(
+                                "UPDATE room_ambient_workers SET last_triggered_at = ?1
+                                 WHERE room_id = ?2 AND worker_id = ?3",
+                                params![now_str, run.room_id, worker_id],
+                            )
+                            .map_err(map_sqlite_err)?;
+                        }
+
                         reply_message = Some(MessageDto {
+is_interjection: run.trigger_kind == "ambient",
                             message_id: message_id.clone(),
                             room_id: run.room_id.clone(),
                             thread_id: run.thread_id.clone(),
@@ -1634,7 +1645,11 @@ impl WorkerService {
                     };
 
                     // Planning publishes its own failure notice. Parallel Ask uses participant progress.
-                    let system_message = if planning_thread.is_some() || trigger_kind == "parallel_ask" {
+                    // Nobody asked for an ambient run, so its failure stays in the run history: a
+                    // broken listener would otherwise post an error after every message.
+                    let system_message = if planning_thread.is_some()
+                        || matches!(trigger_kind.as_str(), "parallel_ask" | "ambient")
+                    {
                         None
                     } else {
                         let sys_body = format!(
@@ -1650,6 +1665,7 @@ impl WorkerService {
                         )
                         .map_err(map_sqlite_err)?;
                         Some(MessageDto {
+is_interjection: false,
                             message_id: sys_msg_id,
                             room_id,
                             thread_id,
@@ -1921,6 +1937,8 @@ fn build_dispatch_payload_in_conn(
         .optional()
         .map_err(map_sqlite_err)?
         .filter(|s| !s.trim().is_empty())
+        // The daemon explains the silence marker only when it receives a policy.
+        .or_else(|| Some(DEFAULT_INTERJECTION_POLICY.to_owned()))
     } else {
         None
     };

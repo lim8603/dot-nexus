@@ -20,19 +20,19 @@ use axum::routing::{any, delete, get, patch, post, put};
 use axum::{Json, Router};
 use cap_std::fs::Dir;
 use nexus_protocol::{
-    AcquireLockRequest, AcquireLockResponse, AttachmentDto, AuthModeResponse,
-    CancelLockWaitResponse, ConfirmLockDeliveryRequest, ConfirmLockDeliveryResponse,
-    CreateHumanRequest, CreateMissionTaskRequest, CreateRoomRequest, CreateThreadRequest,
-    CreateThreadResponse, DecideMissionPlanRequest, DeleteMissionTaskRequest, DomainError,
-    ErrorCode, HealthResponse, HumanAccountDto, HumanIdentity, HumanListResponse,
+    AcquireLockRequest, AcquireLockResponse, AmbientWorkersResponse, AttachmentDto,
+    AuthModeResponse, CancelLockWaitResponse, ConfirmLockDeliveryRequest,
+    ConfirmLockDeliveryResponse, CreateHumanRequest, CreateMissionTaskRequest, CreateRoomRequest,
+    CreateThreadRequest, CreateThreadResponse, DecideMissionPlanRequest, DeleteMissionTaskRequest,
+    DomainError, ErrorCode, HealthResponse, HumanAccountDto, HumanIdentity, HumanListResponse,
     HumanWithTokenResponse, HumansPresenceResponse, KillSwitchRequest, KillSwitchResponse,
     KillSwitchStateDto, LockListResponse, LoginRequest, LogoutResponse, MessageDto,
     MessageListResponse, MissionTaskMutationResponse, MissionThreadResponse, NoAuthSessionRequest,
     PostMessageRequest, ReadyForMissionApprovalRequest, ReleaseLockRequest, ReleaseLockResponse,
     RenewLockRequest, ReplaceMissionModeratorRequest, ResourceLockDto, ResumeKillSwitchRequest,
-    RevokeHumanResponse, RoomListResponse, RoomSummary, SecretToken, SetRoomBudgetRequest,
-    SetRoomLeaderRequest, TakeoverTicketResponse, ThreadDetailResponse, ThreadListResponse,
-    ThreadStatus, ThreadSummary, TransferLeaderRequest, TriggerHandoffRequest,
+    RevokeHumanResponse, RoomListResponse, RoomSummary, SecretToken, SetAmbientWorkerRequest,
+    SetRoomBudgetRequest, SetRoomLeaderRequest, TakeoverTicketResponse, ThreadDetailResponse,
+    ThreadListResponse, ThreadStatus, ThreadSummary, TransferLeaderRequest, TriggerHandoffRequest,
     TriggerHandoffResponse, UpdateHumanRequest, UpdateMissionTaskRequest, WorkerKickResponse,
     WorkerListResponse, WorkerRunListResponse, WorkerRunStatus, WorkerTokenResponse, new_uuid_v7,
 };
@@ -176,6 +176,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 /// Builds the hub router with host-specific routes under the same session middleware.
 pub fn build_router_with(state: Arc<AppState>, host_routes: Router<Arc<AppState>>) -> Router {
     crate::service::dispatch::debate::spawn_timer(Arc::downgrade(&state));
+    crate::service::ambient::spawn_coordinator(&state);
     Router::new()
         .merge(host_routes)
         // Public routes (`ADR-002` §4, `interface_contract.md` §2.1)
@@ -315,6 +316,12 @@ pub fn build_router_with(state: Arc<AppState>, host_routes: Router<Arc<AppState>
         .route(
             "/api/v1/admin/rooms/{room_id}/budget",
             put(admin_set_room_budget_handler),
+        )
+        .route(
+            "/api/v1/admin/rooms/{room_id}/ambient-workers",
+            get(admin_list_ambient_workers_handler)
+                .put(admin_set_ambient_worker_handler)
+                .delete(admin_remove_ambient_worker_handler),
         )
         .route("/api/v1/admin/kill-switch", post(admin_kill_switch_handler))
         .route("/api/v1/admin/resume", post(admin_resume_handler))
@@ -1601,6 +1608,46 @@ async fn admin_set_room_budget_handler(
         .set_room_budget(&auth.actor, &room_id, req)
         .await?;
     Ok(Json(room))
+}
+
+async fn admin_list_ambient_workers_handler(
+    State(state): State<Arc<AppState>>,
+    AdminActor(auth): AdminActor,
+    Path(room_id): Path<String>,
+) -> Result<Json<AmbientWorkersResponse>, ApiError> {
+    Ok(Json(
+        state.ambient.list_workers(&auth.actor, &room_id).await?,
+    ))
+}
+
+async fn admin_set_ambient_worker_handler(
+    State(state): State<Arc<AppState>>,
+    AdminActor(auth): AdminActor,
+    Path(room_id): Path<String>,
+    Json(req): Json<SetAmbientWorkerRequest>,
+) -> Result<Json<AmbientWorkersResponse>, ApiError> {
+    Ok(Json(
+        state.ambient.set_worker(&auth.actor, &room_id, req).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct RemoveAmbientWorkerParams {
+    worker_id: String,
+}
+
+async fn admin_remove_ambient_worker_handler(
+    State(state): State<Arc<AppState>>,
+    AdminActor(auth): AdminActor,
+    Path(room_id): Path<String>,
+    Query(params): Query<RemoveAmbientWorkerParams>,
+) -> Result<Json<AmbientWorkersResponse>, ApiError> {
+    Ok(Json(
+        state
+            .ambient
+            .remove_worker(&auth.actor, &room_id, &params.worker_id)
+            .await?,
+    ))
 }
 
 async fn admin_kill_switch_handler(

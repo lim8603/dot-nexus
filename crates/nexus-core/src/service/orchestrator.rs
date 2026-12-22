@@ -266,6 +266,7 @@ impl OrchestratorService {
                     let summary = find_thread(tx, &thread_id)?;
                     let thread = read_thread_metadata(tx, &actor, summary)?;
                     let root_message = MessageDto {
+is_interjection: false,
                         message_id,
                         room_id,
                         thread_id: None,

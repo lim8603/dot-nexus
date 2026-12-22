@@ -108,7 +108,7 @@
 
 | 경로 | 메서드 | 접근 스코프 | 요청 / 응답 핵심 |
 |---|---|---|---|
-| `/api/v1/rooms` | `GET` | `Human \| Worker` | 방 목록(`room_id`, `name`, `leader`, `turn_budget`, `auto_turn_count`, `kill_switch`, `ambient_worker_count`) — 기본 방 `#general` 포함 |
+| `/api/v1/rooms` | `GET` | `Human \| Worker` | 방 목록(`room_id`, `name`, `leader`, `turn_budget`, `auto_turn_count`, `kill_switch`, `ambient_worker_count`, `ambient_worker_ids`) — 기본 방 `#general` 포함 |
 | `/api/v1/rooms` | `POST` | `Human (Admin \| Member)` | `{ "name": "dot-probe", "description": "...", "turn_budget": 6 }` → `201 Room` (슬러그 검증; 워커 `403`) |
 | `/api/v1/rooms/:room_id/messages` | `GET` | `Human \| Worker` | Query: `after_seq?`, `before_seq?`, `thread_id?`, `include_threads?(default false, thread_id와 상호 배타)`, `limit?(default 50, max 200)` → `{ "messages": [...(sender_id, sender_display_name, thread_id 포함, 항상 seq_id 오름차순)], "next_seq": ..., "has_more": bool }` (기본은 메인 타임라인 `thread_id IS NULL`, `include_threads=true`는 해당 방의 메인+모든 스레드 메시지를 단조 `seq_id` 순 통합 재생; Worker 요청 시 단일 스레드 및 `include_threads=true` 모두 SQL `LIMIT` 이전에 `BlindGuard` 적용 `R8`/`REQ-026 R3`/`REQ-027 R2`, `thread_id` 동일 방 검증 `R9`; 정방향 `after_seq` 시 `next_seq = 마지막 seq_id`, 역방향 `before_seq`/초기 조회 시 과거 잔여(`has_more=true`)가 있으면 `next_seq = 최소 seq_id`·없으면 `null`) |
 | `/api/v1/rooms/:room_id/messages` | `POST` | `Human \| Worker` | `{ "body_md": "...", "thread_id": null, "attachment_ids": [...] }` → `201 Message` (`sender_id`는 서버 인증 주체에서 자동 파생, `thread_id`/`attachment_ids` 동일 방 검증 `400 ERR_CROSS_ROOM_REFERENCE`, 멘션·상시 청취·턴 예산 처리) |
@@ -186,7 +186,7 @@
 | `/api/v1/admin/rooms/:room_id` | `DELETE` | 방 전체 삭제(`pending_file_deletions` 커밋 후 멱등 파일 정리, `REQ-004 R6`) |
 | `/api/v1/admin/rooms/:room_id/leader` | `PUT` | 방 지휘자 강제 지정·교체 (`{ "leader_type", "leader_id" }`) |
 | `/api/v1/admin/rooms/:room_id/budget` | `PUT` | 방 턴 예산 상한(`0`~`50`) 변경 |
-| `/api/v1/admin/rooms/:room_id/ambient-workers` | `GET` / `PUT` / `DELETE` | 방별 상시 청취 워커(`room_ambient_workers`, 활성 방당 최대 `3`명, `listen_worker_messages`, `debounce_ms`, `cooldown_sec`, `interjection_policy_md`) 조회·배치/수정·해제 (`FR-020`, `MS-5`) |
+| `/api/v1/admin/rooms/:room_id/ambient-workers` | `GET` / `PUT` / `DELETE` | 방별 상시 청취 워커(`room_ambient_workers`, 활성 방당 최대 `3`명) 조회·배치/수정·해제 (`FR-020`, `MS-5`). 세 메서드 모두 변경 뒤 전체 목록 `200 { room_id, workers: [{ room_id, worker_id, display_name, enabled, listen_worker_messages, debounce_ms, cooldown_sec, interjection_policy_md, last_triggered_at, updated_by_human_id, updated_at }] }`를 반환한다. `PUT` 본문은 `{ worker_id, enabled?, listen_worker_messages?, debounce_ms?, cooldown_sec?, interjection_policy_md? }`이며 생략한 값은 저장된 값(신규는 기본값)을 쓴다. `DELETE`는 `?worker_id=`로 지정하고 배치되지 않은 워커는 `404`다. 범위 위반, 활성 4명째, `mcp_only` 워커는 `400 ERR_VALIDATION`이다. |
 | `/api/v1/admin/locks/:resource/force-release` | `POST` | 점유 중 락 강제 해제 + FIFO 선두 활성 대기자 원자 승격(새 `lease_id` 발급) |
 | `/api/v1/admin/locks/:resource/waiters/:worker_id` | `DELETE` | 특정 대기자 강제 취소 |
 | `/api/v1/admin/kill-switch` | `POST` | `{ "scope": "room"\|"global", "room_id": "...", "reason": "..." }` → `200 { "state": { "global", "rooms", "revision" }, "cancelled_runs", "cancelled_threads" }` (`revision`은 `hub_state.kill_switch_revision` 단조 증가값, `REQ-044 R2`) — 실행 중 일반·상시 청취 호출 취소·디바운스/대기 큐 비움·`Summarizing` 포함 전 활성 스레드 취소 (`R7`) |
@@ -228,7 +228,7 @@
 - **Server → Client 이벤트:**
   - `snapshot.init`: 현재 사용자(`me`), 접속 중 Human 목록(`humans_online`), 초기 방 목록(`rooms`), 워커 목록(`workers`), 락/FIFO 큐(`locks`, `waiters`) + `lock_revision` (`hub_state.lock_revision`), 전역/방 Kill Switch 상태(`kill_switch: { global, rooms, revision }`, `hub_state.kill_switch_revision`) — 서버는 단일 SQLite `BEGIN DEFERRED` 읽기 트랜잭션으로 전체 필드를 일관된 WAL 스냅샷에서 조회한다 (`REQ-045 R1/R2`)
   - `human.presence_updated` (다중 Human 접속·이탈·방 이동 실시간 브로드캐스트, `FR-019`)
-  - `room.updated` / `ambient.updated` / `message.created` / `message.stream_delta` (실시간 진행 표시용 임시 스트림 — **`trigger_kind == 'ambient'` 실행은 최종 `[[NO_REPLY]]` 판정 전까지 `message.stream_delta`를 발행하지 않는다**, `REQ-006 R8`)
+  - `room.updated` / `ambient.updated`(`{ room_id, ambient_worker_count, ambient_worker_ids }`, 설정값만 바뀌어도 발행) / `message.created`(상시 청취 개입이면 `is_interjection: true`, 아니면 생략. REST 메시지 목록도 같다) / `message.stream_delta` (실시간 진행 표시용 임시 스트림 — **`trigger_kind == 'ambient'` 실행은 최종 `[[NO_REPLY]]` 판정 전까지 `message.stream_delta`를 발행하지 않는다**, `REQ-006 R8`)
   - `thread.created` / `thread.updated` (`approved_plan_version`, `approved_by_human_id`, `approved_by_display_name`, `approved_at` 포함 `REQ-006 R2`) / `mission_tasks.updated`
   - `worker.updated` / `worker_run.updated`
   - 데몬 또는 MCP 응답, 조기 종료, 워커 오프라인 전환으로 개별 응답이 완료되면 허브는 커밋된 실행의 `worker_run.updated`를 먼저 발행하고 이어 `thread.updated`를 발행한다. 오프라인 전환으로 실패한 실행도 포함한다.

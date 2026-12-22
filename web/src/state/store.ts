@@ -36,6 +36,7 @@ import {
 } from "../lib/guardrails";
 import { UiWsClient, type SessionProbeResult, type WsConnectionState } from "../lib/ws";
 import type {
+  AmbientUpdatedPayload,
   AttachmentDto,
   AuthModeResponse,
   CreateRoomRequest,
@@ -584,6 +585,18 @@ export function subscribeWorkerRunUpdates(listener: (run: WorkerRunDto) => void)
     workerRunUpdateListeners.delete(listener);
   };
 }
+const ambientUpdateListeners = new Set<(roomId: string | null) => void>();
+
+/**
+ * Notifies when a room's ambient bindings may have changed; `null` means every room, after a
+ * snapshot that may cover missed `ambient.updated` frames.
+ */
+export function subscribeAmbientUpdates(listener: (roomId: string | null) => void): () => void {
+  ambientUpdateListeners.add(listener);
+  return () => {
+    ambientUpdateListeners.delete(listener);
+  };
+}
 /** Batch-level AbortControllers for every active multi-file upload loop (`REQ-031 R2`). */
 const activeUploadBatchAborts = new Set<AbortController>();
 /** Shared in-flight initial room load promises so reconnect resyncs await completion instead of dropping (`REQ-032 R1`). */
@@ -818,6 +831,10 @@ export function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void 
         workerSyncVersion.set(w.worker_id, (workerSyncVersion.get(w.worker_id) ?? 0) + 1);
       }
 
+      for (const listener of ambientUpdateListeners) {
+        listener(null);
+      }
+
       const currentId = activeRoomId.value;
       const validId = snap.rooms.some((r) => r.room_id === currentId)
         ? currentId
@@ -846,12 +863,21 @@ export function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void 
       break;
     }
     case "ambient.updated": {
-      const p = frame.payload as { room_id: string; ambient_worker_count: number };
+      const p = frame.payload as AmbientUpdatedPayload;
+      // A room summary from a REST call still in flight may predate this change.
+      roomSyncVersion.set(p.room_id, (roomSyncVersion.get(p.room_id) ?? 0) + 1);
       rooms.value = rooms.value.map((r) =>
         r.room_id === p.room_id
-          ? { ...r, ambient_worker_count: p.ambient_worker_count }
+          ? {
+              ...r,
+              ambient_worker_count: p.ambient_worker_count,
+              ambient_worker_ids: p.ambient_worker_ids,
+            }
           : r,
       );
+      for (const listener of ambientUpdateListeners) {
+        listener(p.room_id);
+      }
       break;
     }
     case "message.created": {

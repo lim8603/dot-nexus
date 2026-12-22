@@ -1,4 +1,5 @@
 import type {
+  AmbientWorkersResponse,
   AttachmentDto,
   AuthModeResponse,
   CancelLockWaitResponse,
@@ -20,6 +21,7 @@ import type {
   ParallelAskRequest,
   ParallelAskResponse,
   PostMessageRequest,
+  PutAmbientWorkerRequest,
   ReleaseLockResponse,
   ResumeKillSwitchRequest,
   RevokeHumanResponse,
@@ -139,6 +141,28 @@ export function stopLocalLlm(workerId: string) {
 
 export function deleteLocalLlm(workerId: string) {
   return requestJson<{ ok: boolean }>(`${localLlmPath}/${encodeURIComponent(workerId)}`, {
+    method: "DELETE",
+  });
+}
+
+const ambientPath = (roomId: string) =>
+  `/api/v1/admin/rooms/${encodeURIComponent(roomId)}/ambient-workers`;
+
+export function listAmbientWorkers(roomId: string, signal?: AbortSignal) {
+  return requestJson<AmbientWorkersResponse>(ambientPath(roomId), { signal });
+}
+
+/** Adds or changes one binding and returns the room's whole list. */
+export function putAmbientWorker(roomId: string, req: PutAmbientWorkerRequest) {
+  return requestJson<AmbientWorkersResponse>(ambientPath(roomId), {
+    method: "PUT",
+    body: JSON.stringify(req),
+  });
+}
+
+export function deleteAmbientWorker(roomId: string, workerId: string) {
+  const query = new URLSearchParams({ worker_id: workerId });
+  return requestJson<AmbientWorkersResponse>(`${ambientPath(roomId)}?${query}`, {
     method: "DELETE",
   });
 }

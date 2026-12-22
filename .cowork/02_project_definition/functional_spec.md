@@ -701,7 +701,7 @@
 
 #### 예외 흐름 (Exception Flow)
 
-- 스레드 내부 메시지(`thread_id IS NOT NULL`, 특히 `parallel_ask` 블라인드 스레드)는 상시 청취 트리거 및 컨텍스트 스냅샷에서 원천 제외한다(`BlindGuard`).
+- 스레드 내부 메시지(`thread_id IS NOT NULL`, 특히 `parallel_ask` 블라인드 스레드)는 상시 청취 트리거 및 컨텍스트 스냅샷에서 원천 제외한다(`BlindGuard`). 메인 타임라인에 남는 스레드 시작 질문(개별 응답·토론·미션)은 트리거에서만 제외한다.
 - 방당 활성 상시 청취 워커가 `3`명을 초과하는 설정 요청은 `400 ERR_VALIDATION`으로 거부하고, `member`/`worker`의 상시 청취 설정 변경은 `403`으로 차단한다.
 - 방 또는 전체 Kill Switch 발동 시 대기 중인 디바운스 타이머를 즉시 폐기하고 `queued`/`running` 상태의 `ambient` 워커 실행을 `DispatchFence`·`WorkerOutboundGate`·데몬 툼스톤 직렬화 하에 `Cancelled`로 중단(채팅 메시지 미게시, `worker_run.updated`만 반영)한다.
 

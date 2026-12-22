@@ -89,6 +89,43 @@ export interface RoomSummary {
   auto_turn_count: number;
   kill_switch: boolean;
   ambient_worker_count: number;
+  /** Enabled ambient listeners, sorted by worker id. */
+  ambient_worker_ids: string[];
+}
+
+export interface AmbientWorkerDto {
+  room_id: string;
+  worker_id: string;
+  display_name: string;
+  enabled: boolean;
+  listen_worker_messages: boolean;
+  debounce_ms: number;
+  cooldown_sec: number;
+  interjection_policy_md: string;
+  last_triggered_at: string | null;
+  updated_by_human_id: string;
+  updated_at: string;
+}
+
+export interface AmbientWorkersResponse {
+  room_id: string;
+  workers: AmbientWorkerDto[];
+}
+
+/** Omitted fields keep the stored value, or take the default for a new binding. */
+export interface PutAmbientWorkerRequest {
+  worker_id: string;
+  enabled?: boolean;
+  listen_worker_messages?: boolean;
+  debounce_ms?: number;
+  cooldown_sec?: number;
+  interjection_policy_md?: string;
+}
+
+export interface AmbientUpdatedPayload {
+  room_id: string;
+  ambient_worker_count: number;
+  ambient_worker_ids: string[];
 }
 
 export interface RoomListResponse {
@@ -122,6 +159,8 @@ export interface MessageDto {
   body_md: string;
   attachments: AttachmentDto[];
   created_at: string;
+  /** Set when an ambient listener posted this without being addressed. */
+  is_interjection?: boolean;
 }
 
 export interface PostMessageRequest {
@@ -453,7 +492,7 @@ export type UiServerFrame =
   | { type: "snapshot.init"; payload: UiSnapshotInit }
   | { type: "human.presence_updated"; payload: { humans_online: HumanPresenceDto[] } }
   | { type: "room.updated"; payload: RoomSummary }
-  | { type: "ambient.updated"; payload: { room_id: string; ambient_worker_count: number } }
+  | { type: "ambient.updated"; payload: AmbientUpdatedPayload }
   | { type: "message.created"; payload: MessageDto }
   | { type: "worker.updated"; payload: WorkerSummary }
   | { type: "worker_run.updated"; payload: WorkerRunDto }

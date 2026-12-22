@@ -2937,6 +2937,7 @@ fn insert_lock_system_event_in_tx(
     let seq_id = tx.last_insert_rowid();
 
     Ok(Some(MessageDto {
+        is_interjection: false,
         message_id,
         room_id: DEFAULT_ROOM_ID.to_owned(),
         thread_id: None,

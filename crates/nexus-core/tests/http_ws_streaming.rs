@@ -1491,6 +1491,7 @@ async fn ws_ui_event_lag_emits_resync_required_closes_4002_and_recovers_via_snap
                     auto_turn_count: 0,
                     kill_switch: false,
                     ambient_worker_count: 0,
+                    ambient_worker_ids: Vec::new(),
                 };
 
                 tx.execute(
@@ -1556,6 +1557,7 @@ async fn ws_ui_event_lag_emits_resync_required_closes_4002_and_recovers_via_snap
                     .expect("insert missed msg");
                     let seq_id = tx.last_insert_rowid();
                     msgs.push(MessageDto {
+is_interjection: false,
                         message_id: msg_id,
                         room_id: "general".to_owned(),
                         thread_id: tid_opt,

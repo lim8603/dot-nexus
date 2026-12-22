@@ -182,7 +182,7 @@ describe("mission composer", () => {
     workers.value = [worker("chair")];
     rooms.value = [{
       room_id: "general", name: "general", description: "", leader_type: "none", leader_id: null,
-      turn_budget: 6, auto_turn_count: 0, kill_switch: false, ambient_worker_count: 0,
+      turn_budget: 6, auto_turn_count: 0, kill_switch: false, ambient_worker_count: 0, ambient_worker_ids: [],
     }];
     activeRoomId.value = "general";
     timelines.value = { general: {
@@ -419,7 +419,7 @@ describe("manual plan correction", () => {
     };
     rooms.value = [{
       room_id: "general", name: "general", description: "", leader_type: "none", leader_id: null,
-      turn_budget: 6, auto_turn_count: 0, kill_switch: false, ambient_worker_count: 0,
+      turn_budget: 6, auto_turn_count: 0, kill_switch: false, ambient_worker_count: 0, ambient_worker_ids: [],
     }];
     activeRoomId.value = "general";
     timelines.value = { general: {

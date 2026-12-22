@@ -123,6 +123,9 @@ function MessageRow({ msg, highlighted }: { msg: MessageDto; highlighted?: boole
         {msg.sender_type === "human" && (
           <span class="muted msg-handle">@{msg.sender_id}</span>
         )}
+        {msg.is_interjection && (
+          <span class="badge badge-muted" title="Posted without being addressed">🎧 Interjection</span>
+        )}
         <span class="muted msg-seq">#{msg.seq_id}</span>
         <time class="muted msg-time" dateTime={msg.created_at}>
           {formatTime(msg.created_at)}
@@ -488,8 +491,11 @@ export function Workspace() {
                       <span class="room-item-badges">
                         {roomStopped && <span class="badge badge-error">Stopped</span>}
                         {room.ambient_worker_count > 0 && (
-                          <span class="badge badge-muted">
-                            {room.ambient_worker_count} ambient
+                          <span
+                            class="badge badge-muted"
+                            title={`Ambient listeners: ${room.ambient_worker_ids.map((id) => `@${id}`).join(", ")}`}
+                          >
+                            🎧 {room.ambient_worker_count} ambient
                           </span>
                         )}
                       </span>

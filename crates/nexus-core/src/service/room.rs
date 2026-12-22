@@ -663,6 +663,7 @@ impl RoomService {
                         auto_turn_count: 0,
                         kill_switch: false,
                         ambient_worker_count: 0,
+                        ambient_worker_ids: Vec::new(),
                     })
                 },
                 move |room| {
@@ -1788,6 +1789,7 @@ impl RoomService {
 
                     Ok(PostMessageCommit {
                         message: MessageDto {
+is_interjection: false,
                             message_id,
                             room_id: target_room,
                             thread_id,
@@ -2225,7 +2227,7 @@ fn query_all_rooms(conn: &rusqlite::Connection) -> Result<Vec<RoomSummary>, Doma
         .prepare(
             "SELECT r.room_id, r.name, r.description, r.leader_type, r.leader_id,
                     r.turn_budget, r.auto_turn_count, r.kill_switch,
-                    (SELECT COUNT(*)
+                    (SELECT json_group_array(aw.worker_id)
                      FROM room_ambient_workers aw
                      WHERE aw.room_id = r.room_id AND aw.enabled = 1)
              FROM rooms r
@@ -2248,7 +2250,7 @@ pub(crate) fn query_room_by_id(
     conn.query_row(
         "SELECT r.room_id, r.name, r.description, r.leader_type, r.leader_id,
                 r.turn_budget, r.auto_turn_count, r.kill_switch,
-                (SELECT COUNT(*)
+                (SELECT json_group_array(aw.worker_id)
                  FROM room_ambient_workers aw
                  WHERE aw.room_id = r.room_id AND aw.enabled = 1)
          FROM rooms r
@@ -2277,6 +2279,12 @@ fn map_room_row(row: &rusqlite::Row<'_>) -> Result<RoomSummary, rusqlite::Error>
             ));
         }
     };
+    let ambient_json: String = row.get(8)?;
+    let mut ambient_worker_ids: Vec<String> =
+        serde_json::from_str(&ambient_json).map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(err))
+        })?;
+    ambient_worker_ids.sort_unstable();
     Ok(RoomSummary {
         room_id: row.get(0)?,
         name: row.get(1)?,
@@ -2286,7 +2294,8 @@ fn map_room_row(row: &rusqlite::Row<'_>) -> Result<RoomSummary, rusqlite::Error>
         turn_budget: u32::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
         auto_turn_count: u32::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
         kill_switch: row.get::<_, i64>(7)? != 0,
-        ambient_worker_count: u32::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
+        ambient_worker_count: u32::try_from(ambient_worker_ids.len()).unwrap_or(u32::MAX),
+        ambient_worker_ids,
     })
 }
 
@@ -2434,6 +2443,10 @@ pub(crate) fn query_messages_page(
             att_by_msg.entry(msg_id).or_default().push(dto);
         }
 
+        // Ambient listeners only post to the main timeline.
+        if thread_id.is_none() {
+            mark_interjections(conn, room_id, &mut raw_messages)?;
+        }
         for msg in &mut raw_messages {
             if let Some(atts) = att_by_msg.remove(&msg.message_id) {
                 msg.attachments = atts;
@@ -2442,6 +2455,28 @@ pub(crate) fn query_messages_page(
     }
 
     Ok((raw_messages, has_more))
+}
+
+fn mark_interjections(
+    conn: &rusqlite::Connection,
+    room_id: &str,
+    messages: &mut [MessageDto],
+) -> Result<(), DomainError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT result_message_id FROM worker_runs
+             WHERE room_id = ?1 AND trigger_kind = 'ambient' AND result_message_id IS NOT NULL",
+        )
+        .map_err(map_sqlite_err)?;
+    let ids: HashSet<String> = stmt
+        .query_map(params![room_id], |r| r.get(0))
+        .map_err(map_sqlite_err)?
+        .collect::<Result<_, _>>()
+        .map_err(map_sqlite_err)?;
+    for message in messages {
+        message.is_interjection = ids.contains(&message.message_id);
+    }
+    Ok(())
 }
 
 pub(super) fn map_message_row(row: &rusqlite::Row<'_>) -> Result<MessageDto, rusqlite::Error> {
@@ -2465,6 +2500,7 @@ pub(super) fn map_message_row(row: &rusqlite::Row<'_>) -> Result<MessageDto, rus
     let created_at = parse_utc_ts_sql(&created_str, 8)?;
 
     Ok(MessageDto {
+        is_interjection: false,
         message_id: row.get(0)?,
         room_id: row.get(1)?,
         thread_id: row.get(2)?,
@@ -2745,7 +2781,10 @@ fn parse_thread_status(raw: &str) -> Result<ThreadStatus, DomainError> {
     }
 }
 
-fn parse_utc_ts_sql(raw: &str, col_idx: usize) -> Result<DateTime<Utc>, rusqlite::Error> {
+pub(super) fn parse_utc_ts_sql(
+    raw: &str,
+    col_idx: usize,
+) -> Result<DateTime<Utc>, rusqlite::Error> {
     DateTime::parse_from_rfc3339(raw)
         .map(|dt| dt.with_timezone(&Utc))
         .map_err(|err| {
@@ -2858,6 +2897,7 @@ pub(crate) fn insert_room_system_event_in_tx(
     let seq_id = tx.last_insert_rowid();
 
     Ok(MessageDto {
+        is_interjection: false,
         message_id,
         room_id: room_id.to_owned(),
         thread_id: None,

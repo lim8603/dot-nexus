@@ -1,4 +1,5 @@
 import { isCurrentHumanLeader, sortWorkersForDisplay } from "../lib/guardrails";
+import { AmbientSettings } from "./AmbientSettings";
 import { LocalLlmSettings } from "./LocalLlmSettings";
 import {
   activeRoom,
@@ -69,7 +70,12 @@ export function WorkersPanel({ onMentionInserted }: WorkersPanelProps) {
       <section class="panel-section" aria-label="Workers">
         <div class="panel-head">
           <h3>Workers ({sortedWorkers.length})</h3>
-          {isAdmin && authMode.value.auth_enabled && <LocalLlmSettings key={currentMe?.human_id} />}
+          {isAdmin && (
+            <div class="panel-head-actions">
+              <AmbientSettings key={`ambient:${currentMe.human_id}`} />
+              {authMode.value.auth_enabled && <LocalLlmSettings key={currentMe.human_id} />}
+            </div>
+          )}
         </div>
         {sortedWorkers.length === 0 ? (
           <p class="muted small-note">
@@ -96,6 +102,7 @@ export function WorkersPanel({ onMentionInserted }: WorkersPanelProps) {
                     : "ctx-fill";
               const isRoomLeader =
                 currentRoom?.leader_type === "worker" && currentRoom.leader_id === w.worker_id;
+              const listensHere = currentRoom?.ambient_worker_ids.includes(w.worker_id);
               const kickKey = `kick:${w.worker_id}`;
               const handoffKey = `handoff:${w.worker_id}`;
               const hs = workerHandoffStates.value[w.worker_id];
@@ -122,6 +129,11 @@ export function WorkersPanel({ onMentionInserted }: WorkersPanelProps) {
                       <span class={`status-dot ${dotClass}`} />
                       <strong>@{w.worker_id}</strong>
                       {isRoomLeader && <span class="badge badge-warn">Leader</span>}
+                      {listensHere && (
+                        <span class="badge badge-accent" title={`Ambient listener in #${currentRoom?.name}`}>
+                          🎧 Listening
+                        </span>
+                      )}
                       {isHandingOff && (
                         <span class="badge badge-accent">
                           {hs?.status === "scheduled" ? "Handoff Queued" : "Handing Off"}
