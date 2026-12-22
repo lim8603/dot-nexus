@@ -19,7 +19,7 @@
 | 현재 Phase | Build |
 | 활성 Intent | `INT-001` |
 | 활성 Milestone | `MS-5` 진행 중 (`v0.2` 오케스트레이션 — `MS-1`~`MS-4` `v0.1.0` Pre-release 완료) |
-| 활성 Task | `TASK-018` 자율 미션 Web UI `Review` (`REQ-092` 재검증) |
+| 활성 Task | `TASK-018` 자율 미션 Web UI `Review` (`REQ-093` 재검증) |
 | 상태 | Green |
 | 대화 언어 | 한국어 |
 | 작업 문서 언어 | 한국어 |
@@ -47,14 +47,14 @@
 | `TASK-015` | `v0.1` 폐쇄망 종단 검증 · Tier 2 OS 접근 거부 · Win/Linux(`x64`/`arm64`)/macOS(`aarch64`/`x86_64`) CI·릴리즈 게이트(`T3`) | Joint | Done | 2026-12-11 | `REQ-089` 사인오프 + CI 6/6(`48772406175`) + 5타깃 Release(`48772535921`) + `GAP-002` 조건부 예외 승인(`DEC-021`)으로 `v0.1.0` Pre-release 발행 및 `MS-4` 완료 |
 | `TASK-016` | 라운드테이블 토론 | AI | Done | 2026-12-19 | Sage 로컬 재검증 0/0/0 및 `4e32e29` 원격 CI `50310560352` 6/6 통과 |
 | `TASK-017` | 자율 미션 | AI | Done | 2026-12-20 | 전 범위 Sage 통과 권고 및 Minor 반영, 저장소 잠금 수정(`d50db54`·`7bd62ff`) 포함 `10a29df` 원격 CI `50563281005` 6/6 통과. Human 지시로 완료 |
-| `TASK-018` | 자율 미션 Web UI | AI | Review | 2026-12-22 | `REQ-091` 지적 4건 반영(`0a42dc5`), `REQ-092` 재검증 대기 |
+| `TASK-018` | 자율 미션 Web UI | AI | Review | 2026-12-22 | `REQ-091` `REQ-092` 지적 3건 반영(`f36587b`), `REQ-093` 재검증 대기 |
 | `TASK-023` | 허브 PC 관리자용 웹 LLM 연결 설정 · 모델 연결 확인 · 워커 기동/중지 | AI | Review | 2026-12-14 | Sage 로컬 재검증 통과 권고. 8건 해소, 잔여 지적 0건. Linux 기동 및 실제 모델 서버 연동 미확인 |
 
 ---
 
 ## 다음 시작점
 
-1. **[TASK-018 자율 미션 Web UI](../04_implementation/tasks/TASK-018_mission-web-ui.md) 리뷰 처리** — `2c3fb12` 구현, `REQ-091` 지적 반영 `0a42dc5`, 재검증 `REQ-092` 대기. 다음 구현 후보는 `TASK-022` 방별 상시 청취.
+1. **[TASK-018 자율 미션 Web UI](../04_implementation/tasks/TASK-018_mission-web-ui.md) 리뷰 처리** — `2c3fb12` 구현, `REQ-091` 지적 반영 `0a42dc5`, `REQ-092` 지적 반영 `f36587b`, 재검증 `REQ-093` 대기. 다음 구현 후보는 `TASK-022` 방별 상시 청취.
 2. **[TASK-023 웹 LLM 연결 설정](../04_implementation/tasks/TASK-023_web-llm-connection-setup.md)** — Sage 재검증 통과 권고(8건 해소) 후 f77f4ca 커밋 및 원격 main 반영 확인. Linux 실기동과 실제 모델 서버 연동은 미확인이다.
 3. **`GAP-002` 실사용 스모크 후속 확인(`DEC-021`):** `v0.1.0` Pre-release 바이너리로 격리망 브라우저·LAN 원격 CA 신뢰·실기기 PWA·멀티 디바이스 mDNS·이기종 OS 혼합 연동을 순차 확인해 `verification_evidence.md`에 반영한다.
 
