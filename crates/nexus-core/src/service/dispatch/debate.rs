@@ -519,6 +519,10 @@ fn advance(
                 .map_err(sql)?;
             }
             if let Some(run) = query_worker_run_dto_in_tx(tx, &run_id)? {
+                // Replaces the snapshot `cancel` took before the reason above was written.
+                changes.events.retain(|event| {
+                    !matches!(event, DomainEvent::WorkerRunUpdated(old) if old.run_id == run_id)
+                });
                 changes
                     .events
                     .push(DomainEvent::WorkerRunUpdated(Box::new(run)));

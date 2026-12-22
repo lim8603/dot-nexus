@@ -4297,6 +4297,7 @@ async fn debate_shares_rounds_and_reserves_exactly_one_moderator_call() {
             "conclusion_md": "Plan A",
         });
         if direct {
+            let mut events = state.events.subscribe_events().unwrap();
             client
                 .post(format!("{url}/conclude"))
                 .bearer_auth(reg.conn_token.expose())
@@ -4306,6 +4307,18 @@ async fn debate_shares_rounds_and_reserves_exactly_one_moderator_call() {
                 .unwrap()
                 .error_for_status()
                 .unwrap();
+            // History viewers get one final snapshot of the closed run, with its real reason.
+            let reasons: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|event| match event {
+                    nexus_core::domain::model::DomainEvent::WorkerRunUpdated(run)
+                        if run.run_id == run_id =>
+                    {
+                        Some(run.error_message)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(reasons, vec![Some("debate_concluded".to_owned())]);
             let WorkerServerFrame::DispatchCancel(cancel) = next_worker_frame(ws).await else {
                 panic!("expected the chair's running slot to be cancelled")
             };
