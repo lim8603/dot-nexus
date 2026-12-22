@@ -23,6 +23,7 @@ import {
   logoutSession,
   postMessage,
   readThread,
+  sendMissionCommand,
   transferRoomLeader,
   triggerWorkerHandoff,
   uploadRoomFile,
@@ -52,6 +53,9 @@ import type {
   ResumeKillSwitchRequest,
   RoomSummary,
   SetRoomLeaderRequest,
+  MissionCommand,
+  MissionOptions,
+  ParallelAskRequest,
   ThreadDetail,
   ThreadDto,
   ThreadStreamDelta,
@@ -857,6 +861,7 @@ export function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void 
     }
     case "thread.created":
     case "thread.updated":
+    case "mission_tasks.updated":
       threadRevision.value += 1;
       break;
     case "message.stream_delta": {
@@ -876,7 +881,7 @@ export function handleWsFrame(frame: UiServerFrame, isReconnect: boolean): void 
       for (const listener of workerRunUpdateListeners) {
         listener(run);
       }
-      if (run.thread_id && (run.trigger_kind === "parallel_ask" || run.trigger_kind === "debate")) {
+      if (run.thread_id && ["parallel_ask", "debate", "mission"].includes(run.trigger_kind)) {
         if (run.status !== "queued" && run.status !== "running") {
           if (threadStreams.value[run.run_id]) {
             const streams = { ...threadStreams.value };
@@ -1406,11 +1411,38 @@ export async function sendComposerMessage(
   }
 }
 
-export async function sendParallelAsk(
+export function sendParallelAsk(
   roomId: string,
   workerIds: string[] | undefined,
   blindMode: boolean,
   debate?: import("../types").DebateOptions,
+): Promise<string | null> {
+  return sendThreadQuestion(roomId, {
+    kind: debate ? "debate" : "parallel_ask",
+    ...debate,
+    participant_worker_ids: workerIds,
+    blind_mode: !debate && blindMode,
+  });
+}
+
+export function sendMission(
+  roomId: string,
+  workerIds: string[] | undefined,
+  options: MissionOptions,
+): Promise<string | null> {
+  return sendThreadQuestion(roomId, {
+    kind: "mission",
+    ...options,
+    moderator_type: "worker",
+    participant_worker_ids: workerIds,
+    blind_mode: false,
+  });
+}
+
+/** Starts a thread from the room draft and clears the draft once the hub accepts it. */
+async function sendThreadQuestion(
+  roomId: string,
+  request: Omit<ParallelAskRequest, "prompt_md">,
 ): Promise<string | null> {
   if (me.value === null) return null;
   const current = composers.value[roomId] ?? EMPTY_COMPOSER;
@@ -1418,20 +1450,14 @@ export async function sendParallelAsk(
   if (current.stagedAttachments.length > 0) {
     updateComposer(roomId, (prev) => ({
       ...prev,
-      error: "Remove attachments from this draft before sending a Parallel Ask.",
+      error: "Remove attachments from this draft before starting a thread.",
     }));
     return null;
   }
   const startAuthGen = authGeneration;
   updateComposer(roomId, (prev) => ({ ...prev, sending: true, error: null }));
   try {
-    const response = await createParallelAsk(roomId, {
-      kind: debate ? "debate" : "parallel_ask",
-      ...debate,
-      prompt_md: current.draft,
-      participant_worker_ids: workerIds,
-      blind_mode: !debate && blindMode,
-    });
+    const response = await createParallelAsk(roomId, { ...request, prompt_md: current.draft });
     if (authGeneration !== startAuthGen) return null;
     updateTimeline(roomId, (prev) => ({
       ...applyRestPostedMessageToTimeline(prev, response.root_message),
@@ -1485,6 +1511,15 @@ export function loadThread(threadId: string, signal: AbortSignal): Promise<Threa
 export async function endParallelAsk(threadId: string, signal: AbortSignal, conclusion?: import("../types").DebateConclusion): Promise<void> {
   const response = await runThreadRequest(signal, () => concludeThread(threadId, signal, conclusion));
   if (response !== null) threadRevision.value += 1;
+}
+
+/** Returns `false` when the request was abandoned (unmount, sign-out or `401`). */
+export async function runMissionCommand(
+  threadId: string,
+  command: MissionCommand,
+  signal: AbortSignal,
+): Promise<boolean> {
+  return (await runThreadRequest(signal, () => sendMissionCommand(threadId, command, signal))) !== null;
 }
 
 // --- Worker Run History drawer & jump-to-message actions (`TASK-014`, `FR-016`, `SCR-004`) ---

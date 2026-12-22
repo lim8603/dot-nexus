@@ -167,6 +167,9 @@ pub(crate) fn complete_from_run(
     task.status = MissionTaskStatus::Done;
     task.result_message_id = run.result_message_id;
     task.completed_run_id = Some(run.run_id);
+    task.completed_by_worker_id = Some(run.worker_id);
+    task.completed_adapter_kind = Some(run.adapter_kind);
+    task.completed_model_id = Some(run.model_id);
     Ok(task)
 }
 

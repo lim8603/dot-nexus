@@ -1059,6 +1059,56 @@ pre {
   cursor: pointer;
 }
 
+.mission-panel {
+  margin-block: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--warn);
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+
+.mission-tasks {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.mission-log {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+.mission-conclusion {
+  margin-top: 8px;
+  border-inline-start-width: 4px;
+}
+
+.mission-thread {
+  overflow-wrap: anywhere;
+}
+
+.mission-thread fieldset {
+  min-width: 0;
+}
+
+.mission-thread pre {
+  white-space: pre-wrap;
+}
+
+.mission-recovery {
+  margin-top: 8px;
+}
+
+.mission-thread select,
+.ask-options select {
+  max-width: 100%;
+}
+
 .composer-input {
   flex: 1;
   resize: vertical;

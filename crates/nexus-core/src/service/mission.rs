@@ -403,6 +403,9 @@ fn add_task(
         status: MissionTaskStatus::Todo,
         result_message_id: None,
         completed_run_id: None,
+        completed_by_worker_id: None,
+        completed_adapter_kind: None,
+        completed_model_id: None,
     };
     conn.execute(
         "INSERT INTO mission_tasks (task_id, thread_id, seq, title, description,
@@ -531,6 +534,9 @@ fn edit_task(
         })?;
         task.result_message_id = None;
         task.completed_run_id = None;
+        task.completed_by_worker_id = None;
+        task.completed_adapter_kind = None;
+        task.completed_model_id = None;
     }
     if let Some(message) = req.result_message_id {
         if let Some(message_id) = &message {

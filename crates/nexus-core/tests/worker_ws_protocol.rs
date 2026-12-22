@@ -759,15 +759,21 @@ mod mission_planning {
                 .iter()
                 .all(Option::is_some)
         );
-        hub.request(
-            Method::PATCH,
-            &path,
-            &hub.admin,
-            json!({"task_id":first.task_id,"status":"blocked"}),
-        )
-        .await
-        .error_for_status()
-        .unwrap();
+        let patched: Value = hub
+            .request(
+                Method::PATCH,
+                &path,
+                &hub.admin,
+                json!({"task_id":first.task_id,"status":"blocked"}),
+            )
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(patched["task"]["completed_by_worker_id"].is_null());
+        assert!(patched["task"]["completed_model_id"].is_null());
         let reopened = hub.detail(&thread).await;
         assert_eq!(reopened.tasks[0].status, MissionTaskStatus::Blocked);
         assert_eq!(reopened.tasks[0].task_revision, first.task_revision + 1);
@@ -797,6 +803,9 @@ mod mission_planning {
         let (deadline, remaining) = hub.timer(&thread).await;
         assert!(deadline.is_none());
         assert!(remaining.is_some_and(|value| value > 0));
+        let wire = raw_get(&hub, &format!("/threads/{thread}")).await;
+        assert_eq!(wire["thread"]["paused_from_status"], "executing");
+        assert_eq!(wire["thread"]["pause_reason"], "moderator_unavailable");
         let approved_version = paused.approved_plan_version.unwrap();
         let resume_path = format!("/threads/{thread}/resume");
         let moderator_path = format!("/threads/{thread}/moderator");
@@ -880,6 +889,64 @@ mod mission_planning {
         assert!(hub.timer(&thread).await.0.is_some());
         drop(peer);
         hub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mission_responses_report_the_pause_phase_and_who_completed_each_task() {
+        let hub = MissionHub::start().await;
+        let (mut chair, moderator) = hub.connect("planner", true).await;
+        let (mut peer, worker) = hub.connect("peer", false).await;
+        let created = expect_create(hub.create("planner", 8, true).await).await;
+        let thread = created.thread.summary.thread_id;
+        let first = expect_planning(&mut chair, &thread).await;
+        let bad_plan = "```nexus-plan\n{invalid}\n```";
+        finish_plan(&mut chair, &moderator, &first, bad_plan).await;
+
+        let paused = raw_get(&hub, &format!("/threads/{thread}")).await;
+        assert_eq!(paused["thread"]["paused_from_status"], "planning");
+        assert_eq!(paused["thread"]["pause_reason"], "ERR_PLAN_PARSE_FAILED");
+        let listed = raw_get(&hub, "/rooms/general/threads").await;
+        assert_eq!(listed["threads"][0]["paused_from_status"], "planning");
+
+        hub.request(
+            Method::POST,
+            &format!("/threads/{thread}/resume"),
+            &hub.admin,
+            json!({}),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        let retry = expect_planning(&mut chair, &thread).await;
+        finish_plan(&mut chair, &moderator, &retry, &valid_plan(Some(0))).await;
+        let planned = raw_get(&hub, &format!("/threads/{thread}")).await;
+        assert!(planned["thread"]["paused_from_status"].is_null());
+        assert!(planned["thread"]["pause_reason"].is_null());
+        assert!(planned["tasks"][0]["completed_by_worker_id"].is_null());
+
+        let detail = hub.detail(&thread).await;
+        approve_execution(&hub, &thread, detail.thread.summary.plan_version).await;
+        let task = detail.tasks[0].clone();
+        let run = expect_assignment(&mut peer, &task).await;
+        let output = task_result(&task, task.task_revision, "done");
+        finish_assignment(&mut peer, &worker, &run, &output).await;
+        wait_for_mission_status(&hub, &thread, ThreadStatus::Summarizing).await;
+        let done = raw_get(&hub, &format!("/threads/{thread}")).await;
+        assert_eq!(done["tasks"][0]["completed_by_worker_id"], "peer");
+        assert_eq!(done["tasks"][0]["completed_adapter_kind"], "claude_code");
+        assert_eq!(done["tasks"][0]["completed_model_id"], "claude-sonnet-4-6");
+        drop((chair, peer));
+        hub.finish().await;
+    }
+
+    async fn raw_get(hub: &MissionHub, path: &str) -> Value {
+        hub.request(Method::GET, path, &hub.admin, json!({}))
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -2252,6 +2319,8 @@ mod mission_planning {
                 .map_err(nexus_core::infra::store::map_sqlite_error)?;
                 db.execute(
                     "UPDATE mission_tasks SET seq=3, task_revision=7, status='done',
+                        completed_by_worker_id='peer', completed_adapter_kind='codex',
+                        completed_model_id='seeded-model',
                         completed_at='2026-12-19T03:00:00.000Z' WHERE thread_id=?1",
                     [&id],
                 )
@@ -2290,6 +2359,7 @@ mod mission_planning {
             assert_eq!(summary.approved_at, approved.approved_at);
             if action == "revise" {
                 let retry = expect_planning(&mut chair, &thread).await;
+                assert!(!retry.prompt_md.contains("seeded-model"));
                 let mut tasks = vec![json!({"title":"Check follow-up"})];
                 if iteration == 0 {
                     tasks.push(json!({

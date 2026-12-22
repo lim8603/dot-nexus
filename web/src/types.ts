@@ -136,11 +136,33 @@ export interface MessageListResponse {
   has_more: boolean;
 }
 
+export type ThreadStatus =
+  | "open"
+  | "planning"
+  | "awaiting_approval"
+  | "executing"
+  | "paused"
+  | "summarizing"
+  | "completed"
+  | "budget_exhausted"
+  | "timed_out"
+  | "cancelled";
+
 export interface ThreadSummary {
   thread_id: string;
   room_id: string;
-  kind: "parallel_ask" | "debate";
-  status: "open" | "executing" | "summarizing" | "completed" | "cancelled" | "timed_out";
+  kind: "parallel_ask" | "debate" | "mission";
+  status: ThreadStatus;
+  paused_from_status: ThreadStatus | null;
+  pause_reason: string | null;
+  plan_version: number;
+  approved_plan_version: number | null;
+  approved_by_human_id: string | null;
+  approved_by_display_name: string | null;
+  approved_at: string | null;
+  max_turns: number;
+  used_turns: number;
+  completion_criteria?: string | null;
   moderator_id?: string | null;
   moderator_type?: "worker" | "human";
   current_round?: number;
@@ -165,8 +187,37 @@ export interface ThreadDto extends ThreadSummary {
   participants: ThreadParticipant[];
 }
 
+export type MissionTaskStatus = "todo" | "in_progress" | "done" | "blocked" | "cancelled";
+
+export interface MissionTaskDto {
+  task_id: string;
+  thread_id: string;
+  seq: number;
+  task_revision: number;
+  title: string;
+  description: string;
+  assignee_worker_id: string | null;
+  status: MissionTaskStatus;
+  result_message_id: string | null;
+  completed_run_id: string | null;
+  completed_by_worker_id?: string;
+  completed_adapter_kind?: AdapterKind;
+  completed_model_id?: string;
+}
+
+/** Human commands on a mission thread, one per REST operation. */
+export type MissionCommand =
+  | { kind: "ready"; expected_plan_version: number }
+  | { kind: "decide"; expected_plan_version: number; action: "approve" | "revise" | "cancel"; note?: string }
+  | { kind: "resume" }
+  | { kind: "moderator"; moderator_id: string; resume: boolean }
+  | { kind: "add_task"; title: string; description: string; assignee_worker_id: string | null }
+  | { kind: "update_task"; task_id: string; title?: string; description?: string; assignee_worker_id?: string | null }
+  | { kind: "delete_task"; task_id: string };
+
 export interface ThreadDetail {
   debate_rounds?: string[][];
+  tasks: MissionTaskDto[];
   thread: ThreadDto;
   root_message: MessageDto | null;
   messages: MessageDto[];
@@ -180,6 +231,15 @@ export interface DebateOptions {
   completion_criteria?: string;
 }
 
+export interface MissionOptions {
+  /** Omitted to let the hub pick a connected planner. */
+  moderator_id?: string;
+  max_turns: number;
+  time_limit_sec: number;
+  completion_criteria?: string;
+  require_plan_approval: boolean;
+}
+
 export interface DebateConclusion {
   summary_md: string;
   consensus_md?: string;
@@ -187,7 +247,9 @@ export interface DebateConclusion {
 }
 
 export interface ParallelAskRequest extends Partial<DebateOptions> {
-  kind: "parallel_ask" | "debate";
+  kind: "parallel_ask" | "debate" | "mission";
+  max_turns?: number;
+  require_plan_approval?: boolean;
   prompt_md: string;
   participant_worker_ids?: string[];
   blind_mode: boolean;

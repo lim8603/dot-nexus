@@ -16,6 +16,7 @@ import type {
   LocalLlmSelection,
   MessageDto,
   MessageListResponse,
+  MissionCommand,
   ParallelAskRequest,
   ParallelAskResponse,
   PostMessageRequest,
@@ -234,6 +235,24 @@ export function concludeThread(threadId: string, signal: AbortSignal, conclusion
   return requestJson(`/api/v1/threads/${encodeURIComponent(threadId)}/conclude`, {
     method: "POST",
     body: conclusion ? JSON.stringify(conclusion) : undefined,
+    signal,
+  });
+}
+
+export function sendMissionCommand(threadId: string, command: MissionCommand, signal: AbortSignal): Promise<unknown> {
+  const { kind, ...body } = command;
+  const [method, path] = {
+    ready: ["POST", "ready-for-approval"],
+    decide: ["POST", "approve"],
+    resume: ["POST", "resume"],
+    moderator: ["PUT", "moderator"],
+    add_task: ["POST", "tasks"],
+    update_task: ["PATCH", "tasks"],
+    delete_task: ["DELETE", "tasks"],
+  }[kind] as [string, string];
+  return requestJson(`/api/v1/threads/${encodeURIComponent(threadId)}/${path}`, {
+    method,
+    body: JSON.stringify(body),
     signal,
   });
 }

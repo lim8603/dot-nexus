@@ -1348,6 +1348,9 @@ async fn send_terminal_frames<S>(
     }
 }
 
+// The step is matched as soon as it is received, so boxing would only add an allocation per event
+// and stop the worker loop from matching the event variants directly.
+#[allow(clippy::large_enum_variant)]
 enum BroadcastStep {
     Event(DomainEvent),
     Lagged(u64),

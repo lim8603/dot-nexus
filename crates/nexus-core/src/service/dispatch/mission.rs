@@ -241,7 +241,13 @@ pub(crate) fn prompt(
         .map_err(sql)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(sql)?;
-    let tasks = query_mission_tasks(conn, thread_id)?;
+    let mut tasks = query_mission_tasks(conn, thread_id)?;
+    // Completion attribution is for viewers; the planner only revises the checklist.
+    for task in &mut tasks {
+        task.completed_by_worker_id = None;
+        task.completed_adapter_kind = None;
+        task.completed_model_id = None;
+    }
     let previous_plan = serde_json::to_string(&tasks).map_err(|_| {
         DomainError::new(ErrorCode::ErrInternal, "Could not encode the mission plan.")
     })?;

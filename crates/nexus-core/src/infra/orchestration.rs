@@ -245,7 +245,8 @@ pub(crate) fn query_thread_summary(
                     h.display_name, t.approved_at, t.max_turns, t.used_turns,
                     t.moderator_type, t.current_round, t.max_rounds, t.time_limit_sec, t.deadline_at,
                     t.completion_criteria, t.conclusion_message_id, t.conclusion_fallback,
-                    CASE WHEN t.status='summarizing' THEN min(t.deadline_at, strftime('%Y-%m-%dT%H:%M:%fZ',t.updated_at,'+60 seconds')) END
+                    CASE WHEN t.status='summarizing' THEN min(t.deadline_at, strftime('%Y-%m-%dT%H:%M:%fZ',t.updated_at,'+60 seconds')) END,
+                    t.paused_from_status, t.pause_reason
              FROM threads t
              LEFT JOIN humans h ON h.human_id = t.approved_by_human_id
              WHERE t.thread_id = ?1",
@@ -263,6 +264,11 @@ pub(crate) fn query_thread_summary(
                     room_id: r.get(1)?,
                     kind: parse_thread_kind(&kind_s),
                     status: parse_thread_status(&status_s),
+                    paused_from_status: r
+                        .get::<_, Option<String>>(22)?
+                        .as_deref()
+                        .map(parse_thread_status),
+                    pause_reason: r.get(23)?,
                     created_by: r.get(4)?,
                     moderator_id: r.get(5)?,
                     // Missions share the roundtable projection for the timer, slot and pinned conclusion.
@@ -304,7 +310,8 @@ pub(crate) fn query_mission_tasks(
     let mut stmt = conn
         .prepare(
             "SELECT task_id, thread_id, seq, task_revision, title, description,
-                    assignee_worker_id, status, result_message_id, completed_run_id
+                    assignee_worker_id, status, result_message_id, completed_run_id,
+                    completed_by_worker_id, completed_adapter_kind, completed_model_id
              FROM mission_tasks WHERE thread_id = ?1 ORDER BY seq, task_id",
         )
         .map_err(map_sqlite_error)?;
@@ -336,6 +343,12 @@ pub(crate) fn query_mission_tasks(
                 status,
                 result_message_id: row.get(8)?,
                 completed_run_id: row.get(9)?,
+                completed_by_worker_id: row.get(10)?,
+                completed_adapter_kind: row
+                    .get::<_, Option<String>>(11)?
+                    .as_deref()
+                    .map(parse_adapter_kind),
+                completed_model_id: row.get(12)?,
             })
         })
         .map_err(map_sqlite_error)?;

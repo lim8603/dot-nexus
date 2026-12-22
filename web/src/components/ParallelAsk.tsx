@@ -1,8 +1,11 @@
-import { useEffect, useState } from "preact/hooks";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { ApiClientError } from "../lib/api";
 import { renderSafeMarkdown } from "../lib/markdown";
 import { endParallelAsk, loadRoomThreads, loadThread, me, threadRevision, threadStreams, workers } from "../state/store";
 import type { DebateConclusion, DebateOptions, ThreadDetail, ThreadDto } from "../types";
+import { MissionThread } from "./MissionThread";
+import { RemainingTime } from "./RemainingTime";
+import { WorkerTargets } from "./WorkerTargets";
 
 export function useRoomThreads(roomId: string, enabled: boolean): ThreadDto[] {
   const [result, setResult] = useState<{ roomId: string; threads: ThreadDto[] }>();
@@ -73,38 +76,16 @@ export function ParallelAskOptions({
             onInput={(event) => setDebate({ ...debate, completion_criteria: event.currentTarget.value })} />
         </label>
       </div>}
-      <label>
-        <input
-          type="checkbox"
-          checked={selectedWorkers === undefined}
-          onChange={(e) => setSelectedWorkers(e.currentTarget.checked ? undefined : [])}
-        />
-        All active workers
-      </label>
-      {!debate && <label>
-        <input
-          type="checkbox"
-          checked={blind}
-          onChange={(e) => setBlind(e.currentTarget.checked)}
-        />
-        Keep answers private from other workers until the thread closes
-      </label>}
-      {selectedWorkers !== undefined && (
-        <div class="ask-targets" aria-label="Workers">
-          {workers.value.map((worker) => (
-            <label key={worker.worker_id}>
-              <input
-                type="checkbox"
-                checked={selectedWorkers.includes(worker.worker_id)}
-                onChange={(e) => setSelectedWorkers(e.currentTarget.checked
-                  ? [...selectedWorkers, worker.worker_id]
-                  : selectedWorkers.filter((id) => id !== worker.worker_id))}
-              />
-              {worker.display_name} {worker.status === "offline" && "(offline)"}
-            </label>
-          ))}
-        </div>
-      )}
+      <WorkerTargets selectedWorkers={selectedWorkers} setSelectedWorkers={setSelectedWorkers}>
+        {!debate && <label>
+          <input
+            type="checkbox"
+            checked={blind}
+            onChange={(e) => setBlind(e.currentTarget.checked)}
+          />
+          Keep answers private from other workers until the thread closes
+        </label>}
+      </WorkerTargets>
       {targetCount < 2 && <p class="muted">Choose at least two workers.</p>}
     </fieldset>
   );
@@ -115,16 +96,6 @@ interface ThreadPanelProps {
   focusMessageId?: string | null;
   focusWorkerId?: string | null;
   onClose: () => void;
-}
-
-function RemainingTime({ deadline }: { deadline: string }) {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
-  const left = Math.max(0, Math.ceil((Date.parse(deadline) - now) / 1000));
-  return <span role="timer"> · {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")} left</span>;
 }
 
 export function ParallelAskThread({
@@ -139,23 +110,38 @@ export function ParallelAskThread({
   const closeRequest = useState(() => new AbortController())[0];
   const revision = threadRevision.value;
   useEffect(() => () => closeRequest.abort(), [closeRequest]);
-  useEffect(() => {
-    const request = new AbortController();
-    void loadThread(threadId, request.signal).then((response) => {
-      if (!request.signal.aborted && response !== null) {
+  // Reloads can overlap, so a response older than the one on screen is dropped.
+  const order = useRef({ issued: 0, shown: 0 });
+  const load = useCallback(async (signal: AbortSignal): Promise<boolean> => {
+    const ticket = ++order.current.issued;
+    try {
+      const response = await loadThread(threadId, signal);
+      if (signal.aborted || response === null) return false;
+      if (ticket > order.current.shown) {
+        order.current.shown = ticket;
         setDetail(response);
         setError(undefined);
       }
-    }).catch((err: unknown) => {
-      if (!request.signal.aborted) {
+      return true;
+    } catch (err) {
+      if (!signal.aborted && ticket > order.current.shown) {
         setError(err instanceof ApiClientError ? err.message : "Failed to load the thread.");
       }
-    });
+      return false;
+    }
+  }, [threadId]);
+  useEffect(() => {
+    const request = new AbortController();
+    void load(request.signal);
     return () => request.abort();
-  }, [threadId, revision]);
+  }, [load, revision]);
 
+  const focused = useRef(false);
   useEffect(() => {
     if (!detail || (!focusMessageId && !focusWorkerId)) return;
+    // A mission reloads often, so scrolling back each time would interrupt plan editing.
+    if (detail.thread.kind === "mission" && focused.current) return;
+    focused.current = true;
     const raf = window.requestAnimationFrame(() => {
       const target =
         (focusMessageId ? document.getElementById(`thread-msg-${focusMessageId}`) : null) ??
@@ -200,6 +186,12 @@ export function ParallelAskThread({
       if (!closeRequest.signal.aborted) setClosing(false);
     }
   };
+
+  // The list only carries an ID, so the view is chosen once the detail says what it is.
+  if (detail && thread?.kind === "mission") {
+    return <MissionThread key={thread.thread_id} detail={detail} loadError={error}
+      refresh={() => load(closeRequest.signal)} onClose={onClose} />;
+  }
 
   return (
     <section class="ask-thread" aria-label={debate ? "Roundtable debate" : "Parallel Ask thread"}>

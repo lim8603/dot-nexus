@@ -509,6 +509,10 @@ pub struct ThreadSummary {
     pub kind: ThreadKind,
     /// Current orchestration state.
     pub status: ThreadStatus,
+    /// Phase a paused thread returns to (`planning` or `executing`).
+    pub paused_from_status: Option<ThreadStatus>,
+    /// Machine-readable cause of the current pause.
+    pub pause_reason: Option<String>,
     /// Creator human identifier.
     pub created_by: String,
     /// Optional moderator worker identifier.
@@ -692,6 +696,15 @@ pub struct MissionTaskDto {
     pub result_message_id: Option<String>,
     /// Verified run identifier that completed this task, if any.
     pub completed_run_id: Option<String>,
+    /// Worker whose run completed the task. Absent for Human completions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_by_worker_id: Option<String>,
+    /// Adapter the completing run was dispatched with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_adapter_kind: Option<AdapterKind>,
+    /// Model the completing run was dispatched with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_model_id: Option<String>,
 }
 
 /// Adds one task to a mutable mission plan.
