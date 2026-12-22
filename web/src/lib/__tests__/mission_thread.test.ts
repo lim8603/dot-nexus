@@ -63,7 +63,7 @@ function hub(thread: ThreadDto, tasks: MissionTaskDto[] = []) {
     detail: { thread, tasks, root_message: message("question", "Audit the process", "Alice"), messages: [] as unknown[] },
     commands: [] as { method: string; path: string; body: Record<string, unknown> }[],
     reads: 0,
-    reply: (_command: { path: string; body: Record<string, unknown> }): Response => Response.json({}),
+    reply: (_command: { path: string; body: Record<string, unknown> }): Response | Promise<Response> => Response.json({}),
   };
   vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
     const path = String(url);
@@ -342,6 +342,72 @@ describe("manual plan correction", () => {
     expect(container.textContent).toContain("Check inputs");
   });
 
+  it("asks before a retry or a new chair would discard unsaved edits", async () => {
+    const server = hub(mission(), [task()]);
+    await open();
+    await type('input[name="title"]', "Unsaved title");
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    await click("Retry chair");
+    await select('select[name="replacement"]', "backup");
+    await click("Replace chair and retry");
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(server.commands).toEqual([]);
+    expect(field('input[name="title"]').value).toBe("Unsaved title");
+
+    confirm.mockReturnValue(true);
+    await click("Retry chair");
+    await vi.waitFor(() => expect(field('input[name="title"]').value).toBe("Check inputs"));
+    expect(server.commands.map((c) => c.path)).toEqual(["/api/v1/threads/m1/resume"]);
+  });
+
+  it("locks what a pending request is about to remove", async () => {
+    const server = hub(mission(), [task()]);
+    let release!: (response: Response) => void;
+    server.reply = () => new Promise<Response>((resolve) => { release = resolve; });
+    await open();
+    const disabled = (selector: string) => field(selector).matches(":disabled");
+
+    await click("Delete task");
+    expect(disabled('input[name="title"]')).toBe(true);
+    expect(disabled('input[name="new-title"]')).toBe(false);
+    await act(async () => release(Response.json({})));
+    await vi.waitFor(() => expect(disabled('input[name="title"]')).toBe(false));
+
+    await click("Submit v2 for approval");
+    expect(disabled('input[name="title"]')).toBe(true);
+    expect(disabled('input[name="new-title"]')).toBe(true);
+    await act(async () => release(Response.json({})));
+    await vi.waitFor(() => expect(disabled('input[name="new-title"]')).toBe(false));
+  });
+
+  it("keeps drafts when the plan leaves and re-enters the pause elsewhere", async () => {
+    const server = hub(mission(), [task()]);
+    await open();
+    await type('input[name="title"]', "Kept title");
+    await type('input[name="new-title"]', "Kept new task");
+
+    server.detail.thread = mission({ status: "planning", paused_from_status: null, pause_reason: null });
+    await reload();
+    await vi.waitFor(() => expect(container.querySelector(".mission-editor")).toBeNull());
+    server.detail.thread = mission({ plan_version: 3 });
+    await reload();
+    await vi.waitFor(() => expect(container.querySelector(".mission-editor")).not.toBeNull());
+    expect(field('input[name="title"]').value).toBe("Kept title");
+    expect(field('input[name="new-title"]').value).toBe("Kept new task");
+  });
+
+  it("shows completion evidence and the result link while correcting the plan", async () => {
+    const server = hub(mission(), [task({
+      status: "done", result_message_id: "result", completed_run_id: "run",
+      completed_by_worker_id: "peer", completed_adapter_kind: "codex", completed_model_id: "model-x",
+    })]);
+    server.detail.messages = [message("result", "Task finished", "Peer")];
+    await open();
+    const row = container.querySelector<HTMLElement>('[data-task-id="t1"]')!;
+    expect(row.textContent).toContain("Completed by @peer · codex · model-x");
+    expect(row.textContent).toContain("Show result");
+  });
+
   it("does not carry drafts to another mission", async () => {
     const server = hub(mission(), [task()]);
     await open();
@@ -481,6 +547,34 @@ describe("mission progress", () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
     });
     expect(container.textContent).toContain("Turns 7/20");
+  });
+
+  it("keeps a newer load failure when an older reload succeeds late", async () => {
+    const server = hub(running(), [task()]);
+    server.detail.thread = awaitingThread();
+    await open();
+    let release!: (response: Response) => void;
+    const late = structuredClone(server.detail);
+    late.thread = running({ used_turns: 3 });
+    let gets = 0;
+    const fetchMock = vi.mocked(fetch);
+    const read = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((url, init) => {
+      if (init?.method && init.method !== "GET") return read(url, init);
+      gets += 1;
+      if (gets === 1) return new Promise<Response>((resolve) => { release = resolve; });
+      return Promise.resolve(Response.json({ error: { code: "ERR_INTERNAL", message: "Latest load failed" } }, { status: 500 }));
+    });
+    await click("Approve plan v2 and start");
+    await vi.waitFor(() => expect(gets).toBe(1));
+    await reload();
+    await vi.waitFor(() => expect(container.textContent).toContain("Latest load failed"));
+    await act(async () => {
+      release(Response.json(late));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(container.textContent).toContain("Latest load failed");
+    expect(container.textContent).not.toContain("Turns 3/20");
   });
 
   const awaitingThread = () => mission({ status: "awaiting_approval", paused_from_status: null, pause_reason: null });

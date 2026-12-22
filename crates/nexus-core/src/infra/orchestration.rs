@@ -246,7 +246,8 @@ pub(crate) fn query_thread_summary(
                     t.moderator_type, t.current_round, t.max_rounds, t.time_limit_sec, t.deadline_at,
                     t.completion_criteria, t.conclusion_message_id, t.conclusion_fallback,
                     CASE WHEN t.status='summarizing' THEN min(t.deadline_at, strftime('%Y-%m-%dT%H:%M:%fZ',t.updated_at,'+60 seconds')) END,
-                    t.paused_from_status, t.pause_reason
+                    CASE WHEN t.status='paused' THEN t.paused_from_status END,
+                    CASE WHEN t.status='paused' THEN t.pause_reason END
              FROM threads t
              LEFT JOIN humans h ON h.human_id = t.approved_by_human_id
              WHERE t.thread_id = ?1",

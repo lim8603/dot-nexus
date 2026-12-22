@@ -939,6 +939,41 @@ mod mission_planning {
         hub.finish().await;
     }
 
+    #[tokio::test]
+    async fn a_mission_cancelled_while_paused_reports_no_pause() {
+        let hub = MissionHub::start().await;
+        let (mut chair, moderator) = hub.connect("planner", true).await;
+        let (peer, _) = hub.connect("peer", false).await;
+        let created = expect_create(hub.create("planner", 8, true).await).await;
+        let thread = created.thread.summary.thread_id;
+        let first = expect_planning(&mut chair, &thread).await;
+        finish_plan(
+            &mut chair,
+            &moderator,
+            &first,
+            "```nexus-plan\n{invalid}\n```",
+        )
+        .await;
+        wait_for_mission_status(&hub, &thread, ThreadStatus::Paused).await;
+
+        hub.request(
+            Method::POST,
+            "/admin/kill-switch",
+            &hub.admin,
+            json!({"scope":"global"}),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+
+        let detail = raw_get(&hub, &format!("/threads/{thread}")).await;
+        assert_eq!(detail["thread"]["status"], "cancelled");
+        assert!(detail["thread"]["paused_from_status"].is_null());
+        assert!(detail["thread"]["pause_reason"].is_null());
+        drop((chair, peer));
+        hub.finish().await;
+    }
+
     async fn raw_get(hub: &MissionHub, path: &str) -> Value {
         hub.request(Method::GET, path, &hub.admin, json!({}))
             .await

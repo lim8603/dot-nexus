@@ -110,21 +110,25 @@ export function ParallelAskThread({
   const closeRequest = useState(() => new AbortController())[0];
   const revision = threadRevision.value;
   useEffect(() => () => closeRequest.abort(), [closeRequest]);
-  // Reloads can overlap, so a response older than the one on screen is dropped.
-  const order = useRef({ issued: 0, shown: 0 });
+  // Reloads can overlap, so an outcome older than the newest settled one is dropped.
+  const order = useRef({ issued: 0, settled: 0, failed: false });
   const load = useCallback(async (signal: AbortSignal): Promise<boolean> => {
     const ticket = ++order.current.issued;
     try {
       const response = await loadThread(threadId, signal);
       if (signal.aborted || response === null) return false;
-      if (ticket > order.current.shown) {
-        order.current.shown = ticket;
+      if (ticket > order.current.settled) {
+        order.current.settled = ticket;
+        order.current.failed = false;
         setDetail(response);
         setError(undefined);
       }
-      return true;
+      // A superseded success counts only if what replaced it is the current state.
+      return !order.current.failed;
     } catch (err) {
-      if (!signal.aborted && ticket > order.current.shown) {
+      if (!signal.aborted && ticket > order.current.settled) {
+        order.current.settled = ticket;
+        order.current.failed = true;
         setError(err instanceof ApiClientError ? err.message : "Failed to load the thread.");
       }
       return false;

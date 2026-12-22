@@ -1096,6 +1096,13 @@ pre {
   min-width: 0;
 }
 
+/* A fieldset only so a pending phase change can disable the whole editor. */
+.mission-editor {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
 .mission-thread pre {
   white-space: pre-wrap;
 }

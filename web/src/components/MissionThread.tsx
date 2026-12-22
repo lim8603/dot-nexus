@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useRef, useState, type Dispatch, type StateUpdater } from "preact/hooks";
 import { ApiClientError } from "../lib/api";
 import { renderSafeMarkdown } from "../lib/markdown";
 import { me, runMissionCommand, threadStreams, workers } from "../state/store";
@@ -41,7 +41,11 @@ interface Props {
 /** `SCR-003` mission view. Mount with the thread ID as key so drafts never cross threads. */
 export function MissionThread({ detail, loadError, refresh, onClose }: Props) {
   const { thread, tasks, messages, root_message: question } = detail;
-  const [busy, setBusy] = useState(false);
+  const [sending, setSending] = useState<MissionCommand>();
+  const busy = sending !== undefined;
+  // Held here rather than in the editor, which unmounts whenever the plan leaves the pause.
+  const [drafts, setDrafts] = useState<Drafts>({});
+  const [added, setAdded] = useState(EMPTY_TASK);
   const [notice, setNotice] = useState<string>();
   const request = useState(() => new AbortController())[0];
   const pending = useRef(false);
@@ -50,7 +54,7 @@ export function MissionThread({ detail, loadError, refresh, onClose }: Props) {
   const act: Act = async (command) => {
     if (pending.current) return "failed";
     pending.current = true;
-    setBusy(true);
+    setSending(command);
     setNotice(undefined);
     try {
       if (!(await runMissionCommand(thread.thread_id, command, request.signal))) return "failed";
@@ -69,7 +73,7 @@ export function MissionThread({ detail, loadError, refresh, onClose }: Props) {
       return "failed";
     } finally {
       pending.current = false;
-      if (!request.signal.aborted) setBusy(false);
+      if (!request.signal.aborted) setSending(undefined);
     }
   };
 
@@ -88,6 +92,12 @@ export function MissionThread({ detail, loadError, refresh, onClose }: Props) {
   const pin = messages.find((message) => message.message_id === thread.conclusion_message_id);
   const live = Object.values(threadStreams.value).filter((run) => run.thread_id === thread.thread_id);
   const counted = tasks.filter((task) => task.status !== "cancelled");
+  const unsaved = tasks.some((task) => Object.keys(taskChanges(task, drafts)).length > 0)
+    || Object.values(added).some((value) => value !== "");
+  const discard = () => {
+    setDrafts({});
+    setAdded(EMPTY_TASK);
+  };
 
   return (
     <section class="ask-thread mission-thread" aria-label="Autonomous mission">
@@ -117,8 +127,10 @@ export function MissionThread({ detail, loadError, refresh, onClose }: Props) {
           Paused during {thread.paused_from_status}.{" "}
           {PAUSE_REASONS[thread.pause_reason ?? ""] ?? thread.pause_reason}
         </p>
-        {editing && <PlanEditor thread={thread} tasks={tasks} busy={busy} act={act} />}
-        {manager && <Recovery thread={thread} planning={planning} busy={busy} act={act} />}
+        {editing && <PlanEditor thread={thread} tasks={tasks} sending={sending} unsaved={unsaved} act={act}
+          drafts={drafts} setDrafts={setDrafts} added={added} setAdded={setAdded} />}
+        {manager && <Recovery thread={thread} planning={planning} busy={busy} act={act}
+          unsaved={editing && unsaved} discard={discard} />}
       </div>}
 
       {!editing && <section aria-label="Mission checklist">
@@ -130,16 +142,7 @@ export function MissionThread({ detail, loadError, refresh, onClose }: Props) {
             <span class="badge badge-muted">{threadStatusLabel(task.status)}</span>{" "}
             <span class="muted">{task.assignee_worker_id ? `@${task.assignee_worker_id}` : "Unassigned"}</span>
             {task.description && <p>{task.description}</p>}
-            {task.status === "done" && <p class="muted">
-              {task.completed_by_worker_id
-                ? `Completed by @${task.completed_by_worker_id} · ${task.completed_adapter_kind} · ${task.completed_model_id}`
-                : "Completed manually"}
-            </p>}
-            {task.result_message_id && <button type="button" class="btn btn-ghost btn-xs" onClick={() =>
-              document.getElementById(`thread-msg-${task.result_message_id}`)
-                ?.scrollIntoView?.({ behavior: "smooth", block: "center" })}>
-              Show result
-            </button>}
+            <TaskEvidence task={task} />
           </li>)}
         </ol>
       </section>}
@@ -159,6 +162,22 @@ export function MissionThread({ detail, loadError, refresh, onClose }: Props) {
       </section>
     </section>
   );
+}
+
+/** Who completed a task and where its result is. */
+function TaskEvidence({ task }: { task: MissionTaskDto }) {
+  return <>
+    {task.status === "done" && <p class="muted">
+      {task.completed_by_worker_id
+        ? `Completed by @${task.completed_by_worker_id} · ${task.completed_adapter_kind} · ${task.completed_model_id}`
+        : "Completed manually"}
+    </p>}
+    {task.result_message_id && <button type="button" class="btn btn-ghost btn-xs" onClick={() =>
+      document.getElementById(`thread-msg-${task.result_message_id}`)
+        ?.scrollIntoView?.({ behavior: "smooth", block: "center" })}>
+      Show result
+    </button>}
+  </>;
 }
 
 function Markdown({ body, class: className }: { body: string; class: string }) {
@@ -220,6 +239,8 @@ interface TaskDraft {
   assignee?: string;
 }
 
+type Drafts = Record<string, TaskDraft>;
+
 const EMPTY_TASK = { title: "", description: "", assignee: "" };
 
 /** Drops the submitted values, keeping anything typed while the request was in flight. */
@@ -229,34 +250,41 @@ function withoutSent<T extends TaskDraft>(draft: T, sent: TaskDraft): TaskDraft 
   );
 }
 
+/** The fields a user typed that still differ from the saved task. Completed tasks are locked. */
+function taskChanges(task: MissionTaskDto, drafts: Drafts): TaskDraft {
+  const server: Required<TaskDraft> = {
+    title: task.title,
+    description: task.description,
+    assignee: task.assignee_worker_id ?? "",
+  };
+  return task.status === "done" ? {} : withoutSent(drafts[task.task_id] ?? {}, server);
+}
+
+/** Commands that take the plan out of the editor. */
+const LEAVES_PLAN: MissionCommand["kind"][] = ["ready", "resume", "moderator"];
+
 /**
  * Manual correction of a plan paused in planning. Drafts hold only what the user typed, so a
  * reload updates every other field underneath them.
  */
-function PlanEditor({ thread, tasks, busy, act }: {
+function PlanEditor({ thread, tasks, sending, unsaved, act, drafts, setDrafts, added, setAdded }: {
   thread: ThreadDto;
   tasks: MissionTaskDto[];
-  busy: boolean;
+  sending: MissionCommand | undefined;
+  unsaved: boolean;
   act: Act;
+  drafts: Drafts;
+  setDrafts: Dispatch<StateUpdater<Drafts>>;
+  added: typeof EMPTY_TASK;
+  setAdded: Dispatch<StateUpdater<typeof EMPTY_TASK>>;
 }) {
-  const [drafts, setDrafts] = useState<Record<string, TaskDraft>>({});
-  const [added, setAdded] = useState(EMPTY_TASK);
+  const busy = sending !== undefined;
+  const leaving = sending !== undefined && LEAVES_PLAN.includes(sending.kind);
   const edit = (id: string, patch: TaskDraft) =>
     setDrafts((current) => ({ ...current, [id]: { ...current[id], ...patch } }));
 
-  const changes = (task: MissionTaskDto): TaskDraft => {
-    const server: Required<TaskDraft> = {
-      title: task.title,
-      description: task.description,
-      assignee: task.assignee_worker_id ?? "",
-    };
-    return task.status === "done" ? {} : withoutSent(drafts[task.task_id] ?? {}, server);
-  };
-  const unsaved = tasks.some((task) => Object.keys(changes(task)).length > 0)
-    || Object.values(added).some((value) => value !== "");
-
   const save = async (task: MissionTaskDto) => {
-    const sent = changes(task);
+    const sent = taskChanges(task, drafts);
     const outcome = await act({
       kind: "update_task",
       task_id: task.task_id,
@@ -289,7 +317,7 @@ function PlanEditor({ thread, tasks, busy, act }: {
   </>;
 
   return (
-    <div class="mission-editor">
+    <fieldset class="mission-editor" disabled={leaving}>
       <h3>Plan v{thread.plan_version}</h3>
       <ol class="mission-tasks">
         {tasks.map((task) => {
@@ -297,28 +325,31 @@ function PlanEditor({ thread, tasks, busy, act }: {
           const locked = task.status === "done";
           const title = locked ? task.title : draft?.title ?? task.title;
           const assignee = locked ? task.assignee_worker_id ?? "" : draft?.assignee ?? task.assignee_worker_id ?? "";
-          const dirty = Object.keys(changes(task)).length > 0;
+          const dirty = Object.keys(taskChanges(task, drafts)).length > 0;
+          // Typing into a row that is being deleted would be lost with it.
+          const frozen = locked || (sending?.kind === "delete_task" && sending.task_id === task.task_id);
           return (
             <li key={task.task_id} class="ask-answer" data-task-id={task.task_id}>
               <span class="badge badge-muted">{threadStatusLabel(task.status)}</span>
               {locked && <span class="muted"> Completed tasks are locked.</span>}
               <div class="debate-controls">
                 <label>Title
-                  <input name="title" value={title} disabled={locked}
+                  <input name="title" value={title} disabled={frozen}
                     onInput={(event) => edit(task.task_id, { title: event.currentTarget.value })} />
                 </label>
                 <label>Instructions
-                  <textarea name="description" disabled={locked}
+                  <textarea name="description" disabled={frozen}
                     value={locked ? task.description : draft?.description ?? task.description}
                     onInput={(event) => edit(task.task_id, { description: event.currentTarget.value })} />
                 </label>
                 <label>Assignee
-                  <select name="assignee" value={assignee} disabled={locked}
+                  <select name="assignee" value={assignee} disabled={frozen}
                     onChange={(event) => edit(task.task_id, { assignee: event.currentTarget.value })}>
                     {assignees(assignee)}
                   </select>
                 </label>
               </div>
+              {locked && <TaskEvidence task={task} />}
               {!locked && <div class="ask-targets">
                 <button type="button" class="btn btn-primary btn-xs" disabled={busy || !dirty || !title.trim()}
                   onClick={() => void save(task)}>Save task</button>
@@ -361,17 +392,24 @@ function PlanEditor({ thread, tasks, busy, act }: {
         onClick={() => void act({ kind: "ready", expected_plan_version: thread.plan_version })}>
         Submit v{thread.plan_version} for approval
       </button>
-    </div>
+    </fieldset>
   );
 }
 
-function Recovery({ thread, planning, busy, act }: {
+function Recovery({ thread, planning, busy, act, unsaved, discard }: {
   thread: ThreadDto;
   planning: boolean;
   busy: boolean;
   act: Act;
+  unsaved: boolean;
+  discard: () => void;
 }) {
   const [replacement, setReplacement] = useState("");
+  // Retrying hands the plan back to the chair, so unsaved edits are given up only on request.
+  const leave = async (command: MissionCommand) => {
+    if (unsaved && !window.confirm("Discard your unsaved plan edits?")) return;
+    if ((await act(command)) !== "failed" && unsaved) discard();
+  };
   // Execution also accepts MCP workers; planning needs enforced read-only mode.
   const candidates = workers.value.filter((worker) => worker.worker_id !== thread.moderator_id
     && (planning ? isPlanningChair(worker) : worker.status !== "offline"));
@@ -379,7 +417,7 @@ function Recovery({ thread, planning, busy, act }: {
   return (
     <div class="ask-targets mission-recovery">
       <button type="button" class="btn btn-ghost btn-sm" disabled={busy}
-        onClick={() => void act({ kind: "resume" })}>
+        onClick={() => void leave({ kind: "resume" })}>
         {planning ? "Retry chair" : "Resume mission"}
       </button>
       <label>New chair{" "}
@@ -391,7 +429,7 @@ function Recovery({ thread, planning, busy, act }: {
         </select>
       </label>
       <button type="button" class="btn btn-ghost btn-sm" disabled={busy || !chosen}
-        onClick={() => void act({ kind: "moderator", moderator_id: chosen, resume: true })}>
+        onClick={() => void leave({ kind: "moderator", moderator_id: chosen, resume: true })}>
         {planning ? "Replace chair and retry" : "Replace chair and resume"}
       </button>
     </div>
