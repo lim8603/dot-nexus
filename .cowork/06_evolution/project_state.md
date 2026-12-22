@@ -26,14 +26,14 @@
 | 공식 산출물 문서 언어 | 영어 (소스코드·주석 영어) |
 | 마지막 갱신일 | 2026-12-22 |
 | 마지막 갱신자 | AI |
-| 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-12-20_001.md` |
+| 참조 세션 로그 | `members/lim8603/workspace/session_logs/session_2026-12-22_001.md` |
 
 ### 한 줄 상태
 - **`v0.1.0` Pre-release 공개 완료. `v0.2` 오케스트레이션(`MS-5`)의 라운드테이블 토론(`TASK-016`), 자율 미션(`TASK-017`), 자율 미션 Web UI(`TASK-018`)를 완료했다.** `v0.1.0` 실사용 점검(`GAP-002`)은 `DEC-021` 승인에 따라 후속으로 진행한다.
 
 ### 현재 작업 스트림
 - **`MS-1`~`MS-4` (`v0.1.0` Pre-release) 완료:** `TASK-001`~`TASK-015` 전수 `Done` (`REQ-089` 사인오프 · CI 6/6 · 5타깃 Release · `DEC-021`). 다음 스트림: **`MS-5` (`v0.2` 오케스트레이션 — `TASK-023` 선행, `TASK-016`~`TASK-018`, `TASK-022`)**.
-- **운영 방식:** 1인(`lim8603`, `solo`) + `dot-probe`(`PROP-006`) 준용 메인 작업 AI 세션 및 독립 리뷰 AI 세션(`../dot-nexus-review`, `review.py`). **개발(`dot-nexus`)과 독립 리뷰(`Sage`, `dot-nexus-review`)는 Codex · Antigravity · Claude가 돌아가며 맡고, 개발 모델과 리뷰 모델은 계열을 달리한다. 2026-12-20 기준 개발은 Claude, 리뷰는 Codex(GPT)다.** 같은 조합을 고정하면 리뷰가 길게 반복될 수 있어(관측: 약 10회 → 역할 교대 후 3~4회) 정체되면 역할을 바꾼다. 리뷰어 세션 ID는 고정하지 않고 `orca.exe agent list --json`에서 `dot-nexus-review`의 활성(마감 아닌) 세션으로 찾는다. Task 단위 완료 시마다 분리 커밋·푸시 → `REQ-NNN` 발행 → Orca(`orca.exe orchestration send`)로 독립 리뷰 요청·응답 수신 → `review.py pull` 반입 → 반영/재검증 사이클 적용.
+- **운영 방식:** 1인(`lim8603`, `solo`) + `dot-probe`(`PROP-006`) 준용 메인 작업 AI 세션 및 독립 리뷰 AI 세션(`../dot-nexus-review`, `review.py`). **개발(`dot-nexus`)과 독립 리뷰(`Sage`, `dot-nexus-review`)는 Codex · Antigravity · Claude가 돌아가며 맡고, 개발 모델과 리뷰 모델은 계열을 달리한다. 2026-12-20 기준 개발은 Claude, 리뷰는 Codex(GPT)다.** 같은 조합을 고정하면 리뷰가 길게 반복될 수 있어(관측: 약 10회 → 역할 교대 후 3~4회) 정체되면 역할을 바꾼다. 리뷰어 세션 ID는 고정하지 않고 `orca.exe agent list --json`에서 `dot-nexus-review`의 활성(마감 아닌) 세션으로 찾는다. 「독립 리뷰 대기」 세션이 있으면 그리로 보내고, 새 리뷰어는 리뷰 세션이 전부 마감이거나 대기 세션이 없을 때만 띄운다(2026-12-22 Human 지시). Task 단위 완료 시마다 분리 커밋·푸시 → `REQ-NNN` 발행 → Orca(`orca.exe orchestration send`)로 독립 리뷰 요청·응답 수신 → `review.py pull` 반입 → 반영/재검증 사이클 적용.
 
 ---
 

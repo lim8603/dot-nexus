@@ -11,8 +11,8 @@
 | 이름 | lim8603 |
 | 역할 (Role ID) | 프로젝트 오너 (Master) |
 | 활성 Milestone | `MS-5` (`v0.2` 오케스트레이션) |
-| 마지막 갱신일 | 2026-12-20 |
-| 참조 세션 로그 | [2026-12-19 실행 리뷰 보완 기록](session_logs/session_2026-12-19_004.md) |
+| 마지막 갱신일 | 2026-12-22 |
+| 참조 세션 로그 | [2026-12-22 B3·TASK-018 완료, TASK-022 인계](session_logs/session_2026-12-22_001.md) |
 
 ---
 
@@ -20,6 +20,7 @@
 
 | Task ID | 제목 | 관련 Milestone | 상태 | 진행률 | 블로커 |
 |---|---|---|---|---|---|
+| `TASK-018` | [자율 미션 Web UI](../../../04_implementation/tasks/TASK-018_mission-web-ui.md) | `MS-5` | Done | 100% | 없음 (`REQ-093` 통과 권고, CI `51052424088` 6/6) |
 | `TASK-017` | [자율 미션](../../../04_implementation/tasks/TASK-017_autonomous-mission.md) | `MS-5` | Done | 100% | 없음 (전 범위 Sage 통과 권고, CI `50563281005` 6/6) |
 | `TASK-004` | 허브 HTTP/WS(`axum` + `tokio-rustls`) 방·메시지·스트리밍 파일·Human Presence·mDNS | `MS-1` | Done | 100% | 없음 (`REQ-029` 0/0/0 사인오프) |
 | `TASK-005` | 내장 Web UI(Preact + Signals + Vite → `rust-embed`, `T2` `embedded-ui` feature) | `MS-1` | Done | 100% | 없음 (`REQ-033` 0/0/0 사인오프) |
@@ -53,7 +54,7 @@
 ## 다음 시작점
 
 - 공유 상태 링크: [project_state.md](../../../06_evolution/project_state.md#다음-시작점)
-- 다음 순서: **`MS-3` `TASK-010` (`AgentAdapter` 5종 어댑터 구현)** 착수.
+- 다음 순서: **`MS-5` `TASK-022` (방별 상시 청취·자율 개입)** 착수.
 
 ---
 
